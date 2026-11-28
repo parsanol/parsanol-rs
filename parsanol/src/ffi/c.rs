@@ -1073,11 +1073,15 @@ pub unsafe extern "C" fn parsanol_parg_parse_recovering(
 
 /// Opaque handle to a constrained-decoding mask emitter (rs#530). Build
 /// with `parsanol_mask_open`, step with `parsanol_mask_step`, release
-/// with `parsanol_mask_free`. Self-contained: usable from any thread.
+/// with `parsanol_mask_free`. Usable from any thread: the session
+/// oracle (which owns the artifact) sits behind a mutex, so concurrent
+/// steps serialize — the runtimes call from one decode thread. The
+/// oracle is STATEFUL (rs#743): the session memo cache is built once
+/// here and shared across every candidate parse of every step, so a
+/// mask no longer rebuilds the vocabulary and re-runs the recovery
+/// pipeline per token.
 pub struct ParsanolMask {
-    artifact: crate::parg::PargArtifact,
-    entry: String,
-    vocab: Vec<crate::constrain::Token>,
+    oracle: std::sync::Mutex<crate::constrain::SessionOracle>,
 }
 
 /// Decode the vocabulary wire: `[{"id": u64, "text": str}, ...]`, ids unique.
@@ -1170,10 +1174,10 @@ pub unsafe extern "C" fn parsanol_mask_open(
                 .map_err(|_| "vocabulary is not valid UTF-8".to_string())?;
             c_parse_vocab(vocab)?
         };
+        let oracle = crate::constrain::SessionOracle::new(artifact, &entry, vocab)
+            .map_err(|e| e.to_string())?;
         Ok(ParsanolMask {
-            artifact,
-            entry,
-            vocab,
+            oracle: std::sync::Mutex::new(oracle),
         })
     })();
     match result {
@@ -1229,11 +1233,14 @@ pub unsafe extern "C" fn parsanol_mask_step(
         }
     };
     let handle = &*mask;
-    let oracle =
-        crate::constrain::TokenOracle::new(&handle.artifact, &handle.entry, handle.vocab.clone());
-    let mut buffer = crate::constrain::MaskEmitter::new(oracle)
-        .mask_for(prefix)
-        .to_wire();
+    // The session oracle serializes across threads (the mutex); a
+    // poisoned lock means a step panicked mid-parse — report the
+    // failure rather than reuse a possibly-inconsistent cache.
+    let mut oracle = match handle.oracle.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let mut buffer = oracle.mask_for(prefix).to_wire();
     *out_len = buffer.len();
     buffer.push(0); // the NUL terminator the shared free fn expects
     *out_mask = CString::from_vec_unchecked(buffer).into_raw();

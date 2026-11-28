@@ -308,6 +308,162 @@ impl<'a> MaskEmitter<'a> {
     }
 }
 
+/// The stateful mask oracle (rs#743). The shipped `parsanol_mask_step`
+/// was stateless: every call rebuilt the `TokenOracle` (a full
+/// vocabulary clone) and ran the recovery pipeline — spine discovery,
+/// journaling parse, arena pairs — PER CANDIDATE TOKEN, so a single
+/// 32k-vocab mask cost ~30 ms and a 128k one crossed eleven seconds
+/// (the head-to-head receipt, 2026-11-28). This oracle owns the
+/// session instead: one memo cache shared across every candidate
+/// parse, so the prefix region parses ONCE per step and every later
+/// candidate rides packrat hits.
+///
+/// Safety of the sharing: entries below the LONGEST COMMON PREFIX of
+/// every text parsed since their creation are same-text same-outcome
+/// (the packrat contract), so each candidate parse first prunes to
+/// that region. Entries ABOVE it belong to some other candidate's or
+/// step's bytes and would be false hits — they go. Only arena-free
+/// survivors (InputRef/Nil: input-relative, no pool indices) are kept
+/// — pool-backed entries point into a dropped candidate arena and
+/// would dangle; this is the snapshot tier's retention rule, minus
+/// the adoption (no tree crosses a candidate boundary here).
+pub struct SessionOracle {
+    artifact: PargArtifact,
+    entry: String,
+    vocab: Vec<Token>,
+    decoded: std::sync::Arc<crate::parg::DecodedEntry>,
+    cache: crate::portable::cache::DenseCache,
+    last_text: String,
+    scratch: String,
+}
+
+impl SessionOracle {
+    /// Build the session oracle over one artifact entry (the decode +
+    /// analysis compute once, here) and a tokenizer's vocabulary. The
+    /// oracle OWNS the artifact — the handle is self-contained.
+    pub fn new(
+        artifact: PargArtifact,
+        entry: &str,
+        vocab: Vec<Token>,
+    ) -> Result<Self, crate::PargError> {
+        let decoded = artifact.decoded_entry(entry)?;
+        Ok(Self {
+            artifact,
+            entry: entry.to_string(),
+            vocab,
+            decoded,
+            cache: crate::portable::cache::DenseCache::new(4096),
+            last_text: String::new(),
+            scratch: String::new(),
+        })
+    }
+
+    /// Whether `candidate` extends `prefix` without dead-ending the
+    /// parse (the consuming bound: the furthest successful match end
+    /// passes the prefix). Semantically identical to
+    /// `TokenOracle::extends` — a full parse is Ok, a normal failure
+    /// counts when max_end crosses the boundary, an abort (depth/
+    /// resource) refuses as the recovery envelope path does.
+    pub fn extends(&mut self, prefix: &str, candidate: &str) -> bool {
+        // The scratch buffer: one allocation lives across the whole
+        // session — at a 32k vocabulary a fresh format! string per
+        // candidate was half the per-step budget.
+        self.scratch.clear();
+        self.scratch.push_str(prefix);
+        self.scratch.push_str(candidate);
+        let text = self.scratch.as_str();
+        let boundary = prefix.len();
+
+        // Entries survive only where every text since their creation
+        // agrees with this one: the common prefix of this prefix and
+        // the previous parse's text. Candidate suffixes (a different
+        // candidate's bytes at the same positions) die here.
+        let lcp = self
+            .last_text
+            .as_bytes()
+            .iter()
+            .zip(text.as_bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let lcp = lcp.min(boundary).min(self.last_text.len());
+        let root_atom = self.decoded.grammar.root as u16;
+        self.cache.prune_before(lcp, root_atom, true);
+
+        let mut arena = crate::portable::arena::AstArena::for_input(text.len().max(4096));
+        let mut parser =
+            crate::portable::parser::PortableParser::new_with_cache_in_place_and_analysis(
+                &self.decoded.grammar,
+                text,
+                &mut arena,
+                std::mem::take(&mut self.cache),
+                &self.decoded.analysis,
+            );
+        if parser
+            .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
+            .is_err()
+        {
+            self.cache = parser.into_cache();
+            self.last_text = text.to_string();
+            return false;
+        }
+        parser.set_track_max_end(true);
+        let result = parser.parse();
+        let max_end = parser.max_end_pos();
+        self.cache = parser.into_cache();
+        self.last_text = text.to_string();
+        // Pool-backed entries point into the dropped candidate arena —
+        // only arena-free survivors cross parses.
+        self.cache.retain_snapshot_adopt(
+            |entry| {
+                entry.success
+                    && matches!(
+                        entry.to_node(),
+                        crate::portable::ast::AstNode::InputRef { .. }
+                            | crate::portable::ast::AstNode::Nil
+                    )
+            },
+            |node| node.clone(),
+        );
+        match result {
+            Ok(_) => true,
+            Err(error) if error.is_abort() => false,
+            Err(_) => max_end > boundary,
+        }
+    }
+
+    /// The per-step mask (the same wire semantics as
+    /// `MaskEmitter::mask_for`: id-indexed bits over the largest id).
+    pub fn mask_for(&mut self, prefix: &str) -> TokenBitmask {
+        let vocab_size = self
+            .vocab
+            .iter()
+            .map(|t| t.id as usize)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let mut words = vec![0u32; vocab_size.div_ceil(32)];
+        let candidates: Vec<(u64, String)> =
+            self.vocab.iter().map(|t| (t.id, t.text.clone())).collect();
+        for (id, text) in candidates {
+            if self.extends(prefix, &text) {
+                words[(id as usize) / 32] |= 1 << ((id as usize) % 32);
+            }
+        }
+        TokenBitmask { words, vocab_size }
+    }
+
+    /// The artifact this oracle owns (checksum-provenance access for
+    /// the handle).
+    pub fn artifact(&self) -> &PargArtifact {
+        &self.artifact
+    }
+
+    /// The entry name.
+    pub fn entry(&self) -> &str {
+        &self.entry
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,6 +498,89 @@ mod tests {
             text: text.to_string(),
         })
         .collect()
+    }
+
+    /// Differential pin (rs#743): the SessionOracle's masks must be
+    /// BYTE-IDENTICAL to the stateless TokenOracle path's across a
+    /// generation walk that extends, branches (a shorter prefix
+    /// diverging mid-string), and resets — the memo-sharing protocol's
+    /// prune rule is only correct if the wire never changes.
+    #[test]
+    fn the_session_oracle_matches_the_stateless_wire() {
+        let vocab = isbn_vocab();
+        let stateless_prefixes = |prefixes: &[&str]| -> Vec<Vec<u8>> {
+            let artifact = artifact("isbn");
+            prefixes
+                .iter()
+                .map(|p| {
+                    let oracle = TokenOracle::new(&artifact, "identifier", vocab.clone());
+                    MaskEmitter::new(oracle).mask_for(p).to_wire()
+                })
+                .collect()
+        };
+        let prefixes = [
+            "",
+            "ISBN ",
+            "ISBN :978",
+            "ISBN :979",
+            "ISBN :978-0",
+            "ISB",
+            "x",
+        ];
+        let expected = stateless_prefixes(&prefixes);
+
+        let artifact = artifact("isbn");
+        let mut oracle =
+            SessionOracle::new(artifact, "identifier", vocab).expect("the entry decodes");
+        for (prefix, want) in prefixes.iter().zip(&expected) {
+            let got = oracle.mask_for(prefix).to_wire();
+            assert_eq!(
+                got, *want,
+                "the session wire diverged at prefix {prefix:?} (last_text {:?})",
+                oracle.last_text
+            );
+        }
+    }
+
+    /// The stateful walk: generating through the session oracle must
+    /// produce a parse-valid string, and the mid-generation masks must
+    /// match a fresh stateless oracle's at every committed prefix —
+    /// the growth pattern the real runtime drives.
+    #[test]
+    fn the_session_generation_walk_matches_fresh_oracles() {
+        let artifact = artifact("isbn");
+        let vocab = isbn_vocab();
+        let mut oracle = SessionOracle::new(artifact.clone(), "identifier", vocab.clone())
+            .expect("the entry decodes");
+        let mut prefix = String::new();
+        for _step in 0..12 {
+            let mask = oracle.mask_for(&prefix);
+            if mask.words.iter().all(|&w| w == 0) {
+                break;
+            }
+            // The fresh stateless oracle must agree at this prefix.
+            let fresh = MaskEmitter::new(TokenOracle::new(&artifact, "identifier", vocab.clone()))
+                .mask_for(&prefix)
+                .to_wire();
+            assert_eq!(mask.to_wire(), fresh, "divergence at {prefix:?}");
+            let id = (0..mask.vocab_size as u64)
+                .find(|&id| mask.is_allowed(id))
+                .expect("the mask is non-empty");
+            let text = vocab
+                .iter()
+                .find(|t| t.id == id)
+                .expect("the id is from the vocab")
+                .text
+                .clone();
+            prefix.push_str(&text);
+            if artifact.parse_shape("identifier", &prefix).is_ok() {
+                break;
+            }
+        }
+        assert!(
+            artifact.parse_shape("identifier", &prefix).is_ok(),
+            "the walk must reach a full parse: {prefix:?}"
+        );
     }
 
     /// The mask compiler's committed fixture: the per-step valid sets
