@@ -393,7 +393,7 @@ impl SessionOracle {
         let mut parser =
             crate::portable::parser::PortableParser::new_with_cache_in_place_and_analysis(
                 &self.decoded.grammar,
-                &text,
+                text,
                 &mut arena,
                 std::mem::take(&mut self.cache),
                 &self.decoded.analysis,
