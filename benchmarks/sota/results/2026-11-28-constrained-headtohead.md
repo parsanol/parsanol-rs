@@ -68,3 +68,39 @@ the 3-6x spread between repeat runs is within the load noise, and the
 ORDERS-OF-MAGNITUDE parsanol-vs-field gap cannot be load bias (the
 timeout at 128k is wall-clock). Engine versions: xgrammar (pip,
 2026-11-28), llguidance 1.9.1, parsanol 1.5.28.0 (PyPI).
+
+## The lever SHIPPED (2026-11-29, #743): the stateful mask emitter
+
+`SessionOracle` (constrain.rs) + the rewired `parsanol_mask_step`: the
+handle now OWNS the session — the artifact decode, the analysis
+compute, and the vocabulary land once at `mask_open`, and ONE memo
+cache is shared across every candidate parse of every step. The
+correctness protocol: each candidate parse prunes the cache to the
+LONGEST COMMON PREFIX of the current text and the previous parse's
+text (candidate suffixes are wrong-text at the same positions — they
+die), and only arena-free survivors (InputRef/Nil, input-relative)
+cross parses (pool-backed entries would dangle into the dropped
+candidate arena; fresh `AstArena`s all start at generation 0, so the
+generation check alone cannot be trusted here). Two differential
+specs pin the wire: the session oracle's masks are BYTE-IDENTICAL to
+the stateless oracle's across extend/branch/reset walks, and a full
+generation walk matches fresh oracles at every committed prefix.
+
+| metric (json trajectory, py ABI) | stateless (shipped 1.5.29) | stateful |
+|---|---|---|
+| 32k vocab, mask µs/token | ~28,000-32,000 | **~1,270-1,340 (~22-25x)** |
+| 128k vocab, mask µs/token | >10,700,000 (300 s timeout) | **~6,000-8,600 (completes; ~1,250x; the 28-step run ~240 ms wall)** |
+| 128k acceptance box (28 steps < 1 s wall) | fail | **MET** |
+| ≤ ~75 µs/token at 32k (the acceptance's stretch box) | fail | not met — 1.27 ms |
+| compile (mask_open, 32k) | 39-42 ms | 90-273 ms (the decode + analysis moved here, once) |
+| peak RSS (32k) | 110-124 MB | ~60 MB |
+
+Against the field at 128k: parsanol 6-8.6 ms/token vs xgrammar 1.25
+µs and llguidance 20.8 µs — usable for small vocabularies, still
+behind per token at Llama scale. **The named successor lever**: the
+per-candidate work is still a parse FROM ZERO that rides memo hits
+(~40-65 ns per candidate — the floor of walking the prefix's entry
+chain 128k times per step); cutting below it needs suffix-only
+candidate parsing (resume the parse state at the boundary — a parser
+resume mechanism that does not exist yet). The wire is unchanged;
+both engines' semantics identical by the differential specs.
