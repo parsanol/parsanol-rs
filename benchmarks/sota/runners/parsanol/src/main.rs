@@ -16,28 +16,70 @@ use parsanol::portable::{AstArena, PortableParser};
 use std::hint::black_box;
 use std::time::Instant;
 
-fn collect_shape_offsets(node: &serde_json::Value, out: &mut Vec<String>) {
+fn collect_shape_offsets(
+    node: &serde_json::Value,
+    out: &mut Vec<String>,
+) -> Option<(u64, u64)> {
     // Every node with an offset field is a recovered structure node,
     // emitted as a `start:end` byte span (the span-aware scorer
     // matches recovered spans by containment); recurse into nested
     // objects and arrays, dedup+sort.
-    if let Some(off) = node.get("offset").and_then(|v| v.as_u64()) {
-        let len = node.get("length").and_then(|v| v.as_u64()).unwrap_or(0);
-        out.push(format!("{}:{}", off, off + len));
-    }
+    //
+    // THE CONTAINER SPANS: the shape's objects/arrays carry no offset
+    // fields of their own (only span-backed leaves do), so a
+    // container's span is COMPUTED from its children — bottom-up:
+    // the recursion RETURNS each child's (start, end) extent and the
+    // parent accumulates them, so containers nest correctly and the
+    // root's extent covers the whole document. Returns the node's
+    // own extent for the parent's accumulation.
+    let stored = node
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .map(|off| {
+            let len = node.get("length").and_then(|v| v.as_u64()).unwrap_or(0);
+            (off, off + len)
+        });
+    let mut first: Option<u64> = None;
+    let mut last_end: Option<u64> = None;
     match node {
         serde_json::Value::Object(map) => {
             for (_k, v) in map {
-                collect_shape_offsets(v, out);
+                if let Some((s, e)) = collect_shape_offsets(v, out) {
+                    if first.is_none() || s < first.unwrap() {
+                        first = Some(s);
+                    }
+                    if last_end.is_none() || e > last_end.unwrap() {
+                        last_end = Some(e);
+                    }
+                }
             }
         }
         serde_json::Value::Array(items) => {
             for v in items {
-                collect_shape_offsets(v, out);
+                if let Some((s, e)) = collect_shape_offsets(v, out) {
+                    if first.is_none() || s < first.unwrap() {
+                        first = Some(s);
+                    }
+                    if last_end.is_none() || e > last_end.unwrap() {
+                        last_end = Some(e);
+                    }
+                }
             }
         }
         _ => {}
     }
+    // The span-backed extent wins when present (it is exact); the
+    // computed container extent fills the gap for containers.
+    let extent = stored.or_else(|| match (first, last_end) {
+        (Some(f), Some(l)) if l > f => Some((f, l)),
+        _ => None,
+    });
+    if let Some((f, l)) = extent {
+        if l > f {
+            out.push(format!("{}:{}", f, l));
+        }
+    }
+    extent
 }
 
 fn recovery_mode(corpus_dir: &str) {
@@ -70,7 +112,7 @@ fn recovery_mode(corpus_dir: &str) {
                     // structure (symmetric with the ts runner).
                     let mut offsets = Vec::new();
                     if let Some(shape) = envelope.get("shape") {
-                        collect_shape_offsets(shape, &mut offsets);
+                        let _ = collect_shape_offsets(shape, &mut offsets);
                     }
                     offsets.sort_unstable();
                     offsets.dedup();
@@ -109,7 +151,7 @@ fn recovery_mode(corpus_dir: &str) {
                 let first_err = envelope["error"]["offset"].as_u64().unwrap_or(0) as usize;
                 let mut offsets = Vec::new();
                 if let Some(captures) = envelope.get("captures") {
-                    collect_shape_offsets(captures, &mut offsets);
+                    let _ = collect_shape_offsets(captures, &mut offsets);
                 }
                 // The recovered iteration spans ride "recovered_spans"
                 // (engine-side, offset-exact) as `start:end` pairs.
