@@ -90,7 +90,16 @@ fn recovery_mode(corpus_dir: &str) {
             .expect("parse returns a tree");
         let root = tree.root_node();
         if !root.has_error() {
-            println!("{name} {} 0 true", input.len());
+            // The ok-row protocol: a clean parse IS the full recovery
+            // — emit the full tree's named-node spans (symmetric with
+            // the parsanol runner).
+            let mut offsets = Vec::new();
+            named_node_offsets(root, &mut offsets);
+            println!(
+                "{name} {} 0 true {}",
+                input.len(),
+                offsets.join(",")
+            );
             continue;
         }
         let (err_bytes, first_err) = count_error_bytes(root);
