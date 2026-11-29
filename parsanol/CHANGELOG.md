@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.5.31 ([#748](https://github.com/parsanol/parsanol-rs/pull/748))
+- The recovery-suffix axis beats tree-sitter: 97.3% vs 95.6% ([#751](https://github.com/parsanol/parsanol-rs/pull/751))
 - The recovery-suffix axis beats tree-sitter: 97.3% vs 95.6% ([#751](https://github.com/parsanol/parsanol-rs/pull/751))
 - The stateful mask emitter: the session owns the oracle (rs#743 -- 22-25x at 32k, the 128k timeout broken) ([#746](https://github.com/parsanol/parsanol-rs/pull/746))
 - The spine is derived once per session, not per keystroke ([#740](https://github.com/parsanol/parsanol-rs/pull/740))
