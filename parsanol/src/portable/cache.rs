@@ -613,6 +613,27 @@ impl DenseCache {
         Self::hash_static(entry.pos, key_atom, capacity)
     }
 
+    /// Whether every entry is reachable from its key's home before an
+    /// empty — the invariant slot_of_index, slot_of, and get_ca all
+    /// walk. O(entries x cluster); runs on the mutation paths as the
+    /// integrity gate for the rebuild fallback, never on lookups.
+    fn table_reachable(&self) -> bool {
+        for i in 0..self.entries.len() {
+            let mut s = Self::entry_home(&self.entries[i], self.capacity);
+            loop {
+                let v = self.slots[s];
+                if v == i as i32 {
+                    break;
+                }
+                if v < 0 {
+                    return false;
+                }
+                s = (s + 1) & (self.capacity - 1);
+            }
+        }
+        true
+    }
+
     /// Clear the cache
     #[inline]
     pub fn clear(&mut self) {
@@ -894,6 +915,19 @@ impl DenseCache {
         // fresh straddlers) or need adoption. This is what turns the
         // per-keystroke retention from O(session window) into
         // O(fresh inserts) — the rs#464 floor's last O(n) pass.
+        // THE INTEGRITY GATE: the per-entry slot work below probes
+        // chains that terminate at the first empty — sound ONLY on a
+        // table where every entry is reachable from its home before
+        // an empty. An upstream anomaly (a missed repair cascade
+        // terminal) would otherwise panic the probe mid-pass; verify
+        // first and fall back to the proven full rebuild, which makes
+        // the pass total (never crashes, never proceeds broken). The
+        // repair cascade is cascade-complete as of the until-natural
+        // fix, so the gate fires ~never; the walk costs O(entries x
+        // cluster) — microseconds against the crash class it closes.
+        if !self.table_reachable() {
+            self.rebuild_slots();
+        }
         let mut read = self.tail_base.min(self.entries.len());
         let tail = read;
         let old_len = self.entries.len();
