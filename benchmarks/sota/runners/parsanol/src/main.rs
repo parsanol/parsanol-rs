@@ -64,7 +64,21 @@ fn recovery_mode(corpus_dir: &str) {
             Err(_) => println!("{name} {} 0 false 0", input.len()),
             Ok(envelope) => {
                 if envelope["ok"].as_bool() == Some(true) {
-                    println!("{name} {} 0 true", input.len());
+                    // The ok-row protocol: a clean parse IS the full
+                    // recovery — emit the clean tree's spans so the
+                    // recall scorer measures ok cases by their true
+                    // structure (symmetric with the ts runner).
+                    let mut offsets = Vec::new();
+                    if let Some(shape) = envelope.get("shape") {
+                        collect_shape_offsets(shape, &mut offsets);
+                    }
+                    offsets.sort_unstable();
+                    offsets.dedup();
+                    println!(
+                        "{name} {} 0 true {}",
+                        input.len(),
+                        offsets.join(",")
+                    );
                     continue;
                 }
                 let mut junk_end: usize = 0;

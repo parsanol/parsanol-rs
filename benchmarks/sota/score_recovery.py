@@ -30,8 +30,14 @@ def load_runner_output(path):
             continue
         name = parts[0]
         # offsets ride as `start:end` byte spans (or bare starts from
-        # older receipts — parsed as zero-length spans).
-        raw = parts[5].split(",") if len(parts) > 5 and parts[5] else []
+        # older receipts — parsed as zero-length spans). Fail rows
+        # carry first_err in parts[4]; ok rows start their spans at
+        # parts[4] directly (the ok-row protocol: a clean parse emits
+        # the full tree's spans).
+        span_source = parts[4] if len(parts) > 4 and parts[3] == "true" else (
+            parts[5] if len(parts) > 5 else ""
+        )
+        raw = span_source.split(",") if span_source else []
         spans = []
         for token in raw:
             if ":" in token:
