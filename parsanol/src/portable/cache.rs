@@ -972,8 +972,7 @@ impl DenseCache {
         // each slot is repaired at most once) — exactly the set of -1s
         // the old capacity-wide scan visited, without the scan.
         dropped_slots.sort_unstable();
-        let mut holes: std::collections::BTreeSet<usize> =
-            dropped_slots.iter().copied().collect();
+        let mut holes: std::collections::BTreeSet<usize> = dropped_slots.iter().copied().collect();
         while let Some(&slot) = holes.iter().next() {
             holes.remove(&slot);
             if self.slots[slot] < 0 {
@@ -1236,7 +1235,10 @@ mod tests {
         // chains, and every dropped key must be gone. A stale or
         // dangling slot from the compaction breaks one of these.
         let mut cache = DenseCache::new(64);
-        let node = AstNode::InputRef { offset: 0, length: 1 };
+        let node = AstNode::InputRef {
+            offset: 0,
+            length: 1,
+        };
         // The sealed prefix: 14 entries.
         for i in 0..14u32 {
             cache.insert(CacheEntry::from_node(i * 8, 3, i * 8 + 1, &node, 0));
@@ -1244,7 +1246,13 @@ mod tests {
         cache.seal_retained();
         // The fresh tail: 14 more, keys distinct from the prefix.
         for i in 0..14u32 {
-            cache.insert(CacheEntry::from_node(1000 + i * 8, 3, 1008 + i * 8, &node, 0));
+            cache.insert(CacheEntry::from_node(
+                1000 + i * 8,
+                3,
+                1008 + i * 8,
+                &node,
+                0,
+            ));
         }
         // Drop every tail entry whose pos is a multiple of 24 (i % 3 == 1).
         cache.retain_output_adopt(|e| e.pos < 1000 || e.pos % 24 != 0, |n| n.clone());
