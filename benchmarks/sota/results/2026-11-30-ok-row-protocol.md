@@ -37,3 +37,27 @@ receipted here as the criterion-2 remaining lever.
 
 The suffix column is untouched (97.3% / 95.6% — the ok rows' covered
 accounting is unchanged).
+
+## The density lever LANDED (2026-11-30, later): the bottom-up container spans
+
+The scoped density gap decomposed: parsanol's shape wire carries NO
+offset fields on containers (only span-backed leaves) — the emitted
+set was leaves-only, leaving every ground-truth structural span
+(objects/arrays, ~47% of the gt set) unmatched. The fix, runner-side
+only: `collect_shape_offsets` returns each node's extent bottom-up —
+span-backed extents win when present; containers COMPUTE theirs from
+their children's extents (first start, last end) — so containers nest
+correctly and the root covers the document.
+
+| engine | recall (leaves-only) | recall (container spans) |
+|---|---|---|
+| parsanol (1.5.34) | 87.4% | **91.5% (+4.1pp)** |
+| tree-sitter | — | 97.2% |
+
+Suffix unchanged (97.3); identity untouched (a runner-side emission
+change; the engine's wire is identical). The remaining ~5.7pp: the
+computed container extents start at the first leaf — the member KEY
+strings and the container delimiters sit outside them (the shape wire
+does not carry member-level offsets; enriching it is engine-side, the
+shape contract). That is the criterion-2 remaining lever, now precise:
+member-level span accounting in the shape wire.
