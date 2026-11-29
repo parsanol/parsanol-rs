@@ -439,7 +439,7 @@ impl DenseCache {
         self.capacity = new_capacity;
         self.max_entries = ((new_capacity as f64 * 0.75) as usize).max(survivors);
         for (idx, entry) in self.entries.iter().enumerate() {
-            let slot = Self::hash_static(entry.pos, entry.atom_id, self.capacity);
+            let slot = Self::entry_home(entry, self.capacity);
             let mut probe = slot;
             while self.slots[probe] >= 0 {
                 probe = (probe + 1) & (self.capacity - 1);
@@ -567,7 +567,13 @@ impl DenseCache {
             self.resize();
         }
 
-        let mut slot = self.hash(entry.pos, entry.atom_id);
+        // The home MUST be the lookup key derivation (atom XOR the
+        // consume_all bit — entry_home, the same function get_ca and
+        // the rebuilds use). The raw-atom hash put every consume_all
+        // entry in a chain no ca lookup ever probes: the ca memo lane
+        // silently never hit (and the retention's per-entry slot probe
+        // — which walks the lookup chain — exposed it).
+        let mut slot = Self::entry_home(&entry, self.capacity);
 
         // Find empty slot (linear probing)
         while self.slots[slot] >= 0 {
@@ -580,17 +586,31 @@ impl DenseCache {
         self.slots[slot] = idx;
     }
 
-    /// Rebuild the slot table from `entries`.
+    /// Rebuild the slot table from `entries`. The home hash MUST be
+    /// the lookup key derivation — atom XOR the consume_all bit — or
+    /// a consume_all entry lands in a chain no ca lookup ever probes
+    /// (unreachable after every rebuild; the plain-key entry with the
+    /// same (pos, atom) fails the comparison, so the ca lookup just
+    /// misses forever — caught by the retention's per-entry slot
+    /// probe, which walks the lookup chain).
     fn rebuild_slots(&mut self) {
         self.slots.fill(-1);
         for (idx, entry) in self.entries.iter().enumerate() {
-            let slot = Self::hash_static(entry.pos, entry.atom_id, self.capacity);
+            let slot = Self::entry_home(entry, self.capacity);
             let mut probe = slot;
             while self.slots[probe] >= 0 {
                 probe = (probe + 1) & (self.capacity - 1);
             }
             self.slots[probe] = idx as i32;
         }
+    }
+
+    /// The home slot of an entry's LOOKUP key (atom XOR the
+    /// consume_all bit — the derivation every probe uses).
+    #[inline]
+    fn entry_home(entry: &CacheEntry, capacity: usize) -> usize {
+        let key_atom = entry.atom_id ^ if entry.is_consume_all() { 0x8000u16 } else { 0 };
+        Self::hash_static(entry.pos, key_atom, capacity)
     }
 
     /// Clear the cache
@@ -641,13 +661,14 @@ impl DenseCache {
         let idx = self.slots[slot] as usize;
         let last = self.entries.len() - 1;
         if idx != last {
-            // Probe for the moved entry's slot BEFORE mutating
-            // entries: the probe compares entry keys, so it must run
-            // while `last` still holds the moved entry.
+            // Probe for the moved entry's slot BY INDEX (its slot is
+            // unique) BEFORE mutating entries: a key-based probe can
+            // hit the WRONG slot when duplicate (pos, atom,
+            // consume_all) keys are slotted — the parse may store both
+            // a failure and a success for one key — and repointing the
+            // wrong slot strands the real one on a dead index.
+            let moved_slot = self.slot_of_index(last);
             let moved = self.entries[last];
-            let moved_slot = self
-                .slot_of(moved.pos, moved.atom_id, moved.is_consume_all())
-                .expect("live entry must be slotted");
             self.entries[idx] = moved;
             self.slots[moved_slot] = idx as i32;
         }
@@ -762,7 +783,7 @@ impl DenseCache {
         // Rebuild hash table
         self.slots.fill(-1);
         for (idx, entry) in self.entries.iter().enumerate() {
-            let slot = Self::hash_static(entry.pos, entry.atom_id, self.capacity);
+            let slot = Self::entry_home(entry, self.capacity);
             let mut probe = slot;
             while self.slots[probe] >= 0 {
                 probe = (probe + 1) & (self.capacity - 1);
@@ -876,12 +897,16 @@ impl DenseCache {
         let mut read = self.tail_base.min(self.entries.len());
         let tail = read;
         let old_len = self.entries.len();
-        let mut remap: Vec<i32> = vec![0; old_len - tail];
         let mut write = tail;
+        // The dropped entries' probe-chain slots, found while the table
+        // is still intact (see the slot pass below).
+        let mut dropped_slots: Vec<usize> = Vec::new();
+        let mut dropped = 0usize;
         while read < old_len {
             let mut entry = self.entries[read];
             if !keep(&entry) {
-                remap[read - tail] = -1;
+                dropped_slots.push(self.slot_of_index(read));
+                dropped += 1;
                 read += 1;
                 continue;
             }
@@ -905,46 +930,88 @@ impl DenseCache {
                     }
                 }
             }
+            if dropped > 0 {
+                // The compaction moves indices, so this entry's slot
+                // must be repointed. The probe runs while its chain is
+                // intact and is BY INDEX (keys are not unique: the
+                // parse may slot the same (pos, atom, consume_all)
+                // twice — insert does not dedupe — so a key probe
+                // could match the WRONG duplicate's slot; the index is
+                // unique). This entry's slot still holds `read`.
+                let slot = self.slot_of_index(read);
+                self.slots[slot] = write as i32;
+            }
             self.entries[write] = entry;
-            remap[read - tail] = write as i32;
             write += 1;
             read += 1;
         }
         self.entries.truncate(write);
         self.last_retain_drops = old_len - write;
         self.tail_base = write;
-        // Nothing dropped: the remap is the identity, no holes were
-        // born, and every slot still points where it pointed.
+        // Nothing dropped: the indices never moved, every slot still
+        // points where it pointed.
         if write == old_len {
             return;
         }
-
-        // Slots pointing into the tail get the new index; slots below
-        // the tail are already current (that region never moved).
-        for slot in 0..self.capacity {
-            let idx = self.slots[slot];
-            if idx >= tail as i32 {
-                self.slots[slot] = remap[idx as usize - tail];
-            }
+        // The dropped slots become holes. (The old implementation
+        // walked the whole table twice here — a full remap loop and a
+        // full hole scan, 2x O(capacity) per keystroke; the per-entry
+        // probes above made both unnecessary.)
+        for slot in &dropped_slots {
+            self.slots[*slot] = -1;
         }
-
         // A dropped entry leaves a -1 hole that can cut a probe chain
         // (a key whose home precedes the hole but whose entry sits
         // beyond it would become unreachable). Shift the following
         // cluster forward into the hole; the cluster is bounded by the
         // load factor, so this is O(1) amortized per dropped entry.
-        for slot in 0..self.capacity {
+        // Each repair parks its hole at a NEW position (where its last
+        // moved entry came from) — a cascade terminal the recorded
+        // list doesn't know. The workset therefore processes punches
+        // AND cascade terminals ascending (holes migrate rightward, so
+        // each slot is repaired at most once) — exactly the set of -1s
+        // the old capacity-wide scan visited, without the scan.
+        dropped_slots.sort_unstable();
+        let mut holes: std::collections::BTreeSet<usize> =
+            dropped_slots.iter().copied().collect();
+        while let Some(&slot) = holes.iter().next() {
+            holes.remove(&slot);
             if self.slots[slot] < 0 {
-                self.repair_hole(slot);
+                let terminal = self.repair_hole(slot);
+                if terminal != slot && self.slots[terminal] < 0 {
+                    holes.insert(terminal);
+                }
             }
         }
+    }
+
+    /// The probe-chain slot holding the entry at `idx`. The probe is
+    /// by index (unique; keys are not — `insert` does not dedupe, so
+    /// the same (pos, atom, consume_all) may occupy two slots), and
+    /// the caller guarantees the entry is slotted: its slot lies on
+    /// its home's chain before the first empty slot, so the walk
+    /// terminates there.
+    fn slot_of_index(&self, idx: usize) -> usize {
+        let entry = &self.entries[idx];
+        let key_atom = entry.atom_id ^ if entry.is_consume_all() { 0x8000u16 } else { 0 };
+        let mut slot = Self::hash_static(entry.pos, key_atom, self.capacity);
+        while self.slots[slot] >= 0 {
+            if self.slots[slot] == idx as i32 {
+                return slot;
+            }
+            slot = (slot + 1) & (self.capacity - 1);
+        }
+        unreachable!("retention slot pass: the entry must be slotted");
     }
 
     /// Shift the linear-probe cluster following `hole` forward into
     /// it, leaving a hole at the last moved position (the standard
     /// open-addressing deletion rule). Entries are already compacted,
-    /// so the slot indexes are current.
-    fn repair_hole(&mut self, start: usize) {
+    /// so the slot indexes are current. Returns the hole it parked:
+    /// `start` when the following run was already empty, else the
+    /// last moved-from slot (the cascade terminal the caller must
+    /// keep repairing).
+    fn repair_hole(&mut self, start: usize) -> usize {
         let mut hole = start;
         let mut probe = (hole + 1) & (self.capacity - 1);
         while self.slots[probe] >= 0 {
@@ -970,6 +1037,7 @@ impl DenseCache {
             }
             probe = (probe + 1) & (self.capacity - 1);
         }
+        hole
     }
 
     /// Drop every snapshot mark (used when the snapshot arena exceeds
@@ -1013,7 +1081,7 @@ impl DenseCache {
 
         // Rehash all entries
         for (idx, entry) in self.entries.iter().enumerate() {
-            let slot = Self::hash_static(entry.pos, entry.atom_id, new_capacity);
+            let slot = Self::entry_home(entry, new_capacity);
 
             // Find empty slot
             let mut probe_slot = slot;
@@ -1157,6 +1225,54 @@ mod tests {
                 i % 7 != 0
             );
         }
+    }
+
+    #[test]
+    fn test_retain_with_drops_keeps_slots_exact() {
+        // The per-entry slot pass (the band adopt's diet): a sealed
+        // prefix survives untouched while tail drops compact indices —
+        // every slot must land on a live entry, every kept key (below
+        // the seal and in the tail) must resolve through the probe
+        // chains, and every dropped key must be gone. A stale or
+        // dangling slot from the compaction breaks one of these.
+        let mut cache = DenseCache::new(64);
+        let node = AstNode::InputRef { offset: 0, length: 1 };
+        // The sealed prefix: 14 entries.
+        for i in 0..14u32 {
+            cache.insert(CacheEntry::from_node(i * 8, 3, i * 8 + 1, &node, 0));
+        }
+        cache.seal_retained();
+        // The fresh tail: 14 more, keys distinct from the prefix.
+        for i in 0..14u32 {
+            cache.insert(CacheEntry::from_node(1000 + i * 8, 3, 1008 + i * 8, &node, 0));
+        }
+        // Drop every tail entry whose pos is a multiple of 24 (i % 3 == 1).
+        cache.retain_output_adopt(|e| e.pos < 1000 || e.pos % 24 != 0, |n| n.clone());
+        // No dangling slot: each occupied slot lands inside the live
+        // entry set, and each live entry is reachable from its key.
+        for slot in 0..cache.capacity {
+            let idx = cache.slots[slot];
+            if idx >= 0 {
+                assert!((idx as usize) < cache.entries.len(), "dangling slot {slot}");
+            }
+        }
+        for i in 0..14u32 {
+            let hit = cache.get(i * 8, 3, 0).is_some();
+            assert!(hit, "sealed prefix lost pos {}", i * 8);
+        }
+        for i in 0..14u32 {
+            let hit = cache.get(1000 + i * 8, 3, 0).is_some();
+            assert_eq!(
+                hit,
+                i % 3 != 1,
+                "tail pos {}: hit={} want kept={}",
+                1000 + i * 8,
+                hit,
+                i % 3 != 1
+            );
+        }
+        assert_eq!(cache.entries.len(), 14 + 9);
+        assert_eq!(cache.last_retain_drops, 5);
     }
 
     #[test]
