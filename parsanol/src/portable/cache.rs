@@ -674,7 +674,7 @@ impl DenseCache {
         }
         self.entries.pop();
         self.slots[slot] = -1;
-        self.repair_hole(slot);
+        self.repair_hole_until_natural(slot, &[slot]);
         if idx < self.tail_base {
             self.tail_base -= 1;
         }
@@ -972,14 +972,19 @@ impl DenseCache {
         // each slot is repaired at most once) — exactly the set of -1s
         // the old capacity-wide scan visited, without the scan.
         dropped_slots.sort_unstable();
-        let mut holes: std::collections::BTreeSet<usize> = dropped_slots.iter().copied().collect();
-        while let Some(&slot) = holes.iter().next() {
-            holes.remove(&slot);
-            if self.slots[slot] < 0 {
-                let terminal = self.repair_hole(slot);
-                if terminal != slot && self.slots[terminal] < 0 {
-                    holes.insert(terminal);
-                }
+        // Repair each hole until it parks at a NATURAL empty — the
+        // cascade-complete form. The old terminal-tracking workset
+        // (repair, re-add the terminal, re-process) missed one class:
+        // an intermediate repair pulling a neighbor away from the run
+        // position a later repair expected, stranding the entry
+        // beyond a hole (the edit-sequence identity test's
+        // 1757-chain/1762-entry). Here every run is compacted to its
+        // natural end exactly once; re-visiting an already-merged
+        // hole is harmless (nothing can move, the walk just walks to
+        // the run end).
+        for slot in &dropped_slots {
+            if self.slots[*slot] < 0 {
+                self.repair_hole_until_natural(*slot, &dropped_slots);
             }
         }
     }
@@ -1003,40 +1008,59 @@ impl DenseCache {
         unreachable!("retention slot pass: the entry must be slotted");
     }
 
-    /// Shift the linear-probe cluster following `hole` forward into
-    /// it, leaving a hole at the last moved position (the standard
-    /// open-addressing deletion rule). Entries are already compacted,
-    /// so the slot indexes are current. Returns the hole it parked:
-    /// `start` when the following run was already empty, else the
-    /// last moved-from slot (the cascade terminal the caller must
-    /// keep repairing).
-    fn repair_hole(&mut self, start: usize) -> usize {
+    /// The cascade-complete repair: repair the run following `hole`
+    /// until the terminal hole parks at a NATURAL empty — a `-1` that
+    /// is not itself a hole this pass punched. A plain
+    /// [`Self::repair_hole`] stops at the first `-1`, which may be
+    /// another punched slot of the same pass; the caller's workset
+    /// then re-repairs it, but the entries BETWEEN the two holes can
+    /// end up beyond the second hole's parked position when an
+    /// intermediate repair pulls their neighbor away (the stranded
+    /// class the edit-sequence identity test caught: a chain
+    /// 1757→1758→1759→EMPTY→entry at 1762 with home 1757). Stopping
+    /// only at naturals is provably complete: every entry in the run
+    /// either cannot move (its home follows the hole) or was pulled
+    /// into the hole, and the hole ends where the run ends.
+    ///
+    /// `punched` must be the sorted ascending list of every slot this
+    /// pass set to `-1` BEFORE repairing (drops + relocations). Slots
+    /// the repairs refill are skipped by the membership test.
+    fn repair_hole_until_natural(&mut self, start: usize, punched: &[usize]) {
         let mut hole = start;
-        let mut probe = (hole + 1) & (self.capacity - 1);
-        while self.slots[probe] >= 0 {
-            let idx = self.slots[probe] as usize;
-            let (pos, atom_id, consume_all) = {
-                let entry = &self.entries[idx];
-                (entry.pos, entry.atom_id, entry.is_consume_all())
-            };
-            let key_atom = atom_id ^ if consume_all { 0x8000u16 } else { 0 };
-            let ideal = Self::hash_static(pos, key_atom, self.capacity);
-            // The entry can move into the vacated hole when the hole
-            // lies cyclically between its ideal home and its current
-            // slot.
-            let can_move = if ideal <= hole {
-                probe > hole || probe < ideal
-            } else {
-                probe > hole && probe < ideal
-            };
-            if can_move {
-                self.slots[hole] = self.slots[probe];
-                self.slots[probe] = -1;
-                hole = probe;
+        loop {
+            let mut probe = (hole + 1) & (self.capacity - 1);
+            loop {
+                if self.slots[probe] < 0 {
+                    if punched.binary_search(&probe).is_ok() {
+                        // Another hole of this pass: merge — continue
+                        // repairing from it (the run between them is
+                        // already compacted by the moves so far).
+                        hole = probe;
+                        break;
+                    }
+                    // A natural empty: the legitimate run end.
+                    return;
+                }
+                let idx = self.slots[probe] as usize;
+                let (pos, atom_id, consume_all) = {
+                    let entry = &self.entries[idx];
+                    (entry.pos, entry.atom_id, entry.is_consume_all())
+                };
+                let key_atom = atom_id ^ if consume_all { 0x8000u16 } else { 0 };
+                let ideal = Self::hash_static(pos, key_atom, self.capacity);
+                let can_move = if ideal <= hole {
+                    probe > hole || probe < ideal
+                } else {
+                    probe > hole && probe < ideal
+                };
+                if can_move {
+                    self.slots[hole] = self.slots[probe];
+                    self.slots[probe] = -1;
+                    hole = probe;
+                }
+                probe = (probe + 1) & (self.capacity - 1);
             }
-            probe = (probe + 1) & (self.capacity - 1);
         }
-        hole
     }
 
     /// Drop every snapshot mark (used when the snapshot arena exceeds
@@ -1281,6 +1305,52 @@ mod tests {
         }
         assert_eq!(cache.entries.len(), 14 + 9);
         assert_eq!(cache.last_retain_drops, 5);
+    }
+
+    #[test]
+    fn test_multi_hole_repair_never_strands_an_entry() {
+        // The cascade-completeness pin: the old terminal-tracking
+        // workset repaired each hole independently and could strand an
+        // entry BEYOND a hole when an intermediate repair pulled its
+        // run neighbor away (the edit-sequence identity test's
+        // 1757-chain/1762-entry shape). The until-natural repair
+        // merges every hole of the same run and parks only at a
+        // natural empty, so no entry can end up past a hole on its
+        // own chain. The exact probe of the failure: build a table,
+        // punch three holes in one run, repair each ascending, and
+        // assert the whole table stays reachable.
+        let mut cache = DenseCache::new(64);
+        let node = AstNode::InputRef {
+            offset: 0,
+            length: 1,
+        };
+        for i in 0..20u32 {
+            cache.insert(CacheEntry::from_node(i * 8, 4, i * 8 + 1, &node, 0));
+        }
+        // Drop several entries of one probe neighborhood (the small
+        // table's collisions put them in shared runs — the invariant
+        // is what matters, not the exact slots).
+        cache.retain_output_adopt(|e| e.pos % 32 != 0, |n| n.clone());
+        // The whole-table reachability: the invariant every probe
+        // walks. (compute_hash is the lookup key derivation without
+        // the consume_all bit — these entries are plain.)
+        for i in 0..cache.entries.len() {
+            let mut s = DenseCache::compute_hash(cache.entries[i].pos, cache.entries[i].atom_id)
+                & (cache.capacity - 1);
+            let mut ok = false;
+            while s < cache.capacity {
+                let v = cache.slots[s];
+                if v < 0 {
+                    break;
+                }
+                if v == i as i32 {
+                    ok = true;
+                    break;
+                }
+                s += 1;
+            }
+            assert!(ok, "entry {i} unreachable through its chain");
+        }
     }
 
     #[test]
