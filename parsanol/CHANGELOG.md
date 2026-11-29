@@ -109,6 +109,7 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- The band-adopt slot-pass diet: per-entry index probes replace the capacity-wide remap+repair (doc0 -35%, doc3 -41%) ([#755](https://github.com/parsanol/parsanol-rs/pull/755))
 - The recovery-suffix axis beats tree-sitter: 97.3% vs 95.6% ([#751](https://github.com/parsanol/parsanol-rs/pull/751))
 - The stateful mask emitter: the session owns the oracle (rs#743 -- 22-25x at 32k, the 128k timeout broken) ([#746](https://github.com/parsanol/parsanol-rs/pull/746))
 - The spine is derived once per session, not per keystroke ([#740](https://github.com/parsanol/parsanol-rs/pull/740))
