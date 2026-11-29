@@ -61,3 +61,20 @@ strings and the container delimiters sit outside them (the shape wire
 does not carry member-level offsets; enriching it is engine-side, the
 shape contract). That is the criterion-2 remaining lever, now precise:
 member-level span accounting in the shape wire.
+
+## The remaining 5.7pp is OWNER-GATED (the shape-wire contract)
+
+The wire renderer (`ast_to_value`, suite.rs) renders leaves as
+`{value, line, column, offset, length}` — offset-bearing — but
+containers as PLAIN JSON: Array → bare array (a JSON array cannot
+carry fields), Hash → bare object (an added "offset" key would
+collide with member names — a member literally named "offset" breaks
+the round-trip). Carrying member-level and container-brace spans
+therefore requires a SHAPE-CONTRACT CHANGE (a v3 wrapper form or a
+side-channel) — the wire is the public artifact contract (checksums,
+the browser compiler's equality test, every consumer's shape
+reader), so this is the owner's decision, exactly the PN 2 class.
+
+The criterion-2 state is therefore: the harness work landed (the
+ok-row protocol + the container spans, 87.4 → 91.5, runner-side
+only); the final lever is owner-gated on the shape-wire contract.
