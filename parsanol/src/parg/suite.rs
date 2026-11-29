@@ -513,10 +513,18 @@ impl PargArtifact {
                 // granularity, which also carries the enclosing
                 // object's separators (rs#539 layers 1-2).
                 let spine_body = {
-                    fn substantial_spine(grammar: &Grammar, root: usize) -> Option<usize> {
+                    fn substantial_spines(grammar: &Grammar, root: usize) -> Vec<usize> {
+                        // ALL substantial spines, outermost first (the
+                        // outermost list wins the primary replay, rs#539
+                        // layers 1-2; the DEEPER ones are the nested
+                        // recovery's granularity — a corruption inside a
+                        // member's value poisons the top-body probe and
+                        // the old single-spine scan skipped whole VALID
+                        // members to escape it).
                         let mut visited = std::collections::HashSet::new();
                         let mut queue = std::collections::VecDeque::new();
                         queue.push_back(root);
+                        let mut found: Vec<usize> = Vec::new();
                         while let Some(idx) = queue.pop_front() {
                             if !visited.insert(idx) {
                                 continue;
@@ -609,8 +617,8 @@ impl PargArtifact {
                                             *atom,
                                             &mut std::collections::HashSet::new(),
                                         );
-                                    if substantial {
-                                        return Some(*atom);
+                                    if substantial && !found.contains(atom) {
+                                        found.push(*atom);
                                     }
                                     // bounded (the `[ x ]` form lowers to
                                     // Repetition{max: 1}) or char-level: descend
@@ -632,10 +640,24 @@ impl PargArtifact {
                                 _ => {}
                             }
                         }
-                        None
+                        found
                     }
-                    substantial_spine(grammar, grammar.root)
+                    substantial_spines(grammar, grammar.root)
                 };
+                // The nested recovery bodies: every substantial spine
+                // BELOW the primary one, deepest first. The top-body
+                // probe parses each iteration WITH its full value, so
+                // any corruption deep inside poisons the probe for the
+                // whole member; the nested bodies probe the INNER lists
+                // whose siblings are still valid (the ts token-granular
+                // regime; the doc2 mutate/insert/unterminated cases'
+                // 35-75% coverage floor).
+                let nested_bodies: Vec<usize> = if !spine_body.is_empty() {
+                    spine_body[1..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                let spine_body = spine_body.first().copied();
 
                 let mut resyncs: Vec<Value> = Vec::new();
                 // The spine boundary, not the failure offset, anchors
@@ -646,8 +668,12 @@ impl PargArtifact {
                 // is 0 - a declared pattern is usable from the start
                 // (rs#304 Gap B, the ruby engine's convergence twin).
                 let mut recovered_spans: Vec<(u32, u32)> = Vec::new();
-                let resync_budget = MAX_RESYNCS + input.len() / 1024;
-                if let Some(body) = spine_body {
+                // The budget scales per kilobyte at /128 (not /1024): small
+                // documents need headroom for the drain's gap-absorption
+                // round-trips — a 1.5 KB doc at /1024 had ~13 rounds and
+                // starved mid-recovery (the doc2 floor).
+                let resync_budget = MAX_RESYNCS + input.len() / 128;
+                if spine_body.is_some() {
                     // The spine replay owns the partial for spine
                     // grammars: the stash gate (root-level repetitions
                     // only) never sees a list that opens behind a fixed
@@ -750,46 +776,129 @@ impl PargArtifact {
                     probe
                         .set_ascii_state_match_atoms(ascii_matches)
                         .map_err(|err| PargError::ParseFailed(err.to_string()))?;
+                    // The scan atoms. The spine body is the
+                    // separator-carrying CONTINUATION iteration in
+                    // separator lists (`, member`), so a viable start
+                    // exists only at commas — one corrupted member name
+                    // then kills the whole continuation from its comma,
+                    // and the byte scan skips MOSTLY-VALID members (the
+                    // doc2 mutate/insert losses: 35-75% suffix while ts
+                    // re-anchors token-granular). The body's LAST
+                    // element (the bare item rule) probes item STARTS —
+                    // both atoms go in the scan set: the continuation
+                    // anchors drains at separators, the item anchors
+                    // them at item starts.
+                    let mut scan_atoms: Vec<usize> = Vec::new();
+                    if let Some(b) = spine_body {
+                        scan_atoms.push(b);
+                    }
+                    scan_atoms.extend_from_slice(&nested_bodies);
+                    let spine_slice: Vec<usize> = scan_atoms.clone();
+                    for b in &spine_slice {
+                        match grammar.get_atom(*b) {
+                            Some(Atom::Sequence { atoms }) => {
+                                if let Some(last) = atoms.last() {
+                                    if let Some(Atom::Entity { atom }) = grammar.get_atom(*last) {
+                                        scan_atoms.push(*atom);
+                                    }
+                                }
+                            }
+                            Some(Atom::Entity { atom }) => {
+                                scan_atoms.push(*atom);
+                            }
+                            _ => {}
+                        }
+                    }
+                    scan_atoms.sort_unstable();
+                    scan_atoms.dedup();
+                    // The longest match wins at a given offset: the
+                    // continuation consumes the separator, the bare
+                    // item leaves it for the next drain step.
+                    let probe_best =
+                        |probe: &mut PortableParser,
+                         pos: usize|
+                         -> Option<crate::portable::ast::ParseResult> {
+                            let mut best: Option<crate::portable::ast::ParseResult> = None;
+                            for &a in &scan_atoms {
+                                if let Ok(r) = probe.try_atom_impl(a, pos, false) {
+                                    if r.end_pos > pos {
+                                        match &best {
+                                            Some(cur) if cur.end_pos >= r.end_pos => {}
+                                            _ => best = Some(r.into()),
+                                        }
+                                    }
+                                }
+                            }
+                            best
+                        };
                     // The prefix replay: scan to the first viable
                     // iteration start (the grammar's fixed prefix —
                     // `{`, a keyword — is structure, not junk, so no
                     // resync record), then drain the good prefix the
                     // failed parse had already consumed.
                     while cursor < input.len() {
-                        match probe.try_atom_impl(body, cursor, false) {
-                            Ok(r) if r.end_pos > cursor => break,
-                            _ => cursor += 1,
+                        match probe_best(&mut probe, cursor) {
+                            Some(_) => break,
+                            None => cursor += 1,
                         }
                     }
                     while cursor < input.len() {
-                        match probe.try_atom_impl(body, cursor, false) {
-                            Ok(r) if r.end_pos > cursor => {
+                        match probe_best(&mut probe, cursor) {
+                            Some(r) => {
                                 recovered_spans.push((cursor as u32, r.end_pos as u32));
                                 items.push(r.value.clone());
                                 cursor = r.end_pos;
                             }
-                            _ => break,
+                            None => {
+                                // Tiny-gap absorption: a separator-
+                                // adjacent hiccup (a broken member head
+                                // of a few bytes) must not end the drain
+                                // — scan a small window for the next
+                                // item start and record the gap as one
+                                // resync, staying inside THIS drain
+                                // (round budget untouched; the gap's
+                                // bytes still count as junk — the
+                                // accounting stays honest).
+                                let window = (cursor + 64).min(input.len());
+                                let mut scan = cursor + 1;
+                                let mut absorbed = false;
+                                while scan < window {
+                                    if let Some(r) = probe_best(&mut probe, scan) {
+                                        if r.end_pos > scan {
+                                            resyncs.push(serde_json::json!({
+                                                "offset": cursor,
+                                                "skipped": &input[cursor..scan],
+                                                "resumed_at": scan,
+                                            }));
+                                            recovered_spans.push((scan as u32, r.end_pos as u32));
+                                            items.push(r.value.clone());
+                                            cursor = r.end_pos;
+                                            absorbed = true;
+                                            break;
+                                        }
+                                    }
+                                    scan += 1;
+                                }
+                                if !absorbed {
+                                    break;
+                                }
+                            }
                         }
                     }
                     'rounds: for _round in 0..resync_budget {
                         // An iteration may already be viable at the
                         // cursor (e.g. right after a declared skip).
-                        if let Ok(r) = probe.try_atom_impl(body, cursor, false) {
+                        if let Some(r) = probe_best(&mut probe, cursor) {
                             if r.end_pos > cursor {
                                 recovered_spans.push((cursor as u32, r.end_pos as u32));
                                 // The probe parses into the render arena,
                                 // so its shaped values join the stash as-is.
                                 items.push(r.value.clone());
                                 cursor = r.end_pos;
-                                loop {
-                                    match probe.try_atom_impl(body, cursor, false) {
-                                        Ok(r) if r.end_pos > cursor => {
-                                            recovered_spans.push((cursor as u32, r.end_pos as u32));
-                                            items.push(r.value.clone());
-                                            cursor = r.end_pos;
-                                        }
-                                        _ => break,
-                                    }
+                                while let Some(r) = probe_best(&mut probe, cursor) {
+                                    recovered_spans.push((cursor as u32, r.end_pos as u32));
+                                    items.push(r.value.clone());
+                                    cursor = r.end_pos;
                                 }
                                 if cursor >= input.len() {
                                     break;
@@ -823,11 +932,12 @@ impl PargArtifact {
                             cursor = resume;
                         } else {
                             // Inferred: scan for the next viable
-                            // iteration start.
+                            // iteration start (continuation or bare
+                            // item, whichever anchors here).
                             let mut found = None;
                             let mut scan = cursor;
                             while scan < input.len() {
-                                if let Ok(r) = probe.try_atom_impl(body, scan, false) {
+                                if let Some(r) = probe_best(&mut probe, scan) {
                                     if r.end_pos > scan {
                                         found = Some((scan, r.end_pos, r.value.clone()));
                                         break;
