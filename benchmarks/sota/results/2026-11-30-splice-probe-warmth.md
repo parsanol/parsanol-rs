@@ -70,13 +70,33 @@ unchanged (the fix touches only the session's initial cache sizing).
 The residual ~33-miss median is the legitimate straddling chain —
 the entries around the edit byte the retention must drop.
 
+## The quiet-host bake (2026-11-30, load 4.4-5.7 window): the formality closed
+
+The runner rebuilt at the released train state (main 290ff39, the
+1.5.35 compat commit). Same identity-checked protocol, min-of-3:
+
+| trace | parsanol incr p50 | ts incr p50 (same window) | prior quiet (pre-fix) |
+|---|---|---|---|
+| doc0 | **116.1 us** | 12.4 us | 128.0 us (-9.3%) |
+| doc3 | **1.49 ms** | 98.4 us | 1.58 ms (-5.7%) |
+
+doc0: p95 147.3 us, max 190.1 us; identity_failures 0, spliced
+200/200, memo fingerprint 1,741,736 (byte-identical across legs);
+fresh p50 1.476 ms (the prior quiet bake's 1.44 ms window was ~2.5%
+cooler — this window's numbers are honest, marginally conservative).
+The ts comparator re-confirms its receipted band (12.1-14.3 us).
+
 ## Status
 
 - The interleaved relative verdict is the gate (the P2-arc
   discipline): GREEN on both traces.
-- The absolute quiet-host re-bake remains the receipt formality; at
-  load 16-27 the FIXED binary already matched the quiet-host PREFIX
-  p50 (125.5 us vs the quiet bake's 128 us), so the quiet number
-  should land materially below it.
-- The full train (rs -> ruby -> py -> ts -> ENGINE-COMPAT) rides the
-  merged fix per the release law.
+- The absolute quiet-host re-bake: DONE — the numbers above.
+- The full train RODE: rs 1.5.35 (#775), @parsanol/wasm 1.5.35 + npm
+  1.5.37 (ts#120, tag v1.5.37), rubygems 1.5.35 (ruby#583 + Release
+  bump #584), PyPI 1.5.35.0 (py#90), ENGINE-COMPAT green (#777).
+- The remaining criterion-1 gap (116.1 vs 12.4 us, 9.4x) is the
+  deliberate per-step architecture cost: the deep probe's ~42 us
+  local derivation + the patch tree copies + the retention band +
+  the splice machinery. The accidental pathology this fix removed
+  (the default-window cold session) is closed; the next tranche is
+  the recorded per-step fixed-cost program, not a bug hunt.
