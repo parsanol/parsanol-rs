@@ -291,6 +291,10 @@ pub struct DenseCache {
     /// and fresh straddlers. `seal_retained` marks the boundary before
     /// a parse; `retain_adopt_marked` consumes the window and re-seals.
     tail_base: usize,
+
+    /// Diagnostic: when armed, `get_ca` prints every miss (the deep
+    /// probe's cold-derivation trace). Never set in production paths.
+    pub(crate) trace_misses: bool,
 }
 
 impl Default for DenseCache {
@@ -327,6 +331,7 @@ impl DenseCache {
             drops: 0,
             last_retain_drops: 0,
             tail_base: 0,
+            trace_misses: false,
         }
     }
 
@@ -473,6 +478,15 @@ impl DenseCache {
 
             if idx < 0 {
                 // Empty slot = not found
+                if self.trace_misses {
+                    eprintln!(
+                        "MISS-EMPTY pos {} atom {} ca {} entries {}",
+                        pos,
+                        atom_id,
+                        consume_all,
+                        self.entries.len()
+                    );
+                }
                 self.misses += 1;
                 return None;
             }
@@ -488,6 +502,12 @@ impl DenseCache {
                 // them.
                 if entry.generation != generation && !entry.is_arena_persistent() {
                     // Stale entry - arena was rolled back since this was cached
+                    if self.trace_misses {
+                        eprintln!(
+                            "MISS-STALE pos {} atom {} ca {} entry_gen {} query_gen {}",
+                            pos, atom_id, consume_all, entry.generation, generation
+                        );
+                    }
                     self.misses += 1;
                     return None;
                 }
@@ -724,6 +744,73 @@ impl DenseCache {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Memo hit/miss counters (the splice-phase instrument reads the
+    /// delta around a probe parse).
+    #[inline]
+    pub(crate) fn hit_miss(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+
+    /// Count entries whose pos lies in [lo, hi) and dump up to `limit`
+    /// of them (the deep-probe warmth diagnostic).
+    pub(crate) fn dump_range(&self, lo: usize, hi: usize, limit: usize) -> usize {
+        let mut n = 0usize;
+        for e in &self.entries {
+            let p = e.pos as usize;
+            if p >= lo && p < hi {
+                if n < limit {
+                    eprintln!(
+                        "RANGE pos {} atom {} ca {} end {}",
+                        p,
+                        e.atom_id,
+                        e.is_consume_all(),
+                        e.end_pos
+                    );
+                }
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// (capacity, max_entries) — the deep-probe warmth diagnostic.
+    pub(crate) fn geometry(&self) -> (usize, usize) {
+        (self.capacity, self.max_entries)
+    }
+
+    /// (entries, max_entries, recycles-so-far) — the incremental
+    /// session's public memo diagnostics.
+    #[inline]
+    pub fn memo_stats(&self) -> (usize, usize, u64) {
+        (self.entries.len(), self.max_entries, self.drops)
+    }
+
+    /// Histogram of entry positions in 2 KiB buckets (the deep-probe
+    /// warmth diagnostic: where do the survivors actually sit?).
+    pub(crate) fn dump_histogram(&self) {
+        let mut buckets = [0usize; 64];
+        let mut min = usize::MAX;
+        let mut max = 0usize;
+        for e in &self.entries {
+            let p = e.pos as usize;
+            let b = (p / 2048).min(63);
+            buckets[b] += 1;
+            min = min.min(p);
+            max = max.max(p);
+        }
+        eprintln!(
+            "HISTO entries {} pos_range {}-{}",
+            self.entries.len(),
+            min,
+            max
+        );
+        for (i, c) in buckets.iter().enumerate() {
+            if *c > 0 {
+                eprintln!("HISTO {}KiB-{}KiB {}", i * 2, (i + 1) * 2, c);
+            }
+        }
     }
 
     /// Get memory usage

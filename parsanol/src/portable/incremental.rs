@@ -895,6 +895,16 @@ impl<'a> IncrementalParser<'a> {
         &self.output_arena
     }
 
+    /// (entries, max_entries, recycles-so-far) of the session's memo.
+    /// The initial retained parse must run without a recycle (it
+    /// sizes the cache for the input); recycles during it mean the
+    /// session's window lost whole document prefixes before the
+    /// first edit.
+    #[inline]
+    pub fn retained_cache_stats(&self) -> (usize, usize, u64) {
+        self.cache.memo_stats()
+    }
+
     /// The shared engine of the retained family: cold-start reset when
     /// `fresh`, otherwise parse against the retained cache window.
     fn retained_parse(
@@ -902,6 +912,18 @@ impl<'a> IncrementalParser<'a> {
         input: &str,
         fresh: bool,
     ) -> (Result<AstNode, ParseError>, usize, usize) {
+        // A session with no retained state is a first parse regardless
+        // of the caller's flag (parse_retained, or a first edit parse
+        // on a virgin session): it must size its cache for the input
+        // (the fresh branch's for_input). Running it on the
+        // constructor's default window (4096 slots / 3072 max entries)
+        // made a fresh parse of a 13 KB document (~7.7k memo inserts)
+        // recycle-oldest repeatedly at the cap, keeping only the
+        // newest ~2.9k entries: the session started its life holding
+        // just the document TAIL, every later edit's splice probe
+        // re-derived its item cold (~490 misses per probe), and doc0's
+        // incremental p50 carried the cost.
+        let fresh = fresh || (self.cache.is_empty() && self.prev_input_len == 0);
         // Budget guard first: a persistent output arena past the cap
         // is reset wholesale (retention with it) instead of growing
         // without bound across an edit session. Resetting BEFORE the
@@ -947,6 +969,19 @@ impl<'a> IncrementalParser<'a> {
             self.last_edit = None;
             self.cache
                 .prune_before(cutoff, root_atom, input_len_changed);
+        }
+        if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("1") && !fresh {
+            static STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let step = STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if step < 3 {
+                self.cache.dump_histogram();
+                eprintln!(
+                    "POST-SHIFT cutoff {cutoff} edit {:?} floor {} len {}",
+                    self.last_edit,
+                    self.applied_suffix_floor,
+                    self.cache.len()
+                );
+            }
         }
 
         // Pool reclamation (the lazy-span-shift's bounded follow-up):
@@ -1637,8 +1672,45 @@ impl<'a> IncrementalParser<'a> {
                                             // shift identity guards it like
                                             // the level-0 bridge.
                                             let __t = std::time::Instant::now();
+                                            let __hm0 = parser.cache_hit_miss();
+                                            if std::env::var("PARG_SPLICE_PHASES").as_deref()
+                                                == Ok("1")
+                                                && self.spliced_deep < 3
+                                            {
+                                                let warm = parser.dump_cache_range(pd, ed, 12);
+                                                parser.dump_cache_histogram();
+                                                eprintln!(
+                                                    "DEEP-WARM pd {} ed {} entries_in_range {} cutoff {:?} last_edit {:?} floor {} atoms {} cap {} max_ent {}",
+                                                    pd,
+                                                    ed,
+                                                    warm,
+                                                    earliest_dirty_offset(
+                                                        &self.dirty_tracker
+                                                    ),
+                                                    self.last_edit,
+                                                    self.applied_suffix_floor,
+                                                    self.grammar.atom_count(),
+                                                    parser.cache_geometry().0,
+                                                    parser.cache_geometry().1
+                                                );
+                                                parser.set_cache_trace(true);
+                                            }
                                             let probed_d = parser.try_atom_impl(body_d, pd, false);
-                                            __deep_us += __t.elapsed().as_micros();
+                                            parser.set_cache_trace(false);
+                                            let __ns = __t.elapsed().as_nanos();
+                                            let __hm1 = parser.cache_hit_miss();
+                                            __deep_us += __ns / 1000;
+                                            if std::env::var("PARG_SPLICE_PHASES").as_deref()
+                                                == Ok("1")
+                                            {
+                                                eprintln!(
+                                                    "DEEP-PROBE span {} ns {} hits {} misses {}",
+                                                    ed.saturating_sub(pd),
+                                                    __ns,
+                                                    __hm1.0 - __hm0.0,
+                                                    __hm1.1 - __hm0.1
+                                                );
+                                            }
                                             let deep_ok = probed_d.as_ref().is_ok_and(|r| {
                                                 r.end_pos as i64 == ed as i64 + delta
                                                     && r.end_pos > pd
