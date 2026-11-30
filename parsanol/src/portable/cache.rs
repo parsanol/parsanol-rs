@@ -633,27 +633,6 @@ impl DenseCache {
         Self::hash_static(entry.pos, key_atom, capacity)
     }
 
-    /// Whether every entry is reachable from its key's home before an
-    /// empty — the invariant slot_of_index, slot_of, and get_ca all
-    /// walk. O(entries x cluster); runs on the mutation paths as the
-    /// integrity gate for the rebuild fallback, never on lookups.
-    fn table_reachable(&self) -> bool {
-        for i in 0..self.entries.len() {
-            let mut s = Self::entry_home(&self.entries[i], self.capacity);
-            loop {
-                let v = self.slots[s];
-                if v == i as i32 {
-                    break;
-                }
-                if v < 0 {
-                    return false;
-                }
-                s = (s + 1) & (self.capacity - 1);
-            }
-        }
-        true
-    }
-
     /// Clear the cache
     #[inline]
     pub fn clear(&mut self) {
@@ -708,7 +687,7 @@ impl DenseCache {
             // consume_all) keys are slotted — the parse may store both
             // a failure and a success for one key — and repointing the
             // wrong slot strands the real one on a dead index.
-            let moved_slot = self.slot_of_index(last);
+            let moved_slot = self.slot_of_index_repaired(last);
             let moved = self.entries[last];
             self.entries[idx] = moved;
             self.slots[moved_slot] = idx as i32;
@@ -1006,15 +985,17 @@ impl DenseCache {
         // chains that terminate at the first empty — sound ONLY on a
         // table where every entry is reachable from its home before
         // an empty. An upstream anomaly (a missed repair cascade
-        // terminal) would otherwise panic the probe mid-pass; verify
-        // first and fall back to the proven full rebuild, which makes
-        // the pass total (never crashes, never proceeds broken). The
-        // repair cascade is cascade-complete as of the until-natural
-        // fix, so the gate fires ~never; the walk costs O(entries x
-        // cluster) — microseconds against the crash class it closes.
-        if !self.table_reachable() {
-            self.rebuild_slots();
-        }
+        // terminal) would otherwise panic the probe mid-pass. The
+        // gate is now the probes THEMSELVES: every index probe is
+        // bounded (slot_of_index_repaired) and on a stranded or
+        // pathological chain falls back to the proven full rebuild,
+        // after which the retry succeeds by construction. Same
+        // totality (never crashes, never proceeds broken) without
+        // the O(entries x cluster) whole-table pre-pass the old gate
+        // paid on every keystroke — the rs#464 floor's hidden term,
+        // 15-40 us at doc0's window against the anomaly it closes.
+        // The repair cascade is cascade-complete as of the
+        // until-natural fix, so the fallback fires ~never.
         let mut read = self.tail_base.min(self.entries.len());
         let tail = read;
         let old_len = self.entries.len();
@@ -1026,7 +1007,7 @@ impl DenseCache {
         while read < old_len {
             let mut entry = self.entries[read];
             if !keep(&entry) {
-                dropped_slots.push(self.slot_of_index(read));
+                dropped_slots.push(self.slot_of_index_repaired(read));
                 dropped += 1;
                 read += 1;
                 continue;
@@ -1059,7 +1040,7 @@ impl DenseCache {
                 // twice — insert does not dedupe — so a key probe
                 // could match the WRONG duplicate's slot; the index is
                 // unique). This entry's slot still holds `read`.
-                let slot = self.slot_of_index(read);
+                let slot = self.slot_of_index_repaired(read);
                 self.slots[slot] = write as i32;
             }
             self.entries[write] = entry;
@@ -1127,6 +1108,42 @@ impl DenseCache {
             slot = (slot + 1) & (self.capacity - 1);
         }
         unreachable!("retention slot pass: the entry must be slotted");
+    }
+
+    /// The bounded index probe with the rebuild fallback: returns the
+    /// entry's slot, or — when the chain strand into a hole before
+    /// the entry (the stranded class) or runs pathological — repairs
+    /// by rebuilding the table (the invariant then holds by
+    /// construction) and probing again. This is the integrity gate in
+    /// its total form: the caller never panics and never proceeds
+    /// broken, without any whole-table pre-pass.
+    fn slot_of_index_repaired(&mut self, idx: usize) -> usize {
+        if let Some(slot) = self.slot_of_index_bounded(idx) {
+            return slot;
+        }
+        self.rebuild_slots();
+        self.slot_of_index(idx)
+    }
+
+    /// `Some(slot)` when the entry is reachable from its home before
+    /// an empty; `None` on the stranded class (a hole cuts the chain
+    /// before the entry) or a pathological full-capacity walk.
+    fn slot_of_index_bounded(&self, idx: usize) -> Option<usize> {
+        let entry = &self.entries[idx];
+        let key_atom = entry.atom_id ^ if entry.is_consume_all() { 0x8000u16 } else { 0 };
+        let mut slot = Self::hash_static(entry.pos, key_atom, self.capacity);
+        let bound = self.capacity;
+        for _ in 0..bound {
+            let v = self.slots[slot];
+            if v == idx as i32 {
+                return Some(slot);
+            }
+            if v < 0 {
+                return None;
+            }
+            slot = (slot + 1) & (self.capacity - 1);
+        }
+        None
     }
 
     /// The cascade-complete repair: repair the run following `hole`
@@ -1708,5 +1725,67 @@ mod tests {
             .get(20, 1, 6)
             .expect("the snapshot entry must survive the rollback");
         assert!(hit.is_snapshot(), "the survivor is the snapshot entry");
+    }
+
+    /// The integrity gate in its total form: a deliberately stranded
+    /// table (a punched hole cuts a chain before its entry) must not
+    /// panic the index probe — the old `slot_of_index` hit its
+    /// unreachable mid-pass (the rs#763 crash class). The bounded
+    /// probe detects the strand, repairs via the full rebuild, and
+    /// the caller proceeds on a table where every entry is reachable.
+    #[test]
+    fn stranded_chain_repairs_via_bounded_probe_instead_of_panicking() {
+        let mut cache = DenseCache::new(16);
+        // Colliding keys guarantee shared chains: atom 1 at every
+        // multiple of 160 collides heavily at capacity 16.
+        for i in 0..8u32 {
+            let node = AstNode::InputRef {
+                offset: i,
+                length: 1,
+            };
+            cache.insert(CacheEntry::from_node(i * 160, 1, i * 160 + 1, &node, 0));
+        }
+        // Find a colliding pair whose slots share one chain: punch the
+        // earlier member's slot; the later member becomes stranded
+        // beyond the hole (the anomaly the shift's slot surgery once
+        // produced upstream).
+        let mut punched = None;
+        'outer: for a in 0..8usize {
+            for b in (a + 1)..8usize {
+                let (ea, eb) = (&cache.entries[a], &cache.entries[b]);
+                let home_a = DenseCache::entry_home(ea, cache.capacity);
+                let home_b = DenseCache::entry_home(eb, cache.capacity);
+                if home_a == home_b {
+                    punched = Some((a, b, home_a));
+                    break 'outer;
+                }
+            }
+        }
+        let (a, b, home) = punched.expect("small table must contain a colliding pair");
+        let slot_a = cache
+            .slot_of_index_bounded(a)
+            .expect("intact table: the first member is reachable");
+        cache.slots[slot_a] = -1; // the anomaly
+                                  // The bounded probe must see the strand, not walk past it.
+        assert!(
+            cache.slot_of_index_bounded(b).is_none(),
+            "the punched chain must leave the later member stranded"
+        );
+        // The repaired probe rebuilds and succeeds instead of
+        // panicking; the table is whole again afterwards.
+        let slot_b = cache.slot_of_index_repaired(b);
+        assert_eq!(
+            DenseCache::entry_home(&cache.entries[b], cache.capacity),
+            home,
+            "sanity: the entry's home is unchanged by the repair"
+        );
+        let _ = slot_b;
+        // And plain lookups hit again for every entry.
+        for i in 0..8u32 {
+            let hit = cache
+                .get(i * 160, 1, 0)
+                .unwrap_or_else(|| panic!("entry {i} must be reachable after the repair"));
+            assert_eq!(hit.end_pos, i * 160 + 1);
+        }
     }
 }

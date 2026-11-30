@@ -381,3 +381,28 @@ this for months because the predicates were CORRECT — the loss was
 a sizing interaction upstream of every predicate. The miss-key
 classification (EMPTY vs STALE) plus the survivor position
 histogram found it in one session.
+
+## Round 2026-12-01: the integrity gate's total form — bounded probes replace the whole-table pre-pass
+
+Reading the round-22 retain-band decomposition to its floor: the
+adopt walk was already O(fresh inserts) (the tail-window
+invariant); the phase's bulk was the unconditional
+`table_reachable()` pre-pass at the walk's entry — O(entries x
+cluster) on every keystroke (15-40 us at doc0, heavier at doc3).
+The gate's contract (never crashes, never proceeds broken) moves
+INTO the probes: the bounded index probe sees the stranded class
+(a hole cutting a chain before its entry) and the repaired probe
+falls back to the full rebuild + retry. Same totality, zero
+pre-pass; `table_reachable` superseded and deleted. Strict work
+deletion — the cascade-quiet flip mechanism does not apply.
+
+Interleaved A/B (noisy host, load swings documented per leg): doc0
+p50 -24% on the cleanest pair (identical fresh p50), wins all 3
+legs; doc3 p50 -39/-41% with the BOUNDED side stable at 0.98 ms
+(leg 1 ran at a ~35% load disadvantage and still won by 41%).
+Identity 0 both traces; fingerprints byte-identical (1,741,736 /
+14,015,662). Spec stranded_chain_repairs_via_bounded_probe_
+instead_of_panicking pins the crash class (the pre-change
+equivalent hit unreachable). Receipt
+benchmarks/sota/results/2026-12-01-bounded-probe-gate.md; the
+quiet bake is the formality. The 1.5.36 train rides it.
