@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.5.35
+- The retained session's initial parse sizes its memo for the input
 - The retained session's initial parse sizes its memo for the input
 - The retention integrity gate: the retain pass made total (verify + rebuild fallback) ([#763](https://github.com/parsanol/parsanol-rs/pull/763))
 - The cascade-complete hole repair: the retain pass's stranded-entry class fixed (doc0 -25%, doc3 -35%) ([#759](https://github.com/parsanol/parsanol-rs/pull/759))
