@@ -348,3 +348,36 @@ formality): doc0 incr p95 56.2 ms -> **618.8 us**, max 271 ms ->
 **11,051,417**; identity 0 and splice 200/200 on both traces; 620
 lib tests + all integration suites green in debug. Shipped
 (#722); the 1.5.26 train rides it.
+
+## Round 2026-11-30: the splice probe's cold item decoded — the session's initial parse ran on the default memo window
+
+The phase decomposition named the deep derivation probe as doc0's
+dominant per-step term (~111 us of ~187 us probe+reparse), and the
+miss-key trace explained why: the probe re-derived its ~647-byte
+straddling item at 492 misses vs 4 hits — key-ABSENT misses, not
+stale-generation rejections. The survivor histogram located the loss:
+the session constructor hard-initializes its memo to
+`DenseCache::new(4096)` (max_entries 3072) and `parse_retained` ran
+`retained_parse(input, fresh=false)`, so the initial full parse never
+took the for_input-sized branch. The doc0 parse (~7.7k inserts)
+recycled the oldest half at the cap repeatedly, keeping only the
+newest window: the session started its life holding 2889 entries,
+ALL above byte 8217 of 13013. The shift retention's predicates were
+never wrong — the entries they were asked to keep did not exist.
+
+Fix: `retained_parse` treats a stateless session as fresh regardless
+of the caller's flag (`cache.is_empty() && prev_input_len == 0`).
+The initial parse (and a virgin session's first edit parse) sizes
+its memo for the input and runs without a recycle. Interleaved
+min-of-3 A/B at load 16-27 (identity 0 / splice 200/200 both sides):
+doc0 incr p50 145.3 -> 125.5 us (-13.7%), p95 -20.9%, max -30.8%,
+reused +34.5%; doc3 p50 -6.5%, max -26%, reused +26.8%. Deep probe
+mean 240 -> 42 us, miss max 492 -> 51 (the residual ~33 median is
+the legitimate straddling chain). Shipped (#774); the quiet-host
+absolute re-bake and the full train ride it.
+
+Diagnostic law re-confirmed: count-of-operations reasoning missed
+this for months because the predicates were CORRECT — the loss was
+a sizing interaction upstream of every predicate. The miss-key
+classification (EMPTY vs STALE) plus the survivor position
+histogram found it in one session.
