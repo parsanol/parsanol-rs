@@ -597,3 +597,42 @@ fn the_retained_session_reclaims_dead_pool_nodes_without_losing_identity() {
         ph
     );
 }
+
+#[test]
+fn initial_retained_parse_sizes_its_cache_for_the_input_no_recycle() {
+    // The session constructor's default memo window is 4096 slots /
+    // 3072 max entries. The initial parse_retained used to run on it:
+    // a document whose parse inserts more than 3072 memo entries hit
+    // the recycle-oldest cap mid-parse and kept only the newest
+    // window. The session began its life holding just the document
+    // TAIL (doc0: 2889 entries, all above byte 8217 of 13013), so
+    // every later edit's splice probe re-derived its item cold
+    // (~490 misses per probe) and the incremental p50 carried the
+    // cost. The fresh branch (for_input sizing) must own the initial
+    // parse: no recycle during it, and the entry cap sized for the
+    // input rather than the constructor default.
+    let grammar = kv_grammar();
+    let mut session = IncrementalParser::new(&grammar);
+    let input = kv_corpus(3000); // ~42 KB: > 3072 memo inserts, ~6000 survivors
+    session.parse_retained(&input).expect("initial parse");
+
+    let (entries, max_entries, drops) = session.retained_cache_stats();
+    assert_eq!(
+        drops, 0,
+        "the initial retained parse recycled its memo: the cache was \
+         sized below the parse's insert count, so whole document \
+         prefixes were dropped before the first edit"
+    );
+    assert!(
+        max_entries > 3072,
+        "the initial retained parse ran on the constructor's default \
+         window (max_entries {max_entries}): the input-sized fresh \
+         branch never engaged"
+    );
+    assert!(
+        entries > 3072,
+        "the initial retained parse kept only {entries} entries — \
+         the recycle's newest-window shape, not the document's memo \
+         surface"
+    );
+}

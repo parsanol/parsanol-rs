@@ -2615,6 +2615,32 @@ impl<'a> PortableParser<'a> {
         self.arena
     }
 
+    /// Memo hit/miss counters (the splice-phase instrument reads the
+    /// delta around a probe parse).
+    pub(crate) fn cache_hit_miss(&self) -> (u64, u64) {
+        self.cache.hit_miss()
+    }
+
+    /// Arm/disarm the miss trace (diagnostics only).
+    pub(crate) fn set_cache_trace(&mut self, on: bool) {
+        self.cache.trace_misses = on;
+    }
+
+    /// Count/dump cache entries in a pos range (diagnostics only).
+    pub(crate) fn dump_cache_range(&self, lo: usize, hi: usize, limit: usize) -> usize {
+        self.cache.dump_range(lo, hi, limit)
+    }
+
+    /// Histogram cache entry positions (diagnostics only).
+    pub(crate) fn dump_cache_histogram(&self) {
+        self.cache.dump_histogram();
+    }
+
+    /// (capacity, max_entries) — diagnostics only.
+    pub(crate) fn cache_geometry(&self) -> (usize, usize) {
+        self.cache.geometry()
+    }
+
     #[allow(clippy::too_many_arguments)] // mirrors the packed atom shape
     #[inline]
     fn parse_repetition(
