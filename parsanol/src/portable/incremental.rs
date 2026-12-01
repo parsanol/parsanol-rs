@@ -1731,6 +1731,11 @@ impl<'a> IncrementalParser<'a> {
                                             let __derive = parser.prof_derive_ns();
                                             let __calls = parser.prof_calls();
                                             parser.set_prof(false);
+                                            let __per_call = if __calls > 0 {
+                                                __derive as f64 / __calls as f64
+                                            } else {
+                                                0.0
+                                            };
                                             let __ns = __t.elapsed().as_nanos();
                                             let __hm1 = parser.cache_hit_miss();
                                             __deep_us += __ns / 1000;
@@ -1738,12 +1743,14 @@ impl<'a> IncrementalParser<'a> {
                                                 == Ok("1")
                                             {
                                                 eprintln!(
-                                                    "DEEP-PROBE span {} ns {} hits {} misses {} derive_ns {}",
+                                                    "DEEP-PROBE span {} ns {} hits {} misses {} derive_ns {} calls {} ns/call {:.0}",
                                                     ed.saturating_sub(pd),
                                                     __ns,
                                                     __hm1.0 - __hm0.0,
                                                     __hm1.1 - __hm0.1,
-                                                    format!("{} ns/call {:.0}", __derive, if __calls > 0 { __derive as f64 / __calls as f64 } else { 0.0 })
+                                                    __derive,
+                                                    __calls,
+                                                    __per_call
                                                 );
                                             }
                                             let deep_ok = probed_d.as_ref().is_ok_and(|r| {
