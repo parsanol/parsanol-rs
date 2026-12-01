@@ -406,3 +406,40 @@ instead_of_panicking pins the crash class (the pre-change
 equivalent hit unreachable). Receipt
 benchmarks/sota/results/2026-12-01-bounded-probe-gate.md; the
 quiet bake is the formality. The 1.5.36 train rides it.
+
+## Round 2026-12-01 (2): the per-step decomposition closes the tranche candidates — the floor is architectural
+
+Four levers were filed from the round-22 decomposition and each was
+resolved by measurement the same session (the issues carry the
+instruments and numbers):
+
+- **#784 the deep probe**: 57 dispatches per step (~2.1/miss), 34
+  misses / 25 hits, stable floor ~31 us for the ~540-byte item —
+  ~540 ns per re-derived entry (derivation + trivia + capture + pool
+  write + insert). The one consistent armed sample put derivation at
+  87% of the probe wall. NO pathology: the misses are key-ABSENT
+  (invalidated by the edit) — the irreducible local re-derivation.
+  The probe is at its memo-architecture floor; the next lever there
+  is architectural (wider splices, e.g. value-level splices for
+  scalar edits).
+- **#785 the patch surgery**: measured 1.7-2.1 us (items_prev 4,
+  run_items 23) — the round-22 "~30 us assembly" attribution was
+  wrong. The remainder belongs to step assembly outside the surgery
+  and the periodic pool-compaction spikes (~290 us invalidate steps
+  when the #719 payback gate fires — the p95/max driver, a known
+  deliberate trade).
+- **#786 the shift walk**: ~8-9 us/step (~8% of the step) — under
+  the item-12-style materiality gate; closing second-order. The
+  walk's O(all-entries) property is load-bearing (above-edit keys
+  genuinely move; a lazy shift adds a probe-path read).
+- **#787 the dense suffix memo**: superseded — the misses are
+  invalidations, not slow lookups; valid keys already serve at
+  nanoseconds. A window-predicate router would add a read per miss
+  on the hottest path (the falsification class).
+
+The decompose-to-floor law now has its cleanest pair of examples:
+the round-22 estimates misattributed two terms (patch 15x overstated;
+the probe's floor missed entirely), and only the instruments caught
+it. The criterion-1 remaining gap is the memo-architecture floor
+itself — the honest engineering frontier is the splice-width
+program, not per-term diets.

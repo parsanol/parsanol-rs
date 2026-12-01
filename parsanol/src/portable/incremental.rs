@@ -1695,8 +1695,42 @@ impl<'a> IncrementalParser<'a> {
                                                 );
                                                 parser.set_cache_trace(true);
                                             }
-                                            let probed_d = parser.try_atom_impl(body_d, pd, false);
+                                            let probed_d = {
+                                                if std::env::var("PARG_SPLICE_PHASES").as_deref()
+                                                    == Ok("1")
+                                                    && self.spliced_deep < 3
+                                                {
+                                                    parser.enable_profiling();
+                                                    parser.set_prof(true);
+                                                }
+                                                let r = parser.try_atom_impl(body_d, pd, false);
+                                                if std::env::var("PARG_SPLICE_PHASES").as_deref()
+                                                    == Ok("1")
+                                                    && self.spliced_deep < 3
+                                                {
+                                                    let miss_count =
+                                                        parser.cache_hit_miss().1 - __hm0.1;
+                                                    let summary = parser.profile_summary();
+                                                    let total: u64 =
+                                                        summary.iter().map(|(_, c)| c).sum();
+                                                    let tops: String = summary
+                                                        .iter()
+                                                        .take(6)
+                                                        .map(|(id, c)| format!("atom{id} x{c} "))
+                                                        .collect();
+                                                    eprintln!(
+                                                        "DEEP-DISPATCH total {} (~{:.1}/miss) top: {}",
+                                                        total,
+                                                        total as f64 / miss_count.max(1) as f64,
+                                                        tops
+                                                    );
+                                                }
+                                                r
+                                            };
                                             parser.set_cache_trace(false);
+                                            let __derive = parser.prof_derive_ns();
+                                            let __calls = parser.prof_calls();
+                                            parser.set_prof(false);
                                             let __ns = __t.elapsed().as_nanos();
                                             let __hm1 = parser.cache_hit_miss();
                                             __deep_us += __ns / 1000;
@@ -1704,11 +1738,12 @@ impl<'a> IncrementalParser<'a> {
                                                 == Ok("1")
                                             {
                                                 eprintln!(
-                                                    "DEEP-PROBE span {} ns {} hits {} misses {}",
+                                                    "DEEP-PROBE span {} ns {} hits {} misses {} derive_ns {}",
                                                     ed.saturating_sub(pd),
                                                     __ns,
                                                     __hm1.0 - __hm0.0,
-                                                    __hm1.1 - __hm0.1
+                                                    __hm1.1 - __hm0.1,
+                                                    format!("{} ns/call {:.0}", __derive, if __calls > 0 { __derive as f64 / __calls as f64 } else { 0.0 })
                                                 );
                                             }
                                             let deep_ok = probed_d.as_ref().is_ok_and(|r| {
@@ -1934,7 +1969,19 @@ impl<'a> IncrementalParser<'a> {
             let bridge = match deep.as_ref() {
                 Some(dp) => {
                     self.spliced_deep += 1;
-                    self.deep_patch(dp)
+                    let pt0 = std::time::Instant::now();
+                    let patched = self.deep_patch(dp);
+                    if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("1")
+                        && self.spliced_deep < 4
+                    {
+                        eprintln!(
+                            "DEEP-PATCH ns {} (items_prev {} run_items {})",
+                            pt0.elapsed().as_nanos(),
+                            plan.items_prev.len(),
+                            dp.new_run_items.len()
+                        );
+                    }
+                    patched
                 }
                 None => bridge,
             };

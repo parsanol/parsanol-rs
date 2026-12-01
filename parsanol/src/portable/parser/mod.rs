@@ -418,6 +418,10 @@ pub struct PortableParser<'a> {
     /// Per-atom dispatch counts (parsanol-rs#100 item 2): None until
     /// `enable_profiling`, then one counter per atom.
     dispatch_counts: Option<Box<[u64]>>,
+    /// The derivation-ns accumulator + its arm (diagnostics only).
+    prof_derive_ns: u64,
+    prof_calls: u64,
+    prof_on: bool,
 
     /// Reference mode (TODO.sota/8 B1): the plain recursive relation —
     /// no memo traffic, no fused scans, no terminal fast paths. A
@@ -724,6 +728,9 @@ impl<'a> PortableParser<'a> {
             snapshot_arena,
             snapshots_in_live,
             dispatch_counts: None,
+            prof_derive_ns: 0,
+            prof_calls: 0,
+            prof_on: false,
             reference: false,
             #[cfg(feature = "perf-counters")]
             perf: PerfCounters::default(),
@@ -821,6 +828,9 @@ impl<'a> PortableParser<'a> {
             snapshot_arena: None,
             snapshots_in_live: false,
             dispatch_counts: None,
+            prof_derive_ns: 0,
+            prof_calls: 0,
+            prof_on: false,
             reference: false,
             #[cfg(feature = "perf-counters")]
             perf: PerfCounters::default(),
@@ -1990,6 +2000,43 @@ impl<'a> PortableParser<'a> {
 
     #[inline]
     fn parse_atom_uncached(
+        &mut self,
+        atom_id: usize,
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<AtomResult, ParseError> {
+        if !self.prof_on {
+            return self.parse_atom_uncached_inner(atom_id, pos, consume_all);
+        }
+        let t0 = std::time::Instant::now();
+        self.prof_calls += 1;
+        let r = self.parse_atom_uncached_inner(atom_id, pos, consume_all);
+        self.prof_derive_ns += t0.elapsed().as_nanos() as u64;
+        r
+    }
+
+    /// The derivation diagnostic: nanoseconds accumulated inside
+    /// parse_atom_uncached while `prof_on` (the deep-probe decompose
+    /// instrument).
+    pub fn prof_derive_ns(&self) -> u64 {
+        self.prof_derive_ns
+    }
+
+    /// parse_atom_uncached calls accumulated while `prof_on`.
+    pub fn prof_calls(&self) -> u64 {
+        self.prof_calls
+    }
+
+    /// Arm the derivation-ns accumulator (diagnostics only).
+    pub fn set_prof(&mut self, on: bool) {
+        self.prof_on = on;
+        if on {
+            self.prof_derive_ns = 0;
+            self.prof_calls = 0;
+        }
+    }
+
+    fn parse_atom_uncached_inner(
         &mut self,
         atom_id: usize,
         pos: usize,
