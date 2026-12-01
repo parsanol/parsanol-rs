@@ -109,6 +109,10 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.5.37
+- The recovery envelope exposes its own reach — recovered_upto bounds the spans
+- Hoist the ns/call computation out of the eprintln args (clippy format_in_format_args)
+- The deep-probe decomposition instrument (DEEP-DISPATCH, derive-ns/calls, DEEP-PATCH)
 - The recovery envelope exposes its own reach — recovered_upto bounds the spans
 - Hoist the ns/call computation out of the eprintln args (clippy format_in_format_args)
 - The deep-probe decomposition instrument (DEEP-DISPATCH, derive-ns/calls, DEEP-PATCH)
