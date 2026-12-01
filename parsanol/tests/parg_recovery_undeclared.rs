@@ -153,3 +153,48 @@ fn the_declared_variant_stays_at_least_as_good() {
         );
     }
 }
+
+#[test]
+fn the_recovery_reach_never_lags_the_recovery_spans() {
+    // The wire's extents must be self-consistent: consumed_upto is
+    // the STRICT parse's furthest match (the constrained-decoding
+    // oracle's committed-prefix bound — it must not absorb recovery
+    // extents), and recovered_upto owns the recovery's reach. The
+    // suffix replay (rs#580) matches the tail PAST the strict failure
+    // point, so recovered spans can end beyond BOTH the failure wire
+    // and consumed_upto; recovered_upto must bound every one of them.
+    // Caught by the expressir p21 parity gate (parsanol#788): the
+    // wire reported consumed_upto 252 against recovered spans ending
+    // 258, with no field owning the difference.
+    let wire = compile_source(JSON_UNDECLARED).expect("the stripped grammar compiles");
+    let artifact =
+        PargArtifact::from_json(&serde_json::to_string(&wire).unwrap()).expect("artifact loads");
+    for (name, corrupted, _site) in CASES {
+        let envelope = artifact
+            .parse_shape_recovering("main", corrupted)
+            .expect("the recovery envelope never aborts on these classes");
+        if envelope["ok"].as_bool() == Some(true) {
+            continue; // success wire: no forensics to check
+        }
+        let consumed = envelope["consumed_upto"]
+            .as_u64()
+            .expect("consumed_upto present");
+        let recovered_upto = envelope["recovered_upto"]
+            .as_u64()
+            .expect("recovered_upto present");
+        assert!(
+            recovered_upto >= consumed,
+            "{name}: recovery reached {recovered_upto}, behind the strict extent {consumed}"
+        );
+        if let Some(spans) = envelope["recovered_spans"].as_array() {
+            for span in spans {
+                let end = span["end"].as_u64().expect("span end present");
+                assert!(
+                    end <= recovered_upto,
+                    "{name}: a recovered span ends at {end} past the recovery reach \
+                     {recovered_upto} — the wire contradicts itself"
+                );
+            }
+        }
+    }
+}

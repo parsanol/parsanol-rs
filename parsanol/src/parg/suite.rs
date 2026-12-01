@@ -232,6 +232,7 @@ fn recovery_shape(
     root_is_named: Option<String>,
     resyncs: Vec<Value>,
     recovered_spans: Vec<(u32, u32)>,
+    recovered_upto: usize,
 ) -> Value {
     let _ = entry;
     let mut captures = serde_json::Map::new();
@@ -285,6 +286,7 @@ fn recovery_shape(
     serde_json::json!({
         "ok": false, "captures": captures, "error": error,
         "consumed_upto": consumed_upto,
+        "recovered_upto": recovered_upto,
         "partial": partial_value,
         "resyncs": resyncs,
         "recovered_spans": spans,
@@ -966,6 +968,22 @@ impl PargArtifact {
                 // name (the shape contract), so the partial wraps the
                 // same way.
                 let root_is_named = self.entry_root(entry).map(str::to_string).ok();
+                // The recovery's own reach: the suffix replay (rs#580)
+                // matches the tail PAST the strict failure point, so
+                // recovered_spans can end beyond consumed_upto (the
+                // strict parse's journal max — the constrained-decoding
+                // oracle's committed-prefix bound, which must NOT
+                // absorb recovery extents). The envelope exposes the
+                // recovery reach as its own field so the wire never
+                // contradicts itself: every span end sits at or below
+                // recovered_upto (the expressir p21 parity gate caught
+                // the old shape: consumed_upto 252 against spans
+                // ending 258, with no field owning the difference).
+                let recovered_upto = recovered_spans
+                    .iter()
+                    .map(|&(_, e)| e as usize)
+                    .max()
+                    .unwrap_or(0);
                 Ok(recovery_shape(
                     entry,
                     &journal,
@@ -977,6 +995,7 @@ impl PargArtifact {
                     root_is_named,
                     resyncs,
                     recovered_spans,
+                    recovered_upto,
                 ))
             }
         }
