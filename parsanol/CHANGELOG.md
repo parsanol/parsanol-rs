@@ -109,6 +109,9 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- The recovery envelope exposes its own reach — recovered_upto bounds the spans
+- Hoist the ns/call computation out of the eprintln args (clippy format_in_format_args)
+- The deep-probe decomposition instrument (DEEP-DISPATCH, derive-ns/calls, DEEP-PATCH)
 - The integrity gate's total form — bounded probes replace the whole-table pre-pass
 - The retained session's initial parse sizes its memo for the input
 - The retention integrity gate: the retain pass made total (verify + rebuild fallback) ([#763](https://github.com/parsanol/parsanol-rs/pull/763))
