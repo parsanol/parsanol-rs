@@ -57,7 +57,22 @@ bounded probe sees the strand, the repaired probe rebuilds, and
 plain lookups hit for every entry afterwards. On the pre-change
 code the equivalent call hit `unreachable!` (the crash class).
 
-## Quiet bake
+## Quiet bake — DONE (2026-12-01, load 3.7-4.0 window)
 
-Pending at the next load < 5 window (the receipt formality; strict
-work deletion predicts a win at every load).
+The runner rebuilt at the released state (main 1d5b570). Same
+identity-checked protocol:
+
+| trace | parsanol incr p50 | ts incr p50 (same window) | 1.5.35 quiet | delta |
+|---|---|---|---|---|
+| doc0 | **87.0 us** (min-of-3) | 12.0 us | 116.1 us | **-25%** |
+| doc3 | **892.7 us** (min-of-2) | 83.3 us | 1.49 ms | **-40%** |
+
+doc0: p95 111-113 us, max 168-200 us. Identity 0, spliced 200/200,
+fingerprints byte-identical (1,741,736 / 14,015,662). The ts
+comparator re-confirms its band (12.0 / 83.3 us same-window).
+
+The session's two tranches compound on doc0 quiet p50: 128.0 (1.5.34)
+-> 116.1 (1.5.35, the splice-probe warmth) -> **87.0 us** (1.5.36,
+the bounded probes) = **-32%**; doc3: 1.58 ms -> 892.7 us = **-44%**.
+The loaded A/B verdicts (-24% / -39-41%) hold at quiet — strict work
+deletion behaves as predicted, no flip.
