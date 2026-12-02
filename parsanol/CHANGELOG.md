@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- The grammar's string-shape memo shared with the session; the run-width
+  splice on the benchmark's leaf shapes (#796 slices 7-9)
 - The compaction budget is clamped to live and the 16x backstop stays
 - The compaction budget at its analytic break-even (#796 slice 6)
 - The STEP-TIMELINE gains the arena shift column
