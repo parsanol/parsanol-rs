@@ -63,7 +63,7 @@
 use super::{
     arena::AstArena,
     ast::{AstNode, ParseError},
-    cache::{DenseCache, NodeTag},
+    cache::{DenseCache, FrameEdit, NodeTag},
     grammar::{Atom, Grammar, RepetitionTag},
 };
 
@@ -389,6 +389,10 @@ pub struct IncrementalParser<'a> {
     deep_levels: usize,
     /// The token-width surgery's switch (the A/B lever).
     token_splice: bool,
+    /// The lazy edit frame's switch: the per-edit prune registers on
+    /// the memo's frame instead of re-keying the table (the
+    /// `PARG_NO_LAZY_FRAME` A/B lever).
+    lazy_frame: bool,
     /// The nesting walk's depth: how many nesting levels the deep
     /// candidate search descends (1 = the first nested list only; the
     /// `PARG_NO_NESTING_WALK` A/B lever).
@@ -1299,6 +1303,7 @@ impl<'a> IncrementalParser<'a> {
             )),
             deep_levels: 0,
             token_splice: std::env::var("PARG_NO_TOKEN_SPLICE").is_err(),
+            lazy_frame: std::env::var("PARG_NO_LAZY_FRAME").is_err(),
             nesting_walk: if std::env::var("PARG_NO_NESTING_WALK").is_ok() {
                 1
             } else {
@@ -1367,6 +1372,7 @@ impl<'a> IncrementalParser<'a> {
             )),
             deep_levels: 0,
             token_splice: std::env::var("PARG_NO_TOKEN_SPLICE").is_err(),
+            lazy_frame: std::env::var("PARG_NO_LAZY_FRAME").is_err(),
             nesting_walk: if std::env::var("PARG_NO_NESTING_WALK").is_ok() {
                 1
             } else {
@@ -1429,12 +1435,35 @@ impl<'a> IncrementalParser<'a> {
     /// data is a string-pool index — position-independent like the
     /// containers; only InputRef data_a carries an offset and the
     /// re-key below shifts it. Consumes `pending_shift`.
-    fn retain_suffix_shift(&mut self, cutoff: usize, root_atom: u16, input_len_changed: bool) {
+    fn retain_suffix_shift(
+        &mut self,
+        cutoff: usize,
+        root_atom: u16,
+        input_len_changed: bool,
+        input_len: usize,
+    ) {
         let Some((edit_end_old, delta)) = self.pending_shift.take() else {
             return;
         };
         self.applied_suffix_floor = (edit_end_old as i64 + delta).max(0) as usize;
         self.last_edit = Some((cutoff, edit_end_old, delta));
+        if self.lazy_frame {
+            // The lazy frame: the table keeps its keys, the edit
+            // registers its span and its kills; the eager re-key runs
+            // at the frame's budget.
+            self.cache.begin_edit(
+                FrameEdit {
+                    cutoff: cutoff as u32,
+                    end_old: edit_end_old,
+                    delta,
+                    input_len,
+                    input_len_changed,
+                    kill_to_end: false,
+                },
+                root_atom,
+            );
+            return;
+        }
         // One compaction pass (fate + key shift together), one slot
         // rebuild (keys moved), one tail seal. Was three full walks
         // with two slot rebuilds.
@@ -1445,6 +1474,35 @@ impl<'a> IncrementalParser<'a> {
             root_atom,
             input_len_changed,
         );
+    }
+
+    /// The no-shift edit's invalidation: every entry ending at or after
+    /// the edit dies (the suffix included), the root at 0 too when the
+    /// input length changed. On the frame this is a kill without a
+    /// coordinate change.
+    fn prune_no_shift(
+        &mut self,
+        cutoff: usize,
+        root_atom: u16,
+        input_len_changed: bool,
+        input_len: usize,
+    ) {
+        if self.lazy_frame {
+            self.cache.begin_edit(
+                FrameEdit {
+                    cutoff: cutoff as u32,
+                    end_old: cutoff as u32,
+                    delta: 0,
+                    input_len,
+                    input_len_changed,
+                    kill_to_end: true,
+                },
+                root_atom,
+            );
+        } else {
+            self.cache
+                .prune_before(cutoff, root_atom, input_len_changed);
+        }
     }
 
     /// Parse against the retained cache, then convert the entries the
@@ -1473,12 +1531,11 @@ impl<'a> IncrementalParser<'a> {
         // The surviving window is position-stable, so it replays
         // correctly.
         if self.pending_shift.is_some() {
-            self.retain_suffix_shift(cutoff, root_atom, input_len_changed);
+            self.retain_suffix_shift(cutoff, root_atom, input_len_changed, input.len());
         } else {
             self.applied_suffix_floor = usize::MAX;
             self.last_edit = None;
-            self.cache
-                .prune_before(cutoff, root_atom, input_len_changed);
+            self.prune_no_shift(cutoff, root_atom, input_len_changed, input.len());
         }
 
         let mut parser = super::parser::PortableParser::new_with_cache_snap_and_analysis(
@@ -1543,6 +1600,14 @@ impl<'a> IncrementalParser<'a> {
         // (the insert path's load-factor check grows it back naturally
         // if the set recovers).
         self.cache.shrink_to_entries();
+        if crate::portable::cache::frame_diag() {
+            eprintln!(
+                "FRAME snapshot tier: before {before} post {post_parse} kept {} frame {} result_ok {}",
+                self.cache.len(),
+                self.cache.frame_edits(),
+                result.is_ok()
+            );
+        }
 
         self.dirty_tracker.clear();
 
@@ -1744,6 +1809,7 @@ impl<'a> IncrementalParser<'a> {
         let mut __cutoff_us: u128 = 0;
         let mut __prune_us: u128 = 0;
         let mut __compact_us: u128 = 0;
+        let mut __frame_compact_us: u128 = 0;
         let __inv_t0 = std::time::Instant::now();
         // Budget guard first: a persistent output arena past the cap
         // is reset wholesale (retention with it) instead of growing
@@ -1785,13 +1851,15 @@ impl<'a> IncrementalParser<'a> {
 
         // Same pre-parse invalidation as the snapshot tier.
         let __prune_t = std::time::Instant::now();
-        if self.pending_shift.is_some() {
-            self.retain_suffix_shift(cutoff, root_atom, input_len_changed);
+        if fresh {
+            // Nothing to invalidate: seal the parse tail only.
+            self.cache.seal_retained();
+        } else if self.pending_shift.is_some() {
+            self.retain_suffix_shift(cutoff, root_atom, input_len_changed, input.len());
         } else {
             self.applied_suffix_floor = usize::MAX;
             self.last_edit = None;
-            self.cache
-                .prune_before(cutoff, root_atom, input_len_changed);
+            self.prune_no_shift(cutoff, root_atom, input_len_changed, input.len());
         }
         if phases_level() == 2 && !fresh {
             static STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1808,6 +1876,9 @@ impl<'a> IncrementalParser<'a> {
         }
 
         __prune_us = __prune_t.elapsed().as_micros();
+        if self.cache.last_frame_compact_ns() > 0 {
+            __frame_compact_us += self.cache.last_frame_compact_ns() as u128 / 1000;
+        }
         let __compact_t = std::time::Instant::now();
         // Pool reclamation (the lazy-span-shift's bounded follow-up):
         // the splice stores fresh nodes per edit and nothing else
@@ -3505,12 +3576,17 @@ impl<'a> IncrementalParser<'a> {
                 __invalidate_us + __probe_us + __patch_assembly + __retain_us + __shrink_us;
             let __assembly = __total_us.saturating_sub(__named);
             eprintln!(
-                "STEP-TIMELINE total {}us invalidate {}us (guard {} cutoff {} prune {} compact {} shift {}) probe {}us (pre {} nav {} new {} split {} walk {} (steps {:.1} cont {:.1} cand {:.1}) cand {} deep {} token {} bridge {} tails {} v1 {} runs {} bounds {}) patch+assembly {}us retain {}us unnamed {}us | cache cap {} len {} | items {} runs n {} items {}",
+                "STEP-TIMELINE total {}us invalidate {}us (guard {} cutoff {} prune {} compact {} shift {} fcompact {}) probe {}us (pre {} nav {} new {} split {} walk {} (steps {:.1} cont {:.1} cand {:.1}) cand {} deep {} token {} bridge {} tails {} v1 {} runs {} bounds {}) patch+assembly {}us retain {}us unnamed {}us | cache cap {} len {} frame {} | items {} runs n {} items {}",
                 __total_us, __invalidate_us,
-                __guard_us, __cutoff_us, __prune_us, __compact_us, __shift_us,
+                __guard_us, __cutoff_us, __prune_us, __compact_us, __shift_us, __frame_compact_us,
                 __probe_us, __pre_us, __nav_us, __new_us, __split_us, __walk_us, __wl_steps_ns as f64 / 1000.0, __wl_cont_ns as f64 / 1000.0, __wl_cand_ns as f64 / 1000.0, __cand_us, __deep_us, __token_us, __bridge_us, __tails_us, __v1_suffix_us, __runs_us, __bounds_us,
                 __patch_assembly, __retain_us, __assembly,
-                self.cache.geometry().0, self.cache.len(), __items_n, __runs_n, __runs_items
+                self.cache.geometry().0,
+                self.cache.len(),
+                self.cache.frame_edits(),
+                __items_n,
+                __runs_n,
+                __runs_items
             );
         }
         (result, before, post_parse)

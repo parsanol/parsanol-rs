@@ -26,6 +26,11 @@
 
 use crate::portable::ast::AstNode;
 
+mod frame;
+
+use frame::EditFrame;
+pub use frame::FrameEdit;
+
 /// Tag identifying the type of cached AST node
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -85,7 +90,7 @@ pub const CONSUME_ALL_BIT: u32 = 1 << 30;
 ///
 /// Top bit of `generation` marks a snapshot entry: node data lives in
 /// the owning parser's snapshot arena and survives across parses.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct CacheEntry {
     /// Position in input
@@ -253,7 +258,13 @@ impl CacheEntry {
     }
 }
 
+pub(crate) fn frame_diag() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PARG_FRAME_DIAG").is_ok())
+}
+
 /// Dense packrat cache with linear probing
+#[derive(Clone)]
 pub struct DenseCache {
     /// Hash table: maps (hash % capacity) -> entry index
     /// -1 means empty slot
@@ -295,6 +306,20 @@ pub struct DenseCache {
     /// Diagnostic: when armed, `get_ca` prints every miss (the deep
     /// probe's cold-derivation trace). Never set in production paths.
     pub(crate) trace_misses: bool,
+
+    /// The lazy edit frame: while set, every key in the table is a
+    /// FRAME coordinate (the document's, at the frame's opening) and
+    /// lookups translate; the straddlers of the frame's edits stay in
+    /// the table masked. `begin_edit` opens it, `compact_frame`
+    /// re-keys the table to current coordinates and closes it.
+    frame: Option<EditFrame>,
+
+    /// Diagnostic: the last frame compaction's wall cost.
+    last_frame_compact_ns: u64,
+
+    /// The translated copy a framed hit returns (a reference into the
+    /// table would carry frame coordinates).
+    frame_hit: CacheEntry,
 }
 
 impl Default for DenseCache {
@@ -332,6 +357,9 @@ impl DenseCache {
             last_retain_drops: 0,
             tail_base: 0,
             trace_misses: false,
+            frame: None,
+            last_frame_compact_ns: 0,
+            frame_hit: CacheEntry::default(),
         }
     }
 
@@ -474,6 +502,9 @@ impl DenseCache {
         generation: u32,
         consume_all: bool,
     ) -> Option<&CacheEntry> {
+        if self.frame.is_some() {
+            return self.get_framed(pos, atom_id, generation, consume_all);
+        }
         let key_atom = atom_id ^ if consume_all { 0x8000u16 } else { 0 };
         let mut slot = self.hash(pos, key_atom);
 
@@ -525,6 +556,72 @@ impl DenseCache {
         }
     }
 
+    /// The framed lookup: the key translates to the frame's
+    /// coordinates, a hit on one of the frame's straddlers is a miss,
+    /// and a live hit returns its current-coordinate copy (the table
+    /// itself keeps the frame's).
+    fn get_framed(
+        &mut self,
+        pos: u32,
+        atom_id: u16,
+        generation: u32,
+        consume_all: bool,
+    ) -> Option<&CacheEntry> {
+        let frame = self.frame.as_ref()?;
+        let key_pos = frame.to_frame(pos);
+        let key_atom = atom_id ^ if consume_all { 0x8000u16 } else { 0 };
+        let mut slot = Self::hash_static(key_pos, key_atom, self.capacity);
+        loop {
+            let idx = self.slots[slot];
+            if idx < 0 {
+                if self.trace_misses {
+                    eprintln!(
+                        "MISS-EMPTY pos {} (frame {}) atom {} ca {} entries {}",
+                        pos,
+                        key_pos,
+                        atom_id,
+                        consume_all,
+                        self.entries.len()
+                    );
+                }
+                self.misses += 1;
+                return None;
+            }
+            let entry = self.entries[idx as usize];
+            if entry.pos == key_pos
+                && entry.atom_id == atom_id
+                && entry.is_consume_all() == consume_all
+            {
+                if entry.generation != generation && !entry.is_arena_persistent() {
+                    if self.trace_misses {
+                        eprintln!(
+                            "MISS-STALE pos {} (frame {}) atom {} ca {} entry_gen {} query_gen {}",
+                            pos, key_pos, atom_id, consume_all, entry.generation, generation
+                        );
+                    }
+                    self.misses += 1;
+                    return None;
+                }
+                // A dead entry is invisible, as if dropped: the chain
+                // may hold a live duplicate of its key behind it.
+                let hit = frame.cur_entry(entry);
+                if !frame.killed(
+                    idx as usize,
+                    entry.pos,
+                    entry.end_pos,
+                    hit.pos,
+                    hit.end_pos,
+                    entry.atom_id,
+                ) {
+                    self.hits += 1;
+                    self.frame_hit = hit;
+                    return Some(&self.frame_hit);
+                }
+            }
+            slot = (slot + 1) & (self.capacity - 1);
+        }
+    }
+
     /// Insert an entry into the cache
     ///
     /// When the cache reaches `max_entries`, the oldest half of the window
@@ -544,7 +641,16 @@ impl DenseCache {
     /// session). When nothing but snapshots remains, grow the slot table
     /// instead of recycling in a loop.
     #[inline]
-    pub fn insert(&mut self, entry: CacheEntry) {
+    pub fn insert(&mut self, mut entry: CacheEntry) {
+        if self.frame.is_some() {
+            if self.entries.len() >= self.max_entries {
+                // The recycle below reorders the entries vec; the
+                // frame's kill bounds are entry indices. Re-key first.
+                self.compact_frame();
+            } else {
+                entry = self.frame.as_ref().expect("frame").frame_entry(entry);
+            }
+        }
         if self.entries.len() >= self.max_entries {
             let before = self.entries.len();
             // Keep snapshots (cross-parse retention) plus the newest half
@@ -645,6 +751,7 @@ impl DenseCache {
         self.tail_base = 0;
         self.hits = 0;
         self.misses = 0;
+        self.frame = None;
     }
 
     /// Mark the parse-tail boundary: everything inserted after this
@@ -659,6 +766,10 @@ impl DenseCache {
     /// found by probing from its home. None means the key is absent.
     fn slot_of(&self, pos: u32, atom_id: u16, consume_all: bool) -> Option<usize> {
         let key_atom = atom_id ^ if consume_all { 0x8000u16 } else { 0 };
+        let pos = match &self.frame {
+            Some(frame) => frame.to_frame(pos),
+            None => pos,
+        };
         let mut slot = Self::hash_static(pos, key_atom, self.capacity);
         loop {
             let idx = self.slots[slot];
@@ -668,6 +779,22 @@ impl DenseCache {
             let entry = &self.entries[idx as usize];
             if entry.pos == pos && entry.atom_id == atom_id && entry.is_consume_all() == consume_all
             {
+                // A dead entry is invisible: the live duplicate may sit
+                // behind it on the chain.
+                if let Some(frame) = &self.frame {
+                    let hit = frame.cur_entry(*entry);
+                    if frame.killed(
+                        idx as usize,
+                        entry.pos,
+                        entry.end_pos,
+                        hit.pos,
+                        hit.end_pos,
+                        entry.atom_id,
+                    ) {
+                        slot = (slot + 1) & (self.capacity - 1);
+                        continue;
+                    }
+                }
                 return Some(slot);
             }
             slot = (slot + 1) & (self.capacity - 1);
@@ -801,6 +928,7 @@ impl DenseCache {
     pub fn memory_usage(&self) -> usize {
         self.slots.len() * std::mem::size_of::<i32>()
             + self.entries.capacity() * std::mem::size_of::<CacheEntry>()
+            + self.frame.as_ref().map_or(0, EditFrame::memory_usage)
     }
 
     /// Get the capacity (number of slots)
@@ -939,6 +1067,142 @@ impl DenseCache {
         self.tail_base = self.entries.len();
     }
 
+    /// Register an edit on the lazy frame instead of re-keying the
+    /// table (the eager forms are `shift_and_prune` and
+    /// `prune_before`). The old input's span `[cutoff, edit_end_old)`
+    /// is replaced by one `delta` bytes longer; `kill_to_end` is the
+    /// no-shift prune's rule (every entry ending at or after the
+    /// cutoff dies, the suffix included). The frame is re-keyed first
+    /// when the edit touches bytes an edit of this frame inserted (a
+    /// region would otherwise be split) and after the edit when it is
+    /// at its budget — the eager pass runs per so many edits, not per
+    /// keystroke. Seals the parse tail.
+    pub fn begin_edit(&mut self, edit: FrameEdit, root_atom: u16) {
+        let FrameEdit {
+            cutoff,
+            end_old,
+            delta,
+            input_len,
+            input_len_changed,
+            kill_to_end,
+        } = edit;
+        if let Some(frame) = &self.frame {
+            if frame.touches(cutoff, end_old) || frame.at_budget(self.entries.len()) {
+                if frame_diag() {
+                    eprintln!(
+                        "FRAME compact before edit cutoff {cutoff} end_old {end_old} delta {delta}: edits {} touches {} budget {} entries {}",
+                        frame.edits(),
+                        frame.touches(cutoff, end_old),
+                        frame.at_budget(self.entries.len()),
+                        self.entries.len()
+                    );
+                }
+                self.compact_frame();
+            }
+        }
+        // The frame's coordinate space is the document BEFORE the edit:
+        // the overflow arenas start past its end.
+        let frame_len = (input_len as i64 - delta).max(0) as usize;
+        let mut before = self.entries.len();
+        if !self
+            .frame
+            .get_or_insert_with(|| EditFrame::new(frame_len, before))
+            .register(edit, before, root_atom)
+        {
+            // The edit sits on an inserted byte: re-key, register afresh.
+            // The seal follows the re-keyed table: this parse's inserts
+            // start at ITS end, and the retention examines from there.
+            self.compact_frame();
+            before = self.entries.len();
+            self.frame
+                .get_or_insert_with(|| EditFrame::new(frame_len, before))
+                .register(edit, before, root_atom);
+        }
+        self.tail_base = before;
+        if frame_diag() {
+            eprintln!(
+                "FRAME edit cutoff {cutoff} end_old {end_old} delta {delta} ilc {input_len_changed} kill_to_end {kill_to_end}: edits {} kills {} entries {before} len {input_len}",
+                self.frame.as_ref().map_or(0, EditFrame::edits),
+                self.frame.as_ref().map_or(0, |f| f.kills_len()),
+            );
+        }
+    }
+
+    /// The eager re-key: drop the frame's dead, translate every
+    /// survivor to current coordinates, rebuild the slots, close the
+    /// frame. The cost of the per-keystroke prune, paid per frame.
+    pub fn compact_frame(&mut self) {
+        let Some(frame) = self.frame.take() else {
+            return;
+        };
+        let __t = std::time::Instant::now();
+        self.last_frame_compact_ns = 0;
+        // Entries younger than every kill translate without a kill pass;
+        // the bulk translation reads a dense delta table. Entries are
+        // visited in index order, so the suffix of kills that apply to
+        // an entry only ever grows; an entry clear of every kill's
+        // lowest start skips both views.
+        let first_fresh = frame.first_fresh();
+        let dense = frame.dense_to_cur();
+        let to_cur = |q: u32| (q as i64 + dense[q as usize] as i64).max(0) as u32;
+        let (lo_cur, lo_frame) = frame.lowest_kill_starts();
+        let monotone = frame.before_monotone();
+        let mut s = 0usize;
+        let mut write = 0usize;
+        let mut dead_below_tail = 0usize;
+        for read in 0..self.entries.len() {
+            let entry = self.entries[read];
+            let mut cur = entry;
+            cur.pos = to_cur(entry.pos);
+            cur.end_pos = to_cur(entry.end_pos);
+            if cur.node_tag == NodeTag::InputRef {
+                cur.node_data_a = to_cur(entry.node_data_a);
+            }
+            let dead = if read >= first_fresh {
+                false
+            } else if frame.root_killed(read, entry.pos, entry.atom_id) {
+                true
+            } else if monotone {
+                while s < frame.kills_len() && frame.kill_before(s) <= read {
+                    s += 1;
+                }
+                !(cur.end_pos < lo_cur && entry.pos < lo_frame)
+                    && frame.killed_in(frame.kills_len() - s, entry.pos, cur.pos, cur.end_pos)
+            } else {
+                frame.killed_scan_entry(read, entry.pos, cur.pos, cur.end_pos, entry.atom_id)
+            };
+            if dead {
+                if read < self.tail_base {
+                    dead_below_tail += 1;
+                }
+                continue;
+            }
+            self.entries[write] = cur;
+            write += 1;
+        }
+        self.entries.truncate(write);
+        // The seal follows the parse's own inserts down with the dead
+        // dropped beneath them (a mid-parse compaction at the entry
+        // cap), or the tail retention would skip the first of them.
+        self.tail_base = self.tail_base.saturating_sub(dead_below_tail).min(write);
+        let __loop_ns = __t.elapsed().as_nanos();
+        self.rebuild_slots();
+        self.last_frame_compact_ns = __t.elapsed().as_nanos() as u64;
+        let _ = __loop_ns;
+    }
+
+    /// The frame's edit count (0 when the table is in current
+    /// coordinates).
+    pub fn frame_edits(&self) -> usize {
+        self.frame.as_ref().map_or(0, EditFrame::edits)
+    }
+
+    /// The last frame compaction's wall cost (ns) — the timeline's
+    /// amortized column.
+    pub(crate) fn last_frame_compact_ns(&self) -> u64 {
+        self.last_frame_compact_ns
+    }
+
     /// Retain only entries matching `keep`, converting the kept
     /// entries' node data into snapshots via `adopt` (which copies a
     /// live-arena node into the stable snapshot arena and returns the
@@ -1010,7 +1274,12 @@ impl DenseCache {
         let mut dropped = 0usize;
         while read < old_len {
             let mut entry = self.entries[read];
-            if !keep(&entry) {
+            // Under a frame the predicate sees current coordinates.
+            let view = match &self.frame {
+                Some(frame) => frame.cur_entry(entry),
+                None => entry,
+            };
+            if !keep(&view) {
                 dropped_slots.push(self.slot_of_index_repaired(read));
                 dropped += 1;
                 read += 1;
@@ -1790,6 +2059,286 @@ mod tests {
                 .get(i * 160, 1, 0)
                 .unwrap_or_else(|| panic!("entry {i} must be reachable after the repair"));
             assert_eq!(hit.end_pos, i * 160 + 1);
+        }
+    }
+}
+
+/// The lazy frame's differential: two tables seeded alike take the same
+/// edit sequence — one through the eager prune, one through the frame
+/// — with the same fresh inserts after every edit, and every lookup
+/// must agree (hit or miss, and the whole returned entry). This pins
+/// the frame's exactness against the prune it replaces, independently
+/// of the splice machinery that drives it.
+#[cfg(test)]
+mod frame_differential {
+    use super::*;
+
+    fn diff_trace() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PARG_FRAME_DIFF_TRACE").is_ok())
+    }
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+
+    fn leaf(pos: u32, end: u32, atom: u16) -> CacheEntry {
+        CacheEntry {
+            pos,
+            end_pos: end,
+            node_data_a: pos,
+            node_data_b: end - pos,
+            atom_id: atom,
+            node_tag: NodeTag::InputRef,
+            success: true,
+            generation: 0,
+        }
+    }
+
+    fn seeded(len: u32, atoms: u16, rng: &mut Lcg) -> DenseCache {
+        let mut cache = DenseCache::for_input(len as usize, atoms as usize);
+        // The root at 0 spanning the document, in both consume_all
+        // flavors; leaves of every atom at a stride, with spans that
+        // cross each other.
+        for atom in 0..atoms {
+            let mut p = 0;
+            while p < len {
+                let span = 1 + (rng.next() % 12) as u32;
+                cache.insert(leaf(p, (p + span).min(len), atom));
+                p += 1 + (rng.next() % 5) as u32;
+            }
+        }
+        cache.insert(leaf(0, len, 0));
+        let mut e = leaf(0, len, 0);
+        e.set_consume_all(true);
+        cache.insert(e);
+        // A few failures (zero width).
+        for _ in 0..8 {
+            let p = (rng.next() % len as u64) as u32;
+            cache.insert(CacheEntry::failure(p, (rng.next() % atoms as u64) as u16));
+        }
+        cache
+    }
+
+    fn agree(
+        eager: &mut DenseCache,
+        framed: &mut DenseCache,
+        len: u32,
+        atoms: u16,
+        step: usize,
+        edit: (u32, u32, i64),
+    ) {
+        for pos in 0..=len {
+            for atom in 0..atoms {
+                for ca in [false, true] {
+                    let x = eager.get_ca(pos, atom, 0, ca).copied();
+                    let y = framed.get_ca(pos, atom, 0, ca).copied();
+                    if x != y {
+                        let frame = framed.frame.clone();
+                        if let Some(f) = &frame {
+                            let key = f.to_frame(pos);
+                            eprintln!("DIVERGE step {step} edit {edit:?} lookup ({pos}, {atom}, ca {ca}) eager {x:?} framed {y:?} key {key} hw {}", f.high_water());
+                            for (i, e) in framed.entries().enumerate() {
+                                if e.atom_id == atom && e.pos.abs_diff(key) <= 3 {
+                                    eprintln!(
+                                        "  cand idx {i} pos {} end {} killed {} -> cur {}..{}",
+                                        e.pos,
+                                        e.end_pos,
+                                        f.killed(
+                                            i,
+                                            e.pos,
+                                            e.end_pos,
+                                            f.to_cur(e.pos),
+                                            f.to_cur(e.end_pos),
+                                            e.atom_id,
+                                        ),
+                                        f.to_cur(e.pos),
+                                        f.to_cur(e.end_pos)
+                                    );
+                                }
+                            }
+                            eprintln!(
+                                "  records {:?} kills {:?}",
+                                f.records_debug(),
+                                f.kills_debug()
+                            );
+                            let near: Vec<(usize, u32, u32, bool, u32, u32)> = framed
+                                .entries()
+                                .enumerate()
+                                .filter(|(_, e)| {
+                                    e.atom_id == atom && (key - 6..=key + 6).contains(&e.pos)
+                                })
+                                .map(|(i, e)| {
+                                    (
+                                        i,
+                                        e.pos,
+                                        e.end_pos,
+                                        f.killed(
+                                            i,
+                                            e.pos,
+                                            e.end_pos,
+                                            f.to_cur(e.pos),
+                                            f.to_cur(e.end_pos),
+                                            e.atom_id,
+                                        ),
+                                        f.to_cur(e.pos),
+                                        f.to_cur(e.end_pos),
+                                    )
+                                })
+                                .collect();
+                            eprintln!("  framed near: {near:?}");
+                            let near: Vec<(usize, u32, u32)> = eager
+                                .entries()
+                                .enumerate()
+                                .filter(|(_, e)| {
+                                    e.atom_id == atom && (pos - 6..=pos + 6).contains(&e.pos)
+                                })
+                                .map(|(i, e)| (i, e.pos, e.end_pos))
+                                .collect();
+                            eprintln!("  eager near: {near:?}");
+                        }
+                        panic!("frame diverges from the eager prune");
+                    }
+                }
+            }
+        }
+    }
+
+    fn run(seed: u64, rounds: usize, no_shift_as_prune_before: bool) {
+        let mut rng = Lcg(seed);
+        let atoms = 6u16;
+        let mut len = 300u32 + (rng.next() % 300) as u32;
+        let mut eager = seeded(len, atoms, &mut rng);
+        let mut framed = eager.clone();
+        for step in 0..rounds {
+            let cutoff = (rng.next() % (len as u64 + 1)) as u32;
+            let del = (rng.next() % 4) as u32;
+            let del = del.min(len - cutoff);
+            let ins = (rng.next() % 6) as u32;
+            let delta = ins as i64 - del as i64;
+            let e_old = cutoff + del;
+            let ilc = delta != 0;
+            // The edit's parse inserts a few entries around the edit.
+            // The edit's parse inserts a few entries around the edit,
+            // never past the document's end (a parser's positions are
+            // `pos <= len`).
+            let after = (len as i64 + delta) as u32;
+            let fresh: Vec<CacheEntry> = (0..6)
+                .map(|_| {
+                    let p = (cutoff + (rng.next() % 6) as u32).min(after);
+                    let end = (p + 1 + (rng.next() % 7) as u32).min(after).max(p);
+                    let atom = (rng.next() % atoms as u64) as u16;
+                    leaf(p, end, atom)
+                })
+                .collect();
+            if delta != 0 {
+                eager.shift_and_prune(cutoff as usize, e_old as usize, delta, 0, ilc);
+            } else if no_shift_as_prune_before {
+                eager.prune_before(cutoff as usize, 0, ilc);
+            } else {
+                eager.shift_and_prune(cutoff as usize, e_old as usize, 0, 0, ilc);
+            }
+            for f in &fresh {
+                eager.insert(*f);
+            }
+            framed.begin_edit(
+                FrameEdit {
+                    cutoff,
+                    end_old: e_old,
+                    delta,
+                    input_len: (len as i64 + delta) as usize,
+                    input_len_changed: ilc,
+                    kill_to_end: delta == 0 && no_shift_as_prune_before,
+                },
+                0,
+            );
+            for f in &fresh {
+                framed.insert(*f);
+            }
+            len = (len as i64 + delta) as u32;
+            if diff_trace() {
+                let frame = framed.frame.clone();
+                eprintln!(
+                    "TRACE step {step} edit ({cutoff}, {e_old}, {delta}) -> eager {:?} framed {:?}; frame edits {:?} kills {:?}",
+                    eager.get_ca(190, 1, 0, false).map(|e| (e.pos, e.end_pos)),
+                    framed.get_ca(190, 1, 0, false).map(|e| (e.pos, e.end_pos)),
+                    frame.as_ref().map(|f| f.records_debug()),
+                    frame.as_ref().map(|f| f.kills_debug())
+                );
+            }
+            agree(
+                &mut eager,
+                &mut framed,
+                len,
+                atoms,
+                step,
+                (cutoff, e_old, delta),
+            );
+        }
+    }
+
+    #[test]
+    fn the_frame_agrees_with_the_eager_shift_prune() {
+        for seed in 1u64..=12 {
+            run(seed.wrapping_mul(0x9e3779b9), 80, false);
+        }
+    }
+
+    #[test]
+    fn the_frame_agrees_with_the_no_shift_prune() {
+        for seed in 1u64..=6 {
+            run(seed.wrapping_mul(0x2545f491), 60, true);
+        }
+    }
+
+    #[test]
+    fn the_frame_compacts_to_the_eager_table() {
+        let mut rng = Lcg(77);
+        let atoms = 5u16;
+        let mut len = 500u32;
+        let mut eager = seeded(len, atoms, &mut rng);
+        let mut framed = eager.clone();
+        for step in 0..40 {
+            let cutoff = (rng.next() % (len as u64 + 1)) as u32;
+            let delta = (rng.next() % 5) as i64 - 1;
+            let e_old = (cutoff as i64 - delta.min(0)) as u32;
+            eager.shift_and_prune(cutoff as usize, e_old as usize, delta, 0, delta != 0);
+            framed.begin_edit(
+                FrameEdit {
+                    cutoff,
+                    end_old: e_old,
+                    delta,
+                    input_len: (len as i64 + delta) as usize,
+                    input_len_changed: delta != 0,
+                    kill_to_end: false,
+                },
+                0,
+            );
+            len = (len as i64 + delta) as u32;
+            if step % 7 == 6 {
+                framed.compact_frame();
+                assert_eq!(framed.frame_edits(), 0);
+                agree(
+                    &mut eager,
+                    &mut framed,
+                    len,
+                    atoms,
+                    step,
+                    (cutoff, e_old, delta),
+                );
+                assert_eq!(
+                    eager.len(),
+                    framed.len(),
+                    "step {step}: compaction kept dead entries"
+                );
+            }
         }
     }
 }
