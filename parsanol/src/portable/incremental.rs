@@ -924,6 +924,11 @@ impl<'a> IncrementalParser<'a> {
         // re-derived its item cold (~490 misses per probe), and doc0's
         // incremental p50 carried the cost.
         let fresh = fresh || (self.cache.is_empty() && self.prev_input_len == 0);
+        let mut __guard_us: u128 = 0;
+        let mut __cutoff_us: u128 = 0;
+        let mut __prune_us: u128 = 0;
+        let mut __compact_us: u128 = 0;
+        let __inv_t0 = std::time::Instant::now();
         // Budget guard first: a persistent output arena past the cap
         // is reset wholesale (retention with it) instead of growing
         // without bound across an edit session. Resetting BEFORE the
@@ -945,6 +950,7 @@ impl<'a> IncrementalParser<'a> {
             self.pool_live_estimate = 0;
         }
 
+        __guard_us = __inv_t0.elapsed().as_micros();
         let __p0 = std::time::Instant::now();
         let before = self.cache.len();
         let cutoff = if fresh {
@@ -962,6 +968,7 @@ impl<'a> IncrementalParser<'a> {
         self.prev_input_len = input.len();
 
         // Same pre-parse invalidation as the snapshot tier.
+        let __prune_t = std::time::Instant::now();
         if self.pending_shift.is_some() {
             self.retain_suffix_shift(cutoff, root_atom, input_len_changed);
         } else {
@@ -970,7 +977,7 @@ impl<'a> IncrementalParser<'a> {
             self.cache
                 .prune_before(cutoff, root_atom, input_len_changed);
         }
-        if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("1") && !fresh {
+        if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("2") && !fresh {
             static STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let step = STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if step < 3 {
@@ -984,6 +991,8 @@ impl<'a> IncrementalParser<'a> {
             }
         }
 
+        __prune_us = __prune_t.elapsed().as_micros();
+        let __compact_t = std::time::Instant::now();
         // Pool reclamation (the lazy-span-shift's bounded follow-up):
         // the splice stores fresh nodes per edit and nothing else
         // frees the superseded ones — the dead entries make the span
@@ -1050,6 +1059,7 @@ impl<'a> IncrementalParser<'a> {
             }
         }
 
+        __compact_us = __compact_t.elapsed().as_micros();
         // The graft diet (rs#528): shift the arena's stored spans
         // IN PLACE before the plan/parse — then the splice re-references
         // the suffix items' handles instead of deep-restoring every
@@ -1067,15 +1077,9 @@ impl<'a> IncrementalParser<'a> {
                 __shift_us = __t.elapsed().as_micros();
             }
         }
-        if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("1") && !fresh {
-            let (pa, ph) = self.output_arena.pool_lens();
-            eprintln!(
-                "PHASE invalidate {}us (shift {}us pool_a={pa} pool_h={ph})",
-                __p0.elapsed().as_micros(),
-                __shift_us
-            );
-        }
+        let __invalidate_us = __p0.elapsed().as_micros();
         let __p1 = std::time::Instant::now();
+        let mut __probe_us: u128 = 0;
         // The parse-remainder decomposition (the bridge-parse lever's
         // instrument): per-splice sub-phase accumulators — the v1
         // root-splice's suffix replay, the deep derivation probe, the
@@ -1674,7 +1678,7 @@ impl<'a> IncrementalParser<'a> {
                                             let __t = std::time::Instant::now();
                                             let __hm0 = parser.cache_hit_miss();
                                             if std::env::var("PARG_SPLICE_PHASES").as_deref()
-                                                == Ok("1")
+                                                == Ok("2")
                                                 && self.spliced_deep < 3
                                             {
                                                 let warm = parser.dump_cache_range(pd, ed, 12);
@@ -1697,7 +1701,7 @@ impl<'a> IncrementalParser<'a> {
                                             }
                                             let probed_d = {
                                                 if std::env::var("PARG_SPLICE_PHASES").as_deref()
-                                                    == Ok("1")
+                                                    == Ok("2")
                                                     && self.spliced_deep < 3
                                                 {
                                                     parser.enable_profiling();
@@ -1705,7 +1709,7 @@ impl<'a> IncrementalParser<'a> {
                                                 }
                                                 let r = parser.try_atom_impl(body_d, pd, false);
                                                 if std::env::var("PARG_SPLICE_PHASES").as_deref()
-                                                    == Ok("1")
+                                                    == Ok("2")
                                                     && self.spliced_deep < 3
                                                 {
                                                     let miss_count =
@@ -1740,7 +1744,7 @@ impl<'a> IncrementalParser<'a> {
                                             let __hm1 = parser.cache_hit_miss();
                                             __deep_us += __ns / 1000;
                                             if std::env::var("PARG_SPLICE_PHASES").as_deref()
-                                                == Ok("1")
+                                                == Ok("2")
                                             {
                                                 eprintln!(
                                                     "DEEP-PROBE span {} ns {} hits {} misses {} derive_ns {} calls {} ns/call {:.0}",
@@ -1954,17 +1958,7 @@ impl<'a> IncrementalParser<'a> {
             // Consume the parser first so the arena borrow ends (the
             // v1 splice's discipline), then rebuild walking the path
             // in reverse.
-            if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("1") {
-                eprintln!(
-                    "PHASE probe+reparse {}us (nav {}us = gate+discover+prev-tree walk; parse = the remainder: v1-suffix {}us deep {}us bridge {}us tails {}us)",
-                    __p1.elapsed().as_micros(),
-                    __nav_us,
-                    __v1_suffix_us,
-                    __deep_us,
-                    __bridge_us,
-                    __tails_us
-                );
-            }
+            __probe_us = __p1.elapsed().as_micros();
             let plan = path_plan.as_ref().expect("path data implies a plan");
             let spine = spine_kept.as_ref().expect("path data implies a spine");
             let phase_t = std::time::Instant::now();
@@ -1978,7 +1972,7 @@ impl<'a> IncrementalParser<'a> {
                     self.spliced_deep += 1;
                     let pt0 = std::time::Instant::now();
                     let patched = self.deep_patch(dp);
-                    if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("1")
+                    if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("2")
                         && self.spliced_deep < 4
                     {
                         eprintln!(
@@ -2041,7 +2035,7 @@ impl<'a> IncrementalParser<'a> {
                     crate::portable::spine::SpineStep::Alternative { .. } => {}
                 }
             }
-            if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("1") {
+            if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("2") {
                 eprintln!(
                     "SPLICE-PHASES cache+setup {}us total {}us",
                     phase_t.elapsed().as_micros(),
@@ -2154,10 +2148,11 @@ impl<'a> IncrementalParser<'a> {
         }
         let suffix_floor = self.applied_suffix_floor;
         let __rt = std::time::Instant::now();
-        // The one old entry the tail retention cannot skip: the
-        // root-at-start tree's match boundary is the old input length,
-        // which an input-length change invalidates. O(1) removal with
-        // immediate hole repair, in both key flavors.
+        let __mid_us = __p1.elapsed().as_micros(); // probe print -> retain start: the patch/assembly/cache slice
+                                                   // The one old entry the tail retention cannot skip: the
+                                                   // root-at-start tree's match boundary is the old input length,
+                                                   // which an input-length change invalidates. O(1) removal with
+                                                   // immediate hole repair, in both key flavors.
         if input_len_changed {
             self.cache.remove_entry_key(0, root_atom, false);
             self.cache.remove_entry_key(0, root_atom, true);
@@ -2187,20 +2182,28 @@ impl<'a> IncrementalParser<'a> {
         let __st = std::time::Instant::now();
         self.cache.shrink_to_entries();
         __shrink_us = __st.elapsed().as_micros();
-        if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("1") {
-            eprintln!(
-                "PHASE retain-band {}us (adopt {}us shrink {}us entries {} drops {})",
-                __retain_us + __shrink_us,
-                __retain_us,
-                __shrink_us,
-                self.cache.len(),
-                self.cache.last_retain_drops
-            );
-        }
         self.dirty_tracker.clear();
 
         if let Ok(ast) = &result {
             self.last_root = Some(ast.clone());
+        }
+        // The L2 step-assembly instrument: the wire's own reach. The
+        // patch/assembly/cache slice = the probe phase's end minus the
+        // retention's start; the assembly slice = the total minus every
+        // named phase (the floor the L2 diets attack).
+        let __total_us = __p0.elapsed().as_micros();
+        if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("1") && !fresh {
+            let __patch_assembly = __mid_us.saturating_sub(__probe_us);
+            let __named =
+                __invalidate_us + __probe_us + __patch_assembly + __retain_us + __shrink_us;
+            let __assembly = __total_us.saturating_sub(__named);
+            eprintln!(
+                "STEP-TIMELINE total {}us invalidate {}us (guard {} cutoff {} prune {} compact {}) probe {}us (nav {} deep {} bridge {}) patch+assembly {}us retain {}us unnamed {}us",
+                __total_us, __invalidate_us,
+                __guard_us, __cutoff_us, __prune_us, __compact_us,
+                __probe_us, __nav_us, __deep_us, __bridge_us,
+                __patch_assembly, __retain_us, __assembly
+            );
         }
         (result, before, post_parse)
     }
