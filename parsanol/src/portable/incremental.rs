@@ -380,6 +380,14 @@ pub struct IncrementalParser<'a> {
     /// edited item — no per-keystroke drain, no memo dependency (the
     /// body atom carries none).
     path_chain: Vec<(u32, u32)>,
+    /// The per-item leaf runs (the token-width splice's data channel,
+    /// #796): for each path_chain item, the terminal matches inside
+    /// it as (atom, start, end) RELATIVE to the item's start — item
+    /// shifts never touch the records; only a re-derived item's run
+    /// refreshes (the derivation's own leaf recording).
+    leaf_runs: Vec<Vec<(u16, u32, u32)>>,
+    /// The last full parse's leaf records (1:1 with spine_runs).
+    leaf_stash: Vec<crate::portable::parser::LeafRecord>,
 
     /// The applied single edit (cutoff = edit start, edit end in OLD
     /// coordinates, delta), stashed by the shift retention for the
@@ -569,6 +577,8 @@ impl<'a> IncrementalParser<'a> {
             pending_shift: None,
             applied_suffix_floor: usize::MAX,
             path_chain: Vec::new(),
+            leaf_runs: Vec::new(),
+            leaf_stash: Vec::new(),
             last_edit: None,
             analysis,
             pool_live_estimate: 0,
@@ -622,6 +632,8 @@ impl<'a> IncrementalParser<'a> {
             pending_shift: None,
             applied_suffix_floor: usize::MAX,
             path_chain: Vec::new(),
+            leaf_runs: Vec::new(),
+            leaf_stash: Vec::new(),
             last_edit: None,
             analysis,
             pool_live_estimate: 0,
@@ -893,6 +905,30 @@ impl<'a> IncrementalParser<'a> {
     #[inline]
     pub fn retained_arena(&self) -> &AstArena {
         &self.output_arena
+    }
+
+    /// The leaf-recording surface's shape (diagnostic): (items with
+    /// runs, total leaves, whether every leaf sits inside its item's
+    /// relative bounds). The token-width splice's data channel.
+    pub fn leaf_run_stats(&self) -> (usize, usize, bool) {
+        let mut items = 0;
+        let mut leaves = 0;
+        let mut contained = true;
+        for (i, run) in self.leaf_runs.iter().enumerate() {
+            if !run.is_empty() {
+                items += 1;
+            }
+            leaves += run.len();
+            if let Some(&(istart, iend)) = self.path_chain.get(i) {
+                let ilen = iend.saturating_sub(istart);
+                for &(_, ls, le) in run {
+                    if ls > ilen || le > ilen || le < ls {
+                        contained = false;
+                    }
+                }
+            }
+        }
+        (items, leaves, contained)
     }
 
     /// (entries, max_entries, recycles-so-far) of the session's memo.
@@ -1313,6 +1349,7 @@ impl<'a> IncrementalParser<'a> {
         // keeps the full-parse fallback.
         parser.spine_watch = spine_body.map(|b| (b, 0));
         parser.spine_watch_bodies = self.spine_bodies.clone();
+        parser.leaf_watch = true;
 
         // The splice: parse ONLY the suffix iterations of the body atom
         // from the last intact item boundary; rebuild the root by
@@ -2082,6 +2119,7 @@ impl<'a> IncrementalParser<'a> {
                     // cold. A cold drain after the clear cost a full
                     // re-parse and doubled every fallback.
                     self.spine_runs = std::mem::take(&mut parser.spine_records);
+                    self.leaf_stash = std::mem::take(&mut parser.leaf_records);
                     let spine_owned = spine_kept
                         .is_none()
                         .then(|| self.spine_first.clone())
@@ -2124,6 +2162,61 @@ impl<'a> IncrementalParser<'a> {
                         }
                     } else {
                         self.path_chain.clear();
+                    }
+                    // The leaf runs pair to the TOP-LEVEL spine run
+                    // (depth 1, the longest chain) independently of
+                    // the splice's path pairing: the recording is
+                    // useful whenever the parse ran, and the splice
+                    // path's own leaf maintenance is the surgery's
+                    // slice. Relatives = leaf - item start.
+                    let leaf_pick = self
+                        .spine_runs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, _, depth, items))| *depth == 1 && !items.is_empty())
+                        .max_by_key(|(_, (_, _, _, items))| items.last().map(|b| b.1).unwrap_or(0))
+                        .map(|(i, _)| i);
+                    let fresh_leaf_runs = match leaf_pick {
+                        Some(idx) => match self.leaf_stash.get(idx) {
+                            Some((_, frames)) => self.spine_runs[idx]
+                                .3
+                                .iter()
+                                .zip(frames.iter())
+                                .map(|((istart, _), leaves)| {
+                                    leaves
+                                        .iter()
+                                        .map(|&(a, ls, le)| {
+                                            (
+                                                a,
+                                                ls.saturating_sub(*istart),
+                                                le.saturating_sub(*istart),
+                                            )
+                                        })
+                                        .collect()
+                                })
+                                .collect(),
+                            None => Vec::new(),
+                        },
+                        None => Vec::new(),
+                    };
+                    // An incremental parse re-derives through memo hits
+                    // (no iteration recording): the previous runs stay
+                    // authoritative — the splice path's own leaf
+                    // maintenance (the straddled item's refresh) is the
+                    // surgery's slice.
+                    if !fresh_leaf_runs.is_empty() {
+                        self.leaf_runs = fresh_leaf_runs;
+                    }
+                    if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("2") {
+                        eprintln!(
+                            "LEAF-SEED bodies={} first={:?} stash={} runs={} items={} leaves={}",
+                            self.spine_bodies.len(),
+                            self.spine_first.as_ref().map(|sp| (sp.body, sp.path.len())),
+                            self.leaf_stash.len(),
+                            self.spine_runs.len(),
+                            self.leaf_runs.len(),
+                            self.leaf_runs.iter().map(|r| r.len()).sum::<usize>()
+                        );
                     }
                     self.cache = parser.into_cache();
                     r

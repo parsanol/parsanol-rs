@@ -39,6 +39,13 @@ use super::parser_analysis::ParserAnalysis;
 use crate::portable::arena::AstArena;
 use crate::portable::ast::{AstNode, ParseError, ParseResult};
 use crate::portable::cache::{CacheEntry, DenseCache};
+
+/// One recorded terminal leaf: (atom, start, end) — the token-width
+/// splice's data unit (#796).
+pub(crate) type LeafRecordItem = (u16, u32, u32);
+/// A watched body's recorded leaf frames: (body atom, per-item leaf
+/// lists), 1:1 with the spine records by run index.
+pub(crate) type LeafRecord = (usize, Vec<Vec<LeafRecordItem>>);
 use crate::portable::capture_state::CaptureState;
 use crate::portable::char_class::{utf8_char_len, CharRanges, CharacterPattern};
 use crate::portable::grammar::{Atom, ConstantValue, Grammar, LookSpec, RepetitionTag};
@@ -320,6 +327,21 @@ pub struct PortableParser<'a> {
     /// parse — repetition-body memo entries cannot serve this, because
     /// outcomes spanning a trivia drain are never stored.
     pub(crate) spine_watch: Option<(usize, usize)>,
+    /// The leaf-recording surface (the token-width splice's data
+    /// channel, #796): armed during watched spine items' derivations,
+    /// every terminal match (an InputRef-valued success) lands in
+    /// `leaf_trace`; the item's completion captures the slice into
+    /// the session's per-item leaf runs (relative to the item start,
+    /// so item shifts never touch the records).
+    pub(crate) leaf_watch: bool,
+    pub(crate) leaf_trace: Vec<(u16, u32, u32)>,
+    /// Per watched-body, per-item leaf slices (parallel to
+    /// `spine_frames`): each iteration's success captures the leaves
+    /// recorded since the previous iteration. The session drains
+    /// these into its per-item relative leaf runs.
+    pub(crate) leaf_frames: Vec<Vec<Vec<LeafRecordItem>>>,
+    pub(crate) leaf_records: Vec<LeafRecord>,
+    leaf_mark: usize,
     pub(crate) spine_trace: Vec<(u32, u32)>,
     /// Spine bodies whose EVERY unbounded run records its iteration
     /// bounds (rs#542 multi-level): `(atom_id, run_start, depth, items)`.
@@ -703,6 +725,11 @@ impl<'a> PortableParser<'a> {
             capture_state: CaptureState::new(),
             dyn_cache: std::collections::HashMap::new(),
             spine_watch: None,
+            leaf_watch: false,
+            leaf_trace: Vec::new(),
+            leaf_frames: Vec::new(),
+            leaf_records: Vec::new(),
+            leaf_mark: 0,
             spine_trace: Vec::new(),
             spine_watch_bodies: Vec::new(),
             spine_frames: Vec::new(),
@@ -803,6 +830,11 @@ impl<'a> PortableParser<'a> {
             capture_state: CaptureState::new(),
             dyn_cache: std::collections::HashMap::new(),
             spine_watch: None,
+            leaf_watch: false,
+            leaf_trace: Vec::new(),
+            leaf_frames: Vec::new(),
+            leaf_records: Vec::new(),
+            leaf_mark: 0,
             spine_trace: Vec::new(),
             spine_watch_bodies: Vec::new(),
             spine_frames: Vec::new(),
@@ -930,6 +962,10 @@ impl<'a> PortableParser<'a> {
         self.spine_trace.clear();
         self.spine_watch = None;
         self.spine_frames.clear();
+        self.leaf_frames.clear();
+        self.leaf_records.clear();
+        self.leaf_trace.clear();
+        self.leaf_mark = 0;
         self.spine_records.clear();
         self.pending_trivia.clear();
         self.trivia_depth = 0;
@@ -1645,6 +1681,14 @@ impl<'a> PortableParser<'a> {
                 }
             }
         }
+        if self.leaf_watch {
+            if let Ok(result) = &r {
+                if matches!(result.value, AstNode::InputRef { .. }) {
+                    self.leaf_trace
+                        .push((atom_id as u16, pos as u32, result.end_pos as u32));
+                }
+            }
+        }
         self.dbg_depth -= 1;
         if self.dbg_depth == 0 && matches!(&r, Err(ParseError::RecursionLimitExceeded { .. })) {
             // Successful children may have cached values before their captures
@@ -2070,12 +2114,27 @@ impl<'a> PortableParser<'a> {
                         );
                     }
                     self.spine_frames.push(Vec::new());
+                    if self.leaf_watch {
+                        self.leaf_frames.push(Vec::new());
+                        self.leaf_mark = self.leaf_trace.len();
+                    }
                     let result =
                         self.parse_repetition(*atom, *min, *max, *tag, pos, consume_all, true);
                     let frame = self.spine_frames.pop().unwrap_or_default();
+                    let leaf_frame = if self.leaf_watch {
+                        self.leaf_frames.pop().unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     if result.is_ok() && !frame.is_empty() {
                         let depth = 1 + self.spine_frames.len();
                         self.spine_records.push((*atom, pos as u32, depth, frame));
+                        if self.leaf_watch {
+                            // 1:1 parallel with spine_records (the
+                            // session pairs by run index): pushed even
+                            // when empty.
+                            self.leaf_records.push((*atom, leaf_frame));
+                        }
                     }
                     result
                 }
@@ -2782,6 +2841,12 @@ impl<'a> PortableParser<'a> {
                             if let Some(frame) = self.spine_frames.last_mut() {
                                 frame.push((current_pos as u32, result.end_pos as u32));
                             }
+                            if self.leaf_watch {
+                                if let Some(lf) = self.leaf_frames.last_mut() {
+                                    lf.push(self.leaf_trace[self.leaf_mark..].to_vec());
+                                }
+                                self.leaf_mark = self.leaf_trace.len();
+                            }
                         }
                         items.push(result.value);
                         current_pos = result.end_pos;
@@ -2828,6 +2893,12 @@ impl<'a> PortableParser<'a> {
                         if spine_watched_body {
                             if let Some(frame) = self.spine_frames.last_mut() {
                                 frame.push((current_pos as u32, result.end_pos as u32));
+                            }
+                            if self.leaf_watch {
+                                if let Some(lf) = self.leaf_frames.last_mut() {
+                                    lf.push(self.leaf_trace[self.leaf_mark..].to_vec());
+                                }
+                                self.leaf_mark = self.leaf_trace.len();
                             }
                         }
                         items.push(result.value);
