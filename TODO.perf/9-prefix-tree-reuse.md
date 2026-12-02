@@ -443,3 +443,40 @@ the probe's floor missed entirely), and only the instruments caught
 it. The criterion-1 remaining gap is the memo-architecture floor
 itself — the honest engineering frontier is the splice-width
 program, not per-term diets.
+
+## L1 landed (1.5.38; rs#803-#807, 2026-12-03) — the budget, corrected twice
+
+Nine slices, every one gated by the identity protocol (doc0-3 + the
+corpus, 0 failures) and the two-width differential (token == probe ==
+full parse): the leaf-recording surface, the token-width splice, the
+nesting walk (the deep candidate at the deepest nesting; the patch a
+per-level loop), the arena compaction budget at its analytic
+break-even, the leaf recording of the three kernel-produced leaf
+shapes (the fused quoted-string scan, the bulk char scan, the string-
+shape kernel — none passes the dispatch tail), the run-width splice
+(both run shapes; the single-leaf form inside a capture), the cache
+shrink margin 4x.
+
+**doc0 (load 8-11, interleaved): the step 92-94 -> 73-77 us; the deep
+slice 14 -> 2.7 us.** doc1 560 -> 418 us, doc2 225 -> 30, doc3 ~0.9 ms
+unchanged. The round's real lever was invisible until the instruments
+went into the kernels: **the string-shape detector ran cold in every
+per-edit parser** (~17 us on its first string) — the "14-18 us deep
+probe" was never the probe's 18 derivations. The memo is now shared
+with the session. Second: the nesting depth of the candidate (the
+deep item 542 -> 118 B). The leaf-width path the issue projected
+("31 -> 5 us") fires 0x on the benchmark's shapes (JSON strings are
+one leaf each) and is kept for wrapper-heavy grammars.
+
+**The step budget now: prune 37 + arena shift 13 = 68%; bridge 3,
+patch 4-6, deep/token ~3, retain ~2.** Re-derivation — what this
+item's persistent-tree design addresses — is ~10 us. The gap to
+tree-sitter's 12-14 us is the position-keyed memo's per-edit
+O(entries) rebuild, and every local lever around it is measured:
+tombstones (the shift moves the keys: 7151/8929 unreachable), the
+pos-bucketed walk (#786, under the gate), biased-frame/epoch keys
+(the lookup-read law), retention thinning (the bridge's working set:
+3 -> 77-94 us). The way down is the shift-invariant key relative to
+the spine item (rs#798's frame) — a lookup-read-free mapping is the
+design gate; the splice tiers stay as its fallbacks. Acceptance
+unchanged: doc0 quiet p50 at tree-sitter's band, identity 0.
