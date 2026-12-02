@@ -2023,16 +2023,24 @@ impl<'a> IncrementalParser<'a> {
                                                 Vec<crate::portable::parser::LeafRecordItem>,
                                             )> = None;
                                             if self.token_splice {
-                                                let prev_items_d: Vec<AstNode> = match &prev_deep_list {
-                                                    AstNode::Array { pool_index, length } => parser
-                                                        .arena()
-                                                        .get_array(*pool_index as usize, *length as usize)
-                                                        .into_iter()
-                                                        .skip(1)
-                                                        .collect(),
-                                                    _ => Vec::new(),
-                                                };
-                                                if let Some(item_tree) = prev_items_d.get(below_d.len()) {
+                                                let prev_items_d: Vec<AstNode> =
+                                                    match &prev_deep_list {
+                                                        AstNode::Array { pool_index, length } => {
+                                                            parser
+                                                                .arena()
+                                                                .get_array(
+                                                                    *pool_index as usize,
+                                                                    *length as usize,
+                                                                )
+                                                                .into_iter()
+                                                                .skip(1)
+                                                                .collect()
+                                                        }
+                                                        _ => Vec::new(),
+                                                    };
+                                                if let Some(item_tree) =
+                                                    prev_items_d.get(below_d.len())
+                                                {
                                                     if let Some(tl) = token_leaf(
                                                         &self.leaf_stash,
                                                         &self.grammar,
@@ -2050,11 +2058,13 @@ impl<'a> IncrementalParser<'a> {
                                                         },
                                                     ) {
                                                         let __tt = std::time::Instant::now();
-                                                        let relexed =
-                                                            parser.try_atom_impl(tl.atom, tl.offset, false);
+                                                        let relexed = parser.try_atom_impl(
+                                                            tl.atom, tl.offset, false,
+                                                        );
                                                         if let Ok(r) = &relexed {
                                                             if r.end_pos as i64
-                                                                == (tl.offset + tl.length) as i64 + delta
+                                                                == (tl.offset + tl.length) as i64
+                                                                    + delta
                                                                 && matches!(r.value, AstNode::InputRef { offset, .. } if offset as usize == tl.offset)
                                                             {
                                                                 token_patch = Some((
@@ -2065,9 +2075,11 @@ impl<'a> IncrementalParser<'a> {
                                                                         new_leaf: r.value.clone(),
                                                                     },
                                                                     shifted_frame(
-                                                                        &self.leaf_stash[ri].1[below_d.len()],
+                                                                        &self.leaf_stash[ri].1
+                                                                            [below_d.len()],
                                                                         (tl.offset - pd) as u32,
-                                                                        (tl.offset + tl.length - pd) as u32,
+                                                                        (tl.offset + tl.length - pd)
+                                                                            as u32,
                                                                         delta,
                                                                     ),
                                                                 ));
@@ -2119,41 +2131,46 @@ impl<'a> IncrementalParser<'a> {
                                                 None
                                             } else {
                                                 Some({
-                                                if std::env::var("PARG_SPLICE_PHASES").as_deref()
-                                                    == Ok("2")
-                                                    && self.spliced_deep < 3
-                                                {
-                                                    parser.enable_profiling();
-                                                    parser.set_prof(true);
-                                                }
-                                                let r = parser.try_atom_impl(body_d, pd, false);
-                                                if std::env::var("PARG_SPLICE_PHASES").as_deref()
-                                                    == Ok("2")
-                                                    && self.spliced_deep < 3
-                                                {
-                                                    let miss_count =
-                                                        parser.cache_hit_miss().1 - __hm0.1;
-                                                    let summary = parser.profile_summary();
-                                                    let total: u64 =
-                                                        summary.iter().map(|(_, c)| c).sum();
-                                                    let tops: String = summary
-                                                        .iter()
-                                                        .take(6)
-                                                        .map(|(id, c)| format!("atom{id} x{c} "))
-                                                        .collect();
-                                                    eprintln!(
+                                                    if std::env::var("PARG_SPLICE_PHASES")
+                                                        .as_deref()
+                                                        == Ok("2")
+                                                        && self.spliced_deep < 3
+                                                    {
+                                                        parser.enable_profiling();
+                                                        parser.set_prof(true);
+                                                    }
+                                                    let r = parser.try_atom_impl(body_d, pd, false);
+                                                    if std::env::var("PARG_SPLICE_PHASES")
+                                                        .as_deref()
+                                                        == Ok("2")
+                                                        && self.spliced_deep < 3
+                                                    {
+                                                        let miss_count =
+                                                            parser.cache_hit_miss().1 - __hm0.1;
+                                                        let summary = parser.profile_summary();
+                                                        let total: u64 =
+                                                            summary.iter().map(|(_, c)| c).sum();
+                                                        let tops: String = summary
+                                                            .iter()
+                                                            .take(6)
+                                                            .map(|(id, c)| {
+                                                                format!("atom{id} x{c} ")
+                                                            })
+                                                            .collect();
+                                                        eprintln!(
                                                         "DEEP-DISPATCH total {} (~{:.1}/miss) top: {}",
                                                         total,
                                                         total as f64 / miss_count.max(1) as f64,
                                                         tops
                                                     );
-                                                }
-                                                r
+                                                    }
+                                                    r
                                                 })
                                             };
                                             parser.set_cache_trace(false);
-                                            let probe_trace: Vec<crate::portable::parser::LeafRecordItem> =
-                                                parser.leaf_trace[probe_leaf_mark..].to_vec();
+                                            let probe_trace: Vec<
+                                                crate::portable::parser::LeafRecordItem,
+                                            > = parser.leaf_trace[probe_leaf_mark..].to_vec();
                                             parser.leaf_trace.truncate(probe_leaf_mark);
                                             let __derive = parser.prof_derive_ns();
                                             let __calls = parser.prof_calls();
@@ -2196,22 +2213,31 @@ impl<'a> IncrementalParser<'a> {
                                                     frame,
                                                     Some(tp),
                                                 )),
-                                                (
-                                                    None,
-                                                    Some(Ok(r)),
-                                                ) if r.end_pos as i64 == ed as i64 + delta
-                                                    && r.end_pos > pd =>
-                                                    {
-                                                        Some((
-                                                            r.value.clone(),
-                                                            r.end_pos,
-                                                            leaf_frame_of(parser.arena(), &r.value, pd, &probe_trace),
-                                                            None,
-                                                        ))
-                                                    }
+                                                (None, Some(Ok(r)))
+                                                    if r.end_pos as i64 == ed as i64 + delta
+                                                        && r.end_pos > pd =>
+                                                {
+                                                    Some((
+                                                        r.value.clone(),
+                                                        r.end_pos,
+                                                        leaf_frame_of(
+                                                            parser.arena(),
+                                                            &r.value,
+                                                            pd,
+                                                            &probe_trace,
+                                                        ),
+                                                        None,
+                                                    ))
+                                                }
                                                 _ => None,
                                             };
-                                            if let Some((item_value, item_end, fresh_frame, token)) = patched {
+                                            if let Some((
+                                                item_value,
+                                                item_end,
+                                                fresh_frame,
+                                                token,
+                                            )) = patched
+                                            {
                                                 let mut new_run_items: Vec<(u32, u32)> = below_d
                                                     .iter()
                                                     .map(|&(p, e)| (p as u32, e as u32))
@@ -2240,7 +2266,10 @@ impl<'a> IncrementalParser<'a> {
                                                     below_d_count: below_count_d,
                                                     new_run_items,
                                                     run_idx: ri,
-                                                    fresh_leaves: Some((below_count_d, fresh_frame)),
+                                                    fresh_leaves: Some((
+                                                        below_count_d,
+                                                        fresh_frame,
+                                                    )),
                                                     token,
                                                 });
                                                 // Level-0 bounds without any
@@ -2536,7 +2565,8 @@ impl<'a> IncrementalParser<'a> {
                     }
                     // Relative to the item start: the gate's shifts
                     // move item bounds above the edit, never these.
-                    for (run, (_, frames)) in self.spine_runs.iter().zip(self.leaf_stash.iter_mut()) {
+                    for (run, (_, frames)) in self.spine_runs.iter().zip(self.leaf_stash.iter_mut())
+                    {
                         for (&(istart, _), leaves) in run.3.iter().zip(frames.iter_mut()) {
                             for (_, ls, le) in leaves.iter_mut() {
                                 *ls = ls.saturating_sub(istart);
@@ -2591,14 +2621,15 @@ impl<'a> IncrementalParser<'a> {
                         // Inline the stats: the method reads the arena,
                         // which the parser still holds.
                         let (mut items, mut leaves, mut contained) = (0usize, 0usize, true);
-                        for (run, (_, frames)) in
-                            self.spine_runs.iter().zip(self.leaf_stash.iter())
+                        for (run, (_, frames)) in self.spine_runs.iter().zip(self.leaf_stash.iter())
                         {
                             for (&(istart, iend), f) in run.3.iter().zip(frames.iter()) {
                                 let ilen = iend.saturating_sub(istart);
                                 items += usize::from(!f.is_empty());
                                 leaves += f.len();
-                                contained &= f.iter().all(|&(_, ls, le)| ls <= ilen && le <= ilen && le >= ls);
+                                contained &= f
+                                    .iter()
+                                    .all(|&(_, ls, le)| ls <= ilen && le <= ilen && le >= ls);
                             }
                         }
                         eprintln!(
@@ -3744,9 +3775,7 @@ mod deep_splice_tests {
         // wrapper's leaves carry no record — the `ws` before the key
         // sits wholly below the edit), and every leaf is in range.
         assert!(
-            frame
-                .iter()
-                .all(|&(_, s, e)| tree_spans.contains(&(s, e))),
+            frame.iter().all(|&(_, s, e)| tree_spans.contains(&(s, e))),
             "the re-derived item's leaf run must describe its tree: {frame:?} vs {tree_spans:?}"
         );
         assert_eq!(
@@ -3816,13 +3845,29 @@ mod deep_splice_tests {
     /// Structural equality of two trees in different arenas.
     fn same_tree(a: &AstArena, x: &AstNode, b: &AstArena, y: &AstNode) -> bool {
         match (x, y) {
-            (AstNode::InputRef { offset: xo, length: xl }, AstNode::InputRef { offset: yo, length: yl }) => {
-                xo == yo && xl == yl
-            }
+            (
+                AstNode::InputRef {
+                    offset: xo,
+                    length: xl,
+                },
+                AstNode::InputRef {
+                    offset: yo,
+                    length: yl,
+                },
+            ) => xo == yo && xl == yl,
             (AstNode::StringRef { pool_index: xs }, AstNode::StringRef { pool_index: ys }) => {
                 a.get_string(*xs as usize) == b.get_string(*ys as usize)
             }
-            (AstNode::Array { pool_index: xp, length: xl }, AstNode::Array { pool_index: yp, length: yl }) => {
+            (
+                AstNode::Array {
+                    pool_index: xp,
+                    length: xl,
+                },
+                AstNode::Array {
+                    pool_index: yp,
+                    length: yl,
+                },
+            ) => {
                 xl == yl
                     && a.get_array(*xp as usize, *xl as usize)
                         .into_iter()
@@ -3830,13 +3875,22 @@ mod deep_splice_tests {
                         .all(|(xc, yc)| same_tree(a, &xc, b, &yc))
             }
             (
-                AstNode::Hash { pool_index: xp, length: xl },
-                AstNode::Hash { pool_index: yp, length: yl },
+                AstNode::Hash {
+                    pool_index: xp,
+                    length: xl,
+                },
+                AstNode::Hash {
+                    pool_index: yp,
+                    length: yl,
+                },
             ) => {
                 let xs = a.get_hash_items(*xp as usize, *xl as usize);
                 let ys = b.get_hash_items(*yp as usize, *yl as usize);
                 xs.len() == ys.len()
-                    && xs.into_iter().zip(ys).all(|((xk, xv), (yk, yv))| xk == yk && same_tree(a, &xv, b, &yv))
+                    && xs
+                        .into_iter()
+                        .zip(ys)
+                        .all(|((xk, xv), (yk, yv))| xk == yk && same_tree(a, &xv, b, &yv))
             }
             (AstNode::Nil, AstNode::Nil) => true,
             _ => false,
@@ -3873,18 +3927,54 @@ mod deep_splice_tests {
         // Every target is dep1/dep2 — list members (dep0 sits outside
         // the inner list and takes the level-0 bridge, not the deep path).
         let script: Vec<(&str, Step)> = vec![
-            ("replace a whole leaf", Box::new(|s| (value(s, 20, 2), 4, "\"v2-rc1\"".into()))),
-            ("type inside it", Box::new(|s| (value(s, 20, 2) + 5, 0, "x".into()))),
-            ("same-width replace inside it", Box::new(|s| (value(s, 20, 2) + 1, 1, "w".into()))),
-            ("delete inside it", Box::new(|s| (value(s, 20, 2) + 2, 3, "".into()))),
-            ("boundary: a space before the value", Box::new(|s| (value(s, 20, 2) - 1, 0, " ".into()))),
-            ("boundary: delete the space", Box::new(|s| (value(s, 20, 2) - 1, 1, "".into()))),
-            ("then type inside the value again", Box::new(|s| (value(s, 20, 2) + 2, 0, "9".into()))),
-            ("shrink a value to one char", Box::new(|s| (value(s, 30, 1), 4, "\"0\"".into()))),
-            ("type into the shrunken value", Box::new(|s| (value(s, 30, 1) + 1, 0, "7".into()))),
-            ("widen another value", Box::new(|s| (value(s, 5, 1), 4, "\"v1-longer\"".into()))),
-            ("span two leaves (the probe)", Box::new(|s| (value(s, 5, 1) - 1, 2, "\"".into()))),
-            ("the last package's last value", Box::new(|s| (value(s, 39, 2) + 3, 0, "z".into()))),
+            (
+                "replace a whole leaf",
+                Box::new(|s| (value(s, 20, 2), 4, "\"v2-rc1\"".into())),
+            ),
+            (
+                "type inside it",
+                Box::new(|s| (value(s, 20, 2) + 5, 0, "x".into())),
+            ),
+            (
+                "same-width replace inside it",
+                Box::new(|s| (value(s, 20, 2) + 1, 1, "w".into())),
+            ),
+            (
+                "delete inside it",
+                Box::new(|s| (value(s, 20, 2) + 2, 3, "".into())),
+            ),
+            (
+                "boundary: a space before the value",
+                Box::new(|s| (value(s, 20, 2) - 1, 0, " ".into())),
+            ),
+            (
+                "boundary: delete the space",
+                Box::new(|s| (value(s, 20, 2) - 1, 1, "".into())),
+            ),
+            (
+                "then type inside the value again",
+                Box::new(|s| (value(s, 20, 2) + 2, 0, "9".into())),
+            ),
+            (
+                "shrink a value to one char",
+                Box::new(|s| (value(s, 30, 1), 4, "\"0\"".into())),
+            ),
+            (
+                "type into the shrunken value",
+                Box::new(|s| (value(s, 30, 1) + 1, 0, "7".into())),
+            ),
+            (
+                "widen another value",
+                Box::new(|s| (value(s, 5, 1), 4, "\"v1-longer\"".into())),
+            ),
+            (
+                "span two leaves (the probe)",
+                Box::new(|s| (value(s, 5, 1) - 1, 2, "\"".into())),
+            ),
+            (
+                "the last package's last value",
+                Box::new(|s| (value(s, 39, 2) + 3, 0, "z".into())),
+            ),
         ];
         let mut token = IncrementalParser::owned(g.clone());
         let mut probe = IncrementalParser::owned(g.clone());
@@ -3904,29 +3994,50 @@ mod deep_splice_tests {
                 .unwrap_or_else(|e| panic!("step {step} ({label}) at {offset}): full parse {e:?}"));
             let p = probe
                 .parse_with_edit_retained(&next, edit)
-                .unwrap_or_else(|e| panic!("step {step} ({label}) at {offset}): probe parse {e:?}"));
+                .unwrap_or_else(|e| {
+                    panic!("step {step} ({label}) at {offset}): probe parse {e:?}")
+                });
             let t = token
                 .parse_with_edit_retained(&next, edit)
-                .unwrap_or_else(|e| panic!("step {step} ({label}) at {offset}): token parse {e:?}"));
+                .unwrap_or_else(|e| {
+                    panic!("step {step} ({label}) at {offset}): token parse {e:?}")
+                });
             assert!(
-                same_tree(token.retained_arena(), &t.ast, probe.retained_arena(), &p.ast),
+                same_tree(
+                    token.retained_arena(),
+                    &t.ast,
+                    probe.retained_arena(),
+                    &p.ast
+                ),
                 "step {step} ({label}): the token-width tree diverged from the deep probe's"
             );
             assert!(
-                same_tree(token.retained_arena(), &t.ast, reference.retained_arena(), &r),
+                same_tree(
+                    token.retained_arena(),
+                    &t.ast,
+                    reference.retained_arena(),
+                    &r
+                ),
                 "step {step} ({label}): the token-width tree diverged from the full parse"
             );
             input = next;
         }
         // spliced_deep counts every deep surgery, token form included.
         let (deep, tok) = (token.spliced_deep(), token.spliced_token());
-        assert_eq!(tok, 9, "nine in-leaf steps take the token path (deep {deep}, token {tok})");
+        assert_eq!(
+            tok, 9,
+            "nine in-leaf steps take the token path (deep {deep}, token {tok})"
+        );
         assert_eq!(
             deep - tok,
             3,
             "three boundary/spanning steps take the probe (deep {deep}, token {tok})"
         );
-        assert_eq!(probe.spliced_deep(), 12, "the probe-only session takes the probe for every step");
+        assert_eq!(
+            probe.spliced_deep(),
+            12,
+            "the probe-only session takes the probe for every step"
+        );
         assert_eq!(probe.spliced_token(), 0);
     }
 }
