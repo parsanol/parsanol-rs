@@ -376,6 +376,12 @@ pub struct IncrementalParser<'a> {
     /// Deep items rebuilt by the token-width surgery (one leaf
     /// re-lexed, the member never re-derived).
     spliced_token: usize,
+    /// Token-width hits that took the run form (several leaves of one
+    /// character class's repetition).
+    spliced_run: usize,
+    /// The grammar's string-shape memo, shared with every per-edit
+    /// parser (the detection is a property of the grammar).
+    string_shapes: crate::portable::parser::StringShapeMemo,
     /// The last deep surgery's nesting levels (diagnostic).
     deep_levels: usize,
     /// The token-width surgery's switch (the A/B lever).
@@ -513,16 +519,21 @@ struct TokenLeaf {
     length: usize,
 }
 
-/// The token-width surgery: the item tree the detection confirmed
-/// against, the straddling leaf's OLD span, and its re-lexed node.
+/// The token- and run-width surgery: the item tree the detection
+/// confirmed against, the replaced leaves' OLD span (zero-wide when the
+/// edit inserts between two leaves of a run; in the already-shifted
+/// tree's coordinates), and the re-lexed leaves that take their place.
 /// Applied when the session arena is back (after the parser is
-/// consumed); it cannot miss — the detection counted the leaf on this
+/// consumed); it cannot miss — the detection read the span off this
 /// very tree.
 struct TokenPatch {
     item: AstNode,
-    offset: usize,
-    length: usize,
-    new_leaf: AstNode,
+    /// The replaced leaves' exact spans in the shifted tree (empty for
+    /// an insertion between two leaves of a run). Exact, not a range: a
+    /// deletion's shift can land a replaced leaf on the offset of an
+    /// untouched leaf below the edit.
+    old_spans: Vec<(u32, u32)>,
+    new_leaves: Vec<AstNode>,
 }
 
 /// The tree's `InputRef` leaves in order, as (offset, length).
@@ -556,6 +567,23 @@ fn first_leaf_offset(arena: &AstArena, node: &AstNode) -> Option<u32> {
             .get_hash_items(*pool_index as usize, *length as usize)
             .iter()
             .find_map(|(_, v)| first_leaf_offset(arena, v)),
+        _ => None,
+    }
+}
+
+/// The tree's first `InputRef` node, if it has one (empty containers
+/// are skipped) — the leaf a re-lexed capture carries.
+fn first_leaf_node(arena: &AstArena, node: &AstNode) -> Option<AstNode> {
+    match node {
+        AstNode::InputRef { .. } => Some(node.clone()),
+        AstNode::Array { pool_index, length } => arena
+            .get_array(*pool_index as usize, *length as usize)
+            .iter()
+            .find_map(|child| first_leaf_node(arena, child)),
+        AstNode::Hash { pool_index, length } => arena
+            .get_hash_items(*pool_index as usize, *length as usize)
+            .iter()
+            .find_map(|(_, v)| first_leaf_node(arena, v)),
         _ => None,
     }
 }
@@ -594,10 +622,33 @@ fn leaf_frame_of(
 }
 
 fn is_pure_matcher(grammar: &Grammar, atom: usize) -> bool {
-    matches!(
-        grammar.get_atom(atom),
-        Some(Atom::Str { .. }) | Some(Atom::Re { .. })
-    )
+    // Deep enough for a compiled ABNF rule (named -> sequence ->
+    // repetition -> alternative -> escape sequence -> alternative ->
+    // sequence -> counted repetition -> regex is nine levels).
+    is_pure_matcher_depth(grammar, atom, 32)
+}
+
+/// A context-free byte matcher: a function of the bytes alone. A
+/// literal, a regex, and any composition of those — alternatives,
+/// sequences, repetitions, captures (the string-shape kernel's named
+/// rule emits its whole-string leaf from inside one), and lookaheads
+/// over them. Depth-capped against cycles.
+fn is_pure_matcher_depth(grammar: &Grammar, atom: usize, depth: u8) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let pure = |a: &usize| is_pure_matcher_depth(grammar, *a, depth - 1);
+    match grammar.get_atom(atom) {
+        Some(Atom::Str { .. }) | Some(Atom::Re { .. }) => true,
+        Some(Atom::Alternative { atoms }) | Some(Atom::Sequence { atoms }) => {
+            atoms.iter().all(pure)
+        }
+        Some(Atom::Repetition { atom, .. })
+        | Some(Atom::Named { atom, .. })
+        | Some(Atom::Lookahead { atom, .. })
+        | Some(Atom::Entity { atom }) => pure(atom),
+        _ => false,
+    }
 }
 
 /// The item's leaf run after a token-width edit: the straddling leaf
@@ -622,6 +673,155 @@ fn shifted_frame(
             }
         })
         .collect()
+}
+
+/// The run-width candidate: the edit lands in a run of leaves from ONE
+/// pure matcher (a character class's repetition) — between two of them
+/// (an insertion) or over a whole number of them (a deletion or a
+/// replacement). Returns the matcher, the replaced leaves' spans
+/// relative to the item in OLD coordinates (empty for an insertion),
+/// and the boundary every later leaf shifts from (the replaced span's
+/// end, or the insertion point). None unless the run names one matcher
+/// and the replaced leaves tile the edit exactly — the deep probe's
+/// domain otherwise.
+fn token_run(
+    leaf_stash: &[crate::portable::parser::LeafRecord],
+    grammar: &Grammar,
+    arena: &AstArena,
+    site: &LeafSite,
+    edit: EditSpan,
+) -> Option<TokenRun> {
+    let (_, frames) = leaf_stash.get(site.run_idx)?;
+    let leaves = frames.get(site.item_idx)?;
+    // The pure matchers recorded per span (inner first, outermost last
+    // within one derivation; a dead attempt may add more).
+    let mut spans: Vec<(u32, u32, Vec<u16>)> = Vec::new();
+    for &(atom, ls, le) in leaves {
+        if le <= ls || !is_pure_matcher(grammar, atom as usize) {
+            continue;
+        }
+        match spans.iter_mut().find(|x| x.0 == ls && x.1 == le) {
+            Some(x) => {
+                if !x.2.contains(&atom) {
+                    x.2.push(atom);
+                }
+            }
+            None => spans.push((ls, le, vec![atom])),
+        }
+    }
+    spans.sort_by_key(|x| x.0);
+    let s = (edit.start - site.start) as u32;
+    let e = (edit.end_old - site.start) as u32;
+    // The run's matcher: common to every span of the run, and the
+    // outermost of the common ones (not a branch of another common).
+    let outermost = |run: &[&(u32, u32, Vec<u16>)]| -> Option<u16> {
+        let first = &run[0].2;
+        let common: Vec<u16> = first
+            .iter()
+            .copied()
+            .filter(|a| run.iter().all(|x| x.2.contains(a)))
+            .collect();
+        let mut outer: Vec<u16> = common
+            .iter()
+            .copied()
+            .filter(|a| {
+                !common.iter().any(|b| {
+                    a != b
+                        && matches!(grammar.get_atom(*b as usize), Some(Atom::Alternative { atoms }) if atoms.contains(&(*a as usize)))
+                })
+            })
+            .collect();
+        outer.sort_unstable();
+        (outer.len() == 1).then(|| outer[0])
+    };
+    if edit.start == edit.end_old {
+        let prev = spans.iter().find(|x| x.1 == s)?;
+        let next = spans.iter().find(|x| x.0 == s)?;
+        let atom = outermost(&[prev, next])?;
+        return Some(TokenRun {
+            atom: atom as usize,
+            replaced: Vec::new(),
+            boundary: s,
+        });
+    }
+    let inside: Vec<&(u32, u32, Vec<u16>)> =
+        spans.iter().filter(|x| x.0 >= s && x.1 <= e).collect();
+    let mut cursor = s;
+    for x in &inside {
+        if x.0 != cursor {
+            return None;
+        }
+        cursor = x.1;
+    }
+    if inside.is_empty() || cursor != e {
+        return None;
+    }
+    let atom = outermost(&inside)?;
+    let replaced: Vec<(u32, u32)> = inside.iter().map(|x| (x.0, x.1)).collect();
+    // Each replaced leaf must be THE one leaf at its (shifted) span in
+    // the tree: a deletion's shift can land it on an untouched leaf's
+    // span, and then the substitution could not tell them apart.
+    let mut refs = Vec::new();
+    leaves_of(arena, site.item_tree, &mut refs);
+    for &(ls, le) in &replaced {
+        let at = ((site.start + ls as usize) as i64 + edit.delta).max(0) as u32;
+        if refs
+            .iter()
+            .filter(|&&(o, l)| o == at && l == le - ls)
+            .count()
+            != 1
+        {
+            return None;
+        }
+    }
+    Some(TokenRun {
+        atom: atom as usize,
+        replaced,
+        boundary: e,
+    })
+}
+
+/// A run-width candidate: the matcher, the replaced leaves' relative
+/// OLD spans, and the relative boundary later leaves shift from.
+struct TokenRun {
+    atom: usize,
+    replaced: Vec<(u32, u32)>,
+    boundary: u32,
+}
+
+/// The item's leaf run after a run-width edit: the replaced leaves'
+/// records give way to the new leaves' (the matcher, relative spans),
+/// and every leaf from the boundary on shifts by delta.
+fn run_frame(
+    frame: &[crate::portable::parser::LeafRecordItem],
+    atom: u16,
+    new_leaves: &[(u32, u32)],
+    replaced: &[(u32, u32)],
+    boundary: u32,
+    delta: i64,
+) -> Vec<crate::portable::parser::LeafRecordItem> {
+    let sh = |v: u32| ((v as i64 + delta).max(0)) as u32;
+    let mut out = Vec::with_capacity(frame.len() + new_leaves.len());
+    let mut placed = false;
+    for &(a, ls, le) in frame {
+        let is_replaced = replaced.contains(&(ls, le));
+        if !placed && (is_replaced || ls >= boundary) {
+            placed = true;
+            out.extend(new_leaves.iter().map(|&(ns, ne)| (atom, ns, ne)));
+        }
+        if is_replaced {
+            continue;
+        }
+        out.push(if ls >= boundary {
+            (a, sh(ls), sh(le))
+        } else {
+            (a, ls, le)
+        });
+    }
+    if !placed {
+        out.extend(new_leaves.iter().map(|&(ns, ne)| (atom, ns, ne)));
+    }
+    out
 }
 
 /// The applied edit's geometry as the plan sees it: the replaced
@@ -729,33 +929,193 @@ fn token_leaf(
 /// only the containers on its path — every sibling is re-referenced by
 /// handle. None when the leaf is absent or ambiguous; the item's run
 /// after the edit shifts by `delta` from the straddling leaf on.
-fn substitute_leaf(
+fn substitute_leaves(
     arena: &mut AstArena,
     node: &AstNode,
-    leaf_offset: usize,
-    leaf_len: usize,
-    new_leaf: &AstNode,
+    old_spans: &[(u32, u32)],
+    new_leaves: &[AstNode],
 ) -> Option<AstNode> {
     match node {
         AstNode::InputRef {
             offset: o,
             length: l,
-        } => ((*o as usize == leaf_offset) && (*l as usize == leaf_len)).then(|| new_leaf.clone()),
+        } => {
+            // One bare leaf for one bare leaf, wherever it sits (inside
+            // a capture, a wrapper): the leaf changes hands, the
+            // containers stay.
+            (old_spans.len() == 1
+                && new_leaves.len() == 1
+                && matches!(new_leaves[0], AstNode::InputRef { .. })
+                && old_spans[0] == (*o, *l))
+                .then(|| new_leaves[0].clone())
+        }
         AstNode::Array { pool_index, length } => {
             let children = arena.get_array(*pool_index as usize, *length as usize);
+            // Wrapper items (the fused scan's per-iteration `:sequence`)
+            // are swapped whole; bare leaves change hands in place.
+            let wrappers = new_leaves
+                .iter()
+                .any(|l| !matches!(l, AstNode::InputRef { .. }));
+            // The new items' leaf extent in tree coordinates: the run's
+            // untouched tail begins where they end (already shifted).
+            let mut new_refs = Vec::new();
+            for l in new_leaves {
+                leaves_of(arena, l, &mut new_refs);
+            }
+            let new_first = new_refs.first().map(|r| r.0);
+            let new_end = new_refs.last().map(|r| r.0 + r.1);
+            if old_spans.is_empty() {
+                // An insertion between two leaves of one run. Bare-leaf
+                // run: both neighbours are direct children — the one
+                // ending where the new items start, the one starting
+                // where they end.
+                if let (Some(first), Some(end)) = (new_first, new_end) {
+                    let before = children.iter().any(|c| {
+                        matches!(c, AstNode::InputRef { offset: o, length: l } if *o + *l == first)
+                    });
+                    let after = children
+                        .iter()
+                        .any(|c| matches!(c, AstNode::InputRef { offset: o, .. } if *o >= end));
+                    if before && after {
+                        let mut rebuilt: Vec<AstNode> =
+                            Vec::with_capacity(children.len() + new_leaves.len());
+                        let mut placed = false;
+                        for child in &children {
+                            let starts_at_or_after =
+                                matches!(child, AstNode::InputRef { offset: o, .. } if *o >= end);
+                            if starts_at_or_after && !placed {
+                                rebuilt.extend(new_leaves.iter().cloned());
+                                placed = true;
+                            }
+                            rebuilt.push(child.clone());
+                        }
+                        if !placed {
+                            rebuilt.extend(new_leaves.iter().cloned());
+                        }
+                        let (p, l) = arena.store_array(&rebuilt);
+                        return Some(AstNode::Array {
+                            pool_index: p,
+                            length: l,
+                        });
+                    }
+                    // Wrapper-item run (the fused quoted-string scan's
+                    // shape): the neighbours are single-leaf items.
+                    let pair = wrappers.then(|| {
+                        let singles = single_leaf_children(arena, &children);
+                        let prev = singles
+                            .iter()
+                            .find(|(_, (o, l))| o + l == first)
+                            .map(|(ci, _)| *ci);
+                        let next = singles
+                            .iter()
+                            .find(|(_, (o, _))| *o == end)
+                            .map(|(ci, _)| *ci);
+                        (prev, next)
+                    });
+                    if let Some((Some(pci), Some(nci))) = pair {
+                        if nci == pci + 1 {
+                            let mut rebuilt: Vec<AstNode> =
+                                Vec::with_capacity(children.len() + new_leaves.len());
+                            rebuilt.extend(children[..=pci].iter().cloned());
+                            rebuilt.extend(new_leaves.iter().cloned());
+                            rebuilt.extend(children[nci..].iter().cloned());
+                            let (p, l) = arena.store_array(&rebuilt);
+                            return Some(AstNode::Array {
+                                pool_index: p,
+                                length: l,
+                            });
+                        }
+                    }
+                }
+            } else {
+                // Bare-leaf run: the replaced leaves are direct children,
+                // the whole run, contiguous and in span order.
+                let mut run: Vec<(usize, usize)> = Vec::new();
+                for (ci, child) in children.iter().enumerate() {
+                    if let AstNode::InputRef {
+                        offset: o,
+                        length: l,
+                    } = child
+                    {
+                        if let Some(si) = old_spans.iter().position(|sp| sp == &(*o, *l)) {
+                            run.push((ci, si));
+                        }
+                    }
+                }
+                if !run.is_empty() {
+                    let contiguous = run.iter().enumerate().all(|(k, &(ci, si))| {
+                        k == 0 || (ci == run[k - 1].0 + 1 && si == run[k - 1].1 + 1)
+                    }) && run.len() == old_spans.len();
+                    if !contiguous {
+                        return None;
+                    }
+                    let first = run[0].0;
+                    let last = run[run.len() - 1].0;
+                    let mut rebuilt: Vec<AstNode> =
+                        Vec::with_capacity(children.len() - run.len() + new_leaves.len());
+                    rebuilt.extend(children[..first].iter().cloned());
+                    rebuilt.extend(new_leaves.iter().cloned());
+                    rebuilt.extend(children[last + 1..].iter().cloned());
+                    let (p, l) = arena.store_array(&rebuilt);
+                    return Some(AstNode::Array {
+                        pool_index: p,
+                        length: l,
+                    });
+                }
+                // Wrapper-item run: the replaced leaves sit one per child.
+                let replaced: Vec<usize> = if wrappers {
+                    single_leaf_children(arena, &children)
+                        .into_iter()
+                        .filter(|(_, sp)| old_spans.contains(sp))
+                        .map(|(ci, _)| ci)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if !replaced.is_empty() {
+                    let contiguous = replaced.windows(2).all(|w| w[1] == w[0] + 1);
+                    // No other child may hold a leaf inside the replaced span.
+                    let stragglers = children
+                        .iter()
+                        .enumerate()
+                        .filter(|(ci, c)| {
+                            !replaced.contains(ci) && {
+                                let mut refs = Vec::new();
+                                leaves_of(arena, c, &mut refs);
+                                refs.iter().any(|sp| old_spans.contains(sp))
+                            }
+                        })
+                        .count();
+                    if contiguous && stragglers == 0 {
+                        let first = replaced[0];
+                        let last = replaced[replaced.len() - 1];
+                        let mut rebuilt: Vec<AstNode> =
+                            Vec::with_capacity(children.len() - replaced.len() + new_leaves.len());
+                        rebuilt.extend(children[..first].iter().cloned());
+                        rebuilt.extend(new_leaves.iter().cloned());
+                        rebuilt.extend(children[last + 1..].iter().cloned());
+                        let (p, l) = arena.store_array(&rebuilt);
+                        return Some(AstNode::Array {
+                            pool_index: p,
+                            length: l,
+                        });
+                    }
+                    return None;
+                }
+            }
             let mut rebuilt = Vec::with_capacity(children.len());
-            let mut hits = 0usize;
+            // Exactly one child may change hands.
+            let mut places = 0usize;
             for child in &children {
-                match substitute_leaf(arena, child, leaf_offset, leaf_len, new_leaf) {
+                match substitute_leaves(arena, child, old_spans, new_leaves) {
                     Some(n) => {
-                        hits += 1;
+                        places += 1;
                         rebuilt.push(n);
                     }
                     None => rebuilt.push(child.clone()),
                 }
             }
-            // The tag rides slot 0 like every sibling: stored as-is.
-            (hits == 1).then(|| {
+            (places == 1).then(|| {
                 let (p, l) = arena.store_array(&rebuilt);
                 AstNode::Array {
                     pool_index: p,
@@ -766,17 +1126,17 @@ fn substitute_leaf(
         AstNode::Hash { pool_index, length } => {
             let items = arena.get_hash_items(*pool_index as usize, *length as usize);
             let mut rebuilt: Vec<(&str, AstNode)> = Vec::with_capacity(items.len());
-            let mut hits = 0usize;
+            let mut places = 0usize;
             for (k, v) in &items {
-                match substitute_leaf(arena, v, leaf_offset, leaf_len, new_leaf) {
+                match substitute_leaves(arena, v, old_spans, new_leaves) {
                     Some(n) => {
-                        hits += 1;
+                        places += 1;
                         rebuilt.push((k.as_str(), n));
                     }
                     None => rebuilt.push((k.as_str(), v.clone())),
                 }
             }
-            (hits == 1).then(|| {
+            (places == 1).then(|| {
                 let (p, l) = arena.store_hash(&rebuilt);
                 AstNode::Hash {
                     pool_index: p,
@@ -786,6 +1146,19 @@ fn substitute_leaf(
         }
         _ => None,
     }
+}
+
+/// The children that wrap exactly one leaf, with that leaf's span.
+fn single_leaf_children(arena: &AstArena, children: &[AstNode]) -> Vec<(usize, (u32, u32))> {
+    children
+        .iter()
+        .enumerate()
+        .filter_map(|(ci, c)| {
+            let mut refs = Vec::new();
+            leaves_of(arena, c, &mut refs);
+            (refs.len() == 1).then(|| (ci, refs[0]))
+        })
+        .collect()
 }
 
 /// A persistent output arena past this budget is reset wholesale
@@ -892,6 +1265,10 @@ impl<'a> IncrementalParser<'a> {
             body_chain: Vec::new(),
             spliced_deep: 0,
             spliced_token: 0,
+            spliced_run: 0,
+            string_shapes: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             deep_levels: 0,
             token_splice: std::env::var("PARG_NO_TOKEN_SPLICE").is_err(),
             nesting_walk: if std::env::var("PARG_NO_NESTING_WALK").is_ok() {
@@ -956,6 +1333,10 @@ impl<'a> IncrementalParser<'a> {
             body_chain: Vec::new(),
             spliced_deep: 0,
             spliced_token: 0,
+            spliced_run: 0,
+            string_shapes: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             deep_levels: 0,
             token_splice: std::env::var("PARG_NO_TOKEN_SPLICE").is_err(),
             nesting_walk: if std::env::var("PARG_NO_NESTING_WALK").is_ok() {
@@ -1280,6 +1661,12 @@ impl<'a> IncrementalParser<'a> {
     #[inline]
     pub fn spliced_token(&self) -> usize {
         self.spliced_token
+    }
+
+    /// Token-width hits that took the run form (diagnostic).
+    #[inline]
+    pub fn spliced_run(&self) -> usize {
+        self.spliced_run
     }
 
     /// The nesting levels of the last deep surgery (1 = the first
@@ -1737,6 +2124,7 @@ impl<'a> IncrementalParser<'a> {
         parser.spine_watch = spine_body.map(|b| (b, 0));
         parser.spine_watch_bodies = self.spine_bodies.clone();
         parser.leaf_watch = true;
+        parser.share_string_span_rules(self.string_shapes.clone());
 
         // The splice: parse ONLY the suffix iterations of the body atom
         // from the last intact item boundary; rebuild the root by
@@ -2223,21 +2611,40 @@ impl<'a> IncrementalParser<'a> {
                                                         },
                                                     ) {
                                                         let __tt = std::time::Instant::now();
+                                                        let trivia_cp = parser.trivia_checkpoint();
                                                         let relexed = parser.try_atom_impl(
                                                             tl.atom, tl.offset, false,
                                                         );
+                                                        parser.restore_trivia_checkpoint(trivia_cp);
                                                         if let Ok(r) = &relexed {
                                                             if r.end_pos as i64
                                                                 == (tl.offset + tl.length) as i64
                                                                     + delta
-                                                                && matches!(r.value, AstNode::InputRef { offset, .. } if offset as usize == tl.offset)
+                                                                && first_leaf_offset(
+                                                                    parser.arena(),
+                                                                    &r.value,
+                                                                ) == Some(tl.offset as u32)
                                                             {
                                                                 token_patch = Some((
                                                                     TokenPatch {
                                                                         item: item_tree.clone(),
-                                                                        offset: tl.tree_offset,
-                                                                        length: tl.length,
-                                                                        new_leaf: r.value.clone(),
+                                                                        old_spans: vec![(
+                                                                            tl.tree_offset as u32,
+                                                                            tl.length as u32,
+                                                                        )],
+                                                                        // The leaf inside a
+                                                                        // capture (the string-
+                                                                        // shape kernel's named
+                                                                        // rule) is what the tree
+                                                                        // holds where the old leaf
+                                                                        // was.
+                                                                        new_leaves: vec![
+                                                                            first_leaf_node(
+                                                                                parser.arena(),
+                                                                                &r.value,
+                                                                            )
+                                                                            .expect("a leaf at the offset"),
+                                                                        ],
                                                                     },
                                                                     shifted_frame(
                                                                         &self.leaf_stash[ri].1
@@ -2251,6 +2658,141 @@ impl<'a> IncrementalParser<'a> {
                                                             }
                                                         }
                                                         __token_us += __tt.elapsed().as_micros();
+                                                    }
+                                                    // The run form (#796 slice 7): the edit
+                                                    // inside a run of one matcher's leaves
+                                                    // (a character class's repetition).
+                                                    // Only the inserted bytes are new
+                                                    // work: the matcher re-lexes over
+                                                    // exactly them, and the run's
+                                                    // untouched tail is already
+                                                    // shifted in the tree.
+                                                    if token_patch.is_none() {
+                                                        let site = LeafSite {
+                                                            run_idx: ri,
+                                                            item_idx: below_d.len(),
+                                                            item_tree,
+                                                            start: pd,
+                                                        };
+                                                        let edit = EditSpan {
+                                                            start: edit_start,
+                                                            end_old: edit_end_old as usize,
+                                                            delta,
+                                                        };
+                                                        if let Some(run) = token_run(
+                                                            &self.leaf_stash,
+                                                            &self.grammar,
+                                                            parser.arena(),
+                                                            &site,
+                                                            edit,
+                                                        ) {
+                                                            let __tt = std::time::Instant::now();
+                                                            let new_len = (edit_end_old as i64
+                                                                + delta
+                                                                - edit_start as i64)
+                                                                .max(0)
+                                                                as usize;
+                                                            let mut p = edit_start;
+                                                            // Each re-lexed run item with its
+                                                            // span: a bare leaf (the bulk
+                                                            // scans) or a wrapper item
+                                                            // (the fused quoted-string
+                                                            // scan) whose first leaf
+                                                            // sits at `p`.
+                                                            let mut items: Vec<(
+                                                                usize,
+                                                                usize,
+                                                                AstNode,
+                                                            )> = Vec::new();
+                                                            let mut ok = true;
+                                                            for _ in 0..32 {
+                                                                if p >= edit_start + new_len {
+                                                                    break;
+                                                                }
+                                                                let trivia_cp =
+                                                                    parser.trivia_checkpoint();
+                                                                let relexed = parser.try_atom_impl(
+                                                                    run.atom, p, false,
+                                                                );
+                                                                parser.restore_trivia_checkpoint(
+                                                                    trivia_cp,
+                                                                );
+                                                                match relexed {
+                                                                    Ok(r)
+                                                                        if r.end_pos > p
+                                                                            && first_leaf_offset(
+                                                                                parser.arena(),
+                                                                                &r.value,
+                                                                            )
+                                                                                == Some(
+                                                                                    p as u32,
+                                                                                ) =>
+                                                                    {
+                                                                        items.push((
+                                                                            p,
+                                                                            r.end_pos,
+                                                                            r.value.clone(),
+                                                                        ));
+                                                                        p = r.end_pos;
+                                                                    }
+                                                                    _ => {
+                                                                        ok = false;
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            }
+                                                            if ok && p == edit_start + new_len {
+                                                                // The run starts at the cutoff: its
+                                                                // replaced leaves are shifted in the tree.
+                                                                let old_spans: Vec<(u32, u32)> =
+                                                                    run.replaced
+                                                                        .iter()
+                                                                        .map(|&(ls, le)| {
+                                                                            (
+                                                                                ((pd + ls as usize)
+                                                                                    as i64
+                                                                                    + delta)
+                                                                                    .max(0)
+                                                                                    as u32,
+                                                                                le - ls,
+                                                                            )
+                                                                        })
+                                                                        .collect();
+                                                                let new_rel: Vec<(u32, u32)> =
+                                                                    items
+                                                                        .iter()
+                                                                        .map(|(s, e, _)| {
+                                                                            (
+                                                                                (s - pd) as u32,
+                                                                                (e - pd) as u32,
+                                                                            )
+                                                                        })
+                                                                        .collect();
+                                                                let leaves: Vec<AstNode> = items
+                                                                    .iter()
+                                                                    .map(|(_, _, v)| v.clone())
+                                                                    .collect();
+                                                                let frame = run_frame(
+                                                                    &self.leaf_stash[ri].1
+                                                                        [below_d.len()],
+                                                                    run.atom as u16,
+                                                                    &new_rel,
+                                                                    &run.replaced,
+                                                                    run.boundary,
+                                                                    delta,
+                                                                );
+                                                                token_patch = Some((
+                                                                    TokenPatch {
+                                                                        item: item_tree.clone(),
+                                                                        old_spans,
+                                                                        new_leaves: leaves,
+                                                                    },
+                                                                    frame,
+                                                                ));
+                                                            }
+                                                            __token_us +=
+                                                                __tt.elapsed().as_micros();
+                                                        }
                                                     }
                                                 }
                                             }
@@ -2889,11 +3431,12 @@ impl<'a> IncrementalParser<'a> {
                 __invalidate_us + __probe_us + __patch_assembly + __retain_us + __shrink_us;
             let __assembly = __total_us.saturating_sub(__named);
             eprintln!(
-                "STEP-TIMELINE total {}us invalidate {}us (guard {} cutoff {} prune {} compact {} shift {}) probe {}us (nav {} deep {} token {} bridge {}) patch+assembly {}us retain {}us unnamed {}us",
+                "STEP-TIMELINE total {}us invalidate {}us (guard {} cutoff {} prune {} compact {} shift {}) probe {}us (nav {} deep {} token {} bridge {}) patch+assembly {}us retain {}us unnamed {}us | cache cap {} len {}",
                 __total_us, __invalidate_us,
                 __guard_us, __cutoff_us, __prune_us, __compact_us, __shift_us,
                 __probe_us, __nav_us, __deep_us, __token_us, __bridge_us,
-                __patch_assembly, __retain_us, __assembly
+                __patch_assembly, __retain_us, __assembly,
+                self.cache.geometry().0, self.cache.len()
             );
         }
         (result, before, post_parse)
@@ -2923,14 +3466,16 @@ impl<'a> IncrementalParser<'a> {
             // miss — the detection counted the leaf on this very tree.
             Some(tp) => {
                 self.spliced_token += 1;
-                substitute_leaf(
+                if tp.old_spans.len() != 1 {
+                    self.spliced_run += 1;
+                }
+                substitute_leaves(
                     &mut self.output_arena,
                     &tp.item,
-                    tp.offset,
-                    tp.length,
-                    &tp.new_leaf,
+                    &tp.old_spans,
+                    &tp.new_leaves,
                 )
-                .expect("the token leaf was counted on this very item tree")
+                .expect("the token spans were read off this very item tree")
             }
             None => dp.bridge_node.clone(),
         };
@@ -3984,6 +4529,187 @@ mod deep_splice_tests {
             inc.spliced_deep(),
             inc.deep_levels()
         );
+    }
+
+    /// The recursive object grammar with JSON-style strings: the
+    /// content is a repetition of a character class — one leaf per
+    /// character, the benchmark's shape (and no spine body by design).
+    fn char_run_grammar() -> Grammar {
+        use crate::portable::parser_dsl::{self as d, GrammarBuilder, ParsletExt as _};
+        let ws = || d::dynamic(d::re(r"[ \n]*"));
+        let string = d::seq([
+            d::dynamic(d::str("\"")),
+            d::dynamic(d::re(r#"[a-z0-9-]"#).repeat(0, None)),
+            d::dynamic(d::str("\"")),
+        ]);
+        let member = d::seq([
+            ws(),
+            d::dynamic(d::ref_("string")),
+            ws(),
+            d::dynamic(d::str(":")),
+            ws(),
+            d::dynamic(d::ref_("value")),
+        ]);
+        let object = d::seq([
+            d::dynamic(d::str("{")),
+            ws(),
+            d::dynamic(d::ref_("member").repeat(0, None)),
+            ws(),
+            d::dynamic(d::str("}")),
+        ]);
+        let value = d::choice([d::dynamic(d::ref_("string")), d::dynamic(d::ref_("object"))]);
+        GrammarBuilder::new()
+            .rule("document", d::ref_("object"))
+            .rule("member", member)
+            .rule("object", object)
+            .rule("string", string)
+            .rule("value", value)
+            .build()
+    }
+
+    /// One object of three members, the second nesting three deep; the
+    /// innermost values carry their coordinates: `"x1-abc"`.
+    fn char_run_doc() -> String {
+        let mut out = String::from("{\n");
+        out.push_str("\"top\": \"t0\"\n");
+        out.push_str("\"a0\": {\n");
+        for b in 0..2 {
+            out.push_str(&format!("  \"b{b}\": {{\n"));
+            for c in 0..2 {
+                out.push_str(&format!("    \"c{c}\": {{\n"));
+                out.push_str(&format!("      \"d0\": \"x0-{b}{c}\"\n"));
+                out.push_str(&format!("      \"d1\": \"x1-{b}{c}\"\n"));
+                out.push_str("    }\n");
+            }
+            out.push_str("  }\n");
+        }
+        out.push_str("}\n");
+        out.push_str("\"last\": \"l9\"\n");
+        out.push('}');
+        out
+    }
+
+    /// The run-width splice (#796 slice 7): an edit inside a run of
+    /// one character class's leaves — an insertion between two of them,
+    /// a deletion, a same-width replacement, a widening replacement —
+    /// re-lexes only the inserted bytes; the run's untouched tail is
+    /// already shifted. Every tree equals the probe-only session's and
+    /// a fresh parse's; a boundary edit and an inserted quote (a new
+    /// structural token) still take the probe.
+    #[test]
+    fn the_run_width_splice_equals_the_deep_splice() {
+        let g = char_run_grammar();
+        let text = char_run_doc();
+        let mut token = IncrementalParser::owned(g.clone());
+        let mut probe = IncrementalParser::owned(g.clone());
+        probe.set_token_splice(false);
+        let mut input = text.clone();
+        let _ = token.parse_retained(&input).expect("initial parse");
+        let _ = probe.parse_retained(&input).expect("initial parse");
+        fn value(s: &str, _b: usize, _c: usize, m: usize) -> usize {
+            let key = format!("\"d{m}\"");
+            let at = s.find(&key).expect("dep") + key.len();
+            let rest = &s[at..];
+            let colon = rest.find(':').expect("colon");
+            let after = &rest[colon + 1..];
+            at + colon + 1 + (after.len() - after.trim_start().len())
+        }
+        /// The whole literal at a value: its span, and the replacement.
+        fn whole(s: &str, b: usize, c: usize, m: usize) -> (usize, usize, String) {
+            let q = value(s, b, c, m);
+            let close = s[q + 1..].find('"').expect("closing quote") + q + 1;
+            (q, close + 1 - q, "\"new-content\"".to_string())
+        }
+        type Step = Box<dyn Fn(&str) -> (usize, usize, String)>;
+        let script: Vec<(&str, Step)> = vec![
+            (
+                "type inside a value",
+                Box::new(|s| (value(s, 0, 0, 1) + 3, 0, "q".into())),
+            ),
+            (
+                "type again, next to it",
+                Box::new(|s| (value(s, 0, 0, 1) + 4, 0, "r".into())),
+            ),
+            (
+                "delete a char",
+                Box::new(|s| (value(s, 0, 0, 1) + 3, 1, "".into())),
+            ),
+            (
+                "same-width replace",
+                Box::new(|s| (value(s, 0, 0, 1) + 2, 2, "zz".into())),
+            ),
+            (
+                "widen: three chars for one",
+                Box::new(|s| (value(s, 0, 0, 1) + 2, 1, "abc".into())),
+            ),
+            (
+                "shrink: one for three",
+                Box::new(|s| (value(s, 0, 0, 1) + 2, 3, "z".into())),
+            ),
+            ("replace the whole content", Box::new(|s| whole(s, 0, 0, 1))),
+            (
+                "another item, deeper",
+                Box::new(|s| (value(s, 1, 1, 0) + 4, 0, "9".into())),
+            ),
+            (
+                "boundary: before the opening quote",
+                Box::new(|s| (value(s, 0, 1, 1), 0, " ".into())),
+            ),
+            (
+                "span the quote and a char (the probe)",
+                Box::new(|s| (value(s, 0, 1, 1), 2, "\"y".into())),
+            ),
+        ];
+        for (step, (label, resolve)) in script.iter().enumerate() {
+            let (offset, old_len, replacement) = resolve(&input);
+            let mut next = input[..offset].to_string();
+            next.push_str(&replacement);
+            next.push_str(&input[offset + old_len..]);
+            let edit = Edit::replace(offset, old_len, replacement.len());
+            let mut reference = IncrementalParser::owned(g.clone());
+            let r = reference
+                .parse_retained(&next)
+                .unwrap_or_else(|e| panic!("step {step} ({label}) at {offset}): full parse {e:?}"));
+            let p = probe
+                .parse_with_edit_retained(&next, edit)
+                .unwrap_or_else(|e| panic!("step {step} ({label}): probe parse {e:?}"));
+            let t = token
+                .parse_with_edit_retained(&next, edit)
+                .unwrap_or_else(|e| panic!("step {step} ({label}): token parse {e:?}"));
+            assert!(
+                same_tree(
+                    token.retained_arena(),
+                    &t.ast,
+                    probe.retained_arena(),
+                    &p.ast
+                ),
+                "step {step} ({label}): the run-width tree diverged from the probe's"
+            );
+            assert!(
+                same_tree(
+                    token.retained_arena(),
+                    &t.ast,
+                    reference.retained_arena(),
+                    &r
+                ),
+                "step {step} ({label}): the run-width tree diverged from the full parse"
+            );
+            input = next;
+        }
+        // Insertions and same-width/widening replacements take the run
+        // form (steps 0, 1, 3, 7; step 4 is a one-leaf widening the
+        // single-leaf form takes). A deletion in a dense one-char run
+        // declines: the shifted replaced leaves land on the below
+        // leaves' exact offsets and the confirmation cannot tell them
+        // apart — the probe decides (steps 2, 5). Step 6 spans the
+        // quotes (two matchers); steps 8-9 are boundary/mixed edits.
+        assert!(
+            token.spliced_run() >= 4,
+            "the run form must engage on in-run insertions (token {} run {})",
+            token.spliced_token(),
+            token.spliced_run()
+        );
+        assert_eq!(probe.spliced_token(), 0);
     }
 
     /// Tagged-array slot `index + 1` of a container node.

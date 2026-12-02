@@ -341,7 +341,11 @@ pub struct PortableParser<'a> {
     /// these into its per-item relative leaf runs.
     pub(crate) leaf_frames: Vec<Vec<Vec<LeafRecordItem>>>,
     pub(crate) leaf_records: Vec<LeafRecord>,
-    leaf_mark: usize,
+    /// Each open leaf frame's trace mark (parallel to `leaf_frames`):
+    /// an iteration captures from ITS OWN frame's mark, so a nested
+    /// watched repetition's capture never cuts the enclosing item's
+    /// frame short of the nested leaves.
+    leaf_marks: Vec<usize>,
     pub(crate) spine_trace: Vec<(u32, u32)>,
     /// Spine bodies whose EVERY unbounded run records its iteration
     /// bounds (rs#542 multi-level): `(atom_id, run_start, depth, items)`.
@@ -369,11 +373,11 @@ pub struct PortableParser<'a> {
     /// drain are not stored.
     trivia_drained: bool,
     /// The string-shape memo (rs#574 option A): per named-rule body,
-    /// the whole-string spec when the rule is quote-delimited.
-    string_span_rules: std::collections::HashMap<
-        usize,
-        Option<std::sync::Arc<crate::portable::string_shape::StringSpanSpec>>,
-    >,
+    /// the whole-string spec when the rule is quote-delimited. Shared
+    /// with the incremental session, whose per-edit parsers would
+    /// otherwise each pay the detector's ~17 us on their first string
+    /// (the detection is a property of the immutable grammar).
+    string_span_rules: StringShapeMemo,
     /// The internd tag indexes (the VM's tag_seq pattern): the hot
     /// tag-store path otherwise SipHashes the tag string per array
     /// (the profile's find_interned_string_with_offset frame — the
@@ -529,6 +533,17 @@ enum TagKind {
     Repetition,
     Maybe,
 }
+
+/// The shared string-shape memo: atom -> its whole-string spec (None
+/// once detected as not a string shape).
+pub(crate) type StringShapeMemo = std::sync::Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            usize,
+            Option<std::sync::Arc<crate::portable::string_shape::StringSpanSpec>>,
+        >,
+    >,
+>;
 
 impl<'a> PortableParser<'a> {
     /// Create a new parser with default security limits
@@ -729,7 +744,7 @@ impl<'a> PortableParser<'a> {
             leaf_trace: Vec::new(),
             leaf_frames: Vec::new(),
             leaf_records: Vec::new(),
-            leaf_mark: 0,
+            leaf_marks: Vec::new(),
             spine_trace: Vec::new(),
             spine_watch_bodies: Vec::new(),
             spine_frames: Vec::new(),
@@ -737,7 +752,7 @@ impl<'a> PortableParser<'a> {
             trivia_depth: 0,
             pending_trivia: Vec::new(),
             trivia_drained: false,
-            string_span_rules: std::collections::HashMap::new(),
+            string_span_rules: StringShapeMemo::default(),
             tag_sequence_idx: None,
             tag_repetition_idx: None,
             tag_maybe_idx: None,
@@ -834,7 +849,7 @@ impl<'a> PortableParser<'a> {
             leaf_trace: Vec::new(),
             leaf_frames: Vec::new(),
             leaf_records: Vec::new(),
-            leaf_mark: 0,
+            leaf_marks: Vec::new(),
             spine_trace: Vec::new(),
             spine_watch_bodies: Vec::new(),
             spine_frames: Vec::new(),
@@ -842,7 +857,7 @@ impl<'a> PortableParser<'a> {
             trivia_depth: 0,
             pending_trivia: Vec::new(),
             trivia_drained: false,
-            string_span_rules: std::collections::HashMap::new(),
+            string_span_rules: StringShapeMemo::default(),
             tag_sequence_idx: None,
             tag_repetition_idx: None,
             tag_maybe_idx: None,
@@ -965,7 +980,7 @@ impl<'a> PortableParser<'a> {
         self.leaf_frames.clear();
         self.leaf_records.clear();
         self.leaf_trace.clear();
-        self.leaf_mark = 0;
+        self.leaf_marks.clear();
         self.spine_records.clear();
         self.pending_trivia.clear();
         self.trivia_depth = 0;
@@ -1256,6 +1271,19 @@ impl<'a> PortableParser<'a> {
                 Err(e)
             }
         }
+    }
+
+    /// The pending-trivia checkpoint: a speculative re-lex (the splice's
+    /// token attempts) must not drain the trivia the real derivation
+    /// will fold into its node, nor flip `trivia_drained`.
+    pub(crate) fn trivia_checkpoint(&self) -> (Vec<(String, String, u32)>, bool) {
+        (self.pending_trivia.clone(), self.trivia_drained)
+    }
+
+    /// Restore a [`Self::trivia_checkpoint`].
+    pub(crate) fn restore_trivia_checkpoint(&mut self, cp: (Vec<(String, String, u32)>, bool)) {
+        self.pending_trivia = cp.0;
+        self.trivia_drained = cp.1;
     }
 
     /// Parse with end position
@@ -2116,12 +2144,13 @@ impl<'a> PortableParser<'a> {
                     self.spine_frames.push(Vec::new());
                     if self.leaf_watch {
                         self.leaf_frames.push(Vec::new());
-                        self.leaf_mark = self.leaf_trace.len();
+                        self.leaf_marks.push(self.leaf_trace.len());
                     }
                     let result =
                         self.parse_repetition(*atom, *min, *max, *tag, pos, consume_all, true);
                     let frame = self.spine_frames.pop().unwrap_or_default();
                     let leaf_frame = if self.leaf_watch {
+                        self.leaf_marks.pop();
                         self.leaf_frames.pop().unwrap_or_default()
                     } else {
                         Vec::new()
@@ -2138,7 +2167,9 @@ impl<'a> PortableParser<'a> {
                     }
                     result
                 }
-                Atom::Named { name, atom } => self.parse_named(name, *atom, pos, consume_all),
+                Atom::Named { name, atom } => {
+                    self.parse_named(atom_id, name, *atom, pos, consume_all)
+                }
                 Atom::Entity { atom } => {
                     self.enter_recursive()?;
                     let result = self.try_atom_impl(*atom, pos, consume_all);
@@ -2771,6 +2802,7 @@ impl<'a> PortableParser<'a> {
                     // a successful bulk scan (the common case) allocates nothing.
                     return self
                         .parse_repetition_bulk(
+                            atom_id,
                             pattern,
                             char_pattern.predicate(),
                             min,
@@ -2801,7 +2833,7 @@ impl<'a> PortableParser<'a> {
             // bookkeeping (deepest-position labels) stays exact.
             if let Some((delims, term)) = self.neg_scan_body(atom_id) {
                 if let Some(result) =
-                    self.parse_neg_scan(&delims, &term, min, max, tag, pos, consume_all)
+                    self.parse_neg_scan(atom_id, &delims, &term, min, max, tag, pos, consume_all)
                 {
                     return result;
                 }
@@ -2843,9 +2875,12 @@ impl<'a> PortableParser<'a> {
                             }
                             if self.leaf_watch {
                                 if let Some(lf) = self.leaf_frames.last_mut() {
-                                    lf.push(self.leaf_trace[self.leaf_mark..].to_vec());
+                                    let mark = self.leaf_marks.last().copied().unwrap_or(0);
+                                    lf.push(self.leaf_trace[mark..].to_vec());
                                 }
-                                self.leaf_mark = self.leaf_trace.len();
+                                if let Some(mark) = self.leaf_marks.last_mut() {
+                                    *mark = self.leaf_trace.len();
+                                }
                             }
                         }
                         items.push(result.value);
@@ -2896,9 +2931,12 @@ impl<'a> PortableParser<'a> {
                             }
                             if self.leaf_watch {
                                 if let Some(lf) = self.leaf_frames.last_mut() {
-                                    lf.push(self.leaf_trace[self.leaf_mark..].to_vec());
+                                    let mark = self.leaf_marks.last().copied().unwrap_or(0);
+                                    lf.push(self.leaf_trace[mark..].to_vec());
                                 }
-                                self.leaf_mark = self.leaf_trace.len();
+                                if let Some(mark) = self.leaf_marks.last_mut() {
+                                    *mark = self.leaf_trace.len();
+                                }
                             }
                         }
                         items.push(result.value);
@@ -2978,6 +3016,7 @@ impl<'a> PortableParser<'a> {
     #[allow(clippy::too_many_arguments)] // mirrors the packed atom shape
     fn parse_repetition_bulk(
         &mut self,
+        body_atom: usize,
         pattern: &str,
         predicate: fn(u8) -> bool,
         min: usize,
@@ -3063,6 +3102,12 @@ impl<'a> PortableParser<'a> {
         } else {
             self.arena.input_ref(pos, actual_count)
         };
+        // The scan bypasses the dispatch tail: record the run's leaf
+        // itself, keyed by the body atom (the leaf-recording surface).
+        if self.leaf_watch && matches!(value, AstNode::InputRef { .. }) {
+            self.leaf_trace
+                .push((body_atom as u16, pos as u32, actual_end as u32));
+        }
         Ok(AtomResult {
             value,
             end_pos: actual_end,
@@ -3148,6 +3193,7 @@ impl<'a> PortableParser<'a> {
     #[allow(clippy::too_many_arguments)] // mirrors the packed atom shape
     fn parse_neg_scan(
         &mut self,
+        body_atom: usize,
         delims: &[String],
         term: &NegScanTerm,
         min: usize,
@@ -3210,6 +3256,13 @@ impl<'a> PortableParser<'a> {
                 pool_index: pool_idx,
                 length: slen,
             });
+            // The scan bypasses the dispatch tail: record the iteration's
+            // leaf keyed by the body atom — its re-lex rebuilds this
+            // very wrapper item (the leaf-recording surface).
+            if self.leaf_watch {
+                self.leaf_trace
+                    .push((body_atom as u16, cur as u32, (cur + len) as u32));
+            }
             cur += len;
             count += 1;
         }
@@ -3283,6 +3336,7 @@ impl<'a> PortableParser<'a> {
 
     fn parse_named(
         &mut self,
+        named_atom: usize,
         name: &str,
         atom_id: usize,
         pos: usize,
@@ -3292,7 +3346,7 @@ impl<'a> PortableParser<'a> {
         // kernel owns quote-delimited rules on this engine too — the
         // trees carry ONE span, matching the VM.
         if let Some(spec) = self.string_span_spec_for(atom_id) {
-            return self.parse_named_string_span(name, &spec, pos);
+            return self.parse_named_string_span(named_atom, name, &spec, pos);
         }
         // Full snapshot/restore (take_pending_trivia_snapshot parity):
         // an inner Named that succeeded empty can have drained pending
@@ -3416,12 +3470,28 @@ impl<'a> PortableParser<'a> {
         &mut self,
         atom_id: usize,
     ) -> Option<std::sync::Arc<crate::portable::string_shape::StringSpanSpec>> {
-        if !self.string_span_rules.contains_key(&atom_id) {
-            let spec = crate::portable::string_shape::detect(self.grammar, atom_id)
-                .map(std::sync::Arc::new);
-            self.string_span_rules.insert(atom_id, spec);
+        {
+            let memo = self
+                .string_span_rules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(spec) = memo.get(&atom_id) {
+                return spec.clone();
+            }
         }
-        self.string_span_rules.get(&atom_id).cloned().flatten()
+        let spec =
+            crate::portable::string_shape::detect(self.grammar, atom_id).map(std::sync::Arc::new);
+        self.string_span_rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(atom_id, spec.clone());
+        spec
+    }
+
+    /// Hand the parser a session-shared string-shape memo (see
+    /// [`Self::string_span_spec_for`]).
+    pub(crate) fn share_string_span_rules(&mut self, memo: StringShapeMemo) {
+        self.string_span_rules = memo;
     }
 
     /// The whole-string named capture (rs#574 option A): the kernel
@@ -3431,6 +3501,7 @@ impl<'a> PortableParser<'a> {
     /// success.
     fn parse_named_string_span(
         &mut self,
+        atom_id: usize,
         name: &str,
         spec: &crate::portable::string_shape::StringSpanSpec,
         pos: usize,
@@ -3439,6 +3510,14 @@ impl<'a> PortableParser<'a> {
         match spec.scan(self.input_bytes, pos) {
             Ok(end) => {
                 let value = self.arena.input_ref(pos, end - pos);
+                // The kernel emits the whole-string leaf inside the
+                // capture, bypassing the dispatch tail: record it keyed
+                // by the named atom — its re-lex reproduces this very
+                // leaf (the leaf-recording surface).
+                if self.leaf_watch {
+                    self.leaf_trace
+                        .push((atom_id as u16, pos as u32, end as u32));
+                }
                 if !self.pending_trivia.is_empty() {
                     self.trivia_drained = true;
                     let taken: Vec<(String, String, u32)> =
