@@ -2081,7 +2081,8 @@ impl<'a> IncrementalParser<'a> {
                                                     };
                                                     let better = best.as_ref().is_none_or(
                                                         |(best_anchored, _, _, _, c)| {
-                                                            rank(anchored, span) > rank(*best_anchored, c.span)
+                                                            rank(anchored, span)
+                                                                > rank(*best_anchored, c.span)
                                                         },
                                                     );
                                                     if better {
