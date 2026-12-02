@@ -436,7 +436,11 @@ impl DenseCache {
     /// TODO.perf/9 round 2 (rs#464).
     pub fn shrink_to_entries(&mut self) {
         let survivors = self.entries.len();
-        let new_capacity = (survivors * 2).clamp(16, self.capacity).next_power_of_two();
+        // A 4x margin, not 2x: the per-edit rebuild probes every entry
+        // to its home, and at a 50% load those chains are twice as long
+        // as at 25% — on doc0 the prune's rebuild measured 25 us at 2x
+        // against 17 us at 4x, for 4 bytes per slot of table.
+        let new_capacity = (survivors * 4).clamp(16, self.capacity).next_power_of_two();
         if new_capacity >= self.capacity {
             return; // nothing to shrink
         }
