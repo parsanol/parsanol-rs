@@ -2854,9 +2854,9 @@ impl<'a> IncrementalParser<'a> {
                 __invalidate_us + __probe_us + __patch_assembly + __retain_us + __shrink_us;
             let __assembly = __total_us.saturating_sub(__named);
             eprintln!(
-                "STEP-TIMELINE total {}us invalidate {}us (guard {} cutoff {} prune {} compact {}) probe {}us (nav {} deep {} token {} bridge {}) patch+assembly {}us retain {}us unnamed {}us",
+                "STEP-TIMELINE total {}us invalidate {}us (guard {} cutoff {} prune {} compact {} shift {}) probe {}us (nav {} deep {} token {} bridge {}) patch+assembly {}us retain {}us unnamed {}us",
                 __total_us, __invalidate_us,
-                __guard_us, __cutoff_us, __prune_us, __compact_us,
+                __guard_us, __cutoff_us, __prune_us, __compact_us, __shift_us,
                 __probe_us, __nav_us, __deep_us, __token_us, __bridge_us,
                 __patch_assembly, __retain_us, __assembly
             );
