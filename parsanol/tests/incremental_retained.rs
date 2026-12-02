@@ -636,3 +636,41 @@ fn initial_retained_parse_sizes_its_cache_for_the_input_no_recycle() {
          surface"
     );
 }
+
+#[test]
+fn the_leaf_recording_covers_the_spine_items() {
+    // The token-width splice's data channel (#796 slice 1): the
+    // session records each spine item's terminal leaves RELATIVE to
+    // the item's start (item shifts never touch the records). The
+    // recording must cover the items and every leaf must sit inside
+    // its item's relative bounds — the straddling-leaf detection
+    // depends on exactly that containment.
+    let grammar = kv_grammar();
+    let mut session = IncrementalParser::new(&grammar);
+    let input = kv_corpus(40);
+    session.parse_retained(&input).expect("initial parse");
+    let (items, leaves, contained) = session.leaf_run_stats();
+    assert!(items > 0, "the spine items carry leaf runs");
+    assert!(leaves > 0, "the leaves were recorded");
+    assert!(
+        contained,
+        "every leaf must sit inside its item's relative bounds"
+    );
+    // An edit keeps the recording coherent: the below items' runs
+    // are untouched (relatives), the straddled item's refreshes.
+    // A same-class edit keeps the document valid: a digit into the
+    // first pair's value ("aaaa0=0;" -> "aaaa0=09;").
+    let mut next = input.clone();
+    next.insert(6, '9');
+    let edit = Edit {
+        offset: 6,
+        old_length: 0,
+        new_length: 1,
+    };
+    session
+        .parse_with_edit_retained(&next, edit)
+        .expect("incremental parse");
+    let (_, leaves2, contained2) = session.leaf_run_stats();
+    assert!(contained2, "the recording stays contained after an edit");
+    assert!(leaves2 > 0, "the recording survives the edit");
+}
