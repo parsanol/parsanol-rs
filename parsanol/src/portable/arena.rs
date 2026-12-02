@@ -734,6 +734,23 @@ impl AstArena {
         &self.array_pool[start + index].value
     }
 
+    /// Borrow an array node's items in order (`get_array` as an
+    /// iterator: no temporary Vec, no per-node clone) — the
+    /// per-keystroke tree walks of the incremental session.
+    #[inline]
+    pub fn array_iter(&self, start: usize, len: usize) -> impl Iterator<Item = &AstNode> {
+        self.array_pool[start..start + len].iter().map(|e| &e.value)
+    }
+
+    /// Borrow a hash node's values in order (`get_hash_items` without
+    /// the per-key String and the temporary Vec).
+    #[inline]
+    pub fn hash_values(&self, pool_index: usize, len: usize) -> impl Iterator<Item = &AstNode> {
+        self.hash_pool[pool_index..pool_index + len]
+            .iter()
+            .map(|e| &e.value)
+    }
+
     /// Borrow the `index`-th hash pair as `(key text, value)` without
     /// copying (`get_hash_items` without the per-call temporary Vec and
     /// the per-key String). The key text lives in the interned string
