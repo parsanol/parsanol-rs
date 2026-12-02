@@ -109,6 +109,19 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- The compaction budget is clamped to live and the 16x backstop stays
+- The compaction budget at its analytic break-even (#796 slice 6)
+- The STEP-TIMELINE gains the arena shift column
+- Rustfmt
+- Deref the anchor flag
+- Typos — the best candidate's anchor flag
+- The nesting walk's depth on a recursive fixture (#796 slice 5)
+- The nesting walk — the deep candidate at the deepest nesting (#796 slice 5)
+- Rustfmt
+- The token-width splice — one leaf re-lexed, the member never re-derived (#796 slices 3+4)
+- The straddling-leaf detection — the token-width splice's plan-time lookup (#796 slice 2)
+- The leaf-recording surface — the token-width splice's data channel (#796 slice 1)
+- The STEP-TIMELINE instrument — the step's honest accounting (L2 measured to the floor)
 - The recovery envelope exposes its own reach — recovered_upto bounds the spans
 - Hoist the ns/call computation out of the eprintln args (clippy format_in_format_args)
 - The deep-probe decomposition instrument (DEEP-DISPATCH, derive-ns/calls, DEEP-PATCH)
