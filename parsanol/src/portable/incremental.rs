@@ -416,13 +416,12 @@ pub struct IncrementalParser<'a> {
     /// must not grow with the session).
     pool_live_estimate: usize,
     pool_seeded: bool,
-    /// The last compaction's wall cost (ns). The trigger is
-    /// self-tuning against it: reclaim only when the dead entries'
-    /// per-edit shift cost repays the compaction on ONE future edit.
-    /// Sessions whose per-edit fresh nodes approach the live size
-    /// (doc3: a single edit re-derives a tree-sized item) never reach
-    /// payback and keep the 64 MiB budget reset as their bound;
-    /// small sessions converge to a tight pool after the first fire.
+    /// The pool's growth per edit (entries, an EMA) — the rate the
+    /// compaction budget is tuned against.
+    pool_growth_per_edit: f64,
+    /// The pool length after the previous retained parse.
+    pool_last_len: usize,
+    /// The last compaction's wall cost (ns) — C in the budget rule.
     last_compact_cost_ns: u64,
 }
 
@@ -917,6 +916,8 @@ impl<'a> IncrementalParser<'a> {
             analysis,
             pool_live_estimate: 0,
             pool_seeded: false,
+            pool_growth_per_edit: 0.0,
+            pool_last_len: 0,
             last_compact_cost_ns: 0,
         }
     }
@@ -980,6 +981,8 @@ impl<'a> IncrementalParser<'a> {
             pool_live_estimate: 0,
             pool_seeded: false,
             last_compact_cost_ns: 0,
+            pool_growth_per_edit: 0.0,
+            pool_last_len: 0,
         }
     }
 
@@ -1400,23 +1403,18 @@ impl<'a> IncrementalParser<'a> {
         // + the previous parse tree (the splice's graft source); both
         // are rewritten to the new layout.
         //
-        // The trigger is self-tuning (measured, not assumed): fire at
-        // the 2x-live doubling, but only when the dead entries' shift
-        // cost on ONE future edit (≈1 ns/entry, conservative against
-        // the measured 0.77) repays the compaction cost — the measured
-        // cost of the last fire, or ≈4 ns × live before the first
-        // fire (the copy is O(live)). Sessions whose per-edit fresh
-        // nodes approach the live size (doc3: one edit re-derives a
-        // tree-sized item) never reach payback and keep the 64 MiB
-        // budget reset as their bound; small sessions converge to a
-        // tight pool.
-        //
-        // The payback term is time-based, so slow environments (debug
-        // builds measure the first copy 10-30x) defer legitimately —
-        // the count-based backstop keeps reclamation deterministic:
-        // at 16x live the dead term's per-edit shift cost is ≥15x the
-        // copy's ~1x-live work, which pays back within one edit at
-        // any build mode.
+        // The trigger is the analytic break-even (measured, not
+        // assumed): the shift is bandwidth-bound at ~0.8 ns per pool
+        // entry per edit, the compaction pays its walk once, and the
+        // pool grows r entries per edit — the dead budget that
+        // minimizes the per-edit total s*(live + D/2) + C*r/D is
+        // D* = sqrt(2*C*r/s), with C the measured cost of the last
+        // fire and r the pool's measured growth. Before the first fire
+        // the count rule seeds it (dead >= live). The old rule floored
+        // the budget at 4x live and so, in release, only ever fired at
+        // its 16x backstop: on doc0 the pool grew 8.4k -> 30k over the
+        // 200-step trace with no fire, and the shift paid for all of it
+        // (9 -> 35 us per edit).
         {
             let (pa, ph) = self.output_arena.pool_lens();
             if !self.pool_seeded {
@@ -1426,10 +1424,19 @@ impl<'a> IncrementalParser<'a> {
                 }
             } else if !fresh && pa + ph > 2 * self.pool_live_estimate {
                 let dead = (pa + ph - self.pool_live_estimate) as u64;
-                let cost_bound = self
-                    .last_compact_cost_ns
-                    .max(4u64.saturating_mul(self.pool_live_estimate as u64));
-                if dead >= cost_bound || pa + ph > 16 * self.pool_live_estimate {
+                // The shift pays ~0.8 ns per pool entry per edit; the
+                // compaction pays its walk once. The dead budget D that
+                // minimizes s*(live + D/2) + C*r/D per edit is
+                // D* = sqrt(2*C*r/s): C the last compaction's measured
+                // cost, r the pool's growth per edit. Until C is known
+                // the count rule seeds it: dead >= live.
+                let budget = if self.last_compact_cost_ns > 0 && self.pool_growth_per_edit > 0.0 {
+                    ((2.0 * self.last_compact_cost_ns as f64 * self.pool_growth_per_edit / 0.8)
+                        .sqrt()) as u64
+                } else {
+                    self.pool_live_estimate as u64
+                };
+                if dead >= budget {
                     let mut roots = self.cache.live_container_roots();
                     let have_root = self.last_root.is_some();
                     if have_root {
@@ -1445,6 +1452,7 @@ impl<'a> IncrementalParser<'a> {
                         self.cache.remap_live_entries(&remap);
                         let (na, nh) = self.output_arena.pool_lens();
                         self.pool_live_estimate = na + nh;
+                        self.pool_last_len = na + nh;
                         if std::env::var("PARG_SPLICE_DIAG").as_deref() == Ok("1") {
                             let roots_n = roots.len() + usize::from(have_root);
                             eprintln!(
@@ -1473,6 +1481,13 @@ impl<'a> IncrementalParser<'a> {
                 let __t = std::time::Instant::now();
                 self.output_arena.shift_input_refs(cutoff as u32, delta);
                 __shift_us = __t.elapsed().as_micros();
+                if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("3") {
+                    let (pa, ph) = self.output_arena.pool_lens();
+                    eprintln!(
+                        "SHIFT {__shift_us}us pool_a {pa} pool_h {ph} live_est {} compact_cost {}",
+                        self.pool_live_estimate, self.last_compact_cost_ns
+                    );
+                }
             }
         }
         let __invalidate_us = __p0.elapsed().as_micros();
@@ -2781,6 +2796,21 @@ impl<'a> IncrementalParser<'a> {
             }
         };
         let post_parse = self.cache.len();
+        // The pool's growth per edit (an EMA), the rate the compaction
+        // budget is tuned against; a compaction resets the baseline.
+        {
+            let (a, h) = self.output_arena.pool_lens();
+            let now_len = a + h;
+            if !fresh && self.pool_last_len > 0 && now_len >= self.pool_last_len {
+                let delta = (now_len - self.pool_last_len) as f64;
+                self.pool_growth_per_edit = if self.pool_growth_per_edit == 0.0 {
+                    delta
+                } else {
+                    0.8 * self.pool_growth_per_edit + 0.2 * delta
+                };
+            }
+            self.pool_last_len = now_len;
+        }
 
         // Retention keeps every success fully before the edit cutoff:
         // the arena is persistent, so pool-backed container entries
