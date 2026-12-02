@@ -1430,13 +1430,18 @@ impl<'a> IncrementalParser<'a> {
                 // D* = sqrt(2*C*r/s): C the last compaction's measured
                 // cost, r the pool's growth per edit. Until C is known
                 // the count rule seeds it: dead >= live.
+                // Clamped to live: a slow build (debug measures the copy
+                // 10-30x) would otherwise inflate D* past any bound, and
+                // the 16x count backstop keeps the pool deterministic in
+                // ANY build mode whatever the budget says.
                 let budget = if self.last_compact_cost_ns > 0 && self.pool_growth_per_edit > 0.0 {
                     ((2.0 * self.last_compact_cost_ns as f64 * self.pool_growth_per_edit / 0.8)
-                        .sqrt()) as u64
+                        .sqrt() as u64)
+                        .min(self.pool_live_estimate as u64)
                 } else {
                     self.pool_live_estimate as u64
                 };
-                if dead >= budget {
+                if dead >= budget || pa + ph > 16 * self.pool_live_estimate {
                     let mut roots = self.cache.live_container_roots();
                     let have_root = self.last_root.is_some();
                     if have_root {
