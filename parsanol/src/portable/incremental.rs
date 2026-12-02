@@ -2080,8 +2080,8 @@ impl<'a> IncrementalParser<'a> {
                                                         (a, std::cmp::Reverse(sp))
                                                     };
                                                     let better = best.as_ref().is_none_or(
-                                                        |(ba, _, _, _, c)| {
-                                                            rank(anchored, span) > rank(*ba, c.span)
+                                                        |(best_anchored, _, _, _, c)| {
+                                                            rank(anchored, span) > rank(best_anchored, c.span)
                                                         },
                                                     );
                                                     if better {
