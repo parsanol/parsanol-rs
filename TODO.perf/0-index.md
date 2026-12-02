@@ -14,11 +14,11 @@ decomposition of everything left on parsanol performance:
 | 6 | Wide scan kernels (32-byte blocks) | follow-up of 2 | SHIPPED (verified 2026-11-27: the asm inspection + the 13.8x A/B) |
 | 7 | Dense rule-call memo for the VM | follow-up of the phase-2 wiring | measured negative; reverted (see item) |
 | 8 | Incremental latency benchmark | follow-up of 4 | SHIPPED (this round) |
-| 9 | Prefix-tree reuse | the measured ceiling of 4/8 | LANDED-ARC COMPLETE (rs#528 P2: construction lever + span-shift graft + pool reclamation + memo-warm interior all shipped 2026-11-27; two falsifications recorded; the open formality = the quiet-machine receipt bake) |
+| 9 | Prefix-tree reuse | the measured ceiling of 4/8 | LANDED-ARC COMPLETE (rs#528 P2 + the L1 round rs#803-#807 in 1.5.38: doc0 step 92-94 -> 73-77 us loaded, deep 14 -> 2.7; the budget and the four measured falsifications in the item; the open formality = the quiet-machine receipt bake; the remaining gap = the position-keyed memo, rs#798's shift-invariant-key frame) |
 | 10 | Success-path diagnostics overhead | rs#533 receipt (VM tracks every failed alternative) | SHIPPED (VM 6.2x) |
 | 11 | Determinism dispatch: Switch tables + Scan runs | rs#533 receipt (Lark 3.1x ahead = strategy tax) | LANDED (8.7x cum. + the charset merge + the Entity-extraction leg, 2026-11-27) |
 | 12 | Recognition/construction split + pooled tree writes | rs#533 receipt | CLOSED (2026-11-27: the post-Scan re-run keeps construction second-order; the ≥30% gate unmet) |
-| 13 | Deterministic-subset codegen (LR tables / native SM) | item 3's codegen line; the tree-sitter endgame | LANDED (the DFA loop lane + the LR rule lane LIVE; the census both-lane complete 2026-11-27; the residue = P3(b)/(c) + the zero-width architecture, see 13's tail) |
+| 13 | Deterministic-subset codegen (LR tables / native SM) | item 3's codegen line; the tree-sitter endgame | LANDED (the DFA loop lane + the LR rule lane LIVE; the census both-lane complete 2026-11-27); the residue (P3(b)/(c) + the zero-width architecture) CLOSED-WITH-REASON 2026-12-03 (rs#800): lead-extending on a won axis (1.80x), not required for the SOTA claim; the design space stays recorded in 13's tail and the lane reopens on demand |
 
 Done items stay done: lead-byte dispatch, parser hot path, the
 bytecode VM phases 1-4, the handle API, pure-Ruby posture, and
