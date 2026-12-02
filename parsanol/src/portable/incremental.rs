@@ -628,6 +628,26 @@ fn leaf_frame_of(
         .collect()
 }
 
+/// The instrument's verbosity level, read once: `PARG_SPLICE_PHASES`
+/// gates per-step diagnostics, and a per-keystroke `env::var` is a
+/// locked scan of the environment — the instrument must not cost a
+/// measurable share of the step it measures.
+fn phases_level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("PARG_SPLICE_PHASES").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        Ok("3") => 3,
+        _ => 0,
+    })
+}
+
+/// `PARG_SPLICE_DIAG` (the splice-gate refusal trace), read once.
+fn splice_diag() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PARG_SPLICE_DIAG").as_deref() == Ok("1"))
+}
+
 fn is_pure_matcher(grammar: &Grammar, atom: usize) -> bool {
     // Deep enough for a compiled ABNF rule (named -> sequence ->
     // repetition -> alternative -> escape sequence -> alternative ->
@@ -1773,7 +1793,7 @@ impl<'a> IncrementalParser<'a> {
             self.cache
                 .prune_before(cutoff, root_atom, input_len_changed);
         }
-        if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("2") && !fresh {
+        if phases_level() == 2 && !fresh {
             static STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let step = STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if step < 3 {
@@ -1853,7 +1873,7 @@ impl<'a> IncrementalParser<'a> {
                         let (na, nh) = self.output_arena.pool_lens();
                         self.pool_live_estimate = na + nh;
                         self.pool_last_len = na + nh;
-                        if std::env::var("PARG_SPLICE_DIAG").as_deref() == Ok("1") {
+                        if splice_diag() {
                             let roots_n = roots.len() + usize::from(have_root);
                             eprintln!(
                                 "COMPACT before=({pa}+{ph}) after=({na}+{nh}) roots={roots_n} cost={}ns",
@@ -1881,7 +1901,7 @@ impl<'a> IncrementalParser<'a> {
                 let __t = std::time::Instant::now();
                 self.output_arena.shift_input_refs(cutoff as u32, delta);
                 __shift_us = __t.elapsed().as_micros();
-                if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("3") {
+                if phases_level() == 3 {
                     let (pa, ph) = self.output_arena.pool_lens();
                     eprintln!(
                         "SHIFT {__shift_us}us pool_a {pa} pool_h {ph} live_est {} compact_cost {}",
@@ -1961,7 +1981,7 @@ impl<'a> IncrementalParser<'a> {
             && self.dirty_tracker.regions().len() == 1
             && !self.has_dynamic
             && splice.is_none();
-        if std::env::var("PARG_SPLICE_DIAG").as_deref() == Ok("1") && !splice_gate {
+        if splice_diag() && !splice_gate {
             eprintln!(
                 "SPLICE-GATE refuse fresh={} regions={} dynamic={} splice={}",
                 fresh,
@@ -1975,12 +1995,11 @@ impl<'a> IncrementalParser<'a> {
             // from the same discover pass that feeds spine_bodies) —
             // the per-keystroke O(atoms) BFS was the nav phase's bulk.
             let spine = self.spine_first.clone();
-            if spine.is_none() && std::env::var("PARG_SPLICE_DIAG").as_deref() == Ok("1") {
+            if spine.is_none() && splice_diag() {
                 eprintln!("SPLICE-GATE no-spine");
             }
             if let Some(spine) = spine {
-                if spine.path.is_empty() && std::env::var("PARG_SPLICE_DIAG").as_deref() == Ok("1")
-                {
+                if spine.path.is_empty() && splice_diag() {
                     eprintln!("SPLICE-GATE empty-path");
                 }
                 if !spine.path.is_empty() {
@@ -2042,7 +2061,7 @@ impl<'a> IncrementalParser<'a> {
                             }
                         }
                         if !ok {
-                            if std::env::var("PARG_SPLICE_DIAG").as_deref() == Ok("1") {
+                            if splice_diag() {
                                 eprintln!("SPLICE-GATE path-step-fail step={:?}", step);
                             }
                             break;
@@ -2571,9 +2590,7 @@ impl<'a> IncrementalParser<'a> {
                                                     }
                                                 }
                                             }
-                                            if std::env::var("PARG_SPLICE_PHASES").as_deref()
-                                                == Ok("2")
-                                            {
+                                            if phases_level() == 2 {
                                                 eprintln!(
                                                     "WALK level {_level} item_body {walk_body} plans {} (bodies {:?}) best {:?}",
                                                     plans.len(),
@@ -2870,10 +2887,7 @@ impl<'a> IncrementalParser<'a> {
                                             // surface captures nothing of
                                             // this derivation otherwise.
                                             let probe_leaf_mark = parser.leaf_trace.len();
-                                            if std::env::var("PARG_SPLICE_PHASES").as_deref()
-                                                == Ok("2")
-                                                && self.spliced_deep < 3
-                                            {
+                                            if phases_level() == 2 && self.spliced_deep < 3 {
                                                 let warm = parser.dump_cache_range(pd, ed, 12);
                                                 parser.dump_cache_histogram();
                                                 eprintln!(
@@ -2898,19 +2912,13 @@ impl<'a> IncrementalParser<'a> {
                                                 None
                                             } else {
                                                 Some({
-                                                    if std::env::var("PARG_SPLICE_PHASES")
-                                                        .as_deref()
-                                                        == Ok("2")
-                                                        && self.spliced_deep < 3
+                                                    if phases_level() == 2 && self.spliced_deep < 3
                                                     {
                                                         parser.enable_profiling();
                                                         parser.set_prof(true);
                                                     }
                                                     let r = parser.try_atom_impl(body_d, pd, false);
-                                                    if std::env::var("PARG_SPLICE_PHASES")
-                                                        .as_deref()
-                                                        == Ok("2")
-                                                        && self.spliced_deep < 3
+                                                    if phases_level() == 2 && self.spliced_deep < 3
                                                     {
                                                         let miss_count =
                                                             parser.cache_hit_miss().1 - __hm0.1;
@@ -2950,9 +2958,7 @@ impl<'a> IncrementalParser<'a> {
                                             let __ns = __t.elapsed().as_nanos();
                                             let __hm1 = parser.cache_hit_miss();
                                             __deep_us += __ns / 1000;
-                                            if std::env::var("PARG_SPLICE_PHASES").as_deref()
-                                                == Ok("2")
-                                            {
+                                            if phases_level() == 2 {
                                                 eprintln!(
                                                     "DEEP-PROBE span {} ns {} hits {} misses {} derive_ns {} calls {} ns/call {:.0}",
                                                     ed.saturating_sub(pd),
@@ -3219,9 +3225,7 @@ impl<'a> IncrementalParser<'a> {
                     self.spliced_deep += 1;
                     let pt0 = std::time::Instant::now();
                     let patched = self.deep_patch(dp);
-                    if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("2")
-                        && self.spliced_deep < 4
-                    {
+                    if phases_level() == 2 && self.spliced_deep < 4 {
                         eprintln!(
                             "DEEP-PATCH ns {} (items_prev {} run_items {})",
                             pt0.elapsed().as_nanos(),
@@ -3282,7 +3286,7 @@ impl<'a> IncrementalParser<'a> {
                     crate::portable::spine::SpineStep::Alternative { .. } => {}
                 }
             }
-            if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("2") {
+            if phases_level() == 2 {
                 eprintln!(
                     "SPLICE-PHASES cache+setup {}us total {}us",
                     phase_t.elapsed().as_micros(),
@@ -3384,7 +3388,7 @@ impl<'a> IncrementalParser<'a> {
                     } else {
                         self.path_chain.clear();
                     }
-                    if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("2") {
+                    if phases_level() == 2 {
                         // Inline the stats: the method reads the arena,
                         // which the parser still holds.
                         let (mut items, mut leaves, mut contained) = (0usize, 0usize, true);
@@ -3495,7 +3499,7 @@ impl<'a> IncrementalParser<'a> {
         // retention's start; the assembly slice = the total minus every
         // named phase (the floor the L2 diets attack).
         let __total_us = __p0.elapsed().as_micros();
-        if std::env::var("PARG_SPLICE_PHASES").as_deref() == Ok("1") && !fresh {
+        if phases_level() == 1 && !fresh {
             let __patch_assembly = __mid_us.saturating_sub(__probe_us);
             let __named =
                 __invalidate_us + __probe_us + __patch_assembly + __retain_us + __shrink_us;
