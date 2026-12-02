@@ -365,9 +365,12 @@ pub struct IncrementalParser<'a> {
     has_dynamic: bool,
     /// Memoized `path_between` results for the deep probe's
     /// (splice body → recorded-run rep) pairs — each miss was a full
-    /// grammar BFS, re-run per spine body per keystroke.
-    deep_paths:
-        std::collections::HashMap<(usize, usize), Option<Vec<crate::portable::spine::SpineStep>>>,
+    /// grammar BFS, re-run per spine body per keystroke. Shared: the
+    /// walk hands the plans an `Arc` bump, never a step-wise clone.
+    deep_paths: std::collections::HashMap<
+        (usize, usize),
+        Option<std::sync::Arc<Vec<crate::portable::spine::SpineStep>>>,
+    >,
     /// Body atom → the unbounded repetition atom for that body (the
     /// id spine runs are recorded under).
     body_reps: std::collections::HashMap<usize, usize>,
@@ -431,10 +434,16 @@ pub struct IncrementalParser<'a> {
     last_compact_cost_ns: u64,
 }
 
+/// The containers on a walk path: each entry is the step's index into
+/// the shared path and the previous tree's node it navigated — the
+/// patch reads the step from the path, so no step is ever cloned.
+type PathContainers = Vec<(usize, AstNode)>;
+
 /// One spine body's plan against the current item of the nesting walk.
 struct LevelPlan {
     body: usize,
-    containers: Vec<(crate::portable::spine::SpineStep, AstNode)>,
+    steps: std::sync::Arc<Vec<crate::portable::spine::SpineStep>>,
+    containers: PathContainers,
     list: AstNode,
     count: usize,
 }
@@ -451,9 +460,10 @@ struct DeepCandidate {
     prev_deep_list: AstNode,
     /// The straddling item's index in that list.
     item_idx: usize,
+    steps: std::sync::Arc<Vec<crate::portable::spine::SpineStep>>,
     /// The containers from the enclosing item down to the list, with
     /// the previous tree's nodes — the patch navigates them backward.
-    containers: Vec<(crate::portable::spine::SpineStep, AstNode)>,
+    containers: PathContainers,
 }
 
 /// One nesting level of the surgery, outermost first: the list whose
@@ -466,7 +476,8 @@ struct DeepLevel {
     /// enclosing level, the derived end for the deepest.
     item_end_new: usize,
     list: AstNode,
-    containers: Vec<(crate::portable::spine::SpineStep, AstNode)>,
+    steps: std::sync::Arc<Vec<crate::portable::spine::SpineStep>>,
+    containers: PathContainers,
 }
 
 /// The nested-run surgery the arm executes after `into_cache` (the
@@ -541,13 +552,13 @@ fn leaves_of(arena: &AstArena, node: &AstNode, out: &mut Vec<(u32, u32)>) {
     match node {
         AstNode::InputRef { offset, length } => out.push((*offset, *length)),
         AstNode::Array { pool_index, length } => {
-            for child in arena.get_array(*pool_index as usize, *length as usize) {
-                leaves_of(arena, &child, out);
+            for child in arena.array_iter(*pool_index as usize, *length as usize) {
+                leaves_of(arena, child, out);
             }
         }
         AstNode::Hash { pool_index, length } => {
-            for (_, v) in arena.get_hash_items(*pool_index as usize, *length as usize) {
-                leaves_of(arena, &v, out);
+            for v in arena.hash_values(*pool_index as usize, *length as usize) {
+                leaves_of(arena, v, out);
             }
         }
         _ => {}
@@ -560,13 +571,11 @@ fn first_leaf_offset(arena: &AstArena, node: &AstNode) -> Option<u32> {
     match node {
         AstNode::InputRef { offset, .. } => Some(*offset),
         AstNode::Array { pool_index, length } => arena
-            .get_array(*pool_index as usize, *length as usize)
-            .iter()
+            .array_iter(*pool_index as usize, *length as usize)
             .find_map(|child| first_leaf_offset(arena, child)),
         AstNode::Hash { pool_index, length } => arena
-            .get_hash_items(*pool_index as usize, *length as usize)
-            .iter()
-            .find_map(|(_, v)| first_leaf_offset(arena, v)),
+            .hash_values(*pool_index as usize, *length as usize)
+            .find_map(|v| first_leaf_offset(arena, v)),
         _ => None,
     }
 }
@@ -577,13 +586,11 @@ fn first_leaf_node(arena: &AstArena, node: &AstNode) -> Option<AstNode> {
     match node {
         AstNode::InputRef { .. } => Some(node.clone()),
         AstNode::Array { pool_index, length } => arena
-            .get_array(*pool_index as usize, *length as usize)
-            .iter()
+            .array_iter(*pool_index as usize, *length as usize)
             .find_map(|child| first_leaf_node(arena, child)),
         AstNode::Hash { pool_index, length } => arena
-            .get_hash_items(*pool_index as usize, *length as usize)
-            .iter()
-            .find_map(|(_, v)| first_leaf_node(arena, v)),
+            .hash_values(*pool_index as usize, *length as usize)
+            .find_map(|v| first_leaf_node(arena, v)),
         _ => None,
     }
 }
@@ -1174,20 +1181,22 @@ fn walk_containers(
     arena: &AstArena,
     root: &AstNode,
     steps: &[crate::portable::spine::SpineStep],
-) -> Option<Vec<(crate::portable::spine::SpineStep, AstNode)>> {
+) -> Option<PathContainers> {
     use crate::portable::spine::SpineStep;
-    let mut containers: Vec<(SpineStep, AstNode)> = Vec::new();
+    let mut containers: PathContainers = Vec::new();
     let mut node = root.clone();
-    for step in steps {
+    for (si, step) in steps.iter().enumerate() {
         match step {
             SpineStep::Named { name } => {
                 if let AstNode::Hash { pool_index, length } = &node {
-                    let items = arena.get_hash_items(*pool_index as usize, *length as usize);
-                    let (key, value) = items.first()?;
+                    if *length == 0 {
+                        return None;
+                    }
+                    let (key, value) = arena.hash_item(*pool_index as usize, 0);
                     if key != name {
                         return None;
                     }
-                    containers.push((step.clone(), node.clone()));
+                    containers.push((si, node.clone()));
                     node = value.clone();
                 } else {
                     return None;
@@ -1195,12 +1204,11 @@ fn walk_containers(
             }
             SpineStep::Sequence { index, .. } => {
                 if let AstNode::Array { pool_index, length } = &node {
-                    let children = arena.get_array(*pool_index as usize, *length as usize);
-                    if *index + 1 >= children.len() {
+                    if *index + 1 >= *length as usize {
                         return None;
                     }
-                    let child = children[*index + 1].clone();
-                    containers.push((step.clone(), node.clone()));
+                    let child = arena.array_item(*pool_index as usize, *index + 1).clone();
+                    containers.push((si, node.clone()));
                     node = child;
                 } else {
                     return None;
@@ -1896,6 +1904,19 @@ impl<'a> IncrementalParser<'a> {
         let mut __tails_us = 0u128;
         let mut __retain_us = 0u128;
         let mut __shrink_us = 0u128;
+        let mut __new_us = 0u128;
+        let mut __split_us = 0u128;
+        let mut __walk_us = 0u128;
+        let mut __wl_steps_ns = 0u128;
+        let mut __wl_cont_ns = 0u128;
+        let mut __wl_cand_ns = 0u128;
+        let mut __cand_us = 0u128;
+        let mut __runs_us = 0u128;
+        let mut __runs_n = 0usize;
+        let mut __runs_items = 0usize;
+        let mut __bounds_us = 0u128;
+        let mut __items_n = 0usize;
+        let mut __pre_us = 0u128;
         // Splice eligibility (v1): a repetition-spine document — root
         // Repetition, optionally behind one Named — with no Dynamic
         // atoms, one dirty region, and a previous tree to graft from.
@@ -1974,11 +1995,15 @@ impl<'a> IncrementalParser<'a> {
                                 crate::portable::spine::SpineStep::Named { name },
                                 Some(AstNode::Hash { pool_index, length }),
                             ) => {
-                                let items = self
-                                    .output_arena
-                                    .get_hash_items(*pool_index as usize, *length as usize);
-                                ok = items.first().is_some_and(|(k, _)| k == name);
-                                current = items.into_iter().next().map(|(_, v)| v);
+                                ok = *length > 0
+                                    && self.output_arena.hash_item(*pool_index as usize, 0).0
+                                        == name;
+                                current = ok.then(|| {
+                                    self.output_arena
+                                        .hash_item(*pool_index as usize, 0)
+                                        .1
+                                        .clone()
+                                });
                             }
                             (
                                 crate::portable::spine::SpineStep::Sequence { index, .. },
@@ -1987,13 +2012,20 @@ impl<'a> IncrementalParser<'a> {
                                 // The walker's sequences store tagged
                                 // arrays: tree slot 0 is the tag, so
                                 // the atom at index i sits at slot i+1.
-                                let children = self
-                                    .output_arena
-                                    .get_array(*pool_index as usize, *length as usize);
-                                ok = *index + 1 < children.len();
+                                ok = *index + 1 < *length as usize;
                                 if ok {
-                                    leading_siblings.push(children[1..*index + 1].to_vec());
-                                    current = Some(children[*index + 1].clone());
+                                    let arena = &self.output_arena;
+                                    leading_siblings.push(
+                                        arena
+                                            .array_iter(*pool_index as usize, *length as usize)
+                                            .skip(1)
+                                            .take(*index)
+                                            .cloned()
+                                            .collect(),
+                                    );
+                                    current = Some(
+                                        arena.array_item(*pool_index as usize, *index + 1).clone(),
+                                    );
                                 }
                             }
                             // The alternative passes its chosen
@@ -2105,6 +2137,7 @@ impl<'a> IncrementalParser<'a> {
             (k > 0).then_some((p, k, *max))
         });
 
+        let __t = std::time::Instant::now();
         let mut parser = super::parser::PortableParser::new_with_cache_in_place_and_analysis(
             &self.grammar,
             input,
@@ -2112,6 +2145,7 @@ impl<'a> IncrementalParser<'a> {
             std::mem::take(&mut self.cache),
             &self.analysis,
         );
+        __pre_us = __p1.elapsed().as_micros();
         // The root repetition records its iteration bounds directly
         // (rs#258): repetition-body memo entries cannot serve the next
         // splice plan, because outcomes spanning a trivia drain are
@@ -2125,6 +2159,7 @@ impl<'a> IncrementalParser<'a> {
         parser.spine_watch_bodies = self.spine_bodies.clone();
         parser.leaf_watch = true;
         parser.share_string_span_rules(self.string_shapes.clone());
+        __new_us = __t.elapsed().as_micros();
 
         // The splice: parse ONLY the suffix iterations of the body atom
         // from the last intact item boundary; rebuild the root by
@@ -2200,6 +2235,7 @@ impl<'a> IncrementalParser<'a> {
         if spliced.is_none() {
             if let (Some(plan), Some(spine)) = (path_plan.as_ref(), spine_kept.as_ref()) {
                 let body = plan.body;
+                __items_n = plan.items_prev.len();
                 // Bounds from the PERSISTED chain: seeded by one drain
                 // after a full parse (the body atom carries no memo —
                 // late-flattened atoms hold none — so bounds cannot
@@ -2268,6 +2304,7 @@ impl<'a> IncrementalParser<'a> {
                             }
                         }
                         if !self.path_chain.is_empty() {
+                            let __t = std::time::Instant::now();
                             let mut below: Vec<(usize, usize)> = Vec::new();
                             let mut above: Vec<(usize, usize)> = Vec::new();
                             let mut straddler = None;
@@ -2285,6 +2322,7 @@ impl<'a> IncrementalParser<'a> {
                                     straddler = Some((p, e));
                                 }
                             }
+                            __split_us += __t.elapsed().as_micros();
                             match straddler {
                                 Some((p0, e0)) => {
                                     straddler_old = Some((p0, e0));
@@ -2328,11 +2366,13 @@ impl<'a> IncrementalParser<'a> {
                                         let mut deepest: Option<(usize, usize, DeepCandidate)> =
                                             None;
                                         for _level in 0..self.nesting_walk {
+                                            let __wl = std::time::Instant::now();
                                             let mut plans: Vec<LevelPlan> = Vec::new();
                                             for (b, rep_d) in &body_pairs {
                                                 // Memoized: each miss was a full
                                                 // grammar BFS per spine body per
                                                 // keystroke.
+                                                let __ws = std::time::Instant::now();
                                                 let Some(steps) = self
                                                     .deep_paths
                                                     .entry((walk_body, *rep_d))
@@ -2342,20 +2382,26 @@ impl<'a> IncrementalParser<'a> {
                                                             walk_body,
                                                             *rep_d,
                                                         )
+                                                        .map(std::sync::Arc::new)
                                                     })
                                                     .clone()
                                                 else {
+                                                    __wl_steps_ns += __ws.elapsed().as_nanos();
                                                     continue;
                                                 };
+                                                __wl_steps_ns += __ws.elapsed().as_nanos();
+                                                let __wc = std::time::Instant::now();
                                                 let Some(containers) = walk_containers(
                                                     parser.arena(),
                                                     &walk_item,
                                                     &steps,
                                                 ) else {
+                                                    __wl_cont_ns += __wc.elapsed().as_nanos();
                                                     continue;
                                                 };
+                                                __wl_cont_ns += __wc.elapsed().as_nanos();
                                                 let node = containers.last().and_then(
-                                                    |(step, cnode)| match step {
+                                                    |(si, cnode)| match &steps[*si] {
                                                         crate::portable::spine::SpineStep::Sequence {
                                                             index,
                                                             ..
@@ -2363,14 +2409,15 @@ impl<'a> IncrementalParser<'a> {
                                                             if let AstNode::Array { pool_index, length } =
                                                                 cnode
                                                             {
-                                                                parser
-                                                                    .arena()
-                                                                    .get_array(
-                                                                        *pool_index as usize,
-                                                                        *length as usize,
-                                                                    )
-                                                                    .get(*index + 1)
-                                                                    .cloned()
+                                                                (*index + 1 < *length as usize).then(|| {
+                                                                    parser
+                                                                        .arena()
+                                                                        .array_item(
+                                                                            *pool_index as usize,
+                                                                            *index + 1,
+                                                                        )
+                                                                        .clone()
+                                                                })
                                                             } else {
                                                                 None
                                                             }
@@ -2378,19 +2425,16 @@ impl<'a> IncrementalParser<'a> {
                                                         _ => None,
                                                     },
                                                 );
-                                                if let Some(AstNode::Array { pool_index, length }) =
-                                                    &node
+                                                if let Some(AstNode::Array {
+                                                    pool_index: _,
+                                                    length,
+                                                }) = &node
                                                 {
-                                                    let count = parser
-                                                        .arena()
-                                                        .get_array(
-                                                            *pool_index as usize,
-                                                            *length as usize,
-                                                        )
-                                                        .len()
-                                                        .saturating_sub(1);
+                                                    let count =
+                                                        (*length as usize).saturating_sub(1);
                                                     plans.push(LevelPlan {
                                                         body: *b,
+                                                        steps: steps.clone(),
                                                         containers,
                                                         list: node.clone().expect("node"),
                                                         count,
@@ -2405,67 +2449,52 @@ impl<'a> IncrementalParser<'a> {
                                                 usize,
                                                 DeepCandidate,
                                             )> = None;
+                                            let __wc2 = std::time::Instant::now();
                                             for LevelPlan {
                                                 body: b,
+                                                steps,
                                                 containers,
                                                 list: prev_deep_list,
                                                 count: tree_count,
                                             } in &plans
                                             {
-                                                let list_items: Vec<AstNode> = match prev_deep_list
-                                                {
-                                                    AstNode::Array { pool_index, length } => parser
-                                                        .arena()
-                                                        .get_array(
-                                                            *pool_index as usize,
-                                                            *length as usize,
-                                                        )
-                                                        .into_iter()
-                                                        .skip(1)
-                                                        .collect(),
-                                                    _ => Vec::new(),
-                                                };
                                                 for (ri, (rb, rs, _depth, items)) in
                                                     self.spine_runs.iter().enumerate()
                                                 {
                                                     if *rb != *b || *tree_count != items.len() {
                                                         continue;
                                                     }
-                                                    let items_us: Vec<(usize, usize)> = items
-                                                        .iter()
-                                                        .map(|&(p, e)| (p as usize, e as usize))
-                                                        .collect();
-                                                    let run_end =
-                                                        items_us.last().map(|x| x.1).unwrap_or(0);
+                                                    let run_end = items
+                                                        .last()
+                                                        .map(|x| x.1 as usize)
+                                                        .unwrap_or(0);
                                                     if (*rs as usize) > edit_start
                                                         || run_end <= edit_start
                                                     {
                                                         continue;
                                                     }
-                                                    let mut below_d: Vec<(usize, usize)> =
-                                                        Vec::new();
-                                                    let mut above_d: Vec<(usize, usize)> =
-                                                        Vec::new();
+                                                    // A counting pass first: the
+                                                    // straddling item and the two
+                                                    // side counts. The owned
+                                                    // bounds are built only for
+                                                    // the candidate that wins.
+                                                    let mut below_n = 0usize;
+                                                    let mut above_n = 0usize;
                                                     let mut str_d: Option<(usize, usize)> = None;
-                                                    for &(p, e) in &items_us {
+                                                    for &(p, e) in items.iter() {
+                                                        let (p, e) = (p as usize, e as usize);
                                                         if e <= edit_start {
-                                                            below_d.push((p, e));
+                                                            below_n += 1;
                                                         } else if (p as i64) >= edit_end_old as i64
                                                         {
-                                                            above_d.push((
-                                                                ((p as i64 + delta).max(0))
-                                                                    as usize,
-                                                                ((e as i64 + delta).max(0))
-                                                                    as usize,
-                                                            ));
+                                                            above_n += 1;
                                                         } else if str_d.is_none() {
                                                             str_d = Some((p, e));
                                                         }
                                                     }
                                                     let (Some((pd, ed)), true) = (
                                                         str_d,
-                                                        below_d.len() + above_d.len() + 1
-                                                            == items_us.len(),
+                                                        below_n + above_n + 1 == items.len(),
                                                     ) else {
                                                         continue;
                                                     };
@@ -2473,15 +2502,23 @@ impl<'a> IncrementalParser<'a> {
                                                     if span >= walk_span {
                                                         continue;
                                                     }
-                                                    let k = below_d.len();
+                                                    let k = below_n;
                                                     // The tree's item k starts with a
                                                     // leaf at pd when the pairing is
                                                     // the live one.
-                                                    let anchored =
-                                                        list_items.get(k).is_some_and(|it| {
-                                                            first_leaf_offset(parser.arena(), it)
-                                                                == Some(pd as u32)
-                                                        });
+                                                    let anchored = match prev_deep_list {
+                                                        AstNode::Array { pool_index, length } => {
+                                                            k + 1 < *length as usize
+                                                                && first_leaf_offset(
+                                                                    parser.arena(),
+                                                                    parser.arena().array_item(
+                                                                        *pool_index as usize,
+                                                                        k + 1,
+                                                                    ),
+                                                                ) == Some(pd as u32)
+                                                        }
+                                                        _ => false,
+                                                    };
                                                     // Anchored outranks unanchored,
                                                     // then the smaller span.
                                                     let rank = |a: bool, sp: usize| {
@@ -2494,6 +2531,25 @@ impl<'a> IncrementalParser<'a> {
                                                         },
                                                     );
                                                     if better {
+                                                        let mut below_d: Vec<(usize, usize)> =
+                                                            Vec::with_capacity(below_n);
+                                                        let mut above_d: Vec<(usize, usize)> =
+                                                            Vec::with_capacity(above_n);
+                                                        for &(p, e) in items.iter() {
+                                                            let (p, e) = (p as usize, e as usize);
+                                                            if e <= edit_start {
+                                                                below_d.push((p, e));
+                                                            } else if (p as i64)
+                                                                >= edit_end_old as i64
+                                                            {
+                                                                above_d.push((
+                                                                    ((p as i64 + delta).max(0))
+                                                                        as usize,
+                                                                    ((e as i64 + delta).max(0))
+                                                                        as usize,
+                                                                ));
+                                                            }
+                                                        }
                                                         best = Some((
                                                             anchored,
                                                             ri,
@@ -2503,11 +2559,12 @@ impl<'a> IncrementalParser<'a> {
                                                                 item_start: pd,
                                                                 item_end_old: ed,
                                                                 span,
-                                                                below: below_d.clone(),
-                                                                above_shifted: above_d.clone(),
+                                                                below: below_d,
+                                                                above_shifted: above_d,
                                                                 prev_deep_list: prev_deep_list
                                                                     .clone(),
                                                                 item_idx: k,
+                                                                steps: steps.clone(),
                                                                 containers: containers.clone(),
                                                             },
                                                         ));
@@ -2524,6 +2581,7 @@ impl<'a> IncrementalParser<'a> {
                                                     best.as_ref().map(|(a, ri, b, k, c)| (*a, *ri, *b, *k, c.item_start, c.item_end_old))
                                                 );
                                             }
+                                            __wl_cand_ns += __wc2.elapsed().as_nanos();
                                             let Some((_anchored, ri, b, k, cand)) = best else {
                                                 break;
                                             };
@@ -2534,24 +2592,25 @@ impl<'a> IncrementalParser<'a> {
                                                     .max(0))
                                                     as usize,
                                                 list: cand.prev_deep_list.clone(),
+                                                steps: cand.steps.clone(),
                                                 containers: cand.containers.clone(),
                                             });
                                             walk_item = match &cand.prev_deep_list {
-                                                AstNode::Array { pool_index, length } => parser
+                                                AstNode::Array {
+                                                    pool_index,
+                                                    length: _,
+                                                } => parser
                                                     .arena()
-                                                    .get_array(
-                                                        *pool_index as usize,
-                                                        *length as usize,
-                                                    )
-                                                    .get(k + 1)
-                                                    .cloned()
-                                                    .expect("the straddling item"),
+                                                    .array_item(*pool_index as usize, k + 1)
+                                                    .clone(),
                                                 _ => unreachable!("a deep candidate holds a list"),
                                             };
                                             walk_span = cand.span;
                                             walk_body = b;
                                             deepest = Some((ri, b, cand));
+                                            __walk_us += __wl.elapsed().as_micros();
                                         }
+                                        let __cd = std::time::Instant::now();
                                         if let Some((ri, body_d, cand)) = deepest {
                                             let DeepCandidate {
                                                 item_start: pd,
@@ -2561,6 +2620,7 @@ impl<'a> IncrementalParser<'a> {
                                                 above_shifted: above_d,
                                                 prev_deep_list,
                                                 item_idx: below_count_d,
+                                                steps: _,
                                                 containers: _,
                                             } = cand;
                                             // The token-width attempt (#796): an
@@ -2576,24 +2636,23 @@ impl<'a> IncrementalParser<'a> {
                                                 Vec<crate::portable::parser::LeafRecordItem>,
                                             )> = None;
                                             if self.token_splice {
-                                                let prev_items_d: Vec<AstNode> =
+                                                let prev_item_d: Option<AstNode> =
                                                     match &prev_deep_list {
                                                         AstNode::Array { pool_index, length } => {
-                                                            parser
-                                                                .arena()
-                                                                .get_array(
-                                                                    *pool_index as usize,
-                                                                    *length as usize,
-                                                                )
-                                                                .into_iter()
-                                                                .skip(1)
-                                                                .collect()
+                                                            let idx = below_d.len() + 1;
+                                                            (idx < *length as usize).then(|| {
+                                                                parser
+                                                                    .arena()
+                                                                    .array_item(
+                                                                        *pool_index as usize,
+                                                                        idx,
+                                                                    )
+                                                                    .clone()
+                                                            })
                                                         }
-                                                        _ => Vec::new(),
+                                                        _ => None,
                                                     };
-                                                if let Some(item_tree) =
-                                                    prev_items_d.get(below_d.len())
-                                                {
+                                                if let Some(item_tree) = prev_item_d.as_ref() {
                                                     if let Some(tl) = token_leaf(
                                                         &self.leaf_stash,
                                                         &self.grammar,
@@ -2800,6 +2859,7 @@ impl<'a> IncrementalParser<'a> {
                                             // item of the nested list. The
                                             // shift identity guards it like
                                             // the level-0 bridge.
+                                            __cand_us += __cd.elapsed().as_micros();
                                             let __t = std::time::Instant::now();
                                             let __hm0 = parser.cache_hit_miss();
                                             // The probe's own trace
@@ -2974,9 +3034,11 @@ impl<'a> IncrementalParser<'a> {
                                                 // gives the patched item's
                                                 // new end.
                                                 let new_e0 = ((e0 as i64 + delta).max(0)) as usize;
+                                                let __t = std::time::Instant::now();
                                                 bounds = below.clone();
                                                 bounds.push((p0, new_e0));
                                                 bounds.extend(above.clone());
+                                                __bounds_us += __t.elapsed().as_micros();
                                                 bridge_end = Some(new_e0);
                                             }
                                         }
@@ -2998,9 +3060,11 @@ impl<'a> IncrementalParser<'a> {
                                         let expect_end = (e0 as i64 + delta).max(0) as usize;
                                         if let Ok(r) = probed {
                                             if r.end_pos == expect_end {
+                                                let __t = std::time::Instant::now();
                                                 bounds = below.clone();
                                                 bounds.push((p0, r.end_pos));
                                                 bounds.extend(above.clone());
+                                                __bounds_us += __t.elapsed().as_micros();
                                             }
                                         }
                                     }
@@ -3010,7 +3074,9 @@ impl<'a> IncrementalParser<'a> {
                                     // trailing tail region — the tails
                                     // parse fresh below, so the bounds
                                     // are the unbroken below-chain.
+                                    let __t = std::time::Instant::now();
                                     bounds = below.clone();
+                                    __bounds_us += __t.elapsed().as_micros();
                                 }
                             }
                         }
@@ -3102,6 +3168,7 @@ impl<'a> IncrementalParser<'a> {
                             .last_edit
                             .map(|(_, e, d)| (e as usize, d))
                             .unwrap_or((0, 0));
+                        let __t = std::time::Instant::now();
                         for (_, _, _, items) in &mut self.spine_runs {
                             for bnd in items.iter_mut() {
                                 if (bnd.0 as i64) >= e_old as i64 {
@@ -3110,6 +3177,9 @@ impl<'a> IncrementalParser<'a> {
                                 }
                             }
                         }
+                        __runs_us += __t.elapsed().as_micros();
+                        __runs_n = self.spine_runs.len();
+                        __runs_items = self.spine_runs.iter().map(|r| r.3.len()).sum();
                         if deep.is_none() {
                             self.spine_runs.clear();
                         }
@@ -3431,12 +3501,12 @@ impl<'a> IncrementalParser<'a> {
                 __invalidate_us + __probe_us + __patch_assembly + __retain_us + __shrink_us;
             let __assembly = __total_us.saturating_sub(__named);
             eprintln!(
-                "STEP-TIMELINE total {}us invalidate {}us (guard {} cutoff {} prune {} compact {} shift {}) probe {}us (nav {} deep {} token {} bridge {}) patch+assembly {}us retain {}us unnamed {}us | cache cap {} len {}",
+                "STEP-TIMELINE total {}us invalidate {}us (guard {} cutoff {} prune {} compact {} shift {}) probe {}us (pre {} nav {} new {} split {} walk {} (steps {:.1} cont {:.1} cand {:.1}) cand {} deep {} token {} bridge {} tails {} v1 {} runs {} bounds {}) patch+assembly {}us retain {}us unnamed {}us | cache cap {} len {} | items {} runs n {} items {}",
                 __total_us, __invalidate_us,
                 __guard_us, __cutoff_us, __prune_us, __compact_us, __shift_us,
-                __probe_us, __nav_us, __deep_us, __token_us, __bridge_us,
+                __probe_us, __pre_us, __nav_us, __new_us, __split_us, __walk_us, __wl_steps_ns as f64 / 1000.0, __wl_cont_ns as f64 / 1000.0, __wl_cand_ns as f64 / 1000.0, __cand_us, __deep_us, __token_us, __bridge_us, __tails_us, __v1_suffix_us, __runs_us, __bounds_us,
                 __patch_assembly, __retain_us, __assembly,
-                self.cache.geometry().0, self.cache.len()
+                self.cache.geometry().0, self.cache.len(), __items_n, __runs_n, __runs_items
             );
         }
         (result, before, post_parse)
@@ -3527,8 +3597,8 @@ impl<'a> IncrementalParser<'a> {
             pool_index: pl,
             length: ln,
         };
-        for (step, prev_node) in level.containers.iter().rev() {
-            match step {
+        for (si, prev_node) in level.containers.iter().rev() {
+            match &level.steps[*si] {
                 crate::portable::spine::SpineStep::Named { name } => {
                     let (hp, hl) = self.output_arena.store_hash(&[(name.as_str(), inner)]);
                     inner = AstNode::Hash {
