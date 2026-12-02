@@ -480,3 +480,42 @@ pos-bucketed walk (#786, under the gate), biased-frame/epoch keys
 the spine item (rs#798's frame) — a lookup-read-free mapping is the
 design gate; the splice tiers stay as its fallbacks. Acceptance
 unchanged: doc0 quiet p50 at tree-sitter's band, identity 0.
+
+## L3 slice 11 landed (rs#811, rs#812; 2026-12-03) — the lazy edit frame: the memo keeps its keys
+
+The prune's floor was the position-keyed memo's per-edit O(entries)
+rebuild — twice measured, every local lever around it falsified. The
+L3 frame's option 2 ("translate the query, keep the old-coordinate
+table, merge at a budget"; #786 had declined it by reasoning — a lookup
+on the probe path) is built and exact: the table's keys stay in the
+frame's coordinates, an edit registers its span, its overflow arena
+and its kills, lookups translate (the full parse never enters frame
+mode: one predicted branch), and the eager re-key runs every 32 edits.
+Receipt: benchmarks/sota/results/2026-12-03-lazy-frame.md.
+
+**doc0 (interleaved, load 5.5-5.9): 57-59 -> 27-31 us p50; doc3
+756-777 -> 170-192 us; tree-sitter on the host 12.0 / 78.6 — the gap
+4.9x / 9.8x -> 2.3x / 2.3x.** Identity 0 on doc0-3. Before the frame,
+rs#811 took the nesting walk 4.0 -> 1.1 us (it cloned the memoized
+path and a step per container per keystroke) and the instrument's
+eleven per-step env reads (~2 us) off the step.
+
+**Exactness was the work** — nine defects, every one caught by the
+cache-level differential (`cache::frame_differential`: the eager prune
+and the frame fed the same random edit sequences and inserts, every
+lookup compared) and each now a spec. The two structural facts the
+frame rests on: an entry whose span holds an inserted byte has no
+faithful frame interval (so live entries are judged on their current
+span), and a deletion's dead byte has no current position (so it is
+judged on its frame start inside the old interval). Neither view
+over-kills.
+
+**The step budget now (doc0, p50, load ~5): begin_edit 2-5 + arena
+shift 4 + probe 7-8 (cand 2, bridge 0-18, patch 5) + frame compaction
+~4 amortized (125-140 us every 32nd edit).** The remaining levers are
+the per-edit rebuild of the two piecewise tables and the union index
+(~5 us), the compaction's bulk translation (~100 us: three random
+loads per entry into a dense table past L1), the candidate evaluation
+(2 us: the token detection's tree walks) and the patch (5 us: the
+tree copies). None is architectural; the prune no longer bounds the
+step. Acceptance unchanged: doc0 quiet p50 at tree-sitter's band.
