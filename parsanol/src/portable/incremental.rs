@@ -378,6 +378,10 @@ pub struct IncrementalParser<'a> {
     spliced_token: usize,
     /// The token-width surgery's switch (the A/B lever).
     token_splice: bool,
+    /// The nesting walk's depth: how many nesting levels the deep
+    /// candidate search descends (1 = the first nested list only; the
+    /// `PARG_NO_NESTING_WALK` A/B lever).
+    nesting_walk: usize,
     /// The path-splice's persisted item bounds (the spine list's
     /// items, current-input coordinates). Seeded by one drain after a
     /// full parse; every later keystroke derives its bounds by shift
@@ -420,45 +424,64 @@ pub struct IncrementalParser<'a> {
     last_compact_cost_ns: u64,
 }
 
-/// The selected nested-run candidate: where to bridge and what the
-/// arm needs to patch.
+/// One spine body's plan against the current item of the nesting walk.
+struct LevelPlan {
+    body: usize,
+    containers: Vec<(crate::portable::spine::SpineStep, AstNode)>,
+    list: AstNode,
+    count: usize,
+}
+
+/// The selected nested-run candidate at one nesting level: where the
+/// edit lands and what the level's list looks like.
 struct DeepCandidate {
     item_start: usize,
     item_end_old: usize,
     span: usize,
     below: Vec<(usize, usize)>,
     above_shifted: Vec<(usize, usize)>,
-    tail_steps: Vec<crate::portable::spine::SpineStep>,
+    /// The list node inside the level's enclosing item.
     prev_deep_list: AstNode,
+    /// The straddling item's index in that list.
+    item_idx: usize,
+    /// The containers from the enclosing item down to the list, with
+    /// the previous tree's nodes — the patch navigates them backward.
+    containers: Vec<(crate::portable::spine::SpineStep, AstNode)>,
+}
+
+/// One nesting level of the surgery, outermost first: the list whose
+/// straddling item the next level (or the bridge) replaces, and the
+/// run that level's items are recorded under.
+struct DeepLevel {
+    run_idx: usize,
+    item_idx: usize,
+    /// The straddling item's end after the edit: old end + delta for an
+    /// enclosing level, the derived end for the deepest.
+    item_end_new: usize,
+    list: AstNode,
+    containers: Vec<(crate::portable::spine::SpineStep, AstNode)>,
 }
 
 /// The nested-run surgery the arm executes after `into_cache` (the
 /// deep bridge probe ran in the derivation; the patch reassembles the
-/// containers from the deep list up to the level-0 item).
+/// containers from the deepest list up through every nesting level to
+/// the level-0 item).
 struct DeepPatch {
-    /// The deep item's new tree (the bridge probe's value).
+    /// The deepest item's new tree (the bridge probe's value).
     bridge_node: AstNode,
-    /// The previous tree's deep list node (its items split at
-    /// `below_d_count`: below clones | the bridge | shifted above).
-    prev_deep_list: AstNode,
-    /// The tail steps from the level-0 body down to the deep rep,
-    /// with the previous tree's container nodes — the surgery
-    /// navigates these backward, replacing the list and shifting the
-    /// siblings above the edit.
-    prev_containers: Vec<(crate::portable::spine::SpineStep, AstNode)>,
-    /// The deep list's item count below the edit.
-    below_d_count: usize,
-    /// The deep run's refreshed bounds (new coordinates).
+    /// The nesting levels, outermost first; the last is the deepest.
+    levels: Vec<DeepLevel>,
+    /// The deepest run's refreshed bounds (new coordinates).
     new_run_items: Vec<(u32, u32)>,
-    /// The spine_runs entry the deep run occupies.
+    /// The spine_runs entry the deepest run occupies.
     run_idx: usize,
     /// The re-derived item's fresh leaf run: (item index within the
     /// run, the leaves relative to the item start) — the surgery
     /// writes it into the session's leaf channel.
     fresh_leaves: Option<(usize, Vec<crate::portable::parser::LeafRecordItem>)>,
-    /// The token-width form: when set, the item tree is this item with
-    /// ONE leaf substituted, and `bridge_node` (the probe's value) was
-    /// never derived.
+    /// The token-width form: when set, the deepest item's tree is the
+    /// item with ONE leaf substituted, and `bridge_node` (the probe's
+    /// value) was never derived.
     token: Option<TokenPatch>,
 }
 
@@ -516,6 +539,23 @@ fn leaves_of(arena: &AstArena, node: &AstNode, out: &mut Vec<(u32, u32)>) {
             }
         }
         _ => {}
+    }
+}
+
+/// The tree's first `InputRef` offset, if it has one (empty
+/// containers are skipped).
+fn first_leaf_offset(arena: &AstArena, node: &AstNode) -> Option<u32> {
+    match node {
+        AstNode::InputRef { offset, .. } => Some(*offset),
+        AstNode::Array { pool_index, length } => arena
+            .get_array(*pool_index as usize, *length as usize)
+            .iter()
+            .find_map(|child| first_leaf_offset(arena, child)),
+        AstNode::Hash { pool_index, length } => arena
+            .get_hash_items(*pool_index as usize, *length as usize)
+            .iter()
+            .find_map(|(_, v)| first_leaf_offset(arena, v)),
+        _ => None,
     }
 }
 
@@ -852,6 +892,11 @@ impl<'a> IncrementalParser<'a> {
             spliced_deep: 0,
             spliced_token: 0,
             token_splice: std::env::var("PARG_NO_TOKEN_SPLICE").is_err(),
+            nesting_walk: if std::env::var("PARG_NO_NESTING_WALK").is_ok() {
+                1
+            } else {
+                8
+            },
             spine_runs: Vec::new(),
             spine_bodies,
             spine_first,
@@ -908,6 +953,11 @@ impl<'a> IncrementalParser<'a> {
             spliced_deep: 0,
             spliced_token: 0,
             token_splice: std::env::var("PARG_NO_TOKEN_SPLICE").is_err(),
+            nesting_walk: if std::env::var("PARG_NO_NESTING_WALK").is_ok() {
+                1
+            } else {
+                8
+            },
             spine_runs: Vec::new(),
             spine_bodies,
             spine_first,
@@ -1827,189 +1877,262 @@ impl<'a> IncrementalParser<'a> {
                                     // level-0 item surgically (tree copies,
                                     // zero parsing). The enclosing member
                                     // never re-parses.
-                                    let mut edit_data = self.last_edit;
+                                    let edit_data = self.last_edit;
                                     if let Some((edit_start_l, edit_end_old, delta)) = edit_data {
                                         let _ = edit_start_l;
-                                        // The recorded runs include failed
-                                        // backtrack attempts — a candidate
-                                        // must match the PREVIOUS TREE:
-                                        // walk each spine body's tail once
-                                        // to the actual deep list node and
-                                        // keep runs whose item count
-                                        // equals the node's.
+                                        // The nesting walk (#796): the deep
+                                        // candidate at the DEEPEST nesting.
+                                        // Each level walks one spine body's
+                                        // path from the current item to the
+                                        // nested list inside it and takes that
+                                        // list's straddling item as the next
+                                        // item — while a plan applies and the
+                                        // item shrinks. The recorded runs
+                                        // include failed backtrack attempts: a
+                                        // candidate must match the PREVIOUS
+                                        // TREE (its item count equals the list
+                                        // node's), and a candidate whose
+                                        // straddling item's first leaf sits
+                                        // where the run says outranks one that
+                                        // does not; the probe's identity
+                                        // decides at the deepest level.
                                         let prev_item = plan.items_prev[below.len()].clone();
-                                        let mut body_plans: std::collections::HashMap<
-                                            usize,
-                                            Option<(
-                                                Vec<crate::portable::spine::SpineStep>,
-                                                AstNode,
-                                                usize,
-                                            )>,
-                                        > = std::collections::HashMap::new();
-                                        // The (body → rep) pairs first, so
-                                        // the spine_bodies borrow drops
-                                        // before the memoized path lookup
-                                        // mutates deep_paths.
                                         let body_pairs: Vec<(usize, usize)> = self
                                             .spine_bodies
                                             .iter()
                                             .filter_map(|b| self.body_reps.get(b).map(|r| (*b, *r)))
                                             .collect();
-                                        for (b, rep_d) in body_pairs {
-                                            // Memoized: each miss was a full
-                                            // grammar BFS per spine body per
-                                            // keystroke; the session pair
-                                            // set is a handful of entries.
-                                            let Some(steps) = self
-                                                .deep_paths
-                                                .entry((body, rep_d))
-                                                .or_insert_with(|| {
-                                                    crate::portable::spine::path_between(
-                                                        &self.grammar,
-                                                        body,
-                                                        rep_d,
-                                                    )
-                                                })
-                                                .clone()
-                                            else {
-                                                continue;
-                                            };
-                                            let Some(containers) =
-                                                walk_containers(parser.arena(), &prev_item, &steps)
-                                            else {
-                                                continue;
-                                            };
-                                            let node =
-                                                containers.last().and_then(|(step, cnode)| {
-                                                    match step {
-                                                crate::portable::spine::SpineStep::Sequence {
-                                                    index,
-                                                    ..
-                                                } => {
-                                                    if let AstNode::Array {
-                                                        pool_index,
-                                                        length,
-                                                    } = cnode
-                                                    {
-                                                        parser.arena().get_array(
+                                        let mut walk_item = prev_item.clone();
+                                        let mut walk_body = body;
+                                        let mut walk_span = e0 - p0;
+                                        let mut levels: Vec<DeepLevel> = Vec::new();
+                                        let mut deepest: Option<(usize, usize, DeepCandidate)> =
+                                            None;
+                                        for _level in 0..self.nesting_walk {
+                                            let mut plans: Vec<LevelPlan> = Vec::new();
+                                            for (b, rep_d) in &body_pairs {
+                                                // Memoized: each miss was a full
+                                                // grammar BFS per spine body per
+                                                // keystroke.
+                                                let Some(steps) = self
+                                                    .deep_paths
+                                                    .entry((walk_body, *rep_d))
+                                                    .or_insert_with(|| {
+                                                        crate::portable::spine::path_between(
+                                                            &self.grammar,
+                                                            walk_body,
+                                                            *rep_d,
+                                                        )
+                                                    })
+                                                    .clone()
+                                                else {
+                                                    continue;
+                                                };
+                                                let Some(containers) = walk_containers(
+                                                    parser.arena(),
+                                                    &walk_item,
+                                                    &steps,
+                                                ) else {
+                                                    continue;
+                                                };
+                                                let node = containers.last().and_then(
+                                                    |(step, cnode)| match step {
+                                                        crate::portable::spine::SpineStep::Sequence {
+                                                            index,
+                                                            ..
+                                                        } => {
+                                                            if let AstNode::Array { pool_index, length } =
+                                                                cnode
+                                                            {
+                                                                parser
+                                                                    .arena()
+                                                                    .get_array(
+                                                                        *pool_index as usize,
+                                                                        *length as usize,
+                                                                    )
+                                                                    .get(*index + 1)
+                                                                    .cloned()
+                                                            } else {
+                                                                None
+                                                            }
+                                                        }
+                                                        _ => None,
+                                                    },
+                                                );
+                                                if let Some(AstNode::Array { pool_index, length }) =
+                                                    &node
+                                                {
+                                                    let count = parser
+                                                        .arena()
+                                                        .get_array(
                                                             *pool_index as usize,
                                                             *length as usize,
                                                         )
-                                                        .get(*index + 1)
-                                                        .cloned()
-                                                    } else {
-                                                        None
+                                                        .len()
+                                                        .saturating_sub(1);
+                                                    plans.push(LevelPlan {
+                                                        body: *b,
+                                                        containers,
+                                                        list: node.clone().expect("node"),
+                                                        count,
+                                                    });
+                                                }
+                                            }
+                                            // (anchored, run, body, straddling item idx, candidate)
+                                            let mut best: Option<(
+                                                bool,
+                                                usize,
+                                                usize,
+                                                usize,
+                                                DeepCandidate,
+                                            )> = None;
+                                            for LevelPlan {
+                                                body: b,
+                                                containers,
+                                                list: prev_deep_list,
+                                                count: tree_count,
+                                            } in &plans
+                                            {
+                                                let list_items: Vec<AstNode> = match prev_deep_list
+                                                {
+                                                    AstNode::Array { pool_index, length } => parser
+                                                        .arena()
+                                                        .get_array(
+                                                            *pool_index as usize,
+                                                            *length as usize,
+                                                        )
+                                                        .into_iter()
+                                                        .skip(1)
+                                                        .collect(),
+                                                    _ => Vec::new(),
+                                                };
+                                                for (ri, (rb, rs, _depth, items)) in
+                                                    self.spine_runs.iter().enumerate()
+                                                {
+                                                    if *rb != *b || *tree_count != items.len() {
+                                                        continue;
+                                                    }
+                                                    let items_us: Vec<(usize, usize)> = items
+                                                        .iter()
+                                                        .map(|&(p, e)| (p as usize, e as usize))
+                                                        .collect();
+                                                    let run_end =
+                                                        items_us.last().map(|x| x.1).unwrap_or(0);
+                                                    if (*rs as usize) > edit_start
+                                                        || run_end <= edit_start
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let mut below_d: Vec<(usize, usize)> =
+                                                        Vec::new();
+                                                    let mut above_d: Vec<(usize, usize)> =
+                                                        Vec::new();
+                                                    let mut str_d: Option<(usize, usize)> = None;
+                                                    for &(p, e) in &items_us {
+                                                        if e <= edit_start {
+                                                            below_d.push((p, e));
+                                                        } else if (p as i64) >= edit_end_old as i64
+                                                        {
+                                                            above_d.push((
+                                                                ((p as i64 + delta).max(0))
+                                                                    as usize,
+                                                                ((e as i64 + delta).max(0))
+                                                                    as usize,
+                                                            ));
+                                                        } else if str_d.is_none() {
+                                                            str_d = Some((p, e));
+                                                        }
+                                                    }
+                                                    let (Some((pd, ed)), true) = (
+                                                        str_d,
+                                                        below_d.len() + above_d.len() + 1
+                                                            == items_us.len(),
+                                                    ) else {
+                                                        continue;
+                                                    };
+                                                    let span = ed.saturating_sub(pd);
+                                                    if span >= walk_span {
+                                                        continue;
+                                                    }
+                                                    let k = below_d.len();
+                                                    // The tree's item k starts with a
+                                                    // leaf at pd when the pairing is
+                                                    // the live one.
+                                                    let anchored =
+                                                        list_items.get(k).is_some_and(|it| {
+                                                            first_leaf_offset(parser.arena(), it)
+                                                                == Some(pd as u32)
+                                                        });
+                                                    // Anchored outranks unanchored,
+                                                    // then the smaller span.
+                                                    let rank = |a: bool, sp: usize| {
+                                                        (a, std::cmp::Reverse(sp))
+                                                    };
+                                                    let better = best.as_ref().is_none_or(
+                                                        |(ba, _, _, _, c)| {
+                                                            rank(anchored, span) > rank(*ba, c.span)
+                                                        },
+                                                    );
+                                                    if better {
+                                                        best = Some((
+                                                            anchored,
+                                                            ri,
+                                                            *b,
+                                                            k,
+                                                            DeepCandidate {
+                                                                item_start: pd,
+                                                                item_end_old: ed,
+                                                                span,
+                                                                below: below_d.clone(),
+                                                                above_shifted: above_d.clone(),
+                                                                prev_deep_list: prev_deep_list
+                                                                    .clone(),
+                                                                item_idx: k,
+                                                                containers: containers.clone(),
+                                                            },
+                                                        ));
                                                     }
                                                 }
-                                                _ => None,
                                             }
-                                                });
-                                            if let Some(AstNode::Array { pool_index, length }) =
-                                                &node
-                                            {
-                                                let count = parser
+                                            let Some((_anchored, ri, b, k, cand)) = best else {
+                                                break;
+                                            };
+                                            levels.push(DeepLevel {
+                                                run_idx: ri,
+                                                item_idx: k,
+                                                item_end_new: ((cand.item_end_old as i64 + delta)
+                                                    .max(0))
+                                                    as usize,
+                                                list: cand.prev_deep_list.clone(),
+                                                containers: cand.containers.clone(),
+                                            });
+                                            walk_item = match &cand.prev_deep_list {
+                                                AstNode::Array { pool_index, length } => parser
                                                     .arena()
                                                     .get_array(
                                                         *pool_index as usize,
                                                         *length as usize,
                                                     )
-                                                    .len()
-                                                    .saturating_sub(1);
-                                                let list_node = node.clone().expect("node");
-                                                body_plans
-                                                    .insert(b, Some((steps, list_node, count)));
-                                            }
-                                        }
-                                        // Candidate runs: contain the edit,
-                                        // match the tree's item count,
-                                        // strictly smaller straddling item
-                                        // than level 0's.
-                                        let mut best: Option<(usize, usize, usize, DeepCandidate)> =
-                                            None;
-                                        for (ri, (b, rs, _depth, items)) in
-                                            self.spine_runs.iter().enumerate()
-                                        {
-                                            let Some(Some((
-                                                tail_steps,
-                                                prev_deep_list,
-                                                tree_count,
-                                            ))) = body_plans.get(b)
-                                            else {
-                                                continue;
+                                                    .get(k + 1)
+                                                    .cloned()
+                                                    .expect("the straddling item"),
+                                                _ => unreachable!("a deep candidate holds a list"),
                                             };
-                                            if *tree_count != items.len() {
-                                                continue;
-                                            }
-                                            let items_us: Vec<(usize, usize)> = items
-                                                .iter()
-                                                .map(|&(p, e)| (p as usize, e as usize))
-                                                .collect();
-                                            let run_end = items_us.last().map(|x| x.1).unwrap_or(0);
-                                            if (*rs as usize) > edit_start || run_end <= edit_start
-                                            {
-                                                continue;
-                                            }
-                                            let mut below_d: Vec<(usize, usize)> = Vec::new();
-                                            let mut above_d: Vec<(usize, usize)> = Vec::new();
-                                            let mut str_d: Option<(usize, usize)> = None;
-                                            for &(p, e) in &items_us {
-                                                if e <= edit_start {
-                                                    below_d.push((p, e));
-                                                } else if (p as i64) >= edit_end_old as i64 {
-                                                    above_d.push((
-                                                        ((p as i64 + delta).max(0)) as usize,
-                                                        ((e as i64 + delta).max(0)) as usize,
-                                                    ));
-                                                } else if str_d.is_none() {
-                                                    str_d = Some((p, e));
-                                                }
-                                            }
-                                            let (Some((pd, ed)), true) = (
-                                                str_d,
-                                                below_d.len() + above_d.len() + 1 == items_us.len(),
-                                            ) else {
-                                                continue;
-                                            };
-                                            let span = ed.saturating_sub(pd);
-                                            if span >= e0 - p0 {
-                                                continue;
-                                            }
-                                            let better = best
-                                                .as_ref()
-                                                .is_none_or(|(_, _, _, c)| c.span <= span);
-                                            if better {
-                                                best = Some((
-                                                    ri,
-                                                    *b,
-                                                    below_d.len(),
-                                                    DeepCandidate {
-                                                        item_start: pd,
-                                                        item_end_old: ed,
-                                                        span,
-                                                        below: below_d.clone(),
-                                                        above_shifted: above_d.clone(),
-                                                        tail_steps: tail_steps.clone(),
-                                                        prev_deep_list: prev_deep_list.clone(),
-                                                    },
-                                                ));
-                                            }
+                                            walk_span = cand.span;
+                                            walk_body = b;
+                                            deepest = Some((ri, b, cand));
                                         }
-                                        let _ = &mut edit_data;
-                                        if let Some((
-                                            ri,
-                                            body_d,
-                                            below_count_d,
-                                            DeepCandidate {
+                                        if let Some((ri, body_d, cand)) = deepest {
+                                            let DeepCandidate {
                                                 item_start: pd,
                                                 item_end_old: ed,
                                                 span: _,
                                                 below: below_d,
                                                 above_shifted: above_d,
-                                                tail_steps,
                                                 prev_deep_list,
-                                            },
-                                        )) = best
-                                        {
+                                                item_idx: below_count_d,
+                                                containers: _,
+                                            } = cand;
                                             // The token-width attempt (#796): an
                                             // edit inside ONE pure-matcher leaf
                                             // re-lexes that leaf alone — the
@@ -2248,22 +2371,12 @@ impl<'a> IncrementalParser<'a> {
                                                         .iter()
                                                         .map(|&(p, e)| (p as u32, e as u32)),
                                                 );
+                                                if let Some(last) = levels.last_mut() {
+                                                    last.item_end_new = item_end;
+                                                }
                                                 deep = Some(DeepPatch {
                                                     bridge_node: item_value,
-                                                    prev_deep_list,
-                                                    prev_containers: {
-                                                        // The containers walk
-                                                        // rides along: rebuild
-                                                        // it from the stored
-                                                        // steps.
-                                                        walk_containers(
-                                                            parser.arena(),
-                                                            &prev_item,
-                                                            &tail_steps,
-                                                        )
-                                                        .unwrap_or_default()
-                                                    },
-                                                    below_d_count: below_count_d,
+                                                    levels: std::mem::take(&mut levels),
                                                     new_run_items,
                                                     run_idx: ri,
                                                     fresh_leaves: Some((
@@ -2739,25 +2852,15 @@ impl<'a> IncrementalParser<'a> {
         })
     }
 
-    /// Execute the nested-run surgery: rebuild the deep list (below
-    /// clones | the deep bridge | shifted above), reassemble the
-    /// containers up to the level-0 item, refresh every spine run's
-    /// bounds, and hand back the patched item tree.
+    /// Execute the nested-run surgery: at the deepest level, splice the
+    /// patched item into its list (below clones | the item | shifted
+    /// above) and reassemble the containers up to that level's item;
+    /// the enclosing level then takes that item as its patched item, and
+    /// so on up to the level-0 item. Every level's run takes its
+    /// straddling item's new end; the deepest run also takes its derived
+    /// bounds and the item's fresh leaf run.
     fn deep_patch(&mut self, dp: &DeepPatch) -> AstNode {
-        // get_array slots include the tag at slot 0 — the items are
-        // slots 1..; store_tagged_array adds its own tag back.
-        let prev_items: Vec<AstNode> = match &dp.prev_deep_list {
-            AstNode::Array { pool_index, length } => self
-                .output_arena
-                .get_array(*pool_index as usize, *length as usize)
-                .into_iter()
-                .skip(1)
-                .collect(),
-            _ => Vec::new(),
-        };
-        let bd = dp.below_d_count.min(prev_items.len());
-        let mut deep_items: Vec<AstNode> = prev_items[..bd].to_vec();
-        let patched_item = match &dp.token {
+        let patched_deepest = match &dp.token {
             // One leaf substituted in the confirmed item tree; cannot
             // miss — the detection counted the leaf on this very tree.
             Some(tp) => {
@@ -2773,9 +2876,45 @@ impl<'a> IncrementalParser<'a> {
             }
             None => dp.bridge_node.clone(),
         };
-        deep_items.push(patched_item);
+        let mut patched = patched_deepest;
+        for level in dp.levels.iter().rev() {
+            patched = self.splice_into_level(level, patched);
+        }
+        // The edited deep run takes its freshly derived items (the
+        // gate's wide shift already moved every OTHER run).
+        if dp.run_idx < self.spine_runs.len() {
+            self.spine_runs[dp.run_idx].3 = dp.new_run_items.clone();
+        }
+        if let Some((item_idx, frame)) = &dp.fresh_leaves {
+            if let Some((_, frames)) = self.leaf_stash.get_mut(dp.run_idx) {
+                if let Some(slot) = frames.get_mut(*item_idx) {
+                    *slot = frame.clone();
+                }
+            }
+        }
+        patched
+    }
+
+    /// One nesting level of the surgery: the list's item `item_idx`
+    /// becomes `patched`, and the containers from the level's item down
+    /// to the list are rebuilt around the new list.
+    fn splice_into_level(&mut self, level: &DeepLevel, patched: AstNode) -> AstNode {
+        // get_array slots include the tag at slot 0 — the items are
+        // slots 1..; store_tagged_array adds its own tag back.
+        let prev_items: Vec<AstNode> = match &level.list {
+            AstNode::Array { pool_index, length } => self
+                .output_arena
+                .get_array(*pool_index as usize, *length as usize)
+                .into_iter()
+                .skip(1)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let k = level.item_idx.min(prev_items.len());
+        let mut deep_items: Vec<AstNode> = prev_items[..k].to_vec();
+        deep_items.push(patched);
         // The pool is pre-shifted: re-reference the handles.
-        for item in &prev_items[bd + 1..] {
+        for item in &prev_items[k + 1..] {
             deep_items.push(item.clone());
         }
         let (pl, ln) = self
@@ -2785,7 +2924,7 @@ impl<'a> IncrementalParser<'a> {
             pool_index: pl,
             length: ln,
         };
-        for (step, prev_node) in dp.prev_containers.iter().rev() {
+        for (step, prev_node) in level.containers.iter().rev() {
             match step {
                 crate::portable::spine::SpineStep::Named { name } => {
                     let (hp, hl) = self.output_arena.store_hash(&[(name.as_str(), inner)]);
@@ -2826,17 +2965,14 @@ impl<'a> IncrementalParser<'a> {
                 crate::portable::spine::SpineStep::Alternative { .. } => {}
             }
         }
-        // The edited deep run takes its freshly derived items (the
-        // gate's wide shift already moved every OTHER run).
-        if dp.run_idx < self.spine_runs.len() {
-            self.spine_runs[dp.run_idx].3 = dp.new_run_items.clone();
-        }
-        if let Some((item_idx, frame)) = &dp.fresh_leaves {
-            if let Some((_, frames)) = self.leaf_stash.get_mut(dp.run_idx) {
-                if let Some(slot) = frames.get_mut(*item_idx) {
-                    *slot = frame.clone();
-                }
-            }
+        // This level's run: the straddling item's new end (the gate
+        // shifts only items wholly above the edit).
+        if let Some(item) = self
+            .spine_runs
+            .get_mut(level.run_idx)
+            .and_then(|run| run.3.get_mut(level.item_idx))
+        {
+            item.1 = level.item_end_new as u32;
         }
         inner
     }
