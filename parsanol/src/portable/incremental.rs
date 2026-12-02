@@ -376,6 +376,8 @@ pub struct IncrementalParser<'a> {
     /// Deep items rebuilt by the token-width surgery (one leaf
     /// re-lexed, the member never re-derived).
     spliced_token: usize,
+    /// The last deep surgery's nesting levels (diagnostic).
+    deep_levels: usize,
     /// The token-width surgery's switch (the A/B lever).
     token_splice: bool,
     /// The nesting walk's depth: how many nesting levels the deep
@@ -891,6 +893,7 @@ impl<'a> IncrementalParser<'a> {
             body_chain: Vec::new(),
             spliced_deep: 0,
             spliced_token: 0,
+            deep_levels: 0,
             token_splice: std::env::var("PARG_NO_TOKEN_SPLICE").is_err(),
             nesting_walk: if std::env::var("PARG_NO_NESTING_WALK").is_ok() {
                 1
@@ -952,6 +955,7 @@ impl<'a> IncrementalParser<'a> {
             body_chain: Vec::new(),
             spliced_deep: 0,
             spliced_token: 0,
+            deep_levels: 0,
             token_splice: std::env::var("PARG_NO_TOKEN_SPLICE").is_err(),
             nesting_walk: if std::env::var("PARG_NO_NESTING_WALK").is_ok() {
                 1
@@ -1273,6 +1277,13 @@ impl<'a> IncrementalParser<'a> {
     #[inline]
     pub fn spliced_token(&self) -> usize {
         self.spliced_token
+    }
+
+    /// The nesting levels of the last deep surgery (1 = the first
+    /// nested list only; the nesting walk's depth).
+    #[inline]
+    pub fn deep_levels(&self) -> usize {
+        self.deep_levels
     }
 
     /// Turn the token-width surgery off (the A/B lever; the
@@ -2094,6 +2105,16 @@ impl<'a> IncrementalParser<'a> {
                                                     }
                                                 }
                                             }
+                                            if std::env::var("PARG_SPLICE_PHASES").as_deref()
+                                                == Ok("2")
+                                            {
+                                                eprintln!(
+                                                    "WALK level {_level} item_body {walk_body} plans {} (bodies {:?}) best {:?}",
+                                                    plans.len(),
+                                                    plans.iter().map(|p| (p.body, p.count)).collect::<Vec<_>>(),
+                                                    best.as_ref().map(|(a, ri, b, k, c)| (*a, *ri, *b, *k, c.item_start, c.item_end_old))
+                                                );
+                                            }
                                             let Some((_anchored, ri, b, k, cand)) = best else {
                                                 break;
                                             };
@@ -2860,6 +2881,7 @@ impl<'a> IncrementalParser<'a> {
     /// straddling item's new end; the deepest run also takes its derived
     /// bounds and the item's fresh leaf run.
     fn deep_patch(&mut self, dp: &DeepPatch) -> AstNode {
+        self.deep_levels = dp.levels.len();
         let patched_deepest = match &dp.token {
             // One leaf substituted in the confirmed item tree; cannot
             // miss — the detection counted the leaf on this very tree.
@@ -3819,6 +3841,112 @@ mod deep_splice_tests {
         assert!(
             inc.spliced_deep() >= 1,
             "the deep surgery must engage on a nested-list edit"
+        );
+    }
+
+    /// A recursive object grammar: the SAME member list at every
+    /// nesting level (the nesting walk's premise — one body per level,
+    /// the body-to-rep path memoized per pair).
+    fn deep_grammar() -> Grammar {
+        use crate::portable::parser_dsl::{self as d, GrammarBuilder, ParsletExt as _};
+        let ws = || d::dynamic(d::re(r"[ \n]*"));
+        let string = || d::dynamic(d::re(r#""[a-z0-9-]+""#));
+        let member = d::seq([
+            ws(),
+            string(),
+            ws(),
+            d::dynamic(d::str(":")),
+            ws(),
+            d::dynamic(d::ref_("value")),
+        ]);
+        let object = d::seq([
+            d::dynamic(d::str("{")),
+            ws(),
+            d::dynamic(d::ref_("member").repeat(0, None)),
+            ws(),
+            d::dynamic(d::str("}")),
+        ]);
+        let value = d::choice([string(), d::dynamic(d::ref_("object"))]);
+        // The root is an object — the member list sits BELOW it, the
+        // benchmark's shape (a bare-repetition root is the v1 splice's).
+        GrammarBuilder::new()
+            .rule("document", d::ref_("object"))
+            .rule("member", member)
+            .rule("object", object)
+            .rule("value", value)
+            .build()
+    }
+
+    /// One object of three members, each nesting three objects deep;
+    /// the innermost values carry their coordinates: `"x1-abc"`.
+    fn deep_doc() -> String {
+        let mut out = String::from("{\n");
+        for a in 0..3 {
+            out.push_str(&format!("\"a{a}\": {{\n"));
+            for b in 0..2 {
+                out.push_str(&format!("  \"b{b}\": {{\n"));
+                for c in 0..2 {
+                    out.push_str(&format!("    \"c{c}\": {{\n"));
+                    out.push_str(&format!("      \"d0\": \"x0-{a}{b}{c}\"\n"));
+                    out.push_str(&format!("      \"d1\": \"x1-{a}{b}{c}\"\n"));
+                    out.push_str("    }\n");
+                }
+                out.push_str("  }\n");
+            }
+            out.push_str("}\n");
+        }
+        out.push('}');
+        out
+    }
+
+    /// The nesting walk descends to the deepest straddling item
+    /// (#796): an edit four objects deep splices through three nested
+    /// lists below the level-0 item, edits at every other depth through
+    /// fewer, and every tree equals a fresh parse.
+    #[test]
+    fn the_nesting_walk_reaches_the_deepest_item() {
+        let g = deep_grammar();
+        let text = deep_doc();
+        let mut inc = IncrementalParser::owned(g.clone());
+        let _ = inc.parse_retained(&text).expect("initial parse");
+        let mut input = text.clone();
+        // (anchor, replacement, expected nesting levels)
+        // The innermost values sit three lists below the level-0 item
+        // (a0's member); a c-level key two; a b-level key one; an
+        // a-level key is the level-0 item itself (the level-0 bridge).
+        let script = [
+            ("\"x1-000\"", "\"x1-deep\"", 3),
+            ("\"x1-001\"", "\"x1-deeper\"", 3),
+            ("\"x0-010\"", "\"x0-shallower\"", 3),
+            ("\"c1\":", "\"c1-renamed\":", 2),
+            ("\"b1\":", "\"b1-renamed\":", 1),
+            ("\"a1\":", "\"a1-renamed\":", 0),
+        ];
+        let mut deep_hits = 0usize;
+        for (step, &(anchor, replacement, levels)) in script.iter().enumerate() {
+            let levels = levels as usize;
+            let at = input.find(anchor).expect("anchor");
+            let mut next = input[..at].to_string();
+            next.push_str(replacement);
+            next.push_str(&input[at + anchor.len()..]);
+            let r = inc
+                .parse_with_edit_retained(&next, Edit::replace(at, anchor.len(), replacement.len()))
+                .expect("incremental parse");
+            let expected = full_strings(&g, &next);
+            let mut got = Vec::new();
+            walk_strings(&r.ast, inc.retained_arena(), &next, &mut got);
+            assert_eq!(got, expected, "step {step}: the spliced tree diverged");
+            if levels > 0 {
+                assert_eq!(inc.deep_levels(), levels, "step {step}: the walk's depth");
+                deep_hits += 1;
+            }
+            input = next;
+        }
+        assert!(
+            inc.spliced_deep() >= deep_hits,
+            "the deep surgery must engage on the nested edits ({} deep, levels {})",
+            inc.spliced_deep(),
+            inc.deep_levels()
         );
     }
 
