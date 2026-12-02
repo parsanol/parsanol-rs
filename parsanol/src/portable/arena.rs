@@ -68,6 +68,13 @@ pub struct AstArena {
     array_pool: Vec<ArrayPoolEntry>,
     /// Hash pool - key-value pairs
     hash_pool: Vec<HashPoolEntry>,
+    /// Every `InputRef` stored in either pool as (offset, slot), the
+    /// hash pool flagged in the slot's top bit: the incremental
+    /// session's span shift walks THIS (8 bytes per leaf) instead of
+    /// both pools whole (16-24 bytes per node, containers included) —
+    /// doc0's shift measured 13 us over ~13k pool entries of which
+    /// ~40% are leaves. Rebuilt at compaction (dead leaves drop out).
+    input_ref_index: Vec<(u32, u32)>,
     /// Original input string (for InputRef offset lookup)
     input: Option<String>,
     /// Generation counter for cache invalidation on rollback
@@ -113,6 +120,7 @@ impl AstArena {
             string_pool: Vec::with_capacity(capacity),
             string_hash: HashMap::new(),
             array_pool: Vec::with_capacity(capacity * 2),
+            input_ref_index: Vec::new(),
             hash_pool: Vec::with_capacity(capacity),
             input: None,
             generation: 0,
@@ -158,6 +166,7 @@ impl AstArena {
             string_pool: Vec::with_capacity(string_capacity),
             string_hash: HashMap::with_capacity(string_capacity),
             array_pool: Vec::with_capacity(array_capacity),
+            input_ref_index: Vec::new(),
             hash_pool: Vec::with_capacity(estimated_nodes),
             input: None,
             id: ARENA_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -369,10 +378,12 @@ impl AstArena {
                 pool_index: tag_pool_index,
             },
         });
-        self.array_pool
-            .extend(items.iter().map(|item| ArrayPoolEntry {
+        for item in items {
+            self.index_leaf(item, self.array_pool.len() as u32);
+            self.array_pool.push(ArrayPoolEntry {
                 value: item.clone(),
-            }));
+            });
+        }
         (start, items.len() as u32 + 1)
     }
 
@@ -476,19 +487,44 @@ impl AstArena {
     /// Dead pool nodes (superseded trees) shift harmlessly: nothing
     /// references them.
     pub fn shift_input_refs(&mut self, stale_start: u32, delta: i64) {
-        let shift_node = |n: &mut AstNode| {
-            if let AstNode::InputRef { offset, length: _ } = n {
-                if *offset >= stale_start {
-                    *offset = ((*offset as i64) + delta).max(0) as u32;
-                }
+        let shifted = |offset: u32| ((offset as i64) + delta).max(0) as u32;
+        for ie in &mut self.input_ref_index {
+            if ie.0 < stale_start {
+                continue;
             }
-        };
-        for entry in &mut self.array_pool {
-            shift_node(&mut entry.value);
+            ie.0 = shifted(ie.0);
+            let slot = ie.1;
+            let node = if slot & Self::INDEX_HASH != 0 {
+                &mut self.hash_pool[(slot & !Self::INDEX_HASH) as usize].value
+            } else {
+                &mut self.array_pool[slot as usize].value
+            };
+            if let AstNode::InputRef { offset, .. } = node {
+                *offset = shifted(*offset);
+            }
         }
-        for entry in &mut self.hash_pool {
-            shift_node(&mut entry.value);
+    }
+
+    /// Rebuild the leaf index from the pools (compaction rewrote every
+    /// slot; the dead leaves drop out here).
+    fn rebuild_input_ref_index(&mut self) {
+        self.input_ref_index.clear();
+        for (i, entry) in self.array_pool.iter().enumerate() {
+            if let AstNode::InputRef { offset, .. } = &entry.value {
+                self.input_ref_index.push((*offset, i as u32));
+            }
         }
+        for (i, entry) in self.hash_pool.iter().enumerate() {
+            if let AstNode::InputRef { offset, .. } = &entry.value {
+                self.input_ref_index
+                    .push((*offset, i as u32 | Self::INDEX_HASH));
+            }
+        }
+    }
+
+    /// (leaves indexed, pool entries) — the shift-walk instrument.
+    pub fn input_ref_index_len(&self) -> usize {
+        self.input_ref_index.len()
     }
 
     /// Diagnostic pool sizes (array entries, hash entries) — the
@@ -638,16 +674,29 @@ impl AstArena {
 
         self.array_pool = new_a;
         self.hash_pool = new_h;
+        self.rebuild_input_ref_index();
         Some(PoolRemap {
             array: map_a,
             hash: map_h,
         })
     }
 
+    /// The hash-pool flag in an index slot.
+    const INDEX_HASH: u32 = 1 << 31;
+
+    /// Record a pushed pool node in the leaf index when it is a leaf.
+    #[inline]
+    fn index_leaf(&mut self, node: &AstNode, slot: u32) {
+        if let AstNode::InputRef { offset, .. } = node {
+            self.input_ref_index.push((*offset, slot));
+        }
+    }
+
     /// Store an untagged array; returns (start, length) in the pool.
     pub fn store_array(&mut self, items: &[AstNode]) -> (u32, u32) {
         let start = self.array_pool.len() as u32;
         for item in items {
+            self.index_leaf(item, self.array_pool.len() as u32);
             self.array_pool.push(ArrayPoolEntry {
                 value: item.clone(),
             });
@@ -761,6 +810,7 @@ impl AstArena {
                 (self.string_pool.len() - 1) as u32
             };
 
+            self.index_leaf(value, self.hash_pool.len() as u32 | Self::INDEX_HASH);
             self.hash_pool.push(HashPoolEntry {
                 key_pool_index,
                 value: value.clone(),
@@ -776,6 +826,7 @@ impl AstArena {
     #[inline]
     pub fn store_hash_indexed_key(&mut self, key_pool_index: u32, value: AstNode) -> (u32, u32) {
         let start = self.hash_pool.len() as u32;
+        self.index_leaf(&value, start | Self::INDEX_HASH);
         self.hash_pool.push(HashPoolEntry {
             key_pool_index,
             value,
@@ -816,6 +867,7 @@ impl AstArena {
     pub fn store_hash_indexed(&mut self, pairs: &[(u32, AstNode)]) -> (u32, u32) {
         let start = self.hash_pool.len() as u32;
         for (key_pool_index, value) in pairs {
+            self.index_leaf(value, self.hash_pool.len() as u32 | Self::INDEX_HASH);
             self.hash_pool.push(HashPoolEntry {
                 key_pool_index: *key_pool_index,
                 value: value.clone(),
