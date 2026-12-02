@@ -109,6 +109,10 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- The lazy edit frame — the memo keeps its keys across edits (#798 slice 11)
+- The step instrument reads its gates once, not per keystroke
+- The nesting walk borrows the tree and shares its paths — 4.0 -> 1.1 us/step ([#796](https://github.com/parsanol/parsanol-rs/pull/796))
+- The arena's leaf index — the span shift walks 8 bytes per leaf, not both pools whole (#796 slice 10)
 - The grammar's string-shape memo shared with the session; the run-width
   splice on the benchmark's leaf shapes (#796 slices 7-9)
 - The compaction budget is clamped to live and the 16x backstop stays
