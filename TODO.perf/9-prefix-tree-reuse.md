@@ -581,3 +581,12 @@ benchmarks/sota/results/2026-12-04-hull-then-scan.md. The budget after:
 begin_edit (the clamp/shift loop + the two relayouts) + arena shift 4 +
 probe 7-8 + patch 5 + compaction ~4 amortized. Next: the compaction
 budget A/B (FRAME_EDITS 32 -> 64/128), the arena shift, the patch.
+
+**The compaction budget, placed (2026-12-04): 32 stands.** Six
+interleaved legs per arm at load 4.7-8.1: FRAME_EDITS 64 is a LOSS
+(doc0 median 31.2 vs 27.6 us, main ahead 6/6; doc3 178.8 vs 167.7);
+16 is a wash within the noise (doc0 29.2 vs 29.4; doc3 183 vs 189).
+The per-step cost of a longer frame outweighs the compaction it
+defers, and a shorter frame buys nothing. Receipt
+benchmarks/sota/results/2026-12-04-frame-budget.md. Next measured
+re-tries: the arena shift (4 us) and the patch (5 us).
