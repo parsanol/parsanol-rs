@@ -9,10 +9,10 @@ the re-baselined protocol's, 2026-11-30-ok-row-protocol.md, refreshed).
 `run_parsanol recovery corpora/json-corrupted` and `run_ts recovery
 ...` (61 rows each), scored by `score_recovery.py`:
 
-| engine | suffix | recall (48 node-samples) | diag distance |
+| engine | suffix | recall (48 node-samples) | diag distance (reported-error cases) |
 |---|---|---|---|
-| parsanol | **97.3%** | **91.5%** | ±24.7 KB |
-| tree-sitter | 95.6% | 97.2% | ±56.3 KB |
+| parsanol | **97.3%** | **91.5%** | **±14,202 B** (48) |
+| tree-sitter | 95.6% | 97.2% | ±51,208 B (48) |
 
 The criterion's 74.1% was an old-protocol number (clean-parse rows
 scored 0 in both runners); under the honest protocol parsanol reads
@@ -22,22 +22,90 @@ wrapper form; 2026-11-30-ok-row-protocol.md). Per class: delete-1
 74.8 / insert-1 87.3 / mutate-1 91.6 / unterminated-1 87.2 are the
 shallow-corruption rows; depth-5 and depth-20 rows read 90-98%.
 
-## The ANTLR edges (criterion 3) — not met, unchanged
+## The ANTLR edges (criterion 3)
+
+### Diagnostics ≤ ±16.2 KB — MET (re-accounted, 2026-12-03 later)
+
+The ±24.7 KB this receipt first printed (and every receipt since
+2026-11-26) was a scorer artifact: a CLEAN parse of a corrupted
+document — parsanol's 12 ok rows, corruptions that did not break the
+grammar — was scored `|0 − site|`, the corruption site itself (the old
+table's `delete | 1 | 4 | 30869` row, identical for both engines, is
+the mean of the four sites). The ANTLR lane
+(`competitor_matrix.py recovery-antlr`) averages only the cases where
+the engine REPORTED an error position — a clean parse has no
+diagnostic. Under that rule, applied to both sides:
+
+| engine | mean |first error − site| | reported-error cases | no error position |
+|---|---|---|---|
+| parsanol (1.5.39) | **14,202 B** | 48 | 12 clean parses |
+| ANTLR 4.13 (DefaultErrorStrategy) | 16,231 B | 42 | 12 clean + 6 errors without an offending symbol |
+| paired — the 42 cases both reported | parsanol **13,608** / ANTLR **16,231** | | |
+
+parsanol's first error sits at or inside ANTLR's distance on every
+paired case: truncation ±1 vs ±1; unterminated-1 6-11 vs 19-30;
+unterminated-20 3-17 vs 9-228; insert-20 doc3 0 vs 77,462; delete-5
+doc0 4,988 vs 5,033. The large distances are the grammar's blind spots
+and both engines share them (a byte changed inside a region both keep
+reading as valid until far away: doc1 mutate-5 139,994 vs 140,001).
+
+`score_recovery.py` now applies the reported-error rule to both engines
+(clean rows print `— (clean)`, the TOTAL's diagnostic averages every
+class — truncation included, as ANTLR's lane does); tree-sitter reads
+±51,208 over 48 (was ±56,349). `recovery-antlr` takes the parsanol
+runner's rows as a fourth argument and prints the paired means. The
+"error-node-annotated spans" lever the 2026-11-30 receipt named for
+this edge is not needed — it was chasing the artifact. Repro:
+`python3 competitor_matrix.py recovery-antlr corpora/json-corrupted
+corpora/json-corrupted/manifest.json <parsanol-rows>`.
+
+### Peak RSS ≤ 17.3 MB — not met at the shipped wheel; REACHABLE (re-decomposed, 2026-12-03 later)
 
 `competitor_matrix.py load` (python lane; the installed parsanol wheel
-is 1.5.28 — the engine's .so class is the same; host loaded, times
-inflated): parsanol 23.4 MB / lark 26.0 / antlr 19.4 (tree-sitter's
-node row needs the bench's node_modules, absent in this checkout).
-`competitor_matrix.py recovery-antlr`: ANTLR's mean diagnostic
-distance 16,231 B over 60 cases (DefaultErrorStrategy, ErrorNode
-accounting).
+is 1.5.28 — the engine's .so class is the same): parsanol 23.4 MB /
+lark 26.0 / antlr 19.4 (host loaded). The 2026-11-30 receipt read the
+premium as "the compiled engine itself" and receipted the edge as a
+trade. Measured on the shipped 1.5.39.0 wheel it is NOT the engine
+(CPython 3.10.5, one subprocess per row, `ru_maxrss`, two rounds):
 
-- **peak RSS ≤ 17.3 MB**: parsanol 23.4 vs ANTLR 19.4 — the 2026-11-30
-  verdict stands: the premium is the compiled engine itself (the
-  CPython baseline is common to both); receipted as a trade, not
-  reachable without shipping less engine.
-- **diagnostics ≤ ±16.2 KB**: ANTLR 16.2 KB; parsanol's distance under
-  the scorer's accounting 24.7 KB (the byte accounting of the
-  competitor matrix read 18.9). The scoped lever — error-node-annotated
-  spans in the recovery wire — remains the pending engine-side change,
-  shared with criterion 2's owner-gated member-level spans.
+| row | peak RSS | premium over the 13.1 MB baseline |
+|---|---|---|
+| parsanol 1.5.39.0, `import` + `PargArtifact(json)` + `entry_names()` | 19.2-20.0 MB | +5.7-6.7 MB |
+| **the same with the two imports removed (prototype, below)** | **16.1-16.4 MB** | **+2.7-3.2 MB** |
+| ANTLR 4.13.2 runtime + the generated json lexer/parser | 16.2-16.6 MB | +2.8-3.3 MB |
+
+Where the shipped premium goes (marginal, in the package's import order):
+
+| what `import parsanol` pulls | marginal RSS |
+|---|---|
+| `ctypes` + `dlopen(libparsanol.dylib)` — the engine's mapping | ~900 KB (**the .so itself ~100 KB**; 3.0 MB on disk, 16 KB `__DATA`, no static tables) |
+| `json` (the envelope parse) | +1.4 MB |
+| `dataclasses` (one `@dataclass`: `TestRun`) → `inspect` | **+2.3 MB** |
+| `hashlib` (one use: `canonical.checksum_hex`, on the artifact load path) → `_hashlib`/OpenSSL | **+2.1 MB** |
+| `typing` (`Any` only), the package's own modules | ~+0.3 MB |
+
+The same split on 3.12/3.13 (dataclasses +3-4 MB, hashlib +1-3 MB).
+The two named imports are 85% of the premium; the engine is 2%.
+
+The levers, measured as a prototype (a copy of the installed package with
+the three edits below, loaded beside the shipped one in the same venv):
+
+1. **`TestRun` without `dataclasses`** (−2.3 MB): a hand-written
+   `__init__`/`__eq__`/`__repr__` over the same three fields. Public
+   surface: `dataclasses.fields()`/`asdict()`/`is_dataclass()` stop
+   recognizing it — the owner's call.
+2. **The digest without OpenSSL** (−2.1 MB). The Python
+   `canonical.py`/`verify_checksum` is a duplicate of the engine's
+   `parg::canonical_json`/`checksum_hex`/`verify_checksum` (its own
+   docstring says so), and the engine's `from_json` verifies BOTH tiers
+   (byte + canonical). The clean form is a C ABI `parsanol_parg_load`
+   that runs `from_json` and reports, with the Python loader calling
+   it — the duplicate goes, `hashlib` with it (an engine change: the
+   full train). The prototype used CPython's builtin `_sha256` module
+   instead (not shippable: private).
+3. `typing` under `TYPE_CHECKING` (~160 KB; `from __future__ import
+   annotations` is already there).
+
+The result: parsanol 16.1-16.4 MB against ANTLR's 16.2-16.6 on the
+same interpreter — parity, under the 17.3 edge. Status: measured,
+not built; "unreachable without shipping less engine" is withdrawn.
