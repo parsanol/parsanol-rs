@@ -19,7 +19,14 @@ MANIFEST = json.load(open(os.path.join(ROOT, "ENGINE-COMPAT.json")))
 
 
 def get(url):
-    request = urllib.request.Request(url, headers={"User-Agent": "parsanol-compat-check"})
+    # api.github.com is anonymous-rate-limited per IP, and hosted
+    # runners share IPs: the tag lookup died with HTTP 403 on the
+    # 1.5.39 train's main run. Authenticate when CI provides a token.
+    headers = {"User-Agent": "parsanol-compat-check"}
+    token = os.environ.get("GITHUB_TOKEN")
+    if token and url.startswith("https://api.github.com/"):
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request, timeout=30) as response:
         return json.load(response)
 
