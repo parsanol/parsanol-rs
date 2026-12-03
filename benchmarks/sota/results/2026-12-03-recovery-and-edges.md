@@ -125,7 +125,23 @@ to take OpenSSL off the load leg were built and measured:
 | ANTLR 4.13.2, same interpreter | 16.3-16.5 MB | +2.7-3.1 MB |
 
 **The edge is met on the load leg: 15.8-16.4 MB ≤ 17.3, at ANTLR's
-parity.** The published wheel carries it with the next python release
-(a py-only release: `publish.yml` takes its version from pyproject.toml
-— the number is the owner's). "Unreachable without shipping less
-engine" is withdrawn.
+parity.** "Unreachable without shipping less engine" is withdrawn.
+
+**PUBLISHED (py 1.5.39.1, python#95 — the python patch over the 1.5.39
+engine, a99691a; `publish.yml`, 2026-12-03).** A fresh venv, the wheel
+from PyPI, ANTLR 4.13.2 beside it, CPython 3.10.5, three rounds, one
+subprocess per row:
+
+| row (the published wheel) | peak RSS | premium |
+|---|---|---|
+| **parsanol 1.5.39.1, `import` + `PargArtifact` + `entry_names`** | **15.3-15.5 MB** | **+2.0-2.8 MB** |
+| ANTLR 4.13.2 runtime + the generated json lexer/parser | 15.8-16.0 MB | +2.5-3.3 MB |
+
+**15.3-15.5 MB ≤ 17.3 — the RSS edge is met on the published wheel, at
+ANTLR's parity.** The replay: the offset-bearing shape of `{"k": [1, 2,
+"x"]}`, `run_tests` 18/18 ok, a tampered envelope rejected at load
+(`checksum mismatch`), `TestRun` still a dataclass. The publish run's
+ubuntu audit hit the upload race ("PyPI served 1.5.39.0" seconds after
+the upload; macOS and Windows passed) and was re-queued once the index
+served 1.5.39.1. Scratch consumer under `~/src/parsanol/scratch/` (the
+day's `/tmp` scratch was wiped once mid-afternoon).
