@@ -19,9 +19,19 @@ the nesting walk borrows the tree and shares its paths (rs#811).
 | frame compaction (amortized, every 32nd edit) | — | — | ~4 |
 | **total** | 57-66 | 57-59 | **27-31** |
 
-The quiet bake of the eager build (load 4.35, 2026-12-03 03:09) read
-doc0 p50 66.7 us / doc3 790 us; the frame's quiet bake lands at the
-merged state.
+## The quiet-host bake (rs#812's build, load 3.9-4.0, 2026-12-03 05:27)
+
+| trace | parsanol p50 (3 legs doc0 / 2 legs doc3) | tree-sitter p50 | ratio | identity |
+|---|---|---|---|---|
+| doc0 (13 KB) | **26.1** / 30.3 / 34.8 us | 11.9 us | 2.2x | 0 / 0 / 0 |
+| doc3 (152 KB) | **160** / 164 us | 81.3 us | 2.0x | 0 / 0 |
+
+The eager arm in the same quiet window (load 4.5): doc0 60.5-60.7 us,
+doc3 769-770 us — the frame's quiet ratio **2.3x / 4.8x**. The round's
+opening quiet bake (the 1.5.38 eager build, load 4.35, 03:09) read
+doc0 66.7 us / doc3 790 us against tree-sitter's 12.3 / 87: the gap
+5.4x / 9.1x -> **2.2x / 2.0x**. Criterion 1's band (tree-sitter's
+14.3 us doc0 p50) is not reached: 26.1 us at the quiet host.
 
 ## The A/B (same build, `PARG_NO_LAZY_FRAME` the eager arm, three interleaved legs each)
 
