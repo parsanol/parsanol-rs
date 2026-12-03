@@ -519,3 +519,39 @@ loads per entry into a dense table past L1), the candidate evaluation
 (2 us: the token detection's tree walks) and the patch (5 us: the
 tree copies). None is architectural; the prune no longer bounds the
 step. Acceptance unchanged: doc0 quiet p50 at tree-sitter's band.
+
+## The frame's per-edit diet (2026-12-03, later): the next lever, designed; measurement pending a quiet host
+
+Reading `register` against the step budget (begin_edit 2-5 us, of
+which the union index 2.7 and the two piecewise tables 1.7): every
+edit clones and sorts the record list twice, allocates the two point
+lists and six `PieceShift` vectors, and rebuilds the kill index — an
+O(n^2) prefix-union table (`rebuild_stabs`: n <= 32 regions, each a
+copy of the merged union grown one kill at a time; six more vectors).
+The table exists so the probe's kill predicate is two interval stabs
+(O(log K)); it is rebuilt whole every edit because the older kills'
+CURRENT intervals move with each edit (the clamp/shift loop), which
+stales every stored union.
+
+Two cuts, in order of certainty:
+
+1. **Buffer reuse (no algorithm change).** `PieceShift::build_into`
+   over the frame's own storage; the record copies, the point lists
+   and the stab vectors become frame-owned scratch (`clear()` +
+   `reserve()`). ~16 allocations per edit -> 0 after warmup; the
+   sorts stay (n <= 32). Guarded by `cache::frame_differential`.
+2. **The hull-then-scan kill predicate.** With the frame bounded at
+   32 kills, the probe can test "does any kill of my prefix meet the
+   span" by a scan (<= 32 x 2 comparisons, ~30-60 ns) behind a
+   per-prefix bounding hull (min start / max end: one compare rejects
+   most lookups) — deleting `rebuild_stabs` (-2.7 us per edit) at the
+   price of a scan on the probe path (tens of lookups per step: up to
+   +1-2 us). A measured A/B decides; the differential decides
+   exactness. If the scan loses, the per-prefix hull alone still
+   lets `rebuild_stabs` skip the flat copies for prefixes whose hull
+   the lookup misses.
+
+Neither is built: the host read load 118-467 through the day (no
+interleaved A/B is honest there), and the campaign's law is a
+measured re-try. Both ride the first quiet window with criterion 4's
+re-bakes.
