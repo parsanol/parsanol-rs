@@ -159,6 +159,20 @@ jobs:
             corpus/conformance/recovery_resync_declared.json "a=1;b=2;@@junk@@;c=3;d=4;" | tee /tmp/c-fail.out
           grep -q '"ok":false' /tmp/c-fail.out
           grep -q '@@junk@@;' /tmp/c-fail.out
+      - name: Compile and run the C load consumer
+        run: |
+          cc parsanol-ffi/examples/parg_load.c -I parsanol-ffi/include \
+            -o /tmp/parg_load_c -L target/release -lparsanol
+          LD_LIBRARY_PATH=target/release /tmp/parg_load_c \
+            corpus/conformance/recovery_resync_declared.json | tee /tmp/c-load.out
+          grep -q '"ok":true' /tmp/c-load.out
+          # A key the producer did not seal fails the canonical tier.
+          python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); d["tampered"] = 1; json.dump(d, open("/tmp/tampered.json", "w"))' \
+            corpus/conformance/recovery_resync_declared.json
+          if LD_LIBRARY_PATH=target/release /tmp/parg_load_c /tmp/tampered.json 2> /tmp/c-load-err.out; then
+            echo "a tampered artifact loaded"; exit 1
+          fi
+          grep -q 'checksum mismatch' /tmp/c-load-err.out
       - name: Compile and run the C++ consumer
         run: |
           c++ -std=c++17 parsanol-ffi/examples/parg_parse.cpp -I parsanol-ffi/include \

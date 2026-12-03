@@ -802,6 +802,40 @@ pub unsafe extern "C" fn parsanol_parg_error(
     }
 }
 
+/// Load and verify an artifact through the path every parse takes
+/// (`PargArtifact::from_json`: the byte tier, then the canonical tier)
+/// without parsing input. A host that mirrors the canonical form in its
+/// own language calls this instead and stays identical to the engine by
+/// construction. Returns an owned JSON `{"ok":true,"entries":[...]}`
+/// or NULL with last_error set.
+///
+/// # Safety
+/// `envelope_json` must be a non-NULL valid UTF-8 C string. Free a
+/// non-NULL result exactly once with `parsanol_parg_free`.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_load(envelope_json: *const c_char) -> *mut c_char {
+    let result = (|| -> Result<serde_json::Value, String> {
+        if envelope_json.is_null() {
+            return Err("envelope must be non-NULL".into());
+        }
+        let text = CStr::from_ptr(envelope_json)
+            .to_str()
+            .map_err(|e| e.to_string())?;
+        let artifact = crate::parg::PargArtifact::from_json(text).map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({ "ok": true, "entries": artifact.entry_names() }))
+    })();
+    match result {
+        Ok(value) => {
+            c_set_error("");
+            to_c(value.to_string())
+        }
+        Err(error) => {
+            c_set_error(&error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// Parse a checksum-verified artifact entry with an explicit policy:
 /// 0 = Strict (the existing default), 1 = Parslet. Returns an owned JSON
 /// envelope `{ok:true,shape:...}` or `{ok:false,error:{offset,ranked}}`.
@@ -1334,6 +1368,34 @@ mod tests {
             parsanol_parg_parse_recovering(tampered.as_ptr(), entry.as_ptr(), input.as_ptr())
         }
         .is_null());
+    }
+
+    #[test]
+    fn test_parg_load_verifies_without_parsing() {
+        let envelope = CString::new(minimal_envelope()).unwrap();
+        let loaded = unsafe { parsanol_parg_load(envelope.as_ptr()) };
+        assert!(!loaded.is_null());
+        let wire = unsafe { CStr::from_ptr(loaded) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(wire.contains(r#""ok":true"#), "load wire: {wire}");
+        assert!(wire.contains(r#""main""#), "entries: {wire}");
+        unsafe { parsanol_parg_free(loaded) };
+
+        // The canonical tier: a key the producer did not seal.
+        let tampered = CString::new(minimal_envelope().replace(
+            r#""default_entry":"main""#,
+            r#""default_entry":"main","extra":1"#,
+        ))
+        .unwrap();
+        assert_ne!(tampered, envelope, "the tamper must change the text");
+        assert!(unsafe { parsanol_parg_load(tampered.as_ptr()) }.is_null());
+        let error = unsafe { CStr::from_ptr(parsanol_c_last_error()) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(error.contains("checksum mismatch"), "last_error: {error}");
+
+        assert!(unsafe { parsanol_parg_load(ptr::null()) }.is_null());
     }
 
     #[test]

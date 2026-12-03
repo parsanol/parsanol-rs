@@ -39,6 +39,13 @@ char *parsanol_parg_parse(const char *grammar_or_envelope_json,
 char *parsanol_parg_error(const char *grammar_or_envelope_json,
                           const char *input);
 
+/* Load and verify an artifact exactly as every parse does (the byte
+ * tier, then the canonical tier) without parsing input — a host that
+ * mirrors the canonical form in its own language calls this instead.
+ * {ok: true, entries: [...]} (owned; parsanol_parg_free), or NULL with
+ * parsanol_c_last_error set. */
+char *parsanol_parg_load(const char *envelope_json);
+
 /* Recovery envelope JSON (owned; parsanol_parg_free), never fails hard:
  *   success  -> {ok: true, shape: <tree>}
  *   failure  -> {ok: false, partial, error, resyncs, captures,
