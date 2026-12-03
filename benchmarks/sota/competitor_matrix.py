@@ -21,7 +21,7 @@ algorithm running on Lark's puppet, not Lark's recovery. The cell stays NA
 rather than measure a harness we wrote ourselves.
 
 Usage:
-  python3 competitor_matrix.py recovery-antlr <corrupted-dir> <manifest>
+  python3 competitor_matrix.py recovery-antlr <corrupted-dir> <manifest> [<parsanol-recovery-rows>]
   python3 competitor_matrix.py incremental <trace.json> <doc.json>
   python3 competitor_matrix.py load
 """
@@ -117,7 +117,28 @@ def recovery_antlr(corrupted_dir: str, manifest_path: str):
     if covs:
         print(f"  mean suffix coverage: {sum(covs) / len(covs) * 100:.1f}%")
     if diags:
-        print(f"  mean diagnostic distance: {sum(diags) / len(diags):.0f} bytes")
+        print(f"  mean diagnostic distance: {sum(diags) / len(diags):.0f} bytes "
+              f"over {len(diags)} reported-error cases ({len(rows) - len(diags)} without an error position)")
+    if len(sys.argv) > 4:
+        # Paired with the parsanol recovery runner's rows (the same
+        # reported-error rule on both sides; clean parses pair with
+        # nothing). The parsanol fail rows are `name len covered false
+        # first_err spans`.
+        par = {}
+        for line in Path(sys.argv[4]).read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[3] == "false":
+                par[parts[0]] = int(parts[4])
+        sites = {c["file"]: min(c["corruption_sites"]) for c in manifest["cases"]}
+        pairs = [
+            (r["diag_distance"], abs(par[r["file"]] - sites[r["file"]]))
+            for r in defined
+            if r["diag_distance"] is not None and r["file"] in par
+        ]
+        if pairs:
+            print(f"  paired, parsanol reported too ({len(pairs)} cases): "
+                  f"ANTLR {sum(a for a, _ in pairs) / len(pairs):.0f} / "
+                  f"parsanol {sum(p for _, p in pairs) / len(pairs):.0f} bytes")
 
 
 # --- the incremental leg (full-reparse floor) -------------------------------

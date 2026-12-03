@@ -99,10 +99,15 @@ def main():
              "p_recall": [], "t_recall": [], "suffix_defined": True},
         )
         row["n"] += 1
-        # parsanol's diagnostic is the failure offset (covered is
-        # consumed bytes, a different quantity)
-        row["p_diag"].append(abs((p["first_err"] if p["first_err"] is not None else p["pos"]) - site))
-        row["t_diag"].append(abs((t["first_err"] or 0) - site))
+        # The diagnostic distance is defined only where the engine
+        # REPORTED an error position; a clean parse has no diagnostic
+        # (the ANTLR lane's rule -- competitor_matrix.py recovery-antlr
+        # averages its reported-error cases only). Counting a clean
+        # parse as |0 - site| scored it at the site itself.
+        if p["first_err"] is not None:
+            row["p_diag"].append(abs(p["first_err"] - site))
+        if t["first_err"] is not None:
+            row["t_diag"].append(abs(t["first_err"] - site))
         # Structure recall (the TED-precursor family): recovered node
         # SPANS past the site, matched by containment — a recovered
         # span counts when it covers a ground-truth value span within
@@ -148,12 +153,14 @@ def main():
             ps = tsuf = "—"
         pr = f"{statistics.mean(row['p_recall']) * 100:.1f}%" if row["p_recall"] else "—"
         tr = f"{statistics.mean(row['t_recall']) * 100:.1f}%" if row["t_recall"] else "—"
+        pd = f"{statistics.mean(row['p_diag']):.0f} ({len(row['p_diag'])})" if row["p_diag"] else "— (clean)"
+        td = f"{statistics.mean(row['t_diag']):.0f} ({len(row['t_diag'])})" if row["t_diag"] else "— (clean)"
         print(
             f"| {cls} | {depth} | {row['n']} "
-            f"| {statistics.mean(row['p_diag']):.0f} "
+            f"| {pd} "
             f"| {ps} "
             f"| {pr} "
-            f"| {statistics.mean(row['t_diag']):.0f} "
+            f"| {td} "
             f"| {tsuf} "
             f"| {tr} |"
         )
@@ -161,18 +168,22 @@ def main():
     all_rows = [r for r in per_class.values() if r["suffix_defined"]]
     p_all = [x for r in all_rows for x in r["p_suffix"]]
     t_all = [x for r in all_rows for x in r["t_suffix"]]
-    pd_all = [x for r in all_rows for x in r["p_diag"]]
-    td_all = [x for r in all_rows for x in r["t_diag"]]
+    # The diagnostic is defined for every class (truncation included);
+    # the suffix and the recall are not.
+    pd_all = [x for r in per_class.values() for x in r["p_diag"]]
+    td_all = [x for r in per_class.values() for x in r["t_diag"]]
     pr_all = [x for r in all_rows for x in r["p_recall"]]
     tr_all = [x for r in all_rows for x in r["t_recall"]]
     print()
+    pd = f"diag±{statistics.mean(pd_all):.0f} over {len(pd_all)} reported-error cases" if pd_all else "no reported error"
+    td = f"diag±{statistics.mean(td_all):.0f} over {len(td_all)}" if td_all else "diag n/a"
     print(
         f"TOTAL: parsanol suffix {statistics.mean(p_all) * 100:.1f}% "
-        f"(diag±{statistics.mean(pd_all):.0f}, recall "
-        + (f"{statistics.mean(pr_all) * 100:.1f}% over {len(pr_all)} node-samples)" if pr_all else "none recovered — non-spine grammars produce no partial structure (rs#539)")
+        f"({pd}, recall "
+        + (f"{statistics.mean(pr_all) * 100:.1f}% over {len(pr_all)} node-samples" if pr_all else "none recovered — non-spine grammars produce no partial structure (rs#539)")
         + ") | "
         f"tree-sitter suffix {statistics.mean(t_all) * 100:.1f}% "
-        f"(diag±{statistics.mean(td_all):.0f}, recall {statistics.mean(tr_all) * 100:.1f}%"
+        f"({td}, recall {statistics.mean(tr_all) * 100:.1f}%"
         + (f" over {len(tr_all)} cases)" if tr_all else ")")
     )
 
