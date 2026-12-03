@@ -73,7 +73,7 @@ The 11-30 row (load 3.6-4.0) read bsi 117.9 us / 1787 ns/B, identity
 `4b0472e606a2a216` — the same inputs, a different shape hash and
 3.5-5x the time. `bake_flavor` calls `artifact.parse_shape` per case:
 at identifier scale it measures the per-parse FIXED cost — and that
-row's engine predates the 1.5.36 tag.
+row comes from no tagged build (below).
 **No regression from the frame round: 1.5.37 == 1.5.39 on these
 flavors.** The same harness built at `parsanol-v1.5.37` (e86cae9) and
 interleaved against main's build, three legs each, load 7.7-11.5:
@@ -81,16 +81,17 @@ bsi identity `85a8617178316d1a` both arms, 467-486 us vs 468-479 us;
 nist identity `5bc7ffc530fbfbaf` both arms, 3.34-3.46 ms vs 3.34-3.51
 ms — the same shapes and the same cost.
 
-**The finding (TODO.perf/13): the per-parse FIXED cost on
-identifier-scale inputs tripled before 1.5.36.** The 11-30 row was
-baked before the 1.5.36 (268c849, 2026-12-01 07:08 +0800) and 1.5.37
-tags, from a build the receipt does not name; neither tag reproduces
-its shape hash or its 117.9 us. `artifact.parse_shape` on a ~13-byte
-identifier reads ~83 us per parse today against ~24 us then — a
-+60 us fixed cost independent of input size, on the same artifacts and
-corpora. The bisection range is the 1.5.35 train (1fa5302, the
-for_input sizing) to 1.5.36 (268c849, the bounded-probe gate); the
-repro is the command above. Not resolved here: the fresh-parse p50 on
-doc0/doc3 moved only +5-8% (1.53-1.59 ms / 18.8-19.8 ms), so the cost
-is visible only at identifier scale — where every small-input consumer
-pays it.
+**Resolved (TODO.perf/13): no regression — the 11-30 row is not
+reproducible from any tagged engine.** The first reading of this
+section (a fixed cost that tripled between the 1.5.35 and 1.5.36
+trains) was wrong; the bisection killed it. The same harness built at
+every tag from 1.5.20 (2026-11-25) through 1.5.39 reads the identical
+identity hash and the same cost (bsi 436-480 us for its 5 cases:
+1.5.20 442.9, 1.5.25 451.0, 1.5.30 436.3, 1.5.33 463.0, 1.5.34 469.7,
+1.5.35 480.4, 1.5.37 467-486, 1.5.39 468-479). The 11-30 row's build
+was stale or otherwise not what its receipt describes. **The 11-30
+P3(a) numbers are withdrawn as a comparator; this window's row stands.**
+The observation that remains: `artifact.parse_shape` constructs a
+parser per call — ~90 us per ~13-byte identifier, flat across two weeks
+of trains, invisible on large inputs — the artifact API's per-call fixed
+cost, a lever for a caller that needs it, not a defect.

@@ -1113,7 +1113,7 @@ ByteDispatch 17% + Call/Return 8.6% + the member/object loop share
 json ~0.037 → ~0.030-0.032 µs/B projected — AT the gate, not
 through it; through the gate needs option A's shape.
 
-## Finding 2026-12-03: the per-parse FIXED cost at identifier scale tripled before 1.5.36 (OPEN)
+## Finding 2026-12-03: the per-parse fixed cost at identifier scale -- RESOLVED, no regression
 
 P3(a)'s wide bake re-run in the quiet window
 (`bake_flavor <pg-mode-five>/artifacts/{bsi,nist}.json identifier
@@ -1123,17 +1123,23 @@ corpora unchanged since 2026-11-01, the harness unchanged since
 nist 3,336 us / 6877 ns/B, identity `5bc7ffc530fbfbaf`. The 2026-11-30
 row read bsi 117.9 us / 1787 ns/B, identity `8a78561b692f1071`; nist
 675.3 us / 1392 ns/B, identity `4b0472e606a2a216` — the same inputs,
-a different shape hash, 3.5-5x the time. Neither the 1.5.36 nor the
-1.5.37 tag reproduces that row; 1.5.37 and 1.5.39 agree exactly
-(interleaved A/B, three legs: bsi 467-486 vs 468-479 us, nist
-3.34-3.46 vs 3.34-3.51 ms, the hashes identical both arms).
+a different shape hash, 3.5-5x the time.
 
-What it measures: `artifact.parse_shape` per case — a ~13-byte
-identifier reads ~83 us per parse today against ~24 us on the 11-30
-build: a +60 us fixed cost independent of input size. The doc0/doc3
-fresh-parse p50 moved only +5-8% (1.53-1.59 ms / 18.8-19.8 ms), so the
-cost hides on large inputs and lands whole on every small-input
-consumer. The bisection range is the 1.5.35 train (1fa5302, the
-for_input sizing / the splice-probe warmth fix) to 1.5.36 (268c849,
-the bounded-probe integrity gate); the 11-30 receipt does not name its
-engine build. Receipt: benchmarks/sota/results/2026-12-03-quiet-bake-frame-build.md.
+The first reading here (a tripled fixed cost between the 1.5.35 and
+1.5.36 trains) was WRONG, and the bisection killed it: the same harness
+built at every tag from 1.5.20 (2026-11-25) through 1.5.39 reads the
+identical identity hash and the same cost (bsi 436-480 us for its 5
+cases; 1.5.37 vs 1.5.39 interleaved over three legs identical). No
+tagged engine reproduces the 11-30 row; its build was stale or
+otherwise not what the receipt describes, and the receipt does not
+name it. The 11-30 P3(a) numbers are WITHDRAWN as a comparator; today's
+row (rs#822) is the standing one.
+
+What stands as an observation, not a regression: `artifact.parse_shape`
+constructs a parser per call — a ~13-byte identifier reads ~90 us per
+parse (436-480 us for bsi's 5 cases), flat across two weeks of engine
+trains. That is the artifact API's per-call fixed cost, invisible on
+large inputs (+0 on the doc0/doc3 fresh p50 across the same tags) and
+whole on every small-input consumer; a lever (construct once, reuse
+the session) for a caller that needs it, not a defect.
+Receipt: benchmarks/sota/results/2026-12-03-quiet-bake-frame-build.md.
