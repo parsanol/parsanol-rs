@@ -87,25 +87,33 @@ Where the shipped premium goes (marginal, in the package's import order):
 The same split on 3.12/3.13 (dataclasses +3-4 MB, hashlib +1-3 MB).
 The two named imports are 85% of the premium; the engine is 2%.
 
-The levers, measured as a prototype (a copy of the installed package with
-the three edits below, loaded beside the shipped one in the same venv):
+**Lever 1 LANDED (python#94): `TestRun` resolves lazily.** The class is a
+`@dataclass` only `PargArtifact.run_tests` builds; it moves to its own
+module and resolves through a PEP 562 `__getattr__` (the package's own
+`__version__` precedent) — `parsanol.TestRun`,
+`parsanol.artifact.TestRun`, `is_dataclass()`, `fields()`, `asdict()`
+unchanged; `dataclasses`/`inspect` import only when a caller names it.
+`hashlib` imports inside `checksum_hex` (a bare `import parsanol` no
+longer loads OpenSSL); `typing` sits under `TYPE_CHECKING`. Measured
+on the branch, CPython 3.10.5, three rounds: parsanol **17.4-18.1 MB**
+(shipped 19.3-20.0) beside ANTLR 4.13.2's 16.1-16.9 — −2.0 MB; the
+premium +6.1-6.4 → +4.1-4.5 MB. Spec: `tests/test_load_gate.py`.
 
-1. **`TestRun` without `dataclasses`** (−2.3 MB): a hand-written
-   `__init__`/`__eq__`/`__repr__` over the same three fields. Public
-   surface: `dataclasses.fields()`/`asdict()`/`is_dataclass()` stop
-   recognizing it — the owner's call.
-2. **The digest without OpenSSL** (−2.1 MB). The Python
-   `canonical.py`/`verify_checksum` is a duplicate of the engine's
-   `parg::canonical_json`/`checksum_hex`/`verify_checksum` (its own
-   docstring says so), and the engine's `from_json` verifies BOTH tiers
-   (byte + canonical). The clean form is a C ABI `parsanol_parg_load`
-   that runs `from_json` and reports, with the Python loader calling
-   it — the duplicate goes, `hashlib` with it (an engine change: the
-   full train). The prototype used CPython's builtin `_sha256` module
-   instead (not shippable: private).
-3. `typing` under `TYPE_CHECKING` (~160 KB; `from __future__ import
-   annotations` is already there).
+**Lever 2 is a DESIGN DECISION, not a cut: the mirror's OpenSSL on the
+load path (the remaining ~1.3 MB).** The package verifies the envelope
+at construction through its Python mirror of `parg::verify_checksum`,
+and construction loads NO engine by design — the library is lazy
+(`test_library_path_constructor_is_lazy_and_independent` pins
+`_lib is None` after construction; the load leg never dlopens today).
+The engine's `from_json` already verifies both checksum tiers, so the
+duplicate could go — but only by loading the engine at construction
+(a C ABI `parsanol_parg_load` entry, drafted with its spec), which
+trades the lazy-load contract (and the engine-free artifact reader)
+for −2.1 MB. The alternatives: CPython's private builtin `_sha256`/
+`_sha2` module (no contract change, a private-module dependency), or
+the status quo. A prototype with both levers reads 16.1-16.4 MB
+against ANTLR's 16.2-16.6 — parity, under the 17.3 edge. The owner
+chooses; the edge is reachable and its price is named.
 
-The result: parsanol 16.1-16.4 MB against ANTLR's 16.2-16.6 on the
-same interpreter — parity, under the 17.3 edge. Status: measured,
-not built; "unreachable without shipping less engine" is withdrawn.
+Status: lever 1 landed, rides the next wheel; lever 2 owner-gated.
+"Unreachable without shipping less engine" is withdrawn.
