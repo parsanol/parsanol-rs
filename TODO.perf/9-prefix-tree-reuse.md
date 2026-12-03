@@ -568,3 +568,16 @@ closes unmerged. Cut 2 (the hull-then-scan kill predicate, deleting
 benchmarks/sota/results/2026-12-03-quiet-bake-frame-build.md (which
 also carries the comparator at the window: doc0 31.6 us vs
 tree-sitter 12.1-12.8, doc3 187 vs 84.6 — the gap 2.5x / 2.2x).
+
+**Cut 2 LANDED (2026-12-04, rs#824): the hull-then-scan kill predicate.**
+The O(edits^2) `rebuild_stabs` union index is gone (+53/-92): the
+predicate is a bounding box per view, then a scan of the suffix's kills
+(`killed_scan`'s per-kill rule) — exact under the three differentials.
+The quiet-window A/B (eight interleaved legs per arm, load 4.3-6.9):
+doc0 hull ahead in 6 of 8 (medians 30.8 -> 29.9 us), doc3 a wash;
+identity 0, reused/spliced identical in all 32 runs. Merged as a
+simplification with a small, consistent doc0 win; receipt
+benchmarks/sota/results/2026-12-04-hull-then-scan.md. The budget after:
+begin_edit (the clamp/shift loop + the two relayouts) + arena shift 4 +
+probe 7-8 + patch 5 + compaction ~4 amortized. Next: the compaction
+budget A/B (FRAME_EDITS 32 -> 64/128), the arena shift, the patch.
