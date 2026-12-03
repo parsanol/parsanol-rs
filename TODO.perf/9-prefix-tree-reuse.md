@@ -555,3 +555,16 @@ Neither is built: the host read load 118-467 through the day (no
 interleaved A/B is honest there), and the campaign's law is a
 measured re-try. Both ride the first quiet window with criterion 4's
 re-bakes.
+
+**Cut 1 measured in the window (2026-12-03 ~23:40, load 4.6-5.7):
+a WASH — falsified.** rs#820 (exact under the differential, 9/9) ran
+eight interleaved legs per arm against main: doc0 base median 31.6 us
+vs reuse 33.3; doc3 187 vs 190; identity 0 in all 32 runs, reused and
+spliced identical. The ~16 per-edit allocations were free (the
+allocator's fast path); the per-edit cost the step budget attributes
+to `begin_edit` is the O(n^2) `rebuild_stabs`, not the tables. rs#820
+closes unmerged. Cut 2 (the hull-then-scan kill predicate, deleting
+`rebuild_stabs`) is the next measured re-try; receipt
+benchmarks/sota/results/2026-12-03-quiet-bake-frame-build.md (which
+also carries the comparator at the window: doc0 31.6 us vs
+tree-sitter 12.1-12.8, doc3 187 vs 84.6 — the gap 2.5x / 2.2x).
