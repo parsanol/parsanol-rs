@@ -590,3 +590,24 @@ The per-step cost of a longer frame outweighs the compaction it
 defers, and a shorter frame buys nothing. Receipt
 benchmarks/sota/results/2026-12-04-frame-budget.md. Next measured
 re-tries: the arena shift (4 us) and the patch (5 us).
+
+**The arena shift (4 us), read against its floor (2026-12-04).**
+`shift_input_refs` scans the whole leaf index and writes the pool node
+of every leaf at or after the edit: on doc0 ~5k index entries read
+sequentially and ~2.5k scattered pool writes — about 1.6 ns per
+written leaf, L1/L2 speed already. Two designs were read to the ground
+before building: (a) the lazy shift (record the shift, translate on
+read, as the frame does) — the arena's accessors return `&AstNode`
+INTO the pool and 22 sites read `InputRef { offset }` by value, so a
+translation would return owned nodes on the hot read path for every
+consumer, fresh parses included; (b) a sorted leaf index (binary
+search, suffix-only) — saves only the prefix scan (~1 us) and pays a
+per-step merge of the suffix reparse's new leaves (O(leaves), more than
+it saves). Neither is built: the pass is within ~1 us of what the
+eager rule costs, and the remaining step (doc0 ~28 us at the quiet
+window: probe 7-8, patch 5, begin_edit ~2, arena shift 4, compaction
+~4 amortized) has no single lever worth 2x. Criterion 1's 14.3 us band
+needs the probe's bridge tail or the patch (the tree copies), each an
+architectural change to the splice; the named micro-levers are
+exhausted: buffer reuse (wash), the union index (landed), the
+compaction budget (32 optimal), the arena shift (at its floor).
