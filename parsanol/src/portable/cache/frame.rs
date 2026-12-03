@@ -151,42 +151,6 @@ pub struct FrameEdit {
     pub kill_to_end: bool,
 }
 
-/// Merge `[lo, hi)` into a sorted disjoint list of intervals.
-fn merge_in(list: &mut Vec<(u32, u32)>, lo: u32, hi: u32) {
-    let mut lo = lo;
-    let mut hi = hi;
-    let mut i = 0;
-    while i < list.len() {
-        let (a, b) = list[i];
-        if b < lo || a > hi {
-            i += 1;
-            continue;
-        }
-        lo = lo.min(a);
-        hi = hi.max(b);
-        list.remove(i);
-    }
-    let at = list.partition_point(|p| p.0 < lo);
-    list.insert(at, (lo, hi));
-}
-
-/// Whether the half-open span `[p, e)` meets a sorted disjoint list
-/// under the eager rule (`end >= lo && pos < hi`; a zero-width span at
-/// `p` dies inside an interval and on its lower bound).
-#[inline]
-fn meets(list: &[(u32, u32)], p: u32, e: u32) -> bool {
-    let i = list.partition_point(|&(_, hi)| hi <= p);
-    i < list.len() && list[i].0 <= e
-}
-
-/// Whether the point `p` lies in a sorted disjoint list's half-open
-/// interval.
-#[inline]
-fn contains_point(list: &[(u32, u32)], p: u32) -> bool {
-    let i = list.partition_point(|&(lo, _)| lo <= p);
-    i > 0 && list[i - 1].1 > p
-}
-
 /// One edit's straddler kill. Two views of the eager rule, because
 /// neither alone is exact under the frame: an entry whose span contains
 /// an inserted byte has no faithful frame interval (its frame span is
@@ -220,17 +184,16 @@ pub(super) struct EditFrame {
     /// The straddler kills in edit order. An entry is subject to the
     /// kills it is older than (`idx < before`), and `before` never
     /// decreases along the edit order — so the applicable kills are a
-    /// SUFFIX, and each view is an interval stab over that suffix:
-    /// `unions_cur[s]` is the merged, disjoint union of the current
-    /// extents of the kills `s..`, `unions_frame[s]` the same of their
-    /// old frame intervals, both flat with `off[s]` the start of
-    /// suffix `s` (an entry dies on a view iff its span meets the
-    /// union). The unions are short: edits cluster.
+    /// SUFFIX, and the predicate is a box test then a scan over that
+    /// suffix: `hull_cur[r]` is the bounding box of the current extents
+    /// of the kills `n - r..` (`hull_frame[r]` the same of their old
+    /// frame intervals; region 0 the empty suffix). The frame is bounded
+    /// at FRAME_EDITS kills, so the scan is short; the box rejects most
+    /// lookups in one compare, and building the boxes is O(edits), not
+    /// the O(edits^2) a merged-union index cost per keystroke.
     kills: Vec<Kill>,
-    unions_cur: Vec<(u32, u32)>,
-    unions_frame: Vec<(u32, u32)>,
-    off_cur: Vec<u32>,
-    off_frame: Vec<u32>,
+    hull_cur: Vec<(u32, u32)>,
+    hull_frame: Vec<(u32, u32)>,
     /// Whether `before` is non-decreasing along the edit order (the
     /// suffix premise); when a removal broke it, the predicate scans.
     before_monotone: bool,
@@ -256,10 +219,9 @@ impl EditFrame {
             to_cur: PieceShift::build(&[(0, 0)], frame_len),
             edits: Vec::new(),
             kills: Vec::new(),
-            unions_cur: Vec::new(),
-            unions_frame: Vec::new(),
-            off_cur: vec![0],
-            off_frame: vec![0],
+            // Region 0 is the empty suffix: a box nothing meets.
+            hull_cur: vec![(u32::MAX, 0)],
+            hull_frame: vec![(u32::MAX, 0)],
             before_monotone: true,
             root_kill_before: None,
             high_water: frame_len.saturating_add(1),
@@ -365,7 +327,7 @@ impl EditFrame {
         if self.kills.last().is_some_and(|k| k.before > before) {
             self.before_monotone = false;
         }
-        self.rebuild_stabs();
+        self.rebuild_hulls();
         if input_len_changed {
             self.root_kill_before = Some(before);
         }
@@ -512,11 +474,7 @@ impl EditFrame {
     /// start `pos` and current span `[pos_cur, end_cur)`.
     #[inline]
     pub(super) fn killed_in(&self, r: usize, pos: u32, pos_cur: u32, end_cur: u32) -> bool {
-        let fr = &self.unions_frame[self.off_frame[r] as usize..self.off_frame[r + 1] as usize];
-        contains_point(fr, pos) || {
-            let cu = &self.unions_cur[self.off_cur[r] as usize..self.off_cur[r + 1] as usize];
-            meets(cu, pos_cur, end_cur)
-        }
+        self.suffix_kills(r, pos, pos_cur, end_cur)
     }
 
     /// The entry bound of the latest edit: entries at index >= it are
@@ -530,34 +488,26 @@ impl EditFrame {
             .unwrap_or(0)
     }
 
-    /// The per-suffix merged unions: region `r` of the flat arrays
-    /// holds the kills `n - r..` (region 0 is the empty suffix, region
-    /// n the whole set), grown one kill at a time.
-    fn rebuild_stabs(&mut self) {
+    /// The per-suffix bounding boxes: region `r` hulls the kills
+    /// `n - r..` (region 0 is the empty suffix), grown one kill at a
+    /// time from the end of the edit order — O(edits), where the merged
+    /// unions it replaces were O(edits^2) per keystroke.
+    fn rebuild_hulls(&mut self) {
         let n = self.kills.len();
-        let mut flat_cur = Vec::new();
-        let mut flat_fr = Vec::new();
-        let mut off_cur = Vec::with_capacity(n + 2);
-        let mut off_fr = Vec::with_capacity(n + 2);
-        let mut cur: Vec<(u32, u32)> = Vec::new();
-        let mut fr: Vec<(u32, u32)> = Vec::new();
-        for r in 0..=n {
-            off_cur.push(flat_cur.len() as u32);
-            off_fr.push(flat_fr.len() as u32);
-            if r > 0 {
-                let k = &self.kills[n - r];
-                merge_in(&mut cur, k.c_cur, if k.to_end { u32::MAX } else { k.e_cur });
-                merge_in(&mut fr, k.c_f, k.e_f);
-            }
-            flat_cur.extend_from_slice(&cur);
-            flat_fr.extend_from_slice(&fr);
+        self.hull_cur.clear();
+        self.hull_frame.clear();
+        self.hull_cur.reserve(n + 1);
+        self.hull_frame.reserve(n + 1);
+        self.hull_cur.push((u32::MAX, 0));
+        self.hull_frame.push((u32::MAX, 0));
+        for r in 1..=n {
+            let k = &self.kills[n - r];
+            let (clo, chi) = self.hull_cur[r - 1];
+            let hi = if k.to_end { u32::MAX } else { k.e_cur };
+            self.hull_cur.push((clo.min(k.c_cur), chi.max(hi)));
+            let (flo, fhi) = self.hull_frame[r - 1];
+            self.hull_frame.push((flo.min(k.c_f), fhi.max(k.e_f)));
         }
-        off_cur.push(flat_cur.len() as u32);
-        off_fr.push(flat_fr.len() as u32);
-        self.unions_cur = flat_cur;
-        self.unions_frame = flat_fr;
-        self.off_cur = off_cur;
-        self.off_frame = off_fr;
     }
 
     /// Whether an entry (frame coordinates, with its current span
@@ -591,16 +541,29 @@ impl EditFrame {
         }
         let s = self.kills.partition_point(|k| k.before <= idx);
         let r = self.kills.len() - s;
-        let fr = &self.unions_frame[self.off_frame[r] as usize..self.off_frame[r + 1] as usize];
-        if contains_point(fr, pos) {
+        self.suffix_kills(r, pos, pos_cur, end_cur)
+    }
+    /// The two views over the suffix `r` (`kills[n - r..]`): a bounding
+    /// box per view, then a scan of the suffix's kills under the
+    /// per-kill rule of `killed_scan` — the forms agree by construction.
+    #[inline]
+    fn suffix_kills(&self, r: usize, pos: u32, pos_cur: u32, end_cur: u32) -> bool {
+        if r == 0 {
+            return false;
+        }
+        let kills = &self.kills[self.kills.len() - r..];
+        let (flo, fhi) = self.hull_frame[r];
+        if pos >= flo && pos < fhi && kills.iter().any(|k| pos >= k.c_f && pos < k.e_f) {
             return true;
         }
-        let cu = &self.unions_cur[self.off_cur[r] as usize..self.off_cur[r + 1] as usize];
-        meets(cu, pos_cur, end_cur)
+        let (clo, chi) = self.hull_cur[r];
+        pos_cur < chi
+            && end_cur >= clo
+            && kills
+                .iter()
+                .any(|k| k.c_cur <= end_cur && (k.to_end || pos_cur < k.e_cur))
     }
 
-    /// The scan form of the predicate (a removal broke the `before`
-    /// order): every kill the entry is older than, both views.
     fn killed_scan(&self, idx: usize, pos: u32, pos_cur: u32, end_cur: u32) -> bool {
         for k in &self.kills {
             if idx >= k.before {
@@ -665,10 +628,8 @@ impl EditFrame {
             + shift_mem(&self.to_cur)
             + self.edits.capacity() * std::mem::size_of::<EditRec>()
             + self.kills.capacity() * std::mem::size_of::<Kill>()
-            + self.unions_cur.capacity() * 8
-            + self.unions_frame.capacity() * 8
-            + self.off_cur.capacity() * 4
-            + self.off_frame.capacity() * 4
+            + self.hull_cur.capacity() * 8
+            + self.hull_frame.capacity() * 8
     }
 }
 
