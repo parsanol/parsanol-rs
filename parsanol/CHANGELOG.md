@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.5.40
+- The frame's kill predicate is a box then a scan -- the O(edits^2) union index goes
 - The frame's kill predicate is a box then a scan -- the O(edits^2) union index goes
 - The lazy edit frame — the memo keeps its keys across edits (#798 slice 11)
 - The step instrument reads its gates once, not per keystroke
