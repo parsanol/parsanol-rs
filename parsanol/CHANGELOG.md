@@ -109,6 +109,7 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- The frame's kill predicate is a box then a scan -- the O(edits^2) union index goes
 - The lazy edit frame — the memo keeps its keys across edits (#798 slice 11)
 - The step instrument reads its gates once, not per keystroke
 - The nesting walk borrows the tree and shares its paths — 4.0 -> 1.1 us/step ([#796](https://github.com/parsanol/parsanol-rs/pull/796))
