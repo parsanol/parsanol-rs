@@ -48,10 +48,27 @@ impl PieceShift {
     /// that holds from `pos` on — sorted by position; the later of two
     /// breakpoints at one position wins.
     fn build(points: &[(u32, i32)], axis_len: u32) -> Self {
+        let mut shift = Self {
+            base: Vec::new(),
+            off: Vec::new(),
+            splits: Vec::new(),
+        };
+        shift.relayout(points, axis_len);
+        shift
+    }
+
+    /// Lay the table out again over its own storage: cleared and
+    /// refilled in place, so the per-edit rebuild allocates nothing once
+    /// warm (two tables every edit).
+    fn relayout(&mut self, points: &[(u32, i32)], axis_len: u32) {
         let n = Self::buckets(axis_len).max(2);
-        let mut base = Vec::with_capacity(n);
-        let mut off = Vec::with_capacity(n + 1);
-        let mut splits = Vec::with_capacity(points.len());
+        let (base, off, splits) = (&mut self.base, &mut self.off, &mut self.splits);
+        base.clear();
+        off.clear();
+        splits.clear();
+        base.reserve(n);
+        off.reserve(n + 1);
+        splits.reserve(points.len());
         // The value holding at a bucket's start is the last breakpoint
         // at or before it — carried across buckets that hold none.
         let mut current = 0i32;
@@ -73,7 +90,6 @@ impl PieceShift {
             current = prev;
         }
         off.push(splits.len() as u32);
-        Self { base, off, splits }
     }
 
     #[inline]
@@ -212,6 +228,20 @@ struct Kill {
     to_end: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+struct FrameScratch {
+    by_cur: Vec<EditRec>,
+    by_frame: Vec<EditRec>,
+    points_a: Vec<(u32, i32)>,
+    points_b: Vec<(u32, i32)>,
+    flat_cur: Vec<(u32, u32)>,
+    flat_fr: Vec<(u32, u32)>,
+    off_cur: Vec<u32>,
+    off_fr: Vec<u32>,
+    cur: Vec<(u32, u32)>,
+    fr: Vec<(u32, u32)>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct EditFrame {
     to_frame: PieceShift,
@@ -231,6 +261,10 @@ pub(super) struct EditFrame {
     unions_frame: Vec<(u32, u32)>,
     off_cur: Vec<u32>,
     off_frame: Vec<u32>,
+    /// The per-edit relayouts' working storage (the record copies, the
+    /// two point lists, the stab vectors): cleared and refilled in
+    /// place, so an edit allocates nothing once warm.
+    scratch: FrameScratch,
     /// Whether `before` is non-decreasing along the edit order (the
     /// suffix premise); when a removal broke it, the predicate scans.
     before_monotone: bool,
@@ -266,6 +300,7 @@ impl EditFrame {
             frame_len,
             root_atom: 0,
             opened_len: entries_len,
+            scratch: FrameScratch::default(),
         }
     }
 
@@ -373,7 +408,7 @@ impl EditFrame {
         true
     }
 
-    /// Lay both axes out from the records.
+    /// Lay both axes out from the records, over the frame's own storage.
     fn rebuild(&mut self, input_len: u32) {
         // Records at one current start lay out with the empty region
         // first (a deletion whose new span is empty): a live region that
@@ -381,44 +416,61 @@ impl EditFrame {
         // suffix resumes after the region. (Deleting the byte before an
         // inserted one puts the insertion's start at the deletion's
         // end.)
-        let mut by_cur: Vec<EditRec> = self.edits.clone();
-        by_cur.sort_by_key(|r| (r.c, r.e_new));
-        let mut points: Vec<(u32, i32)> = Vec::with_capacity(3 * by_cur.len() + 1);
-        points.push((0, 0));
-        for r in &by_cur {
+        let (scratch, edits) = (&mut self.scratch, &self.edits);
+        scratch.by_cur.clear();
+        scratch.by_cur.extend_from_slice(edits);
+        scratch.by_cur.sort_by_key(|r| (r.c, r.e_new));
+        scratch.points_a.clear();
+        scratch.points_a.reserve(3 * scratch.by_cur.len() + 1);
+        scratch.points_a.push((0, 0));
+        for r in &scratch.by_cur {
             let (l_old, l_new) = (r.l_old(), r.l_new());
             // A replaced span (never a pure insertion: its frame
             // interval is empty) maps linearly over its old interval.
             if l_old > 0 && l_new > 0 {
-                points.push((r.c, r.c_f as i32 - r.c as i32));
+                scratch.points_a.push((r.c, r.c_f as i32 - r.c as i32));
             }
             if l_new > l_old {
                 // The insertion's excess lives in the overflow arena.
-                points.push((r.c + l_old, r.ov as i32 - (r.c + l_old) as i32));
+                scratch
+                    .points_a
+                    .push((r.c + l_old, r.ov as i32 - (r.c + l_old) as i32));
             }
             // The plain area after the region resumes at the old end.
-            points.push((r.e_new, r.e_f as i32 - r.e_new as i32));
+            scratch
+                .points_a
+                .push((r.e_new, r.e_f as i32 - r.e_new as i32));
         }
-        points.sort_by_key(|p| p.0);
-        self.to_frame = PieceShift::build(&points, (input_len + 1).max(self.high_water));
+        scratch.points_a.sort_by_key(|p| p.0);
+        let scratch = &*scratch;
+        self.to_frame
+            .relayout(&scratch.points_a, (input_len + 1).max(self.high_water));
 
-        let mut by_frame: Vec<EditRec> = self.edits.clone();
-        by_frame.sort_by_key(|r| (r.c_f, r.e_f));
-        let mut points: Vec<(u32, i32)> = Vec::with_capacity(3 * by_frame.len() + 1);
-        points.push((0, 0));
-        for r in &by_frame {
+        let scratch = &mut self.scratch;
+        scratch.by_frame.clear();
+        scratch.by_frame.extend_from_slice(edits);
+        scratch.by_frame.sort_by_key(|r| (r.c_f, r.e_f));
+        scratch.points_b.clear();
+        scratch.points_b.reserve(3 * scratch.by_frame.len() + 1);
+        scratch.points_b.push((0, 0));
+        for r in &scratch.by_frame {
             let (l_old, l_new) = (r.l_old(), r.l_new());
             // The old interval's live prefix maps into the new span.
             if l_old > 0 && l_new > 0 {
-                points.push((r.c_f, r.c as i32 - r.c_f as i32));
+                scratch.points_b.push((r.c_f, r.c as i32 - r.c_f as i32));
             }
             if l_new > l_old {
-                points.push((r.ov, (r.c + l_old) as i32 - r.ov as i32));
+                scratch
+                    .points_b
+                    .push((r.ov, (r.c + l_old) as i32 - r.ov as i32));
             }
-            points.push((r.e_f, r.e_new as i32 - r.e_f as i32));
+            scratch
+                .points_b
+                .push((r.e_f, r.e_new as i32 - r.e_f as i32));
         }
-        points.sort_by_key(|p| p.0);
-        self.to_cur = PieceShift::build(&points, self.high_water + 1);
+        scratch.points_b.sort_by_key(|p| p.0);
+        let scratch = &*scratch;
+        self.to_cur.relayout(&scratch.points_b, self.high_water + 1);
     }
 
     /// Current -> frame.
@@ -535,29 +587,38 @@ impl EditFrame {
     /// n the whole set), grown one kill at a time.
     fn rebuild_stabs(&mut self) {
         let n = self.kills.len();
-        let mut flat_cur = Vec::new();
-        let mut flat_fr = Vec::new();
-        let mut off_cur = Vec::with_capacity(n + 2);
-        let mut off_fr = Vec::with_capacity(n + 2);
-        let mut cur: Vec<(u32, u32)> = Vec::new();
-        let mut fr: Vec<(u32, u32)> = Vec::new();
+        let (s, kills) = (&mut self.scratch, &self.kills);
+        s.flat_cur.clear();
+        s.flat_fr.clear();
+        s.off_cur.clear();
+        s.off_fr.clear();
+        s.cur.clear();
+        s.fr.clear();
+        s.off_cur.reserve(n + 2);
+        s.off_fr.reserve(n + 2);
         for r in 0..=n {
-            off_cur.push(flat_cur.len() as u32);
-            off_fr.push(flat_fr.len() as u32);
+            s.off_cur.push(s.flat_cur.len() as u32);
+            s.off_fr.push(s.flat_fr.len() as u32);
             if r > 0 {
-                let k = &self.kills[n - r];
-                merge_in(&mut cur, k.c_cur, if k.to_end { u32::MAX } else { k.e_cur });
-                merge_in(&mut fr, k.c_f, k.e_f);
+                let k = &kills[n - r];
+                merge_in(
+                    &mut s.cur,
+                    k.c_cur,
+                    if k.to_end { u32::MAX } else { k.e_cur },
+                );
+                merge_in(&mut s.fr, k.c_f, k.e_f);
             }
-            flat_cur.extend_from_slice(&cur);
-            flat_fr.extend_from_slice(&fr);
+            s.flat_cur.extend_from_slice(&s.cur);
+            s.flat_fr.extend_from_slice(&s.fr);
         }
-        off_cur.push(flat_cur.len() as u32);
-        off_fr.push(flat_fr.len() as u32);
-        self.unions_cur = flat_cur;
-        self.unions_frame = flat_fr;
-        self.off_cur = off_cur;
-        self.off_frame = off_fr;
+        s.off_cur.push(s.flat_cur.len() as u32);
+        s.off_fr.push(s.flat_fr.len() as u32);
+        // The finished tables become the frame's; the ones they replace
+        // (their capacity intact) become the next edit's scratch.
+        std::mem::swap(&mut self.unions_cur, &mut s.flat_cur);
+        std::mem::swap(&mut self.unions_frame, &mut s.flat_fr);
+        std::mem::swap(&mut self.off_cur, &mut s.off_cur);
+        std::mem::swap(&mut self.off_frame, &mut s.off_fr);
     }
 
     /// Whether an entry (frame coordinates, with its current span
@@ -669,6 +730,16 @@ impl EditFrame {
             + self.unions_frame.capacity() * 8
             + self.off_cur.capacity() * 4
             + self.off_frame.capacity() * 4
+            + self.scratch.by_cur.capacity() * std::mem::size_of::<EditRec>()
+            + self.scratch.by_frame.capacity() * std::mem::size_of::<EditRec>()
+            + self.scratch.points_a.capacity() * 8
+            + self.scratch.points_b.capacity() * 8
+            + self.scratch.flat_cur.capacity() * 8
+            + self.scratch.flat_fr.capacity() * 8
+            + self.scratch.off_cur.capacity() * 4
+            + self.scratch.off_fr.capacity() * 4
+            + self.scratch.cur.capacity() * 8
+            + self.scratch.fr.capacity() * 8
     }
 }
 
