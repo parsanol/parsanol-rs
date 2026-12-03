@@ -59,14 +59,14 @@ this edge is not needed — it was chasing the artifact. Repro:
 `python3 competitor_matrix.py recovery-antlr corpora/json-corrupted
 corpora/json-corrupted/manifest.json <parsanol-rows>`.
 
-### Peak RSS ≤ 17.3 MB — not met at the shipped wheel; REACHABLE (re-decomposed, 2026-12-03 later)
+### Peak RSS ≤ 17.3 MB — MET on the load leg (python#94 + python#95; re-decomposed, 2026-12-03 later)
 
 `competitor_matrix.py load` (python lane; the installed parsanol wheel
 is 1.5.28 — the engine's .so class is the same): parsanol 23.4 MB /
 lark 26.0 / antlr 19.4 (host loaded). The 2026-11-30 receipt read the
 premium as "the compiled engine itself" and receipted the edge as a
 trade. Measured on the shipped 1.5.39.0 wheel it is NOT the engine
-(CPython 3.10.5, one subprocess per row, `ru_maxrss`, two rounds):
+(CPython 3.10.5, one subprocess per row, `ru_maxrss`):
 
 | row | peak RSS | premium over the 13.1 MB baseline |
 |---|---|---|
@@ -78,14 +78,15 @@ Where the shipped premium goes (marginal, in the package's import order):
 
 | what `import parsanol` pulls | marginal RSS |
 |---|---|
-| `ctypes` + `dlopen(libparsanol.dylib)` — the engine's mapping | ~900 KB (**the .so itself ~100 KB**; 3.0 MB on disk, 16 KB `__DATA`, no static tables) |
+| `ctypes` (+0.3 MB) — and, when the engine loads, `dlopen` + the load gate: +0.4-1.2 MB each (the earlier "~100 KB mapping" was a bare `CDLL()` probe; the library's own load is what a parse or an engine-side verify pays) |
 | `json` (the envelope parse) | +1.4 MB |
 | `dataclasses` (one `@dataclass`: `TestRun`) → `inspect` | **+2.3 MB** |
 | `hashlib` (one use: `canonical.checksum_hex`, on the artifact load path) → `_hashlib`/OpenSSL | **+2.1 MB** |
 | `typing` (`Any` only), the package's own modules | ~+0.3 MB |
 
 The same split on 3.12/3.13 (dataclasses +3-4 MB, hashlib +1-3 MB).
-The two named imports are 85% of the premium; the engine is 2%.
+The two named imports are 85% of the premium; the engine is not on
+this leg at all (construction loads no library — the first parse does).
 
 **Lever 1 LANDED (python#94): `TestRun` resolves lazily.** The class is a
 `@dataclass` only `PargArtifact.run_tests` builds; it moves to its own
@@ -99,21 +100,32 @@ on the branch, CPython 3.10.5, three rounds: parsanol **17.4-18.1 MB**
 (shipped 19.3-20.0) beside ANTLR 4.13.2's 16.1-16.9 — −2.0 MB; the
 premium +6.1-6.4 → +4.1-4.5 MB. Spec: `tests/test_load_gate.py`.
 
-**Lever 2 is a DESIGN DECISION, not a cut: the mirror's OpenSSL on the
-load path (the remaining ~1.3 MB).** The package verifies the envelope
-at construction through its Python mirror of `parg::verify_checksum`,
-and construction loads NO engine by design — the library is lazy
-(`test_library_path_constructor_is_lazy_and_independent` pins
-`_lib is None` after construction; the load leg never dlopens today).
-The engine's `from_json` already verifies both checksum tiers, so the
-duplicate could go — but only by loading the engine at construction
-(a C ABI `parsanol_parg_load` entry, drafted with its spec), which
-trades the lazy-load contract (and the engine-free artifact reader)
-for −2.1 MB. The alternatives: CPython's private builtin `_sha256`/
-`_sha2` module (no contract change, a private-module dependency), or
-the status quo. A prototype with both levers reads 16.1-16.4 MB
-against ANTLR's 16.2-16.6 — parity, under the 17.3 edge. The owner
-chooses; the edge is reachable and its price is named.
+**Lever 2 — the mirror's OpenSSL on the load path — CLOSED by
+measurement (python#95), and the engine-side route is dead.** Two ways
+to take OpenSSL off the load leg were built and measured:
 
-Status: lever 1 landed, rides the next wheel; lever 2 owner-gated.
-"Unreachable without shipping less engine" is withdrawn.
+- *Engine-side verify at construction* (rs#818, a `parsanol_parg_load`
+  C ABI entry running `from_json` — both checksum tiers, the gate every
+  parse passes): loading the cdylib costs +0.4-1.2 MB and the load gate
+  about as much again, so the load leg read **17.6-18.0 MB** — a wash
+  against the mirror (17.4-18.1), for the price of loading the engine at
+  construction (the package keeps its library lazy by design:
+  `test_library_path_constructor_is_lazy_and_independent`). Not shipped;
+  the draft closes with this receipt.
+- *The builtin digest* (python#95): the mirror takes sha256 from the
+  module `hashlib` itself falls back to without OpenSSL (`_sha2` since
+  3.11, `_sha256` before; `hashlib` where neither exists — the same
+  digest by construction, spec'd against `hashlib` on 3.9/3.10/3.12/3.13).
+
+| row (CPython 3.10.5, three rounds) | peak RSS | premium |
+|---|---|---|
+| shipped 1.5.39.0 | 19.3-20.0 MB | +6.1-6.4 MB |
+| python#94 (lever 1) | 17.4-18.1 MB | +4.1-4.5 MB |
+| **python#95 (levers 1 + 2)** | **15.8-16.4 MB** | **+2.5-2.8 MB** |
+| ANTLR 4.13.2, same interpreter | 16.3-16.5 MB | +2.7-3.1 MB |
+
+**The edge is met on the load leg: 15.8-16.4 MB ≤ 17.3, at ANTLR's
+parity.** The published wheel carries it with the next python release
+(a py-only release: `publish.yml` takes its version from pyproject.toml
+— the number is the owner's). "Unreachable without shipping less
+engine" is withdrawn.
