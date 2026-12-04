@@ -455,8 +455,18 @@ impl PargArtifact {
     /// verified first: a zero-hole sha256 over the exact input text, one
     /// O(bytes) pass before any structural work.
     pub fn from_json(text: &str) -> Result<Self, PargError> {
-        let envelope: Value = serde_json::from_str(text).map_err(PargError::Json)?;
-        let byte_verified = verify_byte_tier(&envelope, text)?;
+        let load_start = std::time::Instant::now();
+        // rs#799: the zero-hole digest is independent of the structural
+        // parse -- both consume the same immutable text. The raw scan is
+        // only a HINT (it cannot tell a key from a string body); the
+        // parsed envelope decides whether the precomputed digest is
+        // adopted, and any disagreement falls back to the sequential
+        // tier.
+        let raw_stored = raw_byte_checksum(text);
+        let (parsed, prehashed) = parse_with_byte_digest(text, raw_stored);
+        let envelope: Value = parsed.map_err(PargError::Json)?;
+        let byte_verified = verify_byte_tier_prehashed(&envelope, text, prehashed)?;
+        let parse_done = load_start.elapsed();
         let shape = envelope
             .get("shape")
             .and_then(Value::as_str)
@@ -490,8 +500,28 @@ impl PargArtifact {
         // (its JSON key ordering is the producer language's).
         // parsanol-ts#102: ruby-baked artifacts failed the canonical
         // tier in the wasm and could not load through the browser.
+        let mut canonical_verify = None;
         if !byte_verified {
+            let canonical_start = std::time::Instant::now();
             verify_checksum(&envelope)?;
+            canonical_verify = Some(canonical_start.elapsed());
+        }
+        if artifact_load_instrument() {
+            match canonical_verify {
+                Some(canonical) => eprintln!(
+                    "ARTIFACT-LOAD bytes={} total={:.2}ms parse+digest={:.2}ms canonical={:.2}ms",
+                    text.len(),
+                    load_start.elapsed().as_secs_f64() * 1000.0,
+                    parse_done.as_secs_f64() * 1000.0,
+                    canonical.as_secs_f64() * 1000.0,
+                ),
+                None => eprintln!(
+                    "ARTIFACT-LOAD bytes={} total={:.2}ms parse+digest={:.2}ms byte-tier=verified",
+                    text.len(),
+                    load_start.elapsed().as_secs_f64() * 1000.0,
+                    parse_done.as_secs_f64() * 1000.0,
+                ),
+            }
         }
         Ok(Self {
             envelope,
@@ -510,7 +540,15 @@ impl PargArtifact {
 
     /// Parse and verify an envelope from a file.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, PargError> {
+        let read_start = std::time::Instant::now();
         let text = std::fs::read_to_string(path).map_err(PargError::Io)?;
+        if artifact_load_instrument() {
+            eprintln!(
+                "ARTIFACT-LOAD read={:.2}ms bytes={}",
+                read_start.elapsed().as_secs_f64() * 1000.0,
+                text.len(),
+            );
+        }
         Self::from_json(&text)
     }
 
@@ -643,6 +681,7 @@ impl PargArtifact {
         if let Some(hit) = self.grammar_cache.lock().unwrap().get(entry) {
             return Ok(hit.clone());
         }
+        let compile_start = std::time::Instant::now();
         let value = self
             .entry_value(entry, "grammar")
             .cloned()
@@ -653,6 +692,12 @@ impl PargArtifact {
             grammar,
             ascii_matches,
         });
+        if artifact_load_instrument() {
+            eprintln!(
+                "ARTIFACT-LOAD compile entry={entry} {:.2}ms",
+                compile_start.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
         self.grammar_cache
             .lock()
             .unwrap()
@@ -718,17 +763,134 @@ fn decode_ascii_state_grammar(mut value: Value) -> Result<(Grammar, Vec<usize>),
 /// (parsanol-ts#102: a ruby bake canonicalizes insertion-ordered,
 /// a rust runtime alphabetized, and every ruby-baked artifact
 /// failed the canonical tier in the wasm).
+/// Envelopes at least this large hash the byte tier on a second thread
+/// while serde parses (#799). Below it a spawn costs more than the
+/// digest it overlaps.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const PARALLEL_VERIFY_MIN: usize = 64 * 1024;
+
+/// The structural parse and the byte tier's digest over the same
+/// immutable text. Native targets overlap the two on large envelopes;
+/// wasm has no threads and runs them in sequence.
+fn parse_with_byte_digest(
+    text: &str,
+    raw_stored: Option<&str>,
+) -> (Result<Value, serde_json::Error>, Option<String>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if text.len() >= PARALLEL_VERIFY_MIN {
+        return std::thread::scope(|scope| {
+            let handle = raw_stored.map(|stored| scope.spawn(|| byte_tier_digest(text, stored)));
+            let parsed = serde_json::from_str(text);
+            let digest = handle.map(|handle| handle.join().expect("the byte tier digest"));
+            (parsed, digest)
+        });
+    }
+    (
+        serde_json::from_str(text),
+        raw_stored.map(|stored| byte_tier_digest(text, stored)),
+    )
+}
+
+/// The ARTIFACT-LOAD instrument (#799): `PARG_ARTIFACT_LOAD=1` prints
+/// one phase line per loaded artifact on stderr, the same pattern as
+/// `PARG_SPLICE_PHASES`.
+fn artifact_load_instrument() -> bool {
+    std::env::var_os("PARG_ARTIFACT_LOAD").is_some_and(|value| value != "0")
+}
+
+/// A pre-parse HINT at the `byte_checksum` value: the first
+/// `"byte_checksum"` key whose value is a JSON string. A string body
+/// can contain the same key text, and a duplicate key would resolve
+/// differently under serde (last wins); the parsed envelope decides
+/// whether the hint is usable, so a wrong guess only costs the
+/// sequential fallback.
+fn raw_byte_checksum(text: &str) -> Option<&str> {
+    const KEY: &str = "\"byte_checksum\"";
+    let mut from = 0;
+    while let Some(offset) = text[from..].find(KEY) {
+        let key_at = from + offset;
+        let after = text[key_at + KEY.len()..].trim_start();
+        if let Some(after) = after.strip_prefix(':') {
+            let after = after.trim_start();
+            if let Some(after) = after.strip_prefix('"') {
+                if let Some(end) = after.find('"') {
+                    let value = &after[..end];
+                    if !value.is_empty() {
+                        return Some(value);
+                    }
+                }
+            }
+        }
+        from = key_at + KEY.len();
+    }
+    None
+}
+
+/// The byte tier's digest: sha256 over the text with every occurrence
+/// of `stored` replaced by 64 zeros -- the ruby bake's zero-hole
+/// protocol (parsanol-ruby#443), computed without materializing the
+/// replaced copy (`str::replace` allocated the whole text, #799).
+fn byte_tier_digest(text: &str, stored: &str) -> String {
+    const ZERO_HOLE: [u8; 64] = [b'0'; 64];
+    let mut hasher = Sha256::new();
+    let bytes = text.as_bytes();
+    let mut cursor = 0;
+    if !stored.is_empty() {
+        for (index, _) in text.match_indices(stored) {
+            // `match_indices` yields non-overlapping matches left to
+            // right, exactly like `str::replace`.
+            if index < cursor {
+                continue;
+            }
+            hasher.update(&bytes[cursor..index]);
+            hasher.update(ZERO_HOLE);
+            cursor = index + stored.len();
+        }
+    }
+    hasher.update(&bytes[cursor..]);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    format!("sha256:{hex}")
+}
+
+/// The byte tier with the digest already computed concurrently. The
+/// precomputed digest is adopted ONLY when the parsed envelope carries
+/// the same stored value the raw scan hashed; otherwise the tier
+/// re-decides sequentially (the hint was wrong, never the verdict).
+fn verify_byte_tier_prehashed(
+    envelope: &Value,
+    text: &str,
+    prehashed: Option<String>,
+) -> Result<bool, PargError> {
+    let Some(stored) = envelope.get("byte_checksum").and_then(Value::as_str) else {
+        return Ok(false); // pre-seal artifact: the canonical tier covers it
+    };
+    match prehashed {
+        Some(computed)
+            if raw_byte_checksum(text) == Some(stored) && stored == computed =>
+        {
+            Ok(true)
+        }
+        Some(computed) if raw_byte_checksum(text) == Some(stored) => {
+            Err(PargError::ChecksumMismatch {
+                stored: stored.to_string(),
+                computed,
+            })
+        }
+        _ => verify_byte_tier(envelope, text),
+    }
+}
+
 fn verify_byte_tier(envelope: &Value, text: &str) -> Result<bool, PargError> {
     let Some(stored) = envelope.get("byte_checksum").and_then(Value::as_str) else {
         return Ok(false); // pre-seal artifact: the canonical tier covers it
     };
-    let placeholder = "0".repeat(64);
-    let zeroed = text.replace(stored, &placeholder);
     // Raw bytes, exactly like the ruby bake: Digest over the text, NOT
     // the canonical JSON form (this tier is byte-exact by design).
-    let digest = Sha256::digest(zeroed.as_bytes());
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    let computed = format!("sha256:{hex}");
+    let computed = byte_tier_digest(text, stored);
     if stored == computed {
         return Ok(true);
     }
@@ -747,13 +909,10 @@ fn verify_checksum(envelope: &Value) -> Result<(), PargError> {
         .and_then(Value::as_str)
         .ok_or(PargError::InvalidEnvelope("checksum"))?
         .to_string();
-    let mut payload = obj.clone();
-    payload.remove("checksum");
     // The byte tier's own digest region is producer-serialization
     // specific (parsanol-ruby#443) and must not enter the canonical
     // payload — rs#397: including it rejected every ruby-1.3.131+ bake.
-    payload.remove("byte_checksum");
-    let computed = checksum_hex(&Value::Object(payload))?;
+    let computed = envelope_checksum_hex(envelope, &["checksum", "byte_checksum"])?;
     if stored != computed {
         // rs#494: a mismatch usually means the artifact was compiled by
         // a compiler whose canonicalization this runtime does not
@@ -839,31 +998,59 @@ pub fn canonical_json(value: &Value) -> Result<String, PargError> {
     Ok(out)
 }
 
-fn write_canonical(value: &Value, out: &mut String) -> Result<(), PargError> {
+/// Where the canonical writer emits: the canonical text itself, or a
+/// digest fed straight off the traversal (#799 -- a checksum does not
+/// need the text materialized).
+trait CanonicalSink {
+    fn emit(&mut self, text: &str);
+}
+
+impl CanonicalSink for String {
+    fn emit(&mut self, text: &str) {
+        self.push_str(text);
+    }
+}
+
+struct HashSink<'a> {
+    hasher: &'a mut Sha256,
+}
+
+impl CanonicalSink for HashSink<'_> {
+    fn emit(&mut self, text: &str) {
+        self.hasher.update(text.as_bytes());
+    }
+}
+
+fn emit_char(out: &mut impl CanonicalSink, character: char) {
+    let mut buffer = [0u8; 4];
+    out.emit(character.encode_utf8(&mut buffer));
+}
+
+fn write_canonical(value: &Value, out: &mut impl CanonicalSink) -> Result<(), PargError> {
     match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
+        Value::Null => out.emit("null"),
+        Value::Bool(true) => out.emit("true"),
+        Value::Bool(false) => out.emit("false"),
         Value::Number(number) => {
             if number.is_f64() {
                 // B6 float canonical form: the shortest round-trip digits
                 // rendered with the Ruby JSON gem's rules, so checksums and
                 // expectations match the reference compiler byte for byte.
-                out.push_str(&ruby_json_float(number.as_f64().unwrap()));
+                out.emit(&ruby_json_float(number.as_f64().unwrap()));
             } else {
-                out.push_str(&number.to_string());
+                out.emit(&number.to_string());
             }
         }
         Value::String(text) => write_canonical_string(text, out),
         Value::Array(items) => {
-            out.push('[');
+            out.emit("[");
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
-                    out.push(',');
+                    out.emit(",");
                 }
                 write_canonical(item, out)?;
             }
-            out.push(']');
+            out.emit("]");
         }
         Value::Object(map) => {
             // serde_json's default map is a BTreeMap (sorted); sort
@@ -871,50 +1058,86 @@ fn write_canonical(value: &Value, out: &mut String) -> Result<(), PargError> {
             // `preserve_order` feature being off.
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
-            out.push('{');
+            out.emit("{");
             for (index, key) in keys.iter().enumerate() {
                 if index > 0 {
-                    out.push(',');
+                    out.emit(",");
                 }
                 write_canonical_string(key, out);
-                out.push(':');
+                out.emit(":");
                 write_canonical(&map[*key], out)?;
             }
-            out.push('}');
+            out.emit("}");
         }
     }
     Ok(())
 }
 
-fn write_canonical_string(text: &str, out: &mut String) {
-    out.push('"');
+fn write_canonical_string(text: &str, out: &mut impl CanonicalSink) {
+    out.emit("\"");
     for character in text.chars() {
         match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
+            '"' => out.emit("\\\""),
+            '\\' => out.emit("\\\\"),
+            '\u{08}' => out.emit("\\b"),
+            '\u{0c}' => out.emit("\\f"),
+            '\n' => out.emit("\\n"),
+            '\r' => out.emit("\\r"),
+            '\t' => out.emit("\\t"),
             other if (other as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", other as u32));
+                out.emit(&format!("\\u{:04x}", other as u32));
             }
-            other => out.push(other),
+            other => emit_char(out, other),
         }
     }
-    out.push('"');
+    out.emit("\"");
 }
 
-/// The `sha256:...` checksum of a payload's canonical JSON.
-pub fn checksum_hex(payload: &Value) -> Result<String, PargError> {
-    let canonical = canonical_json(payload)?;
-    let digest = Sha256::digest(canonical.as_bytes());
+fn hex_digest(hasher: Sha256) -> String {
+    let digest = hasher.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
         write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
     }
-    Ok(format!("sha256:{hex}"))
+    format!("sha256:{hex}")
+}
+
+/// The `sha256:...` checksum of a payload's canonical JSON.
+pub fn checksum_hex(payload: &Value) -> Result<String, PargError> {
+    let mut hasher = Sha256::new();
+    write_canonical(payload, &mut HashSink { hasher: &mut hasher })?;
+    Ok(hex_digest(hasher))
+}
+
+/// The `sha256:...` checksum of an ENVELOPE's canonical JSON with its
+/// digest keys left out: the same bytes as cloning the envelope,
+/// removing the keys and calling [`checksum_hex`], without the clone
+/// or the materialized canonical text (#799 -- the canonical tier ran
+/// on every load of an unsealed artifact).
+fn envelope_checksum_hex(envelope: &Value, exclude: &[&str]) -> Result<String, PargError> {
+    let map = envelope
+        .as_object()
+        .ok_or(PargError::InvalidEnvelope("top-level object"))?;
+    let mut keys: Vec<&String> = map
+        .keys()
+        .filter(|key| !exclude.contains(&key.as_str()))
+        .collect();
+    keys.sort();
+    let mut hasher = Sha256::new();
+    let mut sink = HashSink {
+        hasher: &mut hasher,
+    };
+    sink.emit("{");
+    for (index, key) in keys.iter().enumerate() {
+        if index > 0 {
+            sink.emit(",");
+        }
+        write_canonical_string(key, &mut sink);
+        sink.emit(":");
+        write_canonical(&map[*key], &mut sink)?;
+    }
+    sink.emit("}");
+    Ok(hex_digest(hasher))
 }
 
 #[cfg(test)]
@@ -991,8 +1214,88 @@ mod byte_tier_tests {
             "a tampered byte_checksum must refuse"
         );
     }
+
+    /// rs#799: the streaming digest must stay byte-identical to the
+    /// zero-hole replace it replaced, including repeated occurrences of
+    /// the stored value (the replace rewrote every one of them).
+    #[test]
+    fn the_streaming_digest_matches_the_zero_hole_replace() {
+        let stored = format!("sha256:{}", "ab".repeat(32));
+        let text = format!("lead {stored} middle {stored} tail");
+        let zeroed = text.replace(&stored, &"0".repeat(64));
+        let digest = Sha256::digest(zeroed.as_bytes());
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            byte_tier_digest(&text, &stored),
+            format!("sha256:{hex}"),
+            "the streaming digest must equal the zero-hole replace"
+        );
+    }
+
+    /// The raw scan is a HINT: it finds the key through whitespace, and
+    /// an occurrence inside a string body is left for the parsed
+    /// envelope to adjudicate (the fallback covers it).
+    #[test]
+    fn the_raw_scan_reads_the_key_through_whitespace() {
+        let text = "{\"byte_checksum\" : \"sha256:00ff\"}";
+        assert_eq!(raw_byte_checksum(text), Some("sha256:00ff"));
+        assert_eq!(raw_byte_checksum("{\"other\":1}"), None);
+    }
 }
 
+#[cfg(test)]
+mod canonical_digest_tests {
+    use super::*;
+
+    /// rs#799: the exclusion digest must equal the reference it
+    /// replaced -- clone the envelope, remove the digest keys, hash the
+    /// clone's canonical JSON -- across every canonical scalar and
+    /// container shape, including the escapes.
+    #[test]
+    fn the_envelope_digest_matches_the_clone_and_remove_reference() {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "checksum".to_string(),
+            Value::String("sha256:stale".to_string()),
+        );
+        map.insert(
+            "byte_checksum".to_string(),
+            Value::String("sha256:bytes".to_string()),
+        );
+        map.insert("version".to_string(), Value::String("1.0.0".to_string()));
+        map.insert("shape".to_string(), Value::String("parsanol-tree/v2".to_string()));
+        map.insert(
+            "nested".to_string(),
+            serde_json::json!({
+                "z": [1.5, 2.0, -0.0, 1e-9, 1e15, "a\"b", "line\nbreak", "\u{1f}", null, true, false, [], {}],
+                "a": {"k": "tab\there", "n": -42}
+            }),
+        );
+        let envelope = Value::Object(map);
+
+        let mut reference = envelope.as_object().expect("object").clone();
+        reference.remove("checksum");
+        reference.remove("byte_checksum");
+        assert_eq!(
+            envelope_checksum_hex(&envelope, &["checksum", "byte_checksum"]).unwrap(),
+            checksum_hex(&Value::Object(reference)).unwrap(),
+        );
+
+        // A narrower exclusion keeps the byte digest INSIDE the payload.
+        let mut only_checksum = envelope.as_object().expect("object").clone();
+        only_checksum.remove("checksum");
+        assert_eq!(
+            envelope_checksum_hex(&envelope, &["checksum"]).unwrap(),
+            checksum_hex(&Value::Object(only_checksum)).unwrap(),
+        );
+
+        // Nothing excluded: the whole envelope.
+        assert_eq!(
+            envelope_checksum_hex(&envelope, &[]).unwrap(),
+            checksum_hex(&envelope).unwrap(),
+        );
+    }
+}
 #[cfg(test)]
 mod float_tests {
     use super::ruby_json_float;
