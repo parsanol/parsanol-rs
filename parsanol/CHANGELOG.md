@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.5.42
+- A level-0 bridge keeps the nested runs -- one bridge step no longer condemns every later step to the bridge
 - A level-0 bridge keeps the nested runs -- one bridge step no longer condemns every later step to the bridge
 - The spine patch is one slot write -- the previous tree's spine is exclusively owned after an edit inside it
 - The single-codepoint scaling spec measures the exponent, not one ratio (the macOS-intel flake on main)
