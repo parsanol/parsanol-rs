@@ -611,3 +611,18 @@ needs the probe's bridge tail or the patch (the tree copies), each an
 architectural change to the splice; the named micro-levers are
 exhausted: buffer reuse (wash), the union index (landed), the
 compaction budget (32 optimal), the arena shift (at its floor).
+
+**The in-place spine patch LANDED (2026-12-04, rs#832).** The previous
+tree's spine is exclusively owned after an edit inside it, so the
+splice overwrites ONE slot (`AstArena::set_array_slot`, exact O(1)
+leaf-index maintenance) and every container above keeps its handle —
+the per-edit list copies are gone. Exact: identity 0 on doc0-3 with
+reused counts identical; lib 641/641; incremental_retained 10/10.
+Measured in CPU time per step (the runner's new `cpu_p50` — the host
+read load 63-224 all day): doc0 **-12%, ahead 6/6** (the step timeline:
+total 41.5 -> 34.0 us, the patch phase 9 -> 5); doc3 +2% within noise —
+its step is 62% BRIDGE (138 of 224 us) and its patch was 4 us already
+(the run-items clone, not list copies). Receipt
+benchmarks/sota/results/2026-12-04-in-place-spine-patch.md. **The next
+lever is the bridge** (L1: the value-level splice) — doc3's step is
+62% bridge, doc0's median step 0.
