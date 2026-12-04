@@ -357,6 +357,22 @@ fn deep_eq_dbg(
     }
 }
 
+/// The process's CPU time (user + system) in ns — the load-robust
+/// comparator: a contended host inflates a step's wall time, not the
+/// work it does.
+fn cpu_time_ns() -> u128 {
+    let mut usage = libc::rusage {
+        ru_utime: libc::timeval { tv_sec: 0, tv_usec: 0 },
+        ru_stime: libc::timeval { tv_sec: 0, tv_usec: 0 },
+        ..unsafe { std::mem::zeroed() }
+    };
+    unsafe {
+        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+    }
+    (usage.ru_utime.tv_sec as u128 * 1_000_000_000 + usage.ru_utime.tv_usec as u128 * 1_000)
+        + (usage.ru_stime.tv_sec as u128 * 1_000_000_000 + usage.ru_stime.tv_usec as u128 * 1_000)
+}
+
 fn incremental_mode(artifact_path: &str, trace_path: &str, source_path: &str) {
     use parsanol::portable::incremental::{Edit, IncrementalParser};
     use std::time::Instant;
@@ -376,6 +392,7 @@ fn incremental_mode(artifact_path: &str, trace_path: &str, source_path: &str) {
     println!("0 0 identity_ok");
 
     let mut latencies: Vec<u128> = Vec::new();
+    let mut cpu_latencies: Vec<u128> = Vec::new();
     let mut fresh_latencies: Vec<u128> = Vec::new();
     let mut identity_failures = 0usize;
     let mut total_reused = 0usize;
@@ -390,11 +407,14 @@ fn incremental_mode(artifact_path: &str, trace_path: &str, source_path: &str) {
         next.push_str(&text[pos + del..]);
 
         let t = Instant::now();
+        let cpu0 = cpu_time_ns();
         let result = incr
             .parse_with_edit_retained(&next, Edit::new(pos, del, ins.len()))
             .expect("incremental parse");
         let ns = t.elapsed().as_nanos();
+        let cpu_ns = cpu_time_ns().saturating_sub(cpu0);
         latencies.push(ns);
+        cpu_latencies.push(cpu_ns);
         total_reused += result.reused_cache_entries;
         total_invalidated += result.invalidated_cache_entries;
 
@@ -429,15 +449,18 @@ fn incremental_mode(artifact_path: &str, trace_path: &str, source_path: &str) {
     }
 
     latencies.sort();
+    cpu_latencies.sort();
     fresh_latencies.sort();
     let n = latencies.len();
     let p = |q: f64, v: &[u128]| v[((q * (v.len() - 1) as f64).round()) as usize];
     println!(
-        "SUMMARY steps {} incr_p50 {} incr_p95 {} incr_max {} fresh_p50 {} fresh_p95 {} fresh_max {} identity_failures {} reused {} invalidated {} spliced {}",
+        "SUMMARY steps {} incr_p50 {} incr_p95 {} incr_max {} cpu_p50 {} cpu_p95 {} fresh_p50 {} fresh_p95 {} fresh_max {} identity_failures {} reused {} invalidated {} spliced {}",
         n,
         p(0.50, &latencies),
         p(0.95, &latencies),
         latencies[n - 1],
+        p(0.50, &cpu_latencies),
+        p(0.95, &cpu_latencies),
         p(0.50, &fresh_latencies),
         p(0.95, &fresh_latencies),
         fresh_latencies[n - 1],
