@@ -869,11 +869,7 @@ fn verify_byte_tier_prehashed(
         return Ok(false); // pre-seal artifact: the canonical tier covers it
     };
     match prehashed {
-        Some(computed)
-            if raw_byte_checksum(text) == Some(stored) && stored == computed =>
-        {
-            Ok(true)
-        }
+        Some(computed) if raw_byte_checksum(text) == Some(stored) && stored == computed => Ok(true),
         Some(computed) if raw_byte_checksum(text) == Some(stored) => {
             Err(PargError::ChecksumMismatch {
                 stored: stored.to_string(),
@@ -1105,7 +1101,12 @@ fn hex_digest(hasher: Sha256) -> String {
 /// The `sha256:...` checksum of a payload's canonical JSON.
 pub fn checksum_hex(payload: &Value) -> Result<String, PargError> {
     let mut hasher = Sha256::new();
-    write_canonical(payload, &mut HashSink { hasher: &mut hasher })?;
+    write_canonical(
+        payload,
+        &mut HashSink {
+            hasher: &mut hasher,
+        },
+    )?;
     Ok(hex_digest(hasher))
 }
 
@@ -1263,7 +1264,10 @@ mod canonical_digest_tests {
             Value::String("sha256:bytes".to_string()),
         );
         map.insert("version".to_string(), Value::String("1.0.0".to_string()));
-        map.insert("shape".to_string(), Value::String("parsanol-tree/v2".to_string()));
+        map.insert(
+            "shape".to_string(),
+            Value::String("parsanol-tree/v2".to_string()),
+        );
         map.insert(
             "nested".to_string(),
             serde_json::json!({
