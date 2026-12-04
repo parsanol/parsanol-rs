@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 parsanol = { path = "../../../../parsanol" }
 serde_json = "1"
+libc = "0.2"
 
 [[bin]]
 name = "run_parsanol"
