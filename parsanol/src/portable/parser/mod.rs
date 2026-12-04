@@ -1327,7 +1327,14 @@ impl<'a> PortableParser<'a> {
     fn root_outcome(&mut self, pos: usize, consume_all: bool) -> Result<AtomResult, ParseError> {
         let outcome = self.try_atom_impl(self.grammar.root, pos, consume_all);
         if outcome.is_err() && self.defer_labels {
-            self.collect_failure_surface(pos, consume_all);
+            // The label pass is for ORDINARY failures: a runtime abort
+            // (timeout, recursion/memory limit, invalid grammar) is not
+            // retried — a second derivation would double the abort's
+            // budget for no diagnostic.
+            let aborted = matches!(&outcome, Err(error) if error.is_abort());
+            if !aborted {
+                self.collect_failure_surface(pos, consume_all);
+            }
         }
         self.sync_failure_surface();
         outcome
