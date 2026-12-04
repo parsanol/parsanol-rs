@@ -455,7 +455,7 @@ impl PargArtifact {
     /// verified first: a zero-hole sha256 over the exact input text, one
     /// O(bytes) pass before any structural work.
     pub fn from_json(text: &str) -> Result<Self, PargError> {
-        let load_start = std::time::Instant::now();
+        let instrument = LoadInstrument::start();
         // rs#799: the zero-hole digest is independent of the structural
         // parse -- both consume the same immutable text. The raw scan is
         // only a HINT (it cannot tell a key from a string body); the
@@ -466,7 +466,7 @@ impl PargArtifact {
         let (parsed, prehashed) = parse_with_byte_digest(text, raw_stored);
         let envelope: Value = parsed.map_err(PargError::Json)?;
         let byte_verified = verify_byte_tier_prehashed(&envelope, text, prehashed)?;
-        let parse_done = load_start.elapsed();
+        let parse_done = instrument.ms();
         let shape = envelope
             .get("shape")
             .and_then(Value::as_str)
@@ -502,24 +502,24 @@ impl PargArtifact {
         // tier in the wasm and could not load through the browser.
         let mut canonical_verify = None;
         if !byte_verified {
-            let canonical_start = std::time::Instant::now();
+            let canonical = LoadInstrument::start();
             verify_checksum(&envelope)?;
-            canonical_verify = Some(canonical_start.elapsed());
+            canonical_verify = Some(canonical.ms());
         }
-        if artifact_load_instrument() {
+        if instrument.enabled() {
             match canonical_verify {
-                Some(canonical) => eprintln!(
-                    "ARTIFACT-LOAD bytes={} total={:.2}ms parse+digest={:.2}ms canonical={:.2}ms",
-                    text.len(),
-                    load_start.elapsed().as_secs_f64() * 1000.0,
-                    parse_done.as_secs_f64() * 1000.0,
-                    canonical.as_secs_f64() * 1000.0,
+                Some(canonical_ms) => eprintln!(
+                    "ARTIFACT-LOAD bytes={bytes} total={total:.2}ms parse+digest={parse:.2}ms canonical={canonical:.2}ms",
+                    bytes = text.len(),
+                    total = instrument.ms(),
+                    parse = parse_done,
+                    canonical = canonical_ms,
                 ),
                 None => eprintln!(
-                    "ARTIFACT-LOAD bytes={} total={:.2}ms parse+digest={:.2}ms byte-tier=verified",
-                    text.len(),
-                    load_start.elapsed().as_secs_f64() * 1000.0,
-                    parse_done.as_secs_f64() * 1000.0,
+                    "ARTIFACT-LOAD bytes={bytes} total={total:.2}ms parse+digest={parse:.2}ms byte-tier=verified",
+                    bytes = text.len(),
+                    total = instrument.ms(),
+                    parse = parse_done,
                 ),
             }
         }
@@ -540,14 +540,10 @@ impl PargArtifact {
 
     /// Parse and verify an envelope from a file.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, PargError> {
-        let read_start = std::time::Instant::now();
+        let read = LoadInstrument::start();
         let text = std::fs::read_to_string(path).map_err(PargError::Io)?;
-        if artifact_load_instrument() {
-            eprintln!(
-                "ARTIFACT-LOAD read={:.2}ms bytes={}",
-                read_start.elapsed().as_secs_f64() * 1000.0,
-                text.len(),
-            );
+        if read.enabled() {
+            eprintln!("ARTIFACT-LOAD read={:.2}ms bytes={}", read.ms(), text.len());
         }
         Self::from_json(&text)
     }
@@ -681,7 +677,7 @@ impl PargArtifact {
         if let Some(hit) = self.grammar_cache.lock().unwrap().get(entry) {
             return Ok(hit.clone());
         }
-        let compile_start = std::time::Instant::now();
+        let compile = LoadInstrument::start();
         let value = self
             .entry_value(entry, "grammar")
             .cloned()
@@ -692,11 +688,8 @@ impl PargArtifact {
             grammar,
             ascii_matches,
         });
-        if artifact_load_instrument() {
-            eprintln!(
-                "ARTIFACT-LOAD compile entry={entry} {:.2}ms",
-                compile_start.elapsed().as_secs_f64() * 1000.0,
-            );
+        if compile.enabled() {
+            eprintln!("ARTIFACT-LOAD compile entry={entry} {:.2}ms", compile.ms());
         }
         self.grammar_cache
             .lock()
@@ -796,6 +789,32 @@ fn parse_with_byte_digest(
 /// `PARG_SPLICE_PHASES`.
 fn artifact_load_instrument() -> bool {
     std::env::var_os("PARG_ARTIFACT_LOAD").is_some_and(|value| value != "0")
+}
+
+/// A phase timer of the ARTIFACT-LOAD instrument. The clock is touched
+/// ONLY when the instrument is on: `Instant::now` panics on
+/// wasm32-unknown-unknown, so an unconditional timer would abort every
+/// wasm artifact load.
+struct LoadInstrument {
+    started: Option<std::time::Instant>,
+}
+
+impl LoadInstrument {
+    fn start() -> Self {
+        Self {
+            started: artifact_load_instrument().then(std::time::Instant::now),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.started.is_some()
+    }
+
+    /// Milliseconds since the start (0.0 when the instrument is off).
+    fn ms(&self) -> f64 {
+        self.started
+            .map_or(0.0, |started| started.elapsed().as_secs_f64() * 1000.0)
+    }
 }
 
 /// A pre-parse HINT at the `byte_checksum` value: the first
