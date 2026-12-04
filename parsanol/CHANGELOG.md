@@ -109,6 +109,11 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.5.44
+- The ARTIFACT-LOAD timers exist only when the instrument is on
+- Rustfmt the artifact-load slice
+- The artifact-load diet, slice 1 ([#799](https://github.com/parsanol/parsanol-rs/pull/799))
+- The deferred label pass never retries a runtime abort
 - The ARTIFACT-LOAD timers exist only when the instrument is on
 - Rustfmt the artifact-load slice
 - The artifact-load diet, slice 1 ([#799](https://github.com/parsanol/parsanol-rs/pull/799))
