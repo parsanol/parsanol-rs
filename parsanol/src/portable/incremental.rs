@@ -3652,6 +3652,45 @@ impl<'a> IncrementalParser<'a> {
     /// becomes `patched`, and the containers from the level's item down
     /// to the list are rebuilt around the new list.
     fn splice_into_level(&mut self, level: &DeepLevel, patched: AstNode) -> AstNode {
+        // In place when the item changes hands inside the list: the
+        // previous tree's spine is exclusively owned after an edit inside
+        // it (every memo entry whose node is a spine container spans the
+        // edit and is killed by it), so the ONE slot is overwritten and
+        // every container above keeps its handle — its child handle did
+        // not change. The upper levels then receive the same handle they
+        // already hold, and their writes are no-ops: the whole patch is
+        // one slot write, where the rebuilding path copied every list on
+        // the spine. A list that must grow (an item appended past the
+        // end) still rebuilds.
+        if let AstNode::Array { pool_index, length } = &level.list {
+            let items = *length as usize - 1;
+            if level.item_idx < items {
+                self.output_arena
+                    .set_array_slot(*pool_index as usize + 1 + level.item_idx, patched);
+                let mut top = level.list.clone();
+                for (si, prev_node) in level.containers.iter().rev() {
+                    match &level.steps[*si] {
+                        crate::portable::spine::SpineStep::Named { .. } => {
+                            top = prev_node.clone();
+                        }
+                        crate::portable::spine::SpineStep::Sequence { .. } => {
+                            if matches!(prev_node, AstNode::Array { .. }) {
+                                top = prev_node.clone();
+                            }
+                        }
+                        crate::portable::spine::SpineStep::Alternative { .. } => {}
+                    }
+                }
+                if let Some(item) = self
+                    .spine_runs
+                    .get_mut(level.run_idx)
+                    .and_then(|run| run.3.get_mut(level.item_idx))
+                {
+                    item.1 = level.item_end_new as u32;
+                }
+                return top;
+            }
+        }
         // get_array slots include the tag at slot 0 — the items are
         // slots 1..; store_tagged_array adds its own tag back.
         let prev_items: Vec<AstNode> = match &level.list {

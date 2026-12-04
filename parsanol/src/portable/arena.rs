@@ -75,6 +75,11 @@ pub struct AstArena {
     /// doc0's shift measured 13 us over ~13k pool entries of which
     /// ~40% are leaves. Rebuilt at compaction (dead leaves drop out).
     input_ref_index: Vec<(u32, u32)>,
+    /// For every array-pool slot that holds a leaf, its position in
+    /// `input_ref_index` — so a slot overwritten in place (the splice's
+    /// spine patch) can move its entry in O(1). Hash-pool leaves need no
+    /// entry: only array slots are overwritten.
+    leaf_pos: HashMap<u32, u32>,
     /// Original input string (for InputRef offset lookup)
     input: Option<String>,
     /// Generation counter for cache invalidation on rollback
@@ -121,6 +126,7 @@ impl AstArena {
             string_hash: HashMap::new(),
             array_pool: Vec::with_capacity(capacity * 2),
             input_ref_index: Vec::new(),
+            leaf_pos: HashMap::new(),
             hash_pool: Vec::with_capacity(capacity),
             input: None,
             generation: 0,
@@ -167,6 +173,7 @@ impl AstArena {
             string_hash: HashMap::with_capacity(string_capacity),
             array_pool: Vec::with_capacity(array_capacity),
             input_ref_index: Vec::new(),
+            leaf_pos: HashMap::new(),
             hash_pool: Vec::with_capacity(estimated_nodes),
             input: None,
             id: ARENA_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -509,8 +516,11 @@ impl AstArena {
     /// slot; the dead leaves drop out here).
     fn rebuild_input_ref_index(&mut self) {
         self.input_ref_index.clear();
+        self.leaf_pos.clear();
         for (i, entry) in self.array_pool.iter().enumerate() {
             if let AstNode::InputRef { offset, .. } = &entry.value {
+                self.leaf_pos
+                    .insert(i as u32, self.input_ref_index.len() as u32);
                 self.input_ref_index.push((*offset, i as u32));
             }
         }
@@ -688,8 +698,59 @@ impl AstArena {
     #[inline]
     fn index_leaf(&mut self, node: &AstNode, slot: u32) {
         if let AstNode::InputRef { offset, .. } = node {
+            if slot & Self::INDEX_HASH == 0 {
+                self.leaf_pos
+                    .insert(slot, self.input_ref_index.len() as u32);
+            }
             self.input_ref_index.push((*offset, slot));
         }
+    }
+
+    /// Overwrite one array slot in place — the splice's spine patch.
+    /// The previous tree's spine is exclusively owned after an edit
+    /// inside it (every memo entry whose node is a spine container spans
+    /// the edit and is killed), so the slot is the whole patch and every
+    /// container above keeps its handle. The leaf index follows the slot
+    /// exactly: a leaf that changes hands keeps its entry at the new
+    /// offset, a leaf that becomes a container leaves the index, a
+    /// container that becomes a leaf enters it.
+    pub fn set_array_slot(&mut self, slot: usize, node: AstNode) {
+        let was_leaf = matches!(self.array_pool[slot].value, AstNode::InputRef { .. });
+        let new_offset = match &node {
+            AstNode::InputRef { offset, .. } => Some(*offset),
+            _ => None,
+        };
+        self.array_pool[slot].value = node;
+        if !was_leaf && new_offset.is_none() {
+            return;
+        }
+        match (self.leaf_pos.get(&(slot as u32)).copied(), new_offset) {
+            (Some(pos), Some(offset)) => self.input_ref_index[pos as usize].0 = offset,
+            (Some(pos), None) => {
+                self.leaf_pos.remove(&(slot as u32));
+                self.remove_leaf_index_entry(pos);
+            }
+            (None, Some(offset)) => {
+                self.leaf_pos
+                    .insert(slot as u32, self.input_ref_index.len() as u32);
+                self.input_ref_index.push((offset, slot as u32));
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Drop one leaf-index entry, keeping the moved tail entry's
+    /// position current for array slots.
+    fn remove_leaf_index_entry(&mut self, pos: u32) {
+        let last = self.input_ref_index.len() - 1;
+        if pos as usize != last {
+            let moved = self.input_ref_index[last];
+            self.input_ref_index[pos as usize] = moved;
+            if moved.1 & Self::INDEX_HASH == 0 {
+                self.leaf_pos.insert(moved.1, pos);
+            }
+        }
+        self.input_ref_index.pop();
     }
 
     /// Store an untagged array; returns (start, length) in the pool.
@@ -1014,6 +1075,55 @@ mod tests {
             }
             _ => panic!("Expected StringRef nodes"),
         }
+    }
+
+    /// The splice's in-place spine patch overwrites one slot; the leaf
+    /// index must follow it exactly or the next span shift moves the
+    /// wrong leaf (a stale entry shifts nothing, a revived one twice).
+    #[test]
+    fn set_array_slot_keeps_the_leaf_index_exact() {
+        let mut arena = AstArena::new();
+        let leaf_a = arena.input_ref(10, 1);
+        let leaf_b = arena.input_ref(20, 1);
+        let (start, len) = arena.store_tagged_array(":t", &[leaf_a, leaf_b, AstNode::Nil]);
+        let items = len as usize;
+        let slot_a = start as usize + 1;
+        let slot_b = start as usize + 2;
+        assert_eq!(arena.input_ref_index_len(), 2);
+
+        // A leaf that changes hands keeps its entry, at the new offset.
+        arena.set_array_slot(slot_a, arena.input_ref(30, 1));
+        // A leaf that becomes a container leaves the index.
+        let container = AstNode::Array {
+            pool_index: start,
+            length: len,
+        };
+        arena.set_array_slot(slot_b, container.clone());
+        assert_eq!(arena.input_ref_index_len(), 1);
+        arena.shift_input_refs(5, 3);
+        let items_now = arena.get_array(start as usize, items);
+        assert!(
+            matches!(items_now[1], AstNode::InputRef { offset: 33, .. }),
+            "the changed leaf shifts: {:?}",
+            items_now[1]
+        );
+        assert!(matches!(items_now[2], AstNode::Array { .. }));
+
+        // A container that becomes a leaf enters the index.
+        arena.set_array_slot(slot_b, arena.input_ref(40, 1));
+        assert_eq!(arena.input_ref_index_len(), 2);
+        arena.shift_input_refs(35, 1);
+        let items_now = arena.get_array(start as usize, items);
+        assert!(
+            matches!(items_now[1], AstNode::InputRef { offset: 33, .. }),
+            "below the edit: untouched"
+        );
+        assert!(
+            matches!(items_now[2], AstNode::InputRef { offset: 41, .. }),
+            "the new leaf shifts: {:?}",
+            items_now[2]
+        );
+        assert_eq!(arena.input_ref_index_len(), 2);
     }
 
     #[test]
