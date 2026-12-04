@@ -652,6 +652,84 @@ fn splice_diag() -> bool {
     *ON.get_or_init(|| std::env::var("PARG_SPLICE_DIAG").as_deref() == Ok("1"))
 }
 
+thread_local! {
+    static DIAG_WALK_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `PARG_DIAG_WALK=lo-hi`: the walk steps the trace prints (the first
+/// three by default).
+fn diag_walk_range() -> Option<(usize, usize)> {
+    static RANGE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *RANGE.get_or_init(|| {
+        let spec = std::env::var("PARG_DIAG_WALK").ok()?;
+        let (lo, hi) = spec.split_once('-')?;
+        Some((lo.parse().ok()?, hi.parse().ok()?))
+    })
+}
+
+/// The node's shape for the walk trace: the variant and, for tagged
+/// arrays and hashes, the head item.
+fn node_kind(arena: &AstArena, node: &AstNode) -> String {
+    match node {
+        AstNode::Array { pool_index, length } => {
+            let head = match arena.array_item(*pool_index as usize, 0) {
+                AstNode::StringRef { pool_index: s } => arena.get_string(*s as usize).to_string(),
+                AstNode::InputRef { offset, .. } => format!("@{offset}"),
+                other => format!("{other:?}").chars().take(16).collect(),
+            };
+            format!("Array(len={}, tag={head})", *length as usize - 1)
+        }
+        AstNode::Hash { pool_index, length } => {
+            let (key, _) = arena.hash_item(*pool_index as usize, 0);
+            format!("Hash(len={}, key={key})", *length as usize - 1)
+        }
+        other => format!("{other:?}").chars().take(24).collect(),
+    }
+}
+
+/// The first step `walk_containers` would refuse at, with the node it
+/// refused: the walk trace's "where did the descent die".
+fn walk_fail_step(
+    arena: &AstArena,
+    root: &AstNode,
+    steps: &[crate::portable::spine::SpineStep],
+) -> String {
+    use crate::portable::spine::SpineStep;
+    let mut node = root.clone();
+    for (si, step) in steps.iter().enumerate() {
+        let ok = match step {
+            SpineStep::Named { name } => match &node {
+                AstNode::Hash { pool_index, .. } => {
+                    arena.hash_item(*pool_index as usize, 0).0 == *name
+                }
+                _ => false,
+            },
+            SpineStep::Sequence { index, .. } => match &node {
+                AstNode::Array { length, .. } => (*index + 1) < *length as usize,
+                _ => false,
+            },
+            SpineStep::Alternative { .. } => true,
+        };
+        if !ok {
+            return format!("{si} ({step:?}) at {}", node_kind(arena, &node));
+        }
+        match step {
+            SpineStep::Named { .. } => {
+                if let AstNode::Hash { pool_index, .. } = &node {
+                    node = arena.hash_item(*pool_index as usize, 0).1.clone();
+                }
+            }
+            SpineStep::Sequence { index, .. } => {
+                if let AstNode::Array { pool_index, .. } = &node {
+                    node = arena.array_item(*pool_index as usize, *index + 1).clone();
+                }
+            }
+            SpineStep::Alternative { .. } => {}
+        }
+    }
+    "none".to_string()
+}
+
 fn is_pure_matcher(grammar: &Grammar, atom: usize) -> bool {
     // Deep enough for a compiled ABNF rule (named -> sequence ->
     // repetition -> alternative -> escape sequence -> alternative ->
@@ -2455,8 +2533,30 @@ impl<'a> IncrementalParser<'a> {
                                         let mut levels: Vec<DeepLevel> = Vec::new();
                                         let mut deepest: Option<(usize, usize, DeepCandidate)> =
                                             None;
+                                        let __dw = splice_diag()
+                                            && DIAG_WALK_STEPS.with(|c| {
+                                                let n = c.get();
+                                                c.set(n + 1);
+                                                match diag_walk_range() {
+                                                    Some((lo, hi)) => n >= lo && n <= hi,
+                                                    None => n < 3,
+                                                }
+                                            });
                                         for _level in 0..self.nesting_walk {
                                             let __wl = std::time::Instant::now();
+                                            if __dw {
+                                                eprintln!(
+                                                    "DEEP-WALK level {} body {} item {} span {} edit {}..{}+{} plans_before {}",
+                                                    _level,
+                                                    walk_body,
+                                                    node_kind(parser.arena(), &walk_item),
+                                                    walk_span,
+                                                    edit_start,
+                                                    edit_end_old,
+                                                    delta,
+                                                    levels.len()
+                                                );
+                                            }
                                             let mut plans: Vec<LevelPlan> = Vec::new();
                                             for (b, rep_d) in &body_pairs {
                                                 // Memoized: each miss was a full
@@ -2477,9 +2577,28 @@ impl<'a> IncrementalParser<'a> {
                                                     .clone()
                                                 else {
                                                     __wl_steps_ns += __ws.elapsed().as_nanos();
+                                                    if __dw {
+                                                        eprintln!(
+                                                            "DEEP-WALK   b {} rep {} path NONE",
+                                                            b, rep_d
+                                                        );
+                                                    }
                                                     continue;
                                                 };
                                                 __wl_steps_ns += __ws.elapsed().as_nanos();
+                                                if __dw {
+                                                    eprintln!(
+                                                        "DEEP-WALK   b {} rep {} path {} {:?}",
+                                                        b,
+                                                        rep_d,
+                                                        steps.len(),
+                                                        steps.iter().map(|s| match s {
+                                                            crate::portable::spine::SpineStep::Named { name } => format!("N({name})"),
+                                                            crate::portable::spine::SpineStep::Sequence { index, .. } => format!("S({index})"),
+                                                            crate::portable::spine::SpineStep::Alternative { .. } => "A".to_string(),
+                                                        }).collect::<Vec<_>>()
+                                                    );
+                                                }
                                                 let __wc = std::time::Instant::now();
                                                 let Some(containers) = walk_containers(
                                                     parser.arena(),
@@ -2487,6 +2606,13 @@ impl<'a> IncrementalParser<'a> {
                                                     &steps,
                                                 ) else {
                                                     __wl_cont_ns += __wc.elapsed().as_nanos();
+                                                    if __dw {
+                                                        eprintln!(
+                                                            "DEEP-WALK   containers NONE at step {} node {}",
+                                                            walk_fail_step(parser.arena(), &walk_item, &steps),
+                                                            node_kind(parser.arena(), &walk_item)
+                                                        );
+                                                    }
                                                     continue;
                                                 };
                                                 __wl_cont_ns += __wc.elapsed().as_nanos();
@@ -2540,6 +2666,7 @@ impl<'a> IncrementalParser<'a> {
                                                 DeepCandidate,
                                             )> = None;
                                             let __wc2 = std::time::Instant::now();
+                                            let mut __skip: Vec<String> = Vec::new();
                                             for LevelPlan {
                                                 body: b,
                                                 steps,
@@ -2552,6 +2679,14 @@ impl<'a> IncrementalParser<'a> {
                                                     self.spine_runs.iter().enumerate()
                                                 {
                                                     if *rb != *b || *tree_count != items.len() {
+                                                        if __dw {
+                                                            __skip.push(format!(
+                                                                "ri{ri} body_match={} count {} vs {}",
+                                                                *rb == *b,
+                                                                tree_count,
+                                                                items.len()
+                                                            ));
+                                                        }
                                                         continue;
                                                     }
                                                     let run_end = items
@@ -2561,6 +2696,12 @@ impl<'a> IncrementalParser<'a> {
                                                     if (*rs as usize) > edit_start
                                                         || run_end <= edit_start
                                                     {
+                                                        if __dw {
+                                                            __skip.push(format!(
+                                                                "ri{ri} range {}..{} vs edit {}",
+                                                                rs, run_end, edit_start
+                                                            ));
+                                                        }
                                                         continue;
                                                     }
                                                     // A counting pass first: the
@@ -2586,10 +2727,25 @@ impl<'a> IncrementalParser<'a> {
                                                         str_d,
                                                         below_n + above_n + 1 == items.len(),
                                                     ) else {
+                                                        if __dw {
+                                                            __skip.push(format!(
+                                                                "ri{ri} straddle {:?} sides {}+{}+1 vs {}",
+                                                                str_d,
+                                                                below_n,
+                                                                above_n,
+                                                                items.len()
+                                                            ));
+                                                        }
                                                         continue;
                                                     };
                                                     let span = ed.saturating_sub(pd);
                                                     if span >= walk_span {
+                                                        if __dw {
+                                                            __skip.push(format!(
+                                                                "ri{ri} span {span} >= {}",
+                                                                walk_span
+                                                            ));
+                                                        }
                                                         continue;
                                                     }
                                                     let k = below_n;
@@ -2660,6 +2816,15 @@ impl<'a> IncrementalParser<'a> {
                                                         ));
                                                     }
                                                 }
+                                            }
+                                            if __dw {
+                                                eprintln!(
+                                                    "DEEP-WALK   plans {} skips {:?} best {:?} runs {:?}",
+                                                    plans.len(),
+                                                    __skip,
+                                                    best.as_ref().map(|(a, ri, b, k, c)| (*a, *ri, *b, *k, c.item_start, c.item_end_old)),
+                                                    self.spine_runs.iter().map(|(rb, rs, _, items)| (*rb, *rs, items.len())).collect::<Vec<_>>()
+                                                );
                                             }
                                             if phases_level() == 2 {
                                                 eprintln!(
@@ -3132,8 +3297,26 @@ impl<'a> IncrementalParser<'a> {
                                         // shape changed and a shifted-copy
                                         // rebuild would misalign.
                                         let __t = std::time::Instant::now();
+                                        let __bh0 = parser.cache_hit_miss();
                                         let probed = parser.try_atom_impl(body, p0, false);
+                                        let __bh1 = parser.cache_hit_miss();
                                         __bridge_us += __t.elapsed().as_micros();
+                                        if splice_diag() {
+                                            eprintln!(
+                                                "BRIDGE p0 {} e0 {} edit {}..{}+{} ns {} hits {} misses {} end {:?} items_prev {} runs {}",
+                                                p0,
+                                                e0,
+                                                edit_start,
+                                                edit_end_old,
+                                                delta,
+                                                __t.elapsed().as_nanos(),
+                                                __bh1.0 - __bh0.0,
+                                                __bh1.1 - __bh0.1,
+                                                probed.as_ref().ok().map(|r| r.end_pos),
+                                                plan.items_prev.len(),
+                                                self.spine_runs.len()
+                                            );
+                                        }
                                         let expect_end = (e0 as i64 + delta).max(0) as usize;
                                         if let Ok(r) = probed {
                                             if r.end_pos == expect_end {
@@ -3254,12 +3437,85 @@ impl<'a> IncrementalParser<'a> {
                                 }
                             }
                         }
+                        // The list this splice rebuilt: its items ARE
+                        // the bounds (the straddler's end is the one
+                        // the shift alone cannot give).
+                        let is_this_list =
+                            |items: &[(u32, u32)]| {
+                                items.len() == bounds.len()
+                                    && items.iter().zip(bounds.iter()).enumerate().all(
+                                        |(i, (b, nb))| i == k || *b == (nb.0 as u32, nb.1 as u32),
+                                    )
+                            };
+                        for (_, _, _, items) in &mut self.spine_runs {
+                            if is_this_list(items) {
+                                for (bnd, nb) in items.iter_mut().zip(bounds.iter()) {
+                                    *bnd = (nb.0 as u32, nb.1 as u32);
+                                }
+                            }
+                        }
+                        if deep.is_none() {
+                            // The level-0 bridge re-derived the item
+                            // through the memo: the lists on the edit's
+                            // path missed and were RE-RECORDED by this
+                            // step's parser (the per-edit parser's tables
+                            // start empty; the deep probe's and the
+                            // bridge's records both describe the new
+                            // input), the untouched subtrees hit and keep
+                            // their runs as shifted. Dropping the table
+                            // here left the next keystroke's walk with no
+                            // candidate, so every later step took the
+                            // bridge too (doc3: 133 of 200 steps).
+                            let new_runs = std::mem::take(&mut parser.spine_records);
+                            let mut new_leaves = std::mem::take(&mut parser.leaf_records);
+                            if new_runs.len() != new_leaves.len() {
+                                // Unpaired: refuse the table rather than
+                                // trust either side of it.
+                                self.spine_runs.clear();
+                                self.leaf_stash.clear();
+                            } else if !new_runs.is_empty() {
+                                for (run, (_, frames)) in new_runs.iter().zip(new_leaves.iter_mut())
+                                {
+                                    for (&(istart, _), leaves) in
+                                        run.3.iter().zip(frames.iter_mut())
+                                    {
+                                        for (_, ls, le) in leaves.iter_mut() {
+                                            *ls = ls.saturating_sub(istart);
+                                            *le = le.saturating_sub(istart);
+                                        }
+                                    }
+                                }
+                                // A list's start is its first iteration's
+                                // start: the same list keeps it across the
+                                // edit (the runs above the edit are already
+                                // shifted), so a re-recorded list is
+                                // matched with its stale run by start.
+                                let mut starts: Vec<u32> = new_runs.iter().map(|r| r.1).collect();
+                                starts.sort_unstable();
+                                let mut runs =
+                                    Vec::with_capacity(self.spine_runs.len() + new_runs.len());
+                                let mut leaves = Vec::with_capacity(runs.capacity());
+                                for (run, leaf) in
+                                    self.spine_runs.drain(..).zip(self.leaf_stash.drain(..))
+                                {
+                                    let stale = starts.binary_search(&run.1).is_ok()
+                                        && !is_this_list(&run.3);
+                                    if !stale {
+                                        runs.push(run);
+                                        leaves.push(leaf);
+                                    }
+                                }
+                                runs.extend(new_runs);
+                                leaves.extend(new_leaves);
+                                self.spine_runs = runs;
+                                self.leaf_stash = leaves;
+                            }
+                            // Nothing re-recorded: the bridge touched no
+                            // list (the item holds none) — the table stands.
+                        }
                         __runs_us += __t.elapsed().as_micros();
                         __runs_n = self.spine_runs.len();
                         __runs_items = self.spine_runs.iter().map(|r| r.3.len()).sum();
-                        if deep.is_none() {
-                            self.spine_runs.clear();
-                        }
                         path_data = Some(SpliceOutcome {
                             k,
                             bridge: bridge.clone().unwrap_or(AstNode::Nil),
@@ -3611,6 +3867,23 @@ impl<'a> IncrementalParser<'a> {
     /// bounds and the item's fresh leaf run.
     fn deep_patch(&mut self, dp: &DeepPatch) -> AstNode {
         self.deep_levels = dp.levels.len();
+        if std::env::var("PARG_DEEP_DUMP").is_ok() {
+            for (li, level) in dp.levels.iter().enumerate() {
+                eprintln!(
+                    "DEEP-LEVEL {li} list {:?} item_idx {} steps {} containers {:?} run {} of {}",
+                    level.list,
+                    level.item_idx,
+                    level.steps.len(),
+                    level
+                        .containers
+                        .iter()
+                        .map(|(si, n)| (*si, n.clone()))
+                        .collect::<Vec<_>>(),
+                    level.run_idx,
+                    self.spine_runs.len()
+                );
+            }
+        }
         let patched_deepest = match &dp.token {
             // One leaf substituted in the confirmed item tree; cannot
             // miss — the detection counted the leaf on this very tree.
@@ -4559,6 +4832,41 @@ mod deep_splice_tests {
         out
     }
 
+    /// The tree's skeleton: every container with its slot count and
+    /// pool index, leaves as their text (the debugging dump).
+    fn dump_tree(arena: &AstArena, input: &str, node: &AstNode, depth: usize) -> String {
+        let pad = " ".repeat(depth);
+        match node {
+            AstNode::InputRef { offset, length } => format!(
+                "{pad}@{offset}+{length} {:?}",
+                &input[*offset as usize..*offset as usize + *length as usize]
+            ),
+            AstNode::StringRef { pool_index } => {
+                format!("{pad}$ {:?}", arena.get_string(*pool_index as usize))
+            }
+            AstNode::Array { pool_index, length } => {
+                let mut s = format!("{pad}Array pool {pool_index} len {length}\n");
+                for child in arena.get_array(*pool_index as usize, *length as usize) {
+                    s.push_str(&dump_tree(arena, input, &child, depth + 1));
+                    s.push('\n');
+                }
+                s
+            }
+            AstNode::Hash { pool_index, length } => {
+                let mut s = format!("{pad}Hash pool {pool_index} len {length}\n");
+                for (k, v) in arena.get_hash_items(*pool_index as usize, *length as usize) {
+                    s.push_str(&format!(
+                        "{pad} {k}:\n{}",
+                        dump_tree(arena, input, &v, depth + 1)
+                    ));
+                    s.push('\n');
+                }
+                s
+            }
+            other => format!("{pad}{other:?}"),
+        }
+    }
+
     fn walk_strings(node: &AstNode, arena: &AstArena, input: &str, out: &mut Vec<String>) {
         match node {
             AstNode::InputRef { offset, length } => {
@@ -4717,6 +5025,75 @@ mod deep_splice_tests {
             "the deep surgery must engage on the nested edits ({} deep, levels {})",
             inc.spliced_deep(),
             inc.deep_levels()
+        );
+    }
+
+    /// A level-0 bridge step re-derives ONE item whole; the nested runs
+    /// inside it are re-recorded by that very parse, and the runs outside
+    /// it stand as shifted. The walk after a bridge step must therefore
+    /// still reach the deepest item (the table used to be dropped whole,
+    /// which condemned every later keystroke to the bridge).
+    #[test]
+    fn a_bridge_step_keeps_the_nested_runs_for_the_next_walk() {
+        let g = deep_grammar();
+        let text = deep_doc();
+        let mut inc = IncrementalParser::owned(g.clone());
+        let _ = inc.parse_retained(&text).expect("initial parse");
+        let runs_after_parse = inc.spine_runs.len();
+
+        // No walk: the level-0 bridge takes the edit.
+        inc.nesting_walk = 0;
+        let at = text.find("\"x1-000\"").expect("anchor");
+        let mut next = text[..at].to_string();
+        next.push_str("\"x1-deep\"");
+        next.push_str(&text[at + 8..]);
+        let r = inc
+            .parse_with_edit_retained(&next, Edit::replace(at, 8, 9))
+            .expect("bridge parse");
+        let expected = full_strings(&g, &next);
+        let mut got = Vec::new();
+        walk_strings(&r.ast, inc.retained_arena(), &next, &mut got);
+        assert_eq!(got, expected, "the bridged tree diverged");
+        assert_eq!(inc.deep_levels(), 0, "the bridge step runs no walk");
+        assert_eq!(
+            inc.spine_runs.len(),
+            runs_after_parse,
+            "the run table stands"
+        );
+        assert_eq!(
+            inc.leaf_stash.len(),
+            inc.spine_runs.len(),
+            "the leaf frames stay paired with the runs"
+        );
+
+        // The walk again: the nested runs must carry it to the deepest item.
+        inc.nesting_walk = 8;
+        let at = next.find("\"x1-001\"").expect("anchor");
+        let mut next2 = next[..at].to_string();
+        next2.push_str("\"x1-deeper\"");
+        next2.push_str(&next[at + 8..]);
+        let r = inc
+            .parse_with_edit_retained(&next2, Edit::replace(at, 8, 11))
+            .expect("deep parse");
+        let expected = full_strings(&g, &next2);
+        let mut got = Vec::new();
+        walk_strings(&r.ast, inc.retained_arena(), &next2, &mut got);
+        if got != expected {
+            let mut scratch = AstArena::for_input(next2.len());
+            scratch.set_input(next2.clone());
+            let mut fresh = crate::portable::PortableParser::new(&g, &next2, &mut scratch);
+            let want = fresh.parse().expect("fresh");
+            eprintln!(
+                "GOT:\n{}",
+                dump_tree(inc.retained_arena(), &next2, &r.ast, 0)
+            );
+            eprintln!("WANT:\n{}", dump_tree(fresh.arena(), &next2, &want, 0));
+        }
+        assert_eq!(got, expected, "the deep tree diverged");
+        assert_eq!(
+            inc.deep_levels(),
+            3,
+            "the walk after a bridge step must reach the deepest item"
         );
     }
 

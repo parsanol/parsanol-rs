@@ -626,3 +626,31 @@ its step is 62% BRIDGE (138 of 224 us) and its patch was 4 us already
 benchmarks/sota/results/2026-12-04-in-place-spine-patch.md. **The next
 lever is the bridge** (L1: the value-level splice) — doc3's step is
 62% bridge, doc0's median step 0.
+
+**The bridge keeps the run table (2026-12-04).** The 62% reading was a
+bimodal p50: steps 0-66 spliced deep (bridge 0), and from the first
+level-0 bridge on every step bridged — the timeline's `runs n 0` names
+the mechanism, one bridge step cleared the whole run table
+(`deep.is_none() -> spine_runs.clear()`), the next walk had no
+candidate and bridged in turn. The first bridge after a frame
+compaction cost 179 ms (cold memo), the steady regime ~160 us.
+A bridge step re-derives one item through the memo: the lists on the
+edit's path miss and are re-recorded by that parse, the untouched
+subtrees hit byte-identically. The repair adopts the step's own records
+(the per-edit parser's tables are exactly this step's derivations),
+drops the stale runs its re-recorded lists claim by start (a list keeps
+its first iteration's start), keeps the hit subtrees' runs shifted,
+makes the adopted leaf frames item-relative, keeps the tables paired,
+and refreshes the outer list's items from the splice bounds. Spec:
+`a_bridge_step_keeps_the_nested_runs_for_the_next_walk` (the walk ran
+0 levels after a bridge on 1.5.41; now it reaches the deepest item).
+Receipt benchmarks/sota/results/2026-12-04-bridge-run-table.md.
+Measured (5 interleaved legs, CPU time per step, load 70-140):
+doc3 251.0 -> 149.0 us p50 (-41%), p95 544 -> 340; doc0 doc1 doc2
+a wash; identity failures 0 in every run. The next term on doc3/doc1
+is the input copy per step (`set_input(input.to_owned())`: 10 / 34 us)
+and the arena shift (49 / 82 us); doc0's criterion-1 gap is untouched
+(50 us CPU at this load; the quiet band 26-28 us), and its remaining
+levers are the fixed per-edit costs the 12-04 entries receipted as the
+memo-architecture floor.
+
