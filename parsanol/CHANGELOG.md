@@ -109,6 +109,10 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- The ARTIFACT-LOAD timers exist only when the instrument is on
+- Rustfmt the artifact-load slice
+- The artifact-load diet, slice 1 ([#799](https://github.com/parsanol/parsanol-rs/pull/799))
+- The deferred label pass never retries a runtime abort
 - The leaf map is TRACKED in sessions -- the lazy build alone rebuilt it per patch
 - The corpus ceiling past 1.5.22 -- the leaf index is lazy again and failure labels are deferred ([#836](https://github.com/parsanol/parsanol-rs/pull/836))
 - A level-0 bridge keeps the nested runs -- one bridge step no longer condemns every later step to the bridge
