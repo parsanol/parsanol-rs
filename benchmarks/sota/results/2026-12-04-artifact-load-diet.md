@@ -75,5 +75,13 @@ digest equals the clone-and-remove reference across every canonical
 scalar and container shape (floats, escapes, nesting), for the full
 exclusion, a narrower one and none. Lib 645/645; the artifact, bindings,
 compatibility, recovery, C ABI, export/compile parity suites; the FFI
-suite; `wasm32-unknown-unknown` type-checks (the thread path is
-compiled out there).
+suite.
+
+**The wasm boundary (the first CI run caught it):** the instrument's
+first cut started a clock on every load, and `Instant::now` panics on
+`wasm32-unknown-unknown` -- the WASM Tests job died with
+`RuntimeError: unreachable ... Instant::now ... PargArtifact::from_json`
+while the wasm type-check was green. `LoadInstrument` now touches the
+clock only when the instrument is on, and the job's pipeline reproduced
+locally (wasm build -> bindgen 0.2.130 -> `package-wasm-ci.py` ->
+`check-wasm-node.mjs`) reports `ok: true` on all 40 node checks.
