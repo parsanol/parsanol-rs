@@ -1914,6 +1914,8 @@ fn literal_failure_labels_are_quoted_and_survive_buffer_reuse() {
     let grammar = GrammarBuilder::new().rule("test", str("hello")).build();
     let mut arena = AstArena::new();
     let mut parser = PortableParser::new(&grammar, "", &mut arena);
+    // This test drives the collecting note machinery directly.
+    parser.defer_labels = false;
     parser.note_str_failure(0, "ab");
     parser.note_str_failure(0, "é");
     parser.note_str_failure(0, "ab");

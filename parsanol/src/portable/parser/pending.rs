@@ -79,6 +79,16 @@ pub(super) struct PendingFailure {
 }
 
 impl PendingFailure {
+    /// The deferred pass (#836): only the deepest position — an
+    /// integer compare per failed attempt. The label entries and the
+    /// rank index are collected by the failure pass if the root fails.
+    pub(super) fn note_position(&mut self, pos: usize) {
+        if !self.present || pos > self.deepest {
+            self.present = true;
+            self.deepest = pos;
+        }
+    }
+
     pub(super) fn note(&mut self, pos: usize, label: &str) {
         let key = Self::mix(pos, label);
         if !self.present || pos > self.deepest {
