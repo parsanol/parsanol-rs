@@ -36,16 +36,34 @@ fn best_of_three(artifact: &PargArtifact, input: &str) -> Duration {
 #[test]
 fn single_codepoint_terminals_scale_linearly_when_absent_from_the_input() {
     // `&` is a single codepoint spelled in hex; none occurs in the input.
+    // The exponent of the cost over three doublings, not one ratio: a
+    // linear scan reads ~1 (cache transitions push a single 4x ratio to
+    // 5-7x on a slow runner -- the macOS-intel CI leg read 6.5x), a
+    // quadratic one ~2. Each size takes its best of three, so a runner's
+    // absolute speed does not enter the slope.
     for terminal in ["%x26", "(%x26 / %x27)", "(%x26 %x26)", "%xA0", "%x2028"] {
         let artifact = load(&grammar(terminal));
-        let small = best_of_three(&artifact, &"a".repeat(60_000));
-        let large = best_of_three(&artifact, &"a".repeat(240_000));
-        // Four times the input: linear is ~4x, quadratic ~16x. Allow
-        // 2.5x per doubling (6.25x over the two doublings).
-        let floor = small.max(Duration::from_millis(1));
+        let sizes = [60_000usize, 120_000, 240_000];
+        let times: Vec<f64> = sizes
+            .iter()
+            .map(|&n| best_of_three(&artifact, &"a".repeat(n)).as_secs_f64())
+            .collect();
+        let (mx, my) = (
+            sizes.iter().map(|n| (*n as f64).log2()).sum::<f64>() / 3.0,
+            times.iter().map(|t| t.max(1e-6).log2()).sum::<f64>() / 3.0,
+        );
+        let slope = sizes
+            .iter()
+            .zip(&times)
+            .map(|(n, t)| ((*n as f64).log2() - mx) * (t.max(1e-6).log2() - my))
+            .sum::<f64>()
+            / sizes
+                .iter()
+                .map(|n| ((*n as f64).log2() - mx).powi(2))
+                .sum::<f64>();
         assert!(
-            large.as_secs_f64() <= 6.25 * floor.as_secs_f64(),
-            "{terminal}: 60K took {small:?} but 240K took {large:?} (not linear)"
+            slope <= 1.6,
+            "{terminal}: 60K/120K/240K took {times:?} (exponent {slope:.2}, not linear)"
         );
     }
 }
