@@ -86,6 +86,10 @@ pub struct AstArena {
     /// use; the per-leaf insert it replaced measured ~6% of a corpus
     /// parse, #836).
     leaf_pos_exact: bool,
+    /// Whether the map is maintained incrementally (the incremental
+    /// session's mode, primed after its initial parse). Off for plain
+    /// parses: the per-leaf insert measured ~6% of a corpus parse.
+    leaf_pos_tracked: bool,
     /// Original input string (for InputRef offset lookup)
     input: Option<String>,
     /// Generation counter for cache invalidation on rollback
@@ -134,6 +138,7 @@ impl AstArena {
             input_ref_index: Vec::new(),
             leaf_pos: HashMap::new(),
             leaf_pos_exact: true,
+            leaf_pos_tracked: false,
             hash_pool: Vec::with_capacity(capacity),
             input: None,
             generation: 0,
@@ -182,6 +187,7 @@ impl AstArena {
             input_ref_index: Vec::new(),
             leaf_pos: HashMap::new(),
             leaf_pos_exact: true,
+            leaf_pos_tracked: false,
             hash_pool: Vec::with_capacity(estimated_nodes),
             input: None,
             id: ARENA_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -708,7 +714,12 @@ impl AstArena {
     fn index_leaf(&mut self, node: &AstNode, slot: u32) {
         if let AstNode::InputRef { offset, .. } = node {
             if slot & Self::INDEX_HASH == 0 {
-                self.leaf_pos_exact = false;
+                if self.leaf_pos_tracked {
+                    self.leaf_pos
+                        .insert(slot, self.input_ref_index.len() as u32);
+                } else {
+                    self.leaf_pos_exact = false;
+                }
             }
             self.input_ref_index.push((*offset, slot));
         }
@@ -732,6 +743,7 @@ impl AstArena {
     /// Prime the leaf-position map (the incremental session calls this
     /// once after its initial parse, outside the per-edit budget).
     pub fn prime_leaf_pos(&mut self) {
+        self.leaf_pos_tracked = true;
         self.ensure_leaf_pos();
     }
 
