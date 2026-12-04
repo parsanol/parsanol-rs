@@ -1767,6 +1767,9 @@ impl<'a> IncrementalParser<'a> {
     /// memo retain whole subtrees across edits.
     pub fn parse_retained(&mut self, input: &str) -> Result<AstNode, ParseError> {
         let (result, _, _) = self.retained_parse(input, false);
+        // The splice's in-place patch reads the slot->position leaf map;
+        // build it here, outside the per-edit budget.
+        self.output_arena.prime_leaf_pos();
         result
     }
 

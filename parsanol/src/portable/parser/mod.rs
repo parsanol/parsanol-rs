@@ -286,6 +286,15 @@ pub struct PortableParser<'a> {
     /// Failure-diagnostics storage policy (rs#498); legacy by default.
     diagnostics_policy: DiagnosticsPolicy,
     failure_reporter: FailureReporter,
+    /// The deferred label pass (#836): during the parse only the deepest
+    /// failure POSITION is tracked (an integer compare per failed
+    /// attempt); the labels, ranks and the recovery stash are collected
+    /// by `collect_failure_surface` when the root fails. A successful
+    /// parse never renders a failure, and the bookkeeping measured at
+    /// ~15% of a 3MB corpus parse. A grammar carrying dynamic callbacks
+    /// keeps the collecting pass (a callback is user code and may be
+    /// stateful: a second derivation need not be idempotent).
+    defer_labels: bool,
     // Reporter state belongs to the whole reporting pass, independently of
     // causal application frames and raw memo outcomes. Ruby Deepest#succ is
     // a no-op: successful speculative applications do not rewind this state.
@@ -731,6 +740,16 @@ impl<'a> PortableParser<'a> {
             compatibility: ParserCompatibility::Strict,
             diagnostics_policy: DiagnosticsPolicy::Legacy,
             failure_reporter: FailureReporter::Default,
+            // A parser built over a RETAINED cache keeps the collecting
+            // pass: its derivation rides warm entries the cold label
+            // pass would have to re-explore (the constrained-decoding
+            // oracle's pruned-cache parses), and the session's splice
+            // attempts never materialize a root error anyway.
+            defer_labels: !snapshots_in_live
+                && !grammar
+                    .atoms
+                    .iter()
+                    .any(|a| matches!(a, Atom::Dynamic { .. } | Atom::StateMatch { .. })),
             reporter_failure: pending::PendingFailure::default(),
             ascii_state_match_atoms: Vec::new(),
             legacy_cache: std::collections::HashMap::new(),
@@ -836,6 +855,14 @@ impl<'a> PortableParser<'a> {
             compatibility: ParserCompatibility::Strict,
             diagnostics_policy: DiagnosticsPolicy::Legacy,
             failure_reporter: FailureReporter::Default,
+            // The artifact layer's grammars (dynamic callbacks, ASCII
+            // state-match atoms) and the recovery passes keep the
+            // collecting note: their derivations feed recovery surfaces
+            // the deferral would have to reproduce cold.
+            defer_labels: !grammar
+                .atoms
+                .iter()
+                .any(|a| matches!(a, Atom::Dynamic { .. } | Atom::StateMatch { .. })),
             reporter_failure: pending::PendingFailure::default(),
             ascii_state_match_atoms: Vec::new(),
             legacy_cache: std::collections::HashMap::new(),
@@ -1142,7 +1169,7 @@ impl<'a> PortableParser<'a> {
 
     /// Parse from a specific position (for dynamic atom support)
     pub fn parse_from_pos(&mut self, pos: usize) -> Result<ParseResult, ParseError> {
-        let result = self.try_atom_impl(self.grammar.root, pos, false)?;
+        let result = self.root_outcome(pos, false)?;
         Ok(ParseResult {
             value: result.value,
             end_pos: result.end_pos,
@@ -1245,8 +1272,7 @@ impl<'a> PortableParser<'a> {
             self.grammar.root
         );
 
-        let outcome = self.try_atom_impl(self.grammar.root, 0, true);
-        self.sync_failure_surface();
+        let outcome = self.root_outcome(0, true);
         match outcome {
             Ok(result) => {
                 if result.end_pos == self.input.len() {
@@ -1291,11 +1317,65 @@ impl<'a> PortableParser<'a> {
     pub fn parse_with_end_pos(&mut self) -> Result<ParseResult, ParseError> {
         self.check_input_size()?;
         self.start_timeout_timer();
-        let outcome = self
-            .try_atom_impl(self.grammar.root, 0, false)
-            .map(Into::into);
+        self.root_outcome(0, false).map(Into::into)
+    }
+
+    /// The root outcome plus the failure surface: a failed root re-runs
+    /// the derivation with the labels on (a cold sibling parser, the
+    /// same modes), so only failing parses pay for the diagnostic
+    /// bookkeeping that the single-pass engine charged every parse.
+    fn root_outcome(&mut self, pos: usize, consume_all: bool) -> Result<AtomResult, ParseError> {
+        let outcome = self.try_atom_impl(self.grammar.root, pos, consume_all);
+        if outcome.is_err() && self.defer_labels {
+            self.collect_failure_surface(pos, consume_all);
+        }
         self.sync_failure_surface();
         outcome
+    }
+
+    /// The label pass (#836): a fresh sibling parser over the same
+    /// grammar, input and arena runs the same root derivation with the
+    /// deferred mode off; its failure surface — the labels, the ranked
+    /// set, the legacy buffer, the recovery stash — replaces the light
+    /// one. A cold cache keeps the derivation order deterministic (the
+    /// same notes the single-pass engine would have taken).
+    fn collect_failure_surface(&mut self, pos: usize, consume_all: bool) {
+        let grammar = self.grammar;
+        let input = self.input;
+        let mut probe = PortableParser::with_limits_and_analysis(
+            grammar,
+            input,
+            &mut *self.arena,
+            self.governor.max_input_size(),
+            self.governor.max_recursion_depth(),
+            None,
+        );
+        probe.compatibility = self.compatibility;
+        probe.diagnostics_policy = self.diagnostics_policy;
+        probe.failure_reporter = self.failure_reporter;
+        probe.defer_labels = false;
+        probe.track_max_end = self.track_max_end;
+        probe.collect_partial = self.collect_partial;
+        probe.max_call_depth = self.max_call_depth;
+        probe.reference = self.reference;
+        probe.ascii_state_match_atoms = self.ascii_state_match_atoms.clone();
+        probe.legacy_memo_identity = std::mem::take(&mut self.legacy_memo_identity);
+        probe.legacy_diagnostic_bytes = self.legacy_diagnostic_bytes;
+        let _ = probe.try_atom_impl(grammar.root, pos, consume_all);
+        probe.sync_failure_surface();
+        self.has_failure = probe.has_failure;
+        self.deepest_failure_pos = probe.deepest_failure_pos;
+        self.expected_labels = std::mem::take(&mut probe.expected_labels);
+        self.expected_label_hashes = probe.expected_label_hashes.take();
+        self.ranked_failures = std::mem::take(&mut probe.ranked_failures);
+        self.pending_failure = std::mem::take(&mut probe.pending_failure);
+        self.reporter_failure = std::mem::take(&mut probe.reporter_failure);
+        self.legacy_cache = std::mem::take(&mut probe.legacy_cache);
+        self.legacy_memo_identity = std::mem::take(&mut probe.legacy_memo_identity);
+        self.legacy_diagnostic_bytes = probe.legacy_diagnostic_bytes;
+        self.empty_legacy_failure = std::mem::take(&mut probe.empty_legacy_failure);
+        self.partial_stash = probe.partial_stash.take();
+        self.max_end_pos = probe.max_end_pos;
     }
 
     /// Parse with custom config
@@ -2416,6 +2496,30 @@ impl<'a> PortableParser<'a> {
     /// probe, an alternative's first branch) land at or behind positions
     /// already recorded, and a position that cannot enter the bounded
     /// ranked list is dropped before any label is copied.
+    /// A TERMINAL atom failure's note (the hot path). Under the
+    /// deferred mode only the deepest position is tracked — an integer
+    /// compare per failed attempt — and the labels, ranks and recovery
+    /// stash are collected by `collect_failure_surface` when the root
+    /// fails. The direct `note_failure`/`note_failure_ref` APIs keep
+    /// the full bookkeeping (the legacy replay and the diagnostics
+    /// tests drive them).
+    fn note_terminal_failure(&mut self, pos: usize, label: &str) {
+        if self.defer_labels {
+            perf_count!(self.note_failure);
+            if self.failure_reporter == FailureReporter::Deepest && self.trivia_depth == 0 {
+                self.reporter_failure.note_position(pos);
+            }
+            if self.diagnostics_policy == DiagnosticsPolicy::Pending {
+                self.pending_failure.note_position(pos);
+            } else if !self.has_failure || pos > self.deepest_failure_pos {
+                self.has_failure = true;
+                self.deepest_failure_pos = pos;
+            }
+            return;
+        }
+        self.note_failure_ref(pos, label);
+    }
+
     fn note_failure_ref(&mut self, pos: usize, label: &str) {
         perf_count!(self.note_failure);
         // The Ruby Context does not call its reporter for injected trivia.
@@ -2523,7 +2627,7 @@ impl<'a> PortableParser<'a> {
         label.push('\'');
         label.push_str(pattern);
         label.push('\'');
-        self.note_failure_ref(pos, &label);
+        self.note_terminal_failure(pos, &label);
         self.label_buf = label;
     }
 
@@ -2556,7 +2660,7 @@ impl<'a> PortableParser<'a> {
     #[inline]
     fn parse_re(&mut self, pattern: &str, pos: usize) -> Result<AtomResult, ParseError> {
         if pos >= self.input.len() {
-            self.note_failure_ref(pos, pattern);
+            self.note_terminal_failure(pos, pattern);
             return Err(ParseError::Failed { position: pos });
         }
 
@@ -2581,7 +2685,7 @@ impl<'a> PortableParser<'a> {
                         capture_state: None,
                     });
                 } else {
-                    self.note_failure_ref(pos, pattern);
+                    self.note_terminal_failure(pos, pattern);
                     return Err(ParseError::Failed { position: pos });
                 }
             }
@@ -2598,7 +2702,7 @@ impl<'a> PortableParser<'a> {
                         capture_state: None,
                     }),
                     None => {
-                        self.note_failure_ref(pos, pattern);
+                        self.note_terminal_failure(pos, pattern);
                         Err(ParseError::Failed { position: pos })
                     }
                 };
@@ -2621,7 +2725,7 @@ impl<'a> PortableParser<'a> {
             });
         }
 
-        self.note_failure_ref(pos, pattern);
+        self.note_terminal_failure(pos, pattern);
         Err(ParseError::Failed { position: pos })
     }
 
@@ -2813,7 +2917,7 @@ impl<'a> PortableParser<'a> {
                         )
                         .map_err(|e| {
                             if matches!(e, ParseError::Failed { .. }) {
-                                self.note_failure_ref(pos, pattern);
+                                self.note_terminal_failure(pos, pattern);
                             }
                             e
                         });
@@ -3565,7 +3669,7 @@ impl<'a> PortableParser<'a> {
                 let mut label = std::mem::take(&mut self.label_buf);
                 label.clear();
                 label.push_str("string literal");
-                self.note_failure_ref(break_pos, &label);
+                self.note_terminal_failure(break_pos, &label);
                 self.label_buf = label;
                 Err(ParseError::Failed {
                     position: break_pos,
@@ -3996,6 +4100,10 @@ impl<'a> PortableParser<'a> {
         temp_parser.set_compatibility(self.compatibility)?;
         let _ = temp_parser.set_diagnostics_policy(self.diagnostics_policy);
         temp_parser.set_failure_reporter(self.failure_reporter);
+        // A fragment's failures ARE the parent's diagnostics (absolute
+        // positions and labels cross the boundary): the fragment
+        // parser always collects, whatever the parent's deferral.
+        temp_parser.defer_labels = false;
         if self.failure_reporter == FailureReporter::Deepest {
             temp_parser.trivia_depth = self.trivia_depth;
         }

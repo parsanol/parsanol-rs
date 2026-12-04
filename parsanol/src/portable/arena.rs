@@ -80,6 +80,12 @@ pub struct AstArena {
     /// spine patch) can move its entry in O(1). Hash-pool leaves need no
     /// entry: only array slots are overwritten.
     leaf_pos: HashMap<u32, u32>,
+    /// Whether `leaf_pos` matches `input_ref_index` (the map is built
+    /// lazily: the plain parse only pushes the index, and the splice's
+    /// in-place patch — its only reader — rebuilds the map on first
+    /// use; the per-leaf insert it replaced measured ~6% of a corpus
+    /// parse, #836).
+    leaf_pos_exact: bool,
     /// Original input string (for InputRef offset lookup)
     input: Option<String>,
     /// Generation counter for cache invalidation on rollback
@@ -127,6 +133,7 @@ impl AstArena {
             array_pool: Vec::with_capacity(capacity * 2),
             input_ref_index: Vec::new(),
             leaf_pos: HashMap::new(),
+            leaf_pos_exact: true,
             hash_pool: Vec::with_capacity(capacity),
             input: None,
             generation: 0,
@@ -174,6 +181,7 @@ impl AstArena {
             array_pool: Vec::with_capacity(array_capacity),
             input_ref_index: Vec::new(),
             leaf_pos: HashMap::new(),
+            leaf_pos_exact: true,
             hash_pool: Vec::with_capacity(estimated_nodes),
             input: None,
             id: ARENA_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -517,6 +525,7 @@ impl AstArena {
     fn rebuild_input_ref_index(&mut self) {
         self.input_ref_index.clear();
         self.leaf_pos.clear();
+        self.leaf_pos_exact = true;
         for (i, entry) in self.array_pool.iter().enumerate() {
             if let AstNode::InputRef { offset, .. } = &entry.value {
                 self.leaf_pos
@@ -699,11 +708,31 @@ impl AstArena {
     fn index_leaf(&mut self, node: &AstNode, slot: u32) {
         if let AstNode::InputRef { offset, .. } = node {
             if slot & Self::INDEX_HASH == 0 {
-                self.leaf_pos
-                    .insert(slot, self.input_ref_index.len() as u32);
+                self.leaf_pos_exact = false;
             }
             self.input_ref_index.push((*offset, slot));
         }
+    }
+
+    /// Materialize `leaf_pos` from the index (the splice's patch asks
+    /// once per session; the plain parse never pays for it).
+    fn ensure_leaf_pos(&mut self) {
+        if self.leaf_pos_exact {
+            return;
+        }
+        self.leaf_pos.clear();
+        for (pos, &(_, slot)) in self.input_ref_index.iter().enumerate() {
+            if slot & Self::INDEX_HASH == 0 {
+                self.leaf_pos.insert(slot, pos as u32);
+            }
+        }
+        self.leaf_pos_exact = true;
+    }
+
+    /// Prime the leaf-position map (the incremental session calls this
+    /// once after its initial parse, outside the per-edit budget).
+    pub fn prime_leaf_pos(&mut self) {
+        self.ensure_leaf_pos();
     }
 
     /// Overwrite one array slot in place — the splice's spine patch.
@@ -715,6 +744,7 @@ impl AstArena {
     /// offset, a leaf that becomes a container leaves the index, a
     /// container that becomes a leaf enters it.
     pub fn set_array_slot(&mut self, slot: usize, node: AstNode) {
+        self.ensure_leaf_pos();
         let was_leaf = matches!(self.array_pool[slot].value, AstNode::InputRef { .. });
         let new_offset = match &node {
             AstNode::InputRef { offset, .. } => Some(*offset),

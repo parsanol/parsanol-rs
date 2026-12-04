@@ -43,3 +43,23 @@ expressir-core (TODO.max-perf/1-4, 6, 9) all shipped.
   entries. REVERTED; recorded in TODO.perf/9. Open: the position-bucketed
   retention index (skips whole buckets), then the dense suffix memo
   re-test. Baseline: retained late band min 18.78 ms.
+
+- 2026-12-04 (#836, the throughput ceiling past the 1.5.22 cliff): the
+  issue's bisect (1.5.37 13.97s -> 1.5.41 14.87s on the 3MB STEPMod
+  corpus) pins to the 1.5.40 -> 1.5.41 step: rs#832's in-place spine
+  patch made `AstArena::index_leaf` insert every array-slot leaf into
+  the slot->position map on EVERY parse, though only the splice's patch
+  reads it. The map is lazy again (built on the patch's first use; the
+  session primes it after its initial parse). Second lever, the issue's
+  direction 2 implemented as a re-parse: the terminal failure note
+  tracks only the deepest POSITION, and a failed root adopts the label
+  surface of a cold sibling derivation (`collect_failure_surface`);
+  gated off for dynamic-callback and StateMatch grammars, retained-cache
+  parsers and fragment sub-parsers. Measured (expressir parse_loop, four
+  rotated rounds, process CPU): 3MB 1.5.41 14.15s -> 10.10s (-29%, 24%
+  below the 1.5.22 ceiling); 377B x2000 6.17 -> 4.46s (-28%). Receipt
+  benchmarks/sota/results/2026-12-04-deferred-labels.md. Remaining from
+  the issue: direction 3 (label-hash interning) is subsumed on the
+  success path and only touches failing parses now; direction 4
+  (`DenseCache::get_cache` at 10.4% self) is a lookup-path diet, not
+  yet attempted.
