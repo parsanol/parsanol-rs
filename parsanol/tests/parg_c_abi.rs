@@ -166,3 +166,65 @@ fn take_last_error() -> String {
         .to_string_lossy()
         .into_owned()
 }
+
+/// The prepared handle returns exactly what the one-shot grammar-wire
+/// calls return -- the shaped tree on success, the failure wire on
+/// rejection -- because both run the same parse; the handle only moves
+/// the grammar's decode and analysis out of the per-call path.
+#[test]
+fn prepared_grammar_matches_the_one_shot_calls() {
+    use parsanol::ffi::c::{
+        parsanol_parg_error, parsanol_parg_error_prepared, parsanol_parg_grammar_free,
+        parsanol_parg_grammar_prepare, parsanol_parg_parse, parsanol_parg_parse_prepared,
+    };
+    let grammar = CString::new(
+        r#"{"root":0,"atoms":[{"Alternative":{"atoms":[1,2]}},{"Str":{"pattern":"ab"}},{"Str":{"pattern":"cd"}}]}"#,
+    )
+    .unwrap();
+    let prepared = unsafe { parsanol_parg_grammar_prepare(grammar.as_ptr()) };
+    assert!(!prepared.is_null(), "a portable grammar prepares");
+
+    for input in ["ab", "cd", "ax", ""] {
+        let text = CString::new(input).unwrap();
+        let one_shot = unsafe { parsanol_parg_parse(grammar.as_ptr(), text.as_ptr()) };
+        let by_handle = unsafe { parsanol_parg_parse_prepared(prepared, text.as_ptr()) };
+        assert_eq!(
+            one_shot.is_null(),
+            by_handle.is_null(),
+            "acceptance of {input:?}"
+        );
+        let wire_by_handle = unsafe { parsanol_parg_error_prepared(prepared, text.as_ptr()) };
+        if one_shot.is_null() {
+            let wire_one_shot = unsafe { parsanol_parg_error(grammar.as_ptr(), text.as_ptr()) };
+            assert_eq!(
+                take(wire_one_shot),
+                take(wire_by_handle),
+                "failure wire of {input:?}"
+            );
+        } else {
+            assert!(wire_by_handle.is_null(), "no failure wire for {input:?}");
+            assert_eq!(take(one_shot), take(by_handle), "shape of {input:?}");
+        }
+    }
+
+    // Many inputs through one handle is the point: the shape is stable
+    // after the earlier calls.
+    let again = CString::new("ab").unwrap();
+    let shaped = take(unsafe { parsanol_parg_parse_prepared(prepared, again.as_ptr()) });
+    assert!(shaped.contains("ab"), "{shaped}");
+    unsafe { parsanol_parg_grammar_free(prepared) };
+}
+
+/// An artifact envelope carries several entries and a checksum; it is
+/// not a grammar, and prepare says so instead of guessing an entry.
+#[test]
+fn an_artifact_envelope_is_not_a_prepared_grammar() {
+    use parsanol::ffi::c::{parsanol_c_last_error, parsanol_parg_grammar_prepare};
+    let envelope = CString::new(r#"{"entries":{}}"#).unwrap();
+    let prepared = unsafe { parsanol_parg_grammar_prepare(envelope.as_ptr()) };
+    assert!(prepared.is_null());
+    let error = unsafe { CStr::from_ptr(parsanol_c_last_error()) }
+        .to_string_lossy()
+        .into_owned();
+    assert!(error.contains("artifact envelope"), "{error}");
+}

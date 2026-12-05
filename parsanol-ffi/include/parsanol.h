@@ -52,6 +52,25 @@ char *parsanol_parg_parse_recovering(const char *envelope_json,
 /* Frees any string returned by the parsanol_parg_* functions. */
 void parsanol_parg_free(char *ptr);
 
+/* Prepared-grammar ABI (decode once, parse many): a caller that parses
+ * many inputs against one grammar hands the grammar wire to
+ * parsanol_parg_parse on every call, so the engine decodes and analyzes
+ * it every time. `grammar_json` is a portable grammar (an artifact
+ * entry's `grammar` object), not an artifact envelope. Returns an owned
+ * handle, or NULL and sets the last error. The handle is read-only and
+ * may be shared between threads. */
+void *parsanol_parg_grammar_prepare(const char *grammar_json);
+
+/* Same results and ownership as parsanol_parg_parse. `prepared` must
+ * come from parsanol_parg_grammar_prepare and stay alive. */
+char *parsanol_parg_parse_prepared(const void *prepared, const char *input);
+
+/* Same results and ownership as parsanol_parg_error. */
+char *parsanol_parg_error_prepared(const void *prepared, const char *input);
+
+/* Frees a handle from parsanol_parg_grammar_prepare, exactly once. */
+void parsanol_parg_grammar_free(void *prepared);
+
 /* -------------------------------------------------------------------------
  * Batch ABI (register once, parse many): results cross the boundary as a
  * flat u64 array decoded by the caller (the Ruby ffi tier's format).

@@ -710,8 +710,23 @@ fn execute_inner(text: &str, input: &str) -> Result<Outcome, String> {
     }
 
     let grammar: Grammar = serde_json::from_value(probe).map_err(|e| e.to_string())?;
+    let analysis = std::sync::Arc::new(crate::portable::parser_analysis::ParserAnalysis::compute(
+        &grammar,
+    ));
+    let prepared = PreparedPargGrammar {
+        grammar: Box::new(grammar),
+        analysis,
+    };
+    parse_prepared_inner(&prepared, input)
+}
+
+/// The bare-grammar parse. The one-shot `parsanol_parg_parse` and the
+/// prepared handle both run this, so a prepared grammar returns exactly
+/// what its grammar wire returns.
+fn parse_prepared_inner(prepared: &PreparedPargGrammar, input: &str) -> Result<Outcome, String> {
     let mut arena = AstArena::for_input(input.len().max(1 << 12));
-    let mut parser = PortableParser::new(&grammar, input, &mut arena);
+    let mut parser =
+        PortableParser::with_analysis(&prepared.grammar, input, &mut arena, &prepared.analysis);
     match parser.parse() {
         Ok(raw) => {
             let shaped =
@@ -748,21 +763,46 @@ fn run(grammar_json: *const c_char, input: *const c_char) -> Result<Outcome, Str
     execute(grammar_json, input)
 }
 
+/// A portable grammar decoded and analyzed once, for a caller that
+/// parses many inputs against it. The one-shot `parsanol_parg_parse`
+/// takes the grammar wire on every call, so the engine decoded and
+/// analyzed the same grammar each time (a runtime passing an entry's
+/// grammar paid that on every parse). Opaque to C.
+pub struct PreparedPargGrammar {
+    grammar: Box<Grammar>,
+    analysis: std::sync::Arc<crate::portable::parser_analysis::ParserAnalysis>,
+}
+
+impl PreparedPargGrammar {
+    /// Decode a bare portable grammar (an artifact entry's `grammar`
+    /// object). An artifact envelope is refused: it carries several
+    /// entries and a checksum, and is not a grammar.
+    fn decode(text: &str) -> Result<Self, String> {
+        let value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        if value.get("entries").is_some() {
+            return Err("expected a portable grammar, got an artifact envelope".into());
+        }
+        let grammar: Grammar = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        let analysis = std::sync::Arc::new(
+            crate::portable::parser_analysis::ParserAnalysis::compute(&grammar),
+        );
+        Ok(Self {
+            grammar: Box::new(grammar),
+            analysis,
+        })
+    }
+}
+
 fn to_c(string: String) -> *mut c_char {
     CString::new(string)
         .map(|s| s.into_raw())
         .unwrap_or_else(|_| std::ptr::null_mut())
 }
 
-/// # Safety
-/// Arguments must be valid C strings. Returns shaped-tree JSON (owned;
-/// free with `parsanol_parg_free`) or NULL when parsing fails.
-#[no_mangle]
-pub unsafe extern "C" fn parsanol_parg_parse(
-    grammar_json: *const c_char,
-    input: *const c_char,
-) -> *mut c_char {
-    match run(grammar_json, input) {
+/// The shaped-tree half of the result protocol: the JSON on success,
+/// NULL on rejection and on error (which also sets last_error).
+fn finish_shape(result: Result<Outcome, String>) -> *mut c_char {
+    match result {
         Ok(Outcome::Shape(json)) => {
             c_set_error("");
             to_c(json)
@@ -778,15 +818,10 @@ pub unsafe extern "C" fn parsanol_parg_parse(
     }
 }
 
-/// # Safety
-/// Arguments must be valid C strings. Returns the failure-wire JSON
-/// (owned; free with `parsanol_parg_free`) or NULL when parsing succeeds.
-#[no_mangle]
-pub unsafe extern "C" fn parsanol_parg_error(
-    grammar_json: *const c_char,
-    input: *const c_char,
-) -> *mut c_char {
-    match run(grammar_json, input) {
+/// The failure-wire half of the result protocol: `{offset, ranked}` on
+/// rejection, NULL on success and on error.
+fn finish_wire(result: Result<Outcome, String>) -> *mut c_char {
+    match result {
         Ok(Outcome::Failed { offset, ranked }) => {
             c_set_error("");
             to_c(serde_json::json!({ "offset": offset, "ranked": ranked }).to_string())
@@ -799,6 +834,105 @@ pub unsafe extern "C" fn parsanol_parg_error(
             c_set_error(&error);
             std::ptr::null_mut()
         }
+    }
+}
+
+/// # Safety
+/// Arguments must be valid C strings. Returns shaped-tree JSON (owned;
+/// free with `parsanol_parg_free`) or NULL when parsing fails.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_parse(
+    grammar_json: *const c_char,
+    input: *const c_char,
+) -> *mut c_char {
+    finish_shape(run(grammar_json, input))
+}
+
+/// # Safety
+/// Arguments must be valid C strings. Returns the failure-wire JSON
+/// (owned; free with `parsanol_parg_free`) or NULL when parsing succeeds.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_error(
+    grammar_json: *const c_char,
+    input: *const c_char,
+) -> *mut c_char {
+    finish_wire(run(grammar_json, input))
+}
+
+/// # Safety
+/// `grammar_json` must be a non-NULL valid UTF-8 C string holding a
+/// portable grammar (an artifact entry's `grammar` object). Returns an
+/// owned prepared grammar, or NULL and sets last_error. Decode and
+/// analysis happen here, once.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_grammar_prepare(
+    grammar_json: *const c_char,
+) -> *mut PreparedPargGrammar {
+    let result = if grammar_json.is_null() {
+        Err("grammar must be non-NULL".to_string())
+    } else {
+        CStr::from_ptr(grammar_json)
+            .to_str()
+            .map_err(|e| e.to_string())
+            .and_then(PreparedPargGrammar::decode)
+    };
+    match result {
+        Ok(prepared) => {
+            c_set_error("");
+            Box::into_raw(Box::new(prepared))
+        }
+        Err(error) => {
+            c_set_error(&error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+fn run_prepared(
+    prepared: *const PreparedPargGrammar,
+    input: *const c_char,
+) -> Result<Outcome, String> {
+    if prepared.is_null() || input.is_null() {
+        return Err("prepared grammar and input must be non-NULL".into());
+    }
+    let input = unsafe { CStr::from_ptr(input) }
+        .to_str()
+        .map_err(|e| e.to_string())?;
+    let prepared = unsafe { &*prepared };
+    crate::parg::suite::with_parser_stack(|| parse_prepared_inner(prepared, input))?
+}
+
+/// # Safety
+/// `prepared` must come from `parsanol_parg_grammar_prepare` and stay
+/// alive; `input` must be a valid C string. Same results and ownership
+/// as `parsanol_parg_parse`.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_parse_prepared(
+    prepared: *const PreparedPargGrammar,
+    input: *const c_char,
+) -> *mut c_char {
+    finish_shape(run_prepared(prepared, input))
+}
+
+/// # Safety
+/// `prepared` must come from `parsanol_parg_grammar_prepare` and stay
+/// alive; `input` must be a valid C string. Same results and ownership
+/// as `parsanol_parg_error`.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_error_prepared(
+    prepared: *const PreparedPargGrammar,
+    input: *const c_char,
+) -> *mut c_char {
+    finish_wire(run_prepared(prepared, input))
+}
+
+/// # Safety
+/// Free a handle returned by `parsanol_parg_grammar_prepare` exactly
+/// once, and never use it afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_grammar_free(prepared: *mut PreparedPargGrammar) {
+    if !prepared.is_null() {
+        drop(Box::from_raw(prepared));
     }
 }
 
