@@ -109,6 +109,7 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- A prepared-grammar C ABI -- decode and analyze once, parse many
 - The ARTIFACT-LOAD timers exist only when the instrument is on
 - Rustfmt the artifact-load slice
 - The artifact-load diet, slice 1 ([#799](https://github.com/parsanol/parsanol-rs/pull/799))
