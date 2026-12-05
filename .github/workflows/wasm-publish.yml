@@ -2,6 +2,12 @@ name: WASM Publish
 
 on:
   workflow_dispatch:
+    inputs:
+      runtime_rev:
+        description: "Runtime revision, ONE character (engine 1.6.0 + '0' -> 1.6.0.0): '0' for the build that rides an engine release, '1'..'9' for a runtime-only fix"
+        required: false
+        type: string
+        default: "0"
   release:
     types: [published]
 
@@ -75,17 +81,23 @@ jobs:
           wasm-bindgen target/wasm32-unknown-unknown/release/parsanol.wasm --target web --out-dir wasm
 
       # wasm-bindgen emits no package.json (wasm-pack used to) — the
-      # package is written from scratch, versioned from the workspace
-      # crate so the npm release matches the cargo tag that fired this
-      # workflow.
+      # package is written from scratch. A runtime version IS the engine
+      # version plus a one-character runtime revision (engine 1.6.0 ->
+      # 1.6.0.0), the engine being the workspace crate the build reads --
+      # the scheme every runtime uses.
       - name: Prepare npm package
+        env:
+          RUNTIME_REV: ${{ inputs.runtime_rev || '0' }}
         run: |
           cd wasm
           node -e "
             const fs = require('fs');
             const cargo = fs.readFileSync('../Cargo.toml', 'utf8');
-            const version = cargo.match(/^version\s*=\s*\"([^\"]+)\"/m)[1];
-            if (!version) { throw new Error('could not read the workspace version from ../Cargo.toml'); }
+            const engine = cargo.match(/^version\s*=\s*\"([^\"]+)\"/m)[1];
+            if (!/^\d+\.\d+\.\d+$/.test(engine || '')) { throw new Error('could not read the engine version (x.y.z) from ../Cargo.toml'); }
+            const rev = process.env.RUNTIME_REV;
+            if (!/^[0-9]$/.test(rev)) { throw new Error('runtime_rev must be one character, got ' + JSON.stringify(rev)); }
+            const version = engine + '.' + rev;
             const pkg = {
               name: '@parsanol/wasm',
               version,
