@@ -13,7 +13,9 @@
 use parsanol::ffi::c::{
     parsanol_c_last_error, parsanol_c_parse, parsanol_c_parse_len, parsanol_c_register,
     parsanol_c_release, parsanol_mask_free, parsanol_mask_open, parsanol_mask_step,
-    parsanol_parg_error, parsanol_parg_free, parsanol_parg_parse, parsanol_parg_parse_recovering,
+    parsanol_parg_error, parsanol_parg_error_prepared, parsanol_parg_free,
+    parsanol_parg_grammar_free, parsanol_parg_grammar_prepare, parsanol_parg_parse,
+    parsanol_parg_parse_prepared, parsanol_parg_parse_recovering,
 };
 
 #[cfg(test)]
