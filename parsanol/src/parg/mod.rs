@@ -1421,3 +1421,65 @@ mod legacy_identity_source_tests {
         assert!(strict["tree"].get("p").is_some());
     }
 }
+#[cfg(test)]
+mod canonical_sink_tests {
+    use super::*;
+
+    /// The digest path writes no text: its bytes must be the canonical
+    /// TEXT's bytes, number spellings and escapes included. The text is
+    /// the oracle (a clone-and-remove reference alone cannot tell a byte
+    /// drift in the digest path from a matching drift on both sides).
+    #[test]
+    fn the_digest_sink_hashes_exactly_the_canonical_text() {
+        let mut control = String::from("control");
+        control.push('\u{1f}');
+        control.push('\u{7}');
+        let payload = serde_json::json!({
+            "numbers": [0u64, 7u64, 4294967296u64, u64::MAX, -1i64, i64::MIN, 1.5, -0.0, 1e-9],
+            "text": ["plain", "quote\"inside", "back\\slash", "line\nbreak\ttab", control,
+                     "unicode: ertugrul"],
+            "nested": {"b": [1, {"a": null, "c": true}], "a": []},
+        });
+        let text = canonical_json(&payload).expect("canonicalizes");
+        assert!(
+            text.contains(r#""control\u001f\u0007""#),
+            "the control characters escape as four lowercase hex digits: {text}"
+        );
+        assert_eq!(
+            text,
+            r#"{"nested":{"a":[],"b":[1,{"a":null,"c":true}]},"numbers":[0,7,4294967296,18446744073709551615,-1,-9223372036854775808,1.5,-0.0,0.000000001],"text":["plain","quote\"inside","back\\slash","line\nbreak\ttab","control\u001f\u0007","unicode: ertugrul"]}"#,
+        );
+        let digest = Sha256::digest(text.as_bytes());
+        let mut hex = String::new();
+        for byte in digest {
+            write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+        assert_eq!(
+            checksum_hex(&payload).expect("digests"),
+            format!("sha256:{hex}")
+        );
+        // The envelope exclusion digest goes through the same sink.
+        assert_eq!(
+            envelope_checksum_hex(&payload, &[]).expect("digests"),
+            format!("sha256:{hex}")
+        );
+    }
+
+    /// A string far larger than any internal buffering hashes exactly
+    /// the text.
+    #[test]
+    fn the_digest_sink_hashes_a_long_string_exactly() {
+        let long = "x".repeat(20_000);
+        let payload = serde_json::json!({ "long": long, "tail": [1, 2, 3] });
+        let text = canonical_json(&payload).expect("canonicalizes");
+        let digest = Sha256::digest(text.as_bytes());
+        let mut hex = String::new();
+        for byte in digest {
+            write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+        assert_eq!(
+            checksum_hex(&payload).expect("digests"),
+            format!("sha256:{hex}")
+        );
+    }
+}

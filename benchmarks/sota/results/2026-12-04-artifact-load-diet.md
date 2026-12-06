@@ -85,3 +85,25 @@ while the wasm type-check was green. `LoadInstrument` now touches the
 clock only when the instrument is on, and the job's pipeline reproduced
 locally (wasm build -> bindgen 0.2.130 -> `package-wasm-ci.py` ->
 `check-wasm-node.mjs`) reports `ok: true` on all 40 node checks.
+
+## Slice 2, measured negative (2026-12-06)
+
+Two follow-ups to the canonical tier were built and measured on the
+same harness, and neither moved it:
+
+- a chunked digest sink (one hash update per emitted character -> one
+  per 8 KiB): the canonical phase stayed at 1.95-1.98 -> 1.96-1.97 ms on
+  `ieee`; the whole load's apparent -5% was noise (the host sat at load
+  ~19; the phase lines are the verdict);
+- allocation-free number formatting (u64/i64 digits straight into the
+  sink): the same.
+
+The tier's cost is the traversal itself (the DOM walk, the key ordering
+and the string escaping), not the hash boundary or the per-number
+allocations. Both changes were reverted; what stays is the exactness
+spec they produced (`canonical_sink_tests`: the digest equals the sha256
+of the canonical TEXT -- every integer spelling, the escapes, a 20 KB
+string), a pin the first slice did not have. The remaining load levers
+are unchanged: the sealed path (a sealed bake skips the canonical tier
+outright) and the binary wire.
+
