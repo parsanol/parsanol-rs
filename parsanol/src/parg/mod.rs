@@ -28,6 +28,18 @@
 //! and `edition` fields are the machine-readable side of the matrix;
 //! keep compilers and runtimes aligned on the same canonicalization
 //! generation.
+//!
+//! # The packed carrier (format v2, rs#799)
+//!
+//! The same envelope travels as bytes. [`packed`] is the format: one
+//! sha256 over the file, the small envelope in the index, each entry's
+//! grammar in its own block. [`PargArtifact::pack`] verifies a JSON
+//! artifact with the tiers above before packing it;
+//! [`PargArtifact::from_bytes`] verifies the digest and decodes only the
+//! small envelope, and an entry's grammar decodes on its first use. A
+//! packed load is indistinguishable from the JSON load it was packed
+//! from, and JSON artifacts stay loadable forever. `docs/PACKED-ARTIFACTS.md`
+//! is the reference.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -594,6 +606,15 @@ impl PargArtifact {
     /// The parsanol-shape contract the artifact was compiled against.
     pub fn shape(&self) -> Option<&str> {
         self.envelope.get("shape").and_then(Value::as_str)
+    }
+
+    /// The envelope without the entry grammar bodies on a packed load
+    /// (the whole envelope otherwise): the members a consumer needs at
+    /// construction -- the scalars, the entries' roots and bindings, the
+    /// preprocess steps and tables, the tests. The whole tree is
+    /// [`Self::envelope_value`].
+    pub fn small_envelope(&self) -> &Value {
+        &self.envelope
     }
 
     /// The verified envelope (read-only): the pure functions over the

@@ -89,6 +89,17 @@ void parsanol_parg_artifact_free(void *artifact);
  * the prepared ABI above, or NULL and sets the last error. */
 void *parsanol_parg_artifact_prepare(const void *artifact, const char *entry);
 
+/* The envelope WITHOUT the entry grammar bodies, as JSON text (owned;
+ * parsanol_parg_free): the scalars, the entries' roots and bindings, the
+ * preprocess steps and tables, the tests -- what a runtime needs at
+ * construction. NULL and sets the last error on failure. */
+char *parsanol_parg_artifact_small_envelope_json(const void *artifact);
+
+/* The WHOLE envelope as JSON text (owned; parsanol_parg_free); on a
+ * packed artifact every entry's grammar body decodes here. NULL and sets
+ * the last error on failure. */
+char *parsanol_parg_artifact_envelope_json(const void *artifact);
+
 /* Verifies `artifact_json` (a JSON artifact) with the JSON load's own
  * tiers, then packs it. Returns an owned buffer of *out_len bytes, or
  * NULL and sets the last error. */
