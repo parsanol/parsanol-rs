@@ -90,6 +90,22 @@ println!("{shape}");
   recovery envelopes on corrupted input, and renders back
   (generation-in-reverse: the parse tree is the document).
 
+## 6. The same artifact as bytes
+
+The JSON artifact above is the source of truth. The engine can also pack
+a verified artifact into its binary carrier (format v2): one digest over
+the file and a load that does not build the whole tree -- the largest
+real artifact loads in 0.32 ms instead of 4.44 ms, with the same trees,
+the same bindings and the same canonical checksum inside. In Rust:
+
+```rust,ignore
+let bytes = parsanol::PargArtifact::pack(&artifact_text)?;   // verify, then pack
+let artifact = parsanol::PargArtifact::from_bytes(&bytes)?;   // digest + envelope checks
+```
+
+[Packed artifacts](PACKED-ARTIFACTS.md) has the format, the C ABI and
+wasm entry points, the measurement and the compatibility rules.
+
 Next: [BENCHMARKS.md](BENCHMARKS.md) for the industry head-to-head,
-[PARG-SHAPE-v2.md](PARSANOL-SHAPE-v2.md) for the artifact contract,
+[PARSANOL-SHAPE-v2.md](PARSANOL-SHAPE-v2.md) for the artifact contract,
 and the `flavors/` registry for forty-plus shipping grammars.

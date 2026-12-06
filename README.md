@@ -42,6 +42,7 @@ Rust. It provides high-performance parsing capabilities with a focus on:
 - [Grammar Composition](#grammar-composition) - Import and compose grammars
 - [Ruby FFI](#ruby-ffi) - Optional Ruby bindings
 - [WASM Support](#wasm-support) - Optional WebAssembly bindings
+- [Packed Artifacts](#packed-artifacts) - The checksummed artifact as bytes (format v2)
 - [PARG Language Server](#parg-language-server) - parsanol-lsp: parsanol parsing PARG
 - [Constrained Decoding](#constrained-decoding) - per-token masks from an artifact
 
@@ -2079,6 +2080,49 @@ carrying it across the registries (crates, npm, rubygems, pypi);
 registries on main (ruby#421). A release train updates the manifest as
 it rides; consumers and docs read the manifest instead of
 reconstructing pairings from git archaeology.
+
+# Packed Artifacts
+
+The artifact a grammar compiles to -- the envelope every runtime loads,
+verifies and parses from -- travels as JSON text and, since engine
+1.7.0, as bytes: **the packed artifact (format v2)**.
+
+```rust,ignore
+use parsanol::PargArtifact;
+
+// A JSON artifact is verified with its own tiers, then packed. The same
+// artifact always packs to the same bytes.
+let text = std::fs::read_to_string("calculator.json")?;
+let bytes = PargArtifact::pack(&text)?;
+
+// A load verifies one sha256 over the file and decodes only the small
+// envelope; an entry's grammar decodes the first time that entry is used.
+let artifact = PargArtifact::from_bytes(&bytes)?;
+let shape = artifact.parse_shape("main", "2+3")?;
+
+// `from_path` loads whichever format the file is.
+let artifact = PargArtifact::from_path("calculator.pack")?;
+```
+
+| artifact | JSON load | packed load |
+|---|---|---|
+| ieee (364 KB) | 4.44 ms | **0.32 ms (-93%)** |
+| iso (174 KB) | 2.07 ms | **0.28 ms (-87%)** |
+| iec (94 KB) | 1.09 ms | **0.11 ms (-90%)** |
+
+- **The contract does not change**: the same envelope, the same canonical
+  checksum inside, the same [parsanol-tree/v2](docs/PARSANOL-SHAPE-v2.md)
+  trees. JSON artifacts stay loadable forever.
+- **Provenance stays**: only an artifact that passed the JSON load's own
+  verification is ever packed; the digest over the packed bytes is the
+  byte-exact proof.
+- **A door for every runtime**: the C ABI (`parsanol_parg_pack`,
+  `parsanol_parg_artifact_load`, `parsanol_parg_artifact_prepare`, the
+  envelope accessors) and the wasm exports (`packArtifact`, `fromBytes`,
+  `fromPackedArtifact`).
+
+[PACKED-ARTIFACTS.md](docs/PACKED-ARTIFACTS.md) has the format, the
+verification model, the full measurement and the compatibility rules.
 
 # PARG Language Server
 
