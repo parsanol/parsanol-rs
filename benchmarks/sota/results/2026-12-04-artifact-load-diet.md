@@ -107,3 +107,39 @@ string), a pin the first slice did not have. The remaining load levers
 are unchanged: the sealed path (a sealed bake skips the canonical tier
 outright) and the binary wire.
 
+
+## Lever 1, measured negative (2026-12-06): canonicalizing from the text
+
+The next lever -- compute the canonical digest from the artifact's RAW
+text and skip the DOM walk -- was built in three designs and measured
+on the same harness (process CPU p50, 5 rotated rounds x 11 loads,
+v1.6.1 vs the reader, host load 15-30):
+
+| design | ieee scan | ieee hash | whole load |
+|---|---|---|---|
+| DOM walk (v1.6.1) | 1.35-1.40 | 0.6-0.9 | 4.43 ms |
+| 1. serde decode per escaped string and per key | 2.3 | 0.35 | 6.5 ms (+40%) |
+| 2. raw escape-by-escape transformer (no decode) | 2.3 | 0.35 | 5.32 ms (+20%) |
+| 3. single pass with rollback marks | 3.1 | 0.2 | 6.5 ms |
+| **floor: one branch per byte + string-state** | **0.70** | -- | -- |
+
+All five largest artifacts lost by 14-20% on design 2, with disjoint
+ranges. The DOM walk wins because the parsed map is already sorted and
+its strings already decoded; a text reader must re-find every token
+boundary, re-sort every object and re-classify every number, and at
+this shape (12k objects, 21k strings, 8.6k numbers in 364 KB) the
+per-token constant dominates, not byte throughput. Design 3 assumed
+the compiler emits canonical key order; the text is in insertion order
+(`{"name":..,"atom":..}`), so streaming fell back to buffering.
+
+**The bound:** a reader AT the floor (0.70 ms scan + ~0.2 ms hash)
+would take the canonical phase from ~2.0 to ~0.9 ms, the `ieee` load
+from 4.4 to ~3.3 ms (-25%), and the unsealed 3 MB load from ~37 to
+~28 ms -- the <= 20 ms term still fails, because the DOM parse that
+supplies the artifact's values is the floor. The reader was exact (the
+digest asserted equal to the DOM tier's on `ieee`; the whole corpus
+loaded through it) and was reverted; the three designs and the probe
+are kept as a patch for the day a lazy envelope needs a floor-speed
+text verifier (`scratch/canonical-from-text-measured-negative.patch`).
+The remaining levers are the lazy envelope (an API-level change) and
+the binary wire (the format decision).
