@@ -2118,8 +2118,8 @@ let artifact = PargArtifact::from_path("calculator.pack")?;
   byte-exact proof.
 - **A door for every runtime**: the C ABI (`parsanol_parg_pack`,
   `parsanol_parg_artifact_load`, `parsanol_parg_artifact_prepare`, the
-  envelope accessors) and the wasm exports (`packArtifact`, `fromBytes`,
-  `fromPackedArtifact`).
+  envelope accessors) and the wasm exports (`packArtifact`,
+  `packedArtifactFromBytes`, `wasmParserFromPackedArtifact`).
 
 [PACKED-ARTIFACTS.md](docs/PACKED-ARTIFACTS.md) has the format, the
 verification model, the full measurement and the compatibility rules.
