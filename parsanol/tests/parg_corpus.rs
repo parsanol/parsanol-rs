@@ -39,8 +39,20 @@ fn every_corpus_case_replays_identically() {
         let name = dir.file_name().to_str().expect("utf8 name").to_string();
         let corpus: Value = serde_json::from_str(&std::fs::read_to_string(&corpus_path).unwrap())
             .unwrap_or_else(|err| panic!("{name}: corpus unreadable: {err}"));
-        let artifact = PargArtifact::from_path(artifacts.join(format!("{name}.json")))
+        let text = std::fs::read_to_string(artifacts.join(format!("{name}.json"))).unwrap();
+        let artifact = PargArtifact::from_json(&text)
             .unwrap_or_else(|err| panic!("{name}: artifact rejected: {err}"));
+        // The same artifact PACKED (format v2, rs#799) replays every
+        // case identically: a packed load is the JSON load, lazily.
+        let packed = PargArtifact::from_bytes(
+            &PargArtifact::pack(&text).unwrap_or_else(|err| panic!("{name}: does not pack: {err}")),
+        )
+        .unwrap_or_else(|err| panic!("{name}: packed artifact rejected: {err}"));
+        assert_eq!(
+            artifact.envelope_value(),
+            packed.envelope_value(),
+            "{name}: the packed tree differs from the JSON tree"
+        );
         let pinned = corpus["artifact_checksum"].as_str().unwrap();
         let actual = artifact.checksum().unwrap();
         if pinned != actual {
@@ -61,81 +73,86 @@ fn every_corpus_case_replays_identically() {
             .default_entry()
             .unwrap_or(artifact.entry_names()[0])
             .to_string();
-        for case in corpus["cases"].as_array().expect("cases array") {
-            let input = case["input"].as_str().expect("case input");
-            let kind = case["kind"].as_str().expect("case kind");
-            let ctx = || format!("{name} {kind} {input:?}");
-            match kind {
-                "reject" => {
-                    assert!(
-                        artifact.parse_shape(&entry, input).is_err(),
-                        "{}: expected rejection",
-                        ctx()
-                    );
-                }
-                "accept" | "example" | "capture" => {
-                    let shape = artifact
-                        .parse_shape(&entry, input)
-                        .unwrap_or_else(|err| panic!("{}: {err}", ctx()));
-                    assert_eq!(
-                        &shape,
-                        &case["parsanol_tree"],
-                        "{}: shape diverges from Ruby",
-                        ctx()
-                    );
-                    let bound = artifact
-                        .apply_bindings(&entry, &shape)
-                        .unwrap_or_else(|err| panic!("{}: {err}", ctx()));
-                    assert_eq!(
-                        &bound,
-                        &case["bound"],
-                        "{}: bound map diverges from Ruby",
-                        ctx()
-                    );
-                    if let Some(rendered) = case.get("rendered") {
-                        for (variant, expected) in rendered.as_object().expect("rendered object") {
-                            let got = artifact
-                                .render_string(&entry, input, variant)
-                                .unwrap_or_else(|err| panic!("{}: {err}", ctx()));
-                            assert_eq!(
-                                got,
-                                expected.as_str().expect("rendered string"),
-                                "{}: render {variant:?} diverges from Ruby",
-                                ctx()
-                            );
-                            // The graduated path (rs#459 slice 2): the
-                            // lowered generator must reproduce the same
-                            // frozen string through the bound map.
-                            let bound = artifact
-                                .parse_and_bind(&entry, input)
-                                .unwrap_or_else(|err| panic!("{}: {err}", ctx()));
-                            let generated = artifact
-                                .generate(variant, &bound)
-                                .unwrap_or_else(|err| panic!("{}: {err}", ctx()));
-                            assert_eq!(
-                                generated,
-                                expected.as_str().expect("rendered string"),
-                                "{}: generate {variant:?} diverges from Ruby",
-                                ctx()
-                            );
+        for artifact in [&artifact, &packed] {
+            for case in corpus["cases"].as_array().expect("cases array") {
+                let input = case["input"].as_str().expect("case input");
+                let kind = case["kind"].as_str().expect("case kind");
+                let ctx = || format!("{name} {kind} {input:?}");
+                match kind {
+                    "reject" => {
+                        assert!(
+                            artifact.parse_shape(&entry, input).is_err(),
+                            "{}: expected rejection",
+                            ctx()
+                        );
+                    }
+                    "accept" | "example" | "capture" => {
+                        let shape = artifact
+                            .parse_shape(&entry, input)
+                            .unwrap_or_else(|err| panic!("{}: {err}", ctx()));
+                        assert_eq!(
+                            &shape,
+                            &case["parsanol_tree"],
+                            "{}: shape diverges from Ruby",
+                            ctx()
+                        );
+                        let bound = artifact
+                            .apply_bindings(&entry, &shape)
+                            .unwrap_or_else(|err| panic!("{}: {err}", ctx()));
+                        assert_eq!(
+                            &bound,
+                            &case["bound"],
+                            "{}: bound map diverges from Ruby",
+                            ctx()
+                        );
+                        if let Some(rendered) = case.get("rendered") {
+                            for (variant, expected) in
+                                rendered.as_object().expect("rendered object")
+                            {
+                                let got = artifact
+                                    .render_string(&entry, input, variant)
+                                    .unwrap_or_else(|err| panic!("{}: {err}", ctx()));
+                                assert_eq!(
+                                    got,
+                                    expected.as_str().expect("rendered string"),
+                                    "{}: render {variant:?} diverges from Ruby",
+                                    ctx()
+                                );
+                                // The graduated path (rs#459 slice 2): the
+                                // lowered generator must reproduce the same
+                                // frozen string through the bound map.
+                                let bound = artifact
+                                    .parse_and_bind(&entry, input)
+                                    .unwrap_or_else(|err| panic!("{}: {err}", ctx()));
+                                let generated = artifact
+                                    .generate(variant, &bound)
+                                    .unwrap_or_else(|err| panic!("{}: {err}", ctx()));
+                                assert_eq!(
+                                    generated,
+                                    expected.as_str().expect("rendered string"),
+                                    "{}: generate {variant:?} diverges from Ruby",
+                                    ctx()
+                                );
+                            }
+                        }
+                        if let Some(derived) = case.get("derived") {
+                            for (derive_name, expected) in
+                                derived.as_object().expect("derived object")
+                            {
+                                let got = artifact
+                                    .derive_string(&entry, input, derive_name)
+                                    .unwrap_or_else(|err| panic!("{}: {err}", ctx()));
+                                assert_eq!(
+                                    got,
+                                    expected.as_str().expect("derived string"),
+                                    "{}: derive {derive_name:?} diverges from Ruby",
+                                    ctx()
+                                );
+                            }
                         }
                     }
-                    if let Some(derived) = case.get("derived") {
-                        for (derive_name, expected) in derived.as_object().expect("derived object")
-                        {
-                            let got = artifact
-                                .derive_string(&entry, input, derive_name)
-                                .unwrap_or_else(|err| panic!("{}: {err}", ctx()));
-                            assert_eq!(
-                                got,
-                                expected.as_str().expect("derived string"),
-                                "{}: derive {derive_name:?} diverges from Ruby",
-                                ctx()
-                            );
-                        }
-                    }
+                    other => panic!("{}: unknown corpus kind {other:?}", ctx()),
                 }
-                other => panic!("{}: unknown corpus kind {other:?}", ctx()),
             }
         }
         checked += 1;

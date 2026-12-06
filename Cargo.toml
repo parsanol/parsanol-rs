@@ -18,6 +18,10 @@ repository = "https://github.com/parsanol/parsanol-rs"
 # Shared dependencies
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
+# The packed artifact body (format v2, #799): MessagePack, the fastest
+# self-describing serde format measured on the real artifacts (a binary
+# JSON decoded into the same tree gains nothing -- the tree is the cost).
+rmp-serde = "1.3"
 # 0.11.1 raised its MSRV to rustc 1.88, past the workspace's 1.86
 # CI leg; the lockfile is not committed, so that leg re-resolves to
 # the newest 0.11.x on every run (the proptest =1.10.0 precedent).

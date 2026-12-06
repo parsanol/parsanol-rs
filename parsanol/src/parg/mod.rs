@@ -44,6 +44,7 @@ pub mod derive;
 pub mod export;
 pub mod frontend;
 pub mod generate;
+pub mod packed;
 pub mod render;
 pub mod schema;
 pub mod suite;
@@ -302,7 +303,16 @@ pub const SUPPORTED_BINDING_VERSION: i64 = 2;
 /// exists for a mismatched envelope.
 #[derive(Debug, Clone)]
 pub struct PargArtifact {
+    /// The verified envelope. On a JSON load it is the whole tree; on a
+    /// packed load (format v2) it is every member but the entry grammar
+    /// bodies, which live in `packed` and decode on first use -- the
+    /// whole tree is [`Self::envelope_value`].
     envelope: Value,
+    /// The entry grammar bodies of a packed artifact; `None` on a JSON
+    /// load.
+    packed: Option<packed::PackedBodies>,
+    /// The whole tree of a packed artifact, assembled once.
+    whole_envelope: std::sync::OnceLock<Value>,
     /// Decoded grammars per entry, filled on first parse. The envelope
     /// is immutable after the verified load, so the decode is a pure
     /// cache: without it every `parse_and_bind` re-ran
@@ -431,13 +441,7 @@ impl PargArtifact {
                     let Ok(wire) = serde_json::to_value(&grammar) else {
                         continue;
                     };
-                    if self
-                        .envelope
-                        .get("entries")
-                        .and_then(|v| v.get(name))
-                        .and_then(|v| v.get("grammar"))
-                        == Some(&wire)
-                    {
+                    if self.entry_value(name, "grammar") == Some(&wire) {
                         identities.insert(
                             name.clone(),
                             compiler.legacy_rule_identity(grammar.atoms.len()),
@@ -467,33 +471,7 @@ impl PargArtifact {
         let envelope: Value = parsed.map_err(PargError::Json)?;
         let byte_verified = verify_byte_tier_prehashed(&envelope, text, prehashed)?;
         let parse_done = instrument.ms();
-        let shape = envelope
-            .get("shape")
-            .and_then(Value::as_str)
-            .ok_or(PargError::InvalidEnvelope("shape"))?;
-        if shape != SUPPORTED_SHAPE {
-            return Err(PargError::UnsupportedShape(shape.to_string()));
-        }
-        // Grow-with-minor (rs#147): the envelope's binding_version is
-        // the contract level the artifact relies on. 1 = the v1
-        // preprocess vocabulary (table_lookup); 2 = the v1.1 ops
-        // (const_map, default_when_absent, rename). Absent = 1 (the
-        // minimal pre-v1.1 envelopes some fixtures hand-build).
-        let binding_version = envelope
-            .get("binding_version")
-            .and_then(Value::as_i64)
-            .unwrap_or(1);
-        if !(1..=SUPPORTED_BINDING_VERSION).contains(&binding_version) {
-            return Err(PargError::UnsupportedBindingVersion(binding_version));
-        }
-        // Edition 2 is the only edition (edition 1 was removed): a
-        // removed or unknown spelling rejects the artifact at load
-        // with the recompile instruction. The quoted v-form stays
-        // loadable for artifacts baked before the numeric surface.
-        normalize_edition(envelope.get("edition")).ok_or(PargError::InvalidEnvelope(
-            "artifact edition is not supported -- edition 1 was removed; \
-             recompile the grammar with edition \"v2\" (named trees + spans)",
-        ))?;
+        check_envelope(&envelope)?;
         // The byte-exact tier is the superset proof: when it verifies,
         // the artifact is byte-identical to its bake and the canonical
         // tier is redundant -- and, cross-language, actively wrong
@@ -523,13 +501,58 @@ impl PargArtifact {
                 ),
             }
         }
-        Ok(Self {
+        Ok(Self::adopted(envelope, None))
+    }
+
+    /// Load and verify a PACKED artifact (format v2, rs#799). The digest
+    /// over the bytes is the verification -- only an artifact that passed
+    /// [`Self::from_json`]'s own tiers is ever packed -- and the load
+    /// decodes the small envelope only: an entry's grammar decodes from
+    /// its block on first use. The envelope checks are the JSON load's.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, PargError> {
+        let instrument = LoadInstrument::start();
+        let (small, bodies) = packed::unpack(bytes)?.split();
+        let verified = instrument.ms();
+        check_envelope(&small)?;
+        if instrument.enabled() {
+            eprintln!(
+                "ARTIFACT-LOAD bytes={bytes} total={total:.2}ms packed=verified digest+index={verified:.2}ms",
+                bytes = bytes.len(),
+                total = instrument.ms(),
+            );
+        }
+        Ok(Self::adopted(small, Some(bodies)))
+    }
+
+    /// Whether this artifact was loaded packed (format v2).
+    pub fn is_packed(&self) -> bool {
+        self.packed.is_some()
+    }
+
+    /// Pack this VERIFIED artifact in the binary format (format v2): the
+    /// digest covers every byte after it, and a packed load verifies
+    /// without building the tree.
+    pub fn to_binary(&self) -> Vec<u8> {
+        packed::pack(self.envelope_value())
+    }
+
+    /// Verify a JSON artifact, then pack it: the only way a packed
+    /// artifact comes to exist, so its provenance chain is the JSON's.
+    pub fn pack(json_text: &str) -> Result<Vec<u8>, PargError> {
+        Ok(Self::from_json(json_text)?.to_binary())
+    }
+
+    /// Adopt a VERIFIED envelope with empty per-entry caches.
+    fn adopted(envelope: Value, packed: Option<packed::PackedBodies>) -> Self {
+        Self {
             envelope,
+            packed,
+            whole_envelope: std::sync::OnceLock::new(),
             grammar_cache: Arc::new(Mutex::new(HashMap::new())),
             generators: Arc::new(Mutex::new(HashMap::new())),
             gen_templates: Arc::new(Mutex::new(HashMap::new())),
             legacy_rule_identities: std::sync::OnceLock::new(),
-        })
+        }
     }
 
     /// The language edition the artifact's trees carry (ruby#357):
@@ -541,10 +564,20 @@ impl PargArtifact {
     /// Parse and verify an envelope from a file.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, PargError> {
         let read = LoadInstrument::start();
-        let text = std::fs::read_to_string(path).map_err(PargError::Io)?;
+        let bytes = std::fs::read(path).map_err(PargError::Io)?;
         if read.enabled() {
-            eprintln!("ARTIFACT-LOAD read={:.2}ms bytes={}", read.ms(), text.len());
+            eprintln!(
+                "ARTIFACT-LOAD read={:.2}ms bytes={}",
+                read.ms(),
+                bytes.len()
+            );
         }
+        // The format is the file's: the magic opens a packed artifact.
+        if packed::is_packed(&bytes) {
+            return Self::from_bytes(&bytes);
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|_| PargError::InvalidEnvelope("the artifact text is not UTF-8"))?;
         Self::from_json(&text)
     }
 
@@ -566,7 +599,19 @@ impl PargArtifact {
     /// The verified envelope (read-only): the pure functions over the
     /// wire — export, schema, derive — take it from here.
     pub fn envelope_value(&self) -> &Value {
-        &self.envelope
+        if self.packed.is_none() {
+            return &self.envelope;
+        }
+        self.whole_envelope.get_or_init(|| {
+            let mut whole = self.envelope.clone();
+            if let Some(entries) = whole.get_mut("entries").and_then(Value::as_object_mut) {
+                self.packed
+                    .as_ref()
+                    .expect("checked above")
+                    .reassemble_into(entries);
+            }
+            whole
+        })
     }
 
     /// The embedded PARG source text (self-contained artifacts).
@@ -598,15 +643,9 @@ impl PargArtifact {
     /// sorted, for LLM constrained-decoding integration.
     pub fn terminal_vocabulary(&self) -> Vec<String> {
         let mut terms: Vec<String> = Vec::new();
-        let entries: Vec<&Value> = self
-            .envelope
-            .get("entries")
-            .and_then(Value::as_object)
-            .map(|m| m.values().collect())
-            .unwrap_or_default();
-        for entry in entries {
-            if let Some(atoms) = entry
-                .get("grammar")
+        for name in self.entry_names() {
+            if let Some(atoms) = self
+                .entry_value(name, "grammar")
                 .and_then(|g| g.get("atoms"))
                 .and_then(Value::as_array)
             {
@@ -699,6 +738,11 @@ impl PargArtifact {
     }
 
     fn entry_value(&self, entry: &str, field: &str) -> Option<&Value> {
+        if let Some(packed) = &self.packed {
+            if packed::is_body_field(field) {
+                return packed.field(entry, field);
+            }
+        }
         self.envelope
             .get("entries")
             .and_then(|entries| entries.get(entry))
@@ -1160,6 +1204,39 @@ fn envelope_checksum_hex(envelope: &Value, exclude: &[&str]) -> Result<String, P
     Ok(hex_digest(hasher))
 }
 
+/// The envelope checks every load runs, JSON or packed: the shape
+/// contract, the binding-version window and the edition.
+fn check_envelope(envelope: &Value) -> Result<(), PargError> {
+    let shape = envelope
+        .get("shape")
+        .and_then(Value::as_str)
+        .ok_or(PargError::InvalidEnvelope("shape"))?;
+    if shape != SUPPORTED_SHAPE {
+        return Err(PargError::UnsupportedShape(shape.to_string()));
+    }
+    // Grow-with-minor (rs#147): the envelope's binding_version is
+    // the contract level the artifact relies on. 1 = the v1
+    // preprocess vocabulary (table_lookup); 2 = the v1.1 ops
+    // (const_map, default_when_absent, rename). Absent = 1 (the
+    // minimal pre-v1.1 envelopes some fixtures hand-build).
+    let binding_version = envelope
+        .get("binding_version")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    if !(1..=SUPPORTED_BINDING_VERSION).contains(&binding_version) {
+        return Err(PargError::UnsupportedBindingVersion(binding_version));
+    }
+    // Edition 2 is the only edition (edition 1 was removed): a
+    // removed or unknown spelling rejects the artifact at load
+    // with the recompile instruction. The quoted v-form stays
+    // loadable for artifacts baked before the numeric surface.
+    normalize_edition(envelope.get("edition")).ok_or(PargError::InvalidEnvelope(
+        "artifact edition is not supported -- edition 1 was removed; \
+             recompile the grammar with edition \"v2\" (named trees + spans)",
+    ))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod byte_tier_tests {
     use super::*;
@@ -1480,6 +1557,134 @@ mod canonical_sink_tests {
         assert_eq!(
             checksum_hex(&payload).expect("digests"),
             format!("sha256:{hex}")
+        );
+    }
+}
+
+/// The packed artifact (format v2, rs#799) at the artifact's surface: a
+/// packed load is indistinguishable from the JSON load it was packed
+/// from, refuses every tampered byte, and only ever comes from a JSON
+/// artifact that verified.
+#[cfg(test)]
+mod packed_tests {
+    use super::*;
+
+    fn loadable_text() -> String {
+        let source = concat!(
+            "grammar T version \"1.0.0\" edition \"v2\" {\n",
+            "  main = \"a\" (1*%x62-64 as word)\n",
+            "  entry main: main\n",
+            "}\n",
+        );
+        let env = crate::parg::frontend::envelope::compile_source(source).expect("compiles");
+        let mut value = serde_json::to_value(&env).expect("serializes");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("byte_checksum");
+        let checksum =
+            envelope_checksum_hex(&value, &["checksum", "byte_checksum"]).expect("digests");
+        value
+            .as_object_mut()
+            .expect("object")
+            .insert("checksum".to_string(), Value::String(checksum));
+        serde_json::to_string(&value).expect("text")
+    }
+
+    fn same_surfaces(json: &PargArtifact, packed: &PargArtifact) {
+        assert!(!json.is_packed() && packed.is_packed());
+        assert_eq!(
+            json.envelope_value(),
+            packed.envelope_value(),
+            "the whole tree"
+        );
+        assert_eq!(json.checksum(), packed.checksum());
+        assert_eq!(json.source(), packed.source());
+        assert_eq!(json.source_hash(), packed.source_hash());
+        assert_eq!(json.entry_names(), packed.entry_names());
+        assert_eq!(json.terminal_vocabulary(), packed.terminal_vocabulary());
+        for entry in json.entry_names() {
+            assert_eq!(
+                json.grammar(entry).unwrap(),
+                packed.grammar(entry).unwrap(),
+                "grammar {entry}"
+            );
+            for input in ["a bbb", "abcd", "x"] {
+                assert_eq!(
+                    format!("{:?}", json.parse_shape(entry, input)),
+                    format!("{:?}", packed.parse_shape(entry, input)),
+                    "{entry} {input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_packed_artifact_is_indistinguishable_from_its_json() {
+        let text = loadable_text();
+        let json = PargArtifact::from_json(&text).expect("the JSON loads");
+        let bytes = PargArtifact::pack(&text).expect("packs");
+        let packed = PargArtifact::from_bytes(&bytes).expect("the packed artifact loads");
+        same_surfaces(&json, &packed);
+        assert_eq!(json.to_binary(), bytes, "the formats pack identically");
+        assert_eq!(
+            packed.to_binary(),
+            bytes,
+            "a packed load re-packs to the same bytes"
+        );
+        let target = crate::parg::export::ExportTarget::Xgrammar;
+        assert_eq!(
+            json.export(target, false).expect("exports"),
+            packed.export(target, false).expect("exports"),
+            "the pure functions read the whole tree either way"
+        );
+    }
+
+    #[test]
+    fn a_tampered_packed_artifact_refuses() {
+        let bytes = PargArtifact::pack(&loadable_text()).expect("packs");
+        let mut body_flip = bytes.clone();
+        *body_flip.last_mut().expect("non-empty") ^= 0x01;
+        match PargArtifact::from_bytes(&body_flip) {
+            Err(PargError::ChecksumMismatch { .. }) => {}
+            other => panic!("a flipped body byte must refuse with the digest, got {other:?}"),
+        }
+        let mut magic_flip = bytes.clone();
+        magic_flip[7] ^= 0x01;
+        assert!(
+            matches!(
+                PargArtifact::from_bytes(&magic_flip),
+                Err(PargError::InvalidEnvelope(_))
+            ),
+            "a damaged magic is not a packed artifact"
+        );
+        assert!(PargArtifact::from_bytes(loadable_text().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn from_path_loads_whichever_format_the_file_is() {
+        let dir = std::env::temp_dir().join(format!("parsanol-packed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch dir");
+        let text = loadable_text();
+        let json_path = dir.join("t.json");
+        let packed_path = dir.join("t.pack");
+        std::fs::write(&json_path, &text).expect("writes the JSON");
+        std::fs::write(&packed_path, PargArtifact::pack(&text).expect("packs"))
+            .expect("writes the packed artifact");
+        let json = PargArtifact::from_path(&json_path).expect("loads the JSON");
+        let packed = PargArtifact::from_path(&packed_path).expect("loads the packed artifact");
+        same_surfaces(&json, &packed);
+        std::fs::remove_dir_all(&dir).expect("removes the scratch dir");
+    }
+
+    #[test]
+    fn packing_runs_the_json_verification_first() {
+        let text = loadable_text();
+        let tampered = text.replacen("sha256:", "sha256:0", 1);
+        assert_ne!(tampered, text);
+        assert!(
+            PargArtifact::pack(&tampered).is_err(),
+            "an artifact that fails the JSON load never packs"
         );
     }
 }
