@@ -60,6 +60,31 @@ fn c_abi_packed_artifact_matches_the_json_path() {
     assert!(!artifact.is_null(), "load: {}", unsafe {
         CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
     });
+    // The accessors a runtime builds on: the small envelope carries every
+    // member but the grammar bodies; the whole envelope is the JSON's.
+    // Both read here, before the handle is freed below.
+    let small: serde_json::Value = serde_json::from_str(&take(unsafe {
+        parsanol::ffi::c::parsanol_parg_artifact_small_envelope_json(artifact)
+    }))
+    .expect("the small envelope is JSON");
+    let whole: serde_json::Value = serde_json::from_str(&take(unsafe {
+        parsanol::ffi::c::parsanol_parg_artifact_envelope_json(artifact)
+    }))
+    .expect("the whole envelope is JSON");
+    assert!(
+        small["entries"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|entry| entry.get("grammar").is_none()),
+        "the grammar bodies stay out of the small envelope"
+    );
+    assert!(small.get("tests").is_some() && small.get("checksum").is_some());
+    assert_eq!(
+        whole,
+        *reference.envelope_value(),
+        "the whole tree is the JSON's"
+    );
     let prepared = unsafe { parsanol_parg_artifact_prepare(artifact, entry.as_ptr()) };
     assert!(!prepared.is_null(), "prepare: {}", unsafe {
         CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()

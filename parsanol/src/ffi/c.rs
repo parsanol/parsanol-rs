@@ -1008,6 +1008,54 @@ pub unsafe extern "C" fn parsanol_parg_artifact_free(artifact: *mut crate::parg:
 
 /// # Safety
 /// `artifact` must come from `parsanol_parg_artifact_load` and stay
+/// alive. Returns the envelope WITHOUT the entry grammar bodies as JSON
+/// text (owned; free with `parsanol_parg_free`) -- the members a runtime
+/// needs at construction -- or NULL and sets the last error.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_artifact_small_envelope_json(
+    artifact: *const crate::parg::PargArtifact,
+) -> *mut c_char {
+    envelope_json(artifact, false)
+}
+
+/// # Safety
+/// `artifact` must come from `parsanol_parg_artifact_load` and stay
+/// alive. Returns the WHOLE envelope as JSON text (owned; free with
+/// `parsanol_parg_free`) -- on a packed artifact every entry's grammar
+/// body decodes here -- or NULL and sets the last error.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_artifact_envelope_json(
+    artifact: *const crate::parg::PargArtifact,
+) -> *mut c_char {
+    envelope_json(artifact, true)
+}
+
+fn envelope_json(artifact: *const crate::parg::PargArtifact, whole: bool) -> *mut c_char {
+    let result = if artifact.is_null() {
+        Err("artifact must be non-NULL".to_string())
+    } else {
+        let artifact = unsafe { &*artifact };
+        let value = if whole {
+            artifact.envelope_value()
+        } else {
+            artifact.small_envelope()
+        };
+        serde_json::to_string(value).map_err(|e| e.to_string())
+    };
+    match result {
+        Ok(json) => {
+            c_set_error("");
+            to_c(json)
+        }
+        Err(error) => {
+            c_set_error(&error);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `artifact` must come from `parsanol_parg_artifact_load` and stay
 /// alive; `entry` must be a valid C string. Returns an owned prepared
 /// grammar for the prepared ABI above (`parsanol_parg_parse_prepared`,
 /// `parsanol_parg_error_prepared`, `parsanol_parg_grammar_free`), or

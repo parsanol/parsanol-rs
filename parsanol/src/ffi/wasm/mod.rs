@@ -372,6 +372,22 @@ impl PargArtifactJs {
         Ok(PargArtifactJs { artifact })
     }
 
+    /// The envelope WITHOUT the entry grammar bodies, as JSON text (the
+    /// whole envelope on a JSON load): what a caller needs at
+    /// construction -- the scalars, the entries' roots and bindings, the
+    /// preprocess steps and tables, the tests.
+    #[wasm_bindgen(js_name = smallEnvelopeJson)]
+    pub fn small_envelope_json(&self) -> String {
+        self.artifact.small_envelope().to_string()
+    }
+
+    /// The WHOLE envelope as JSON text; on a packed artifact every
+    /// entry's grammar body decodes here.
+    #[wasm_bindgen(js_name = envelopeJson)]
+    pub fn envelope_json(&self) -> String {
+        self.artifact.envelope_value().to_string()
+    }
+
     /// Declared entry point names, sorted.
     #[wasm_bindgen(js_name = entryNames)]
     pub fn entry_names(&self) -> Vec<JsString> {
