@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       runtime_rev:
-        description: "Runtime revision, ONE character (engine 1.6.0 + '0' -> 1.6.0.0): '0' for the build that rides an engine release, '1'..'9' for a runtime-only fix"
+        description: "Runtime revision, ONE character ('0' for the build that rides an engine release, '1'..'9' for a runtime-only fix); it folds into the npm patch digit: engine 1.6.0 + '0' -> 1.6.0, + '1' -> 1.6.1"
         required: false
         type: string
         default: "0"
@@ -82,9 +82,11 @@ jobs:
 
       # wasm-bindgen emits no package.json (wasm-pack used to) — the
       # package is written from scratch. A runtime version IS the engine
-      # version plus a one-character runtime revision (engine 1.6.0 ->
-      # 1.6.0.0), the engine being the workspace crate the build reads --
-      # the scheme every runtime uses.
+      # version plus a one-character runtime revision, the engine being
+      # the workspace crate the build reads. npm takes three numeric
+      # segments only (it rejected 1.6.0.0), so here the revision folds
+      # into the patch digit: engine 1.6.0 + '0' -> 1.6.0, + '1' -> 1.6.1,
+      # engine 1.6.1 + '0' -> 1.6.10.
       - name: Prepare npm package
         env:
           RUNTIME_REV: ${{ inputs.runtime_rev || '0' }}
@@ -97,7 +99,8 @@ jobs:
             if (!/^\d+\.\d+\.\d+$/.test(engine || '')) { throw new Error('could not read the engine version (x.y.z) from ../Cargo.toml'); }
             const rev = process.env.RUNTIME_REV;
             if (!/^[0-9]$/.test(rev)) { throw new Error('runtime_rev must be one character, got ' + JSON.stringify(rev)); }
-            const version = engine + '.' + rev;
+            const parts = engine.split('.').map(Number);
+            const version = parts[0] + '.' + parts[1] + '.' + (parts[2] * 10 + Number(rev));
             const pkg = {
               name: '@parsanol/wasm',
               version,
