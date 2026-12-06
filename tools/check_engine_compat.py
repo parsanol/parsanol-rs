@@ -59,26 +59,56 @@ if commit != MANIFEST["engine_commit"]:
     failures.append(f"tag parsanol-v{MANIFEST['crates']}: points at {commit[:12]}, "
                     f"manifest says {MANIFEST['engine_commit'][:12]}")
 
-# npm / rubygems / pypi: the manifest's runtime version EXISTS on the
-# registry. The runtime versions follow the engine-linked scheme
-# ({engine-semver}.{runtime-digit}; npm: the engine semver) -- a scheme
-# change's legacy-line versions can sort ABOVE the new scheme forever
-# (e.g. rubygems 1.3.151 > 0.20.23.0), so a max/latest comparison is
-# wrong here: what the train guarantees is that the manifest's version
-# is published, and the `latest` caveat for bare installs is documented
-# in the manifest comment.
-npm_versions = list(get("https://registry.npmjs.org/parsanol")["versions"])
-expect_in("npm", MANIFEST["npm"], npm_versions)
+# Every runtime version IS the engine version plus a one-character
+# runtime revision, the engine being the crates version. A manifest
+# that claims any other shape never passes, whatever the registries
+# serve.
+#   - RubyGems and PyPI carry it literally: engine 1.6.0 -> 1.6.0.0;
+#     a runtime-only fix -> 1.6.0.1.
+#   - npm takes three numeric segments only, so the revision folds into
+#     the patch digit: engine 1.6.0 -> 1.6.0; a runtime-only fix ->
+#     1.6.1; engine 1.6.1 -> 1.6.10.
+RUNTIMES = ("wasm", "npm", "rubygems", "pypi")
+engine_major, engine_minor, engine_patch = MANIFEST["crates"].split(".")
+for runtime in RUNTIMES:
+    version = MANIFEST[runtime]
+    if runtime in ("rubygems", "pypi"):
+        base, _, revision = version.rpartition(".")
+        if len(revision) != 1 or not revision.isdigit() or base != MANIFEST["crates"]:
+            failures.append(
+                f"{runtime}: {version!r} is not the engine version + one runtime "
+                f"revision character (expected {MANIFEST['crates']}.<one digit>)"
+            )
+    else:
+        parts = version.split(".")
+        if len(parts) != 3 or not all(part.isdigit() for part in parts):
+            failures.append(f"{runtime}: {version!r} is not a three-segment npm version")
+        elif (parts[0], parts[1], int(parts[2]) // 10) != (
+            engine_major, engine_minor, int(engine_patch)
+        ):
+            failures.append(
+                f"{runtime}: {version!r} is not the engine version with the runtime "
+                f"revision folded into its patch digit (expected "
+                f"{engine_major}.{engine_minor}.{int(engine_patch) * 10}.."
+                f"{int(engine_patch) * 10 + 9})"
+            )
 
-gems = get("https://rubygems.org/api/v1/versions/parsanol.json")
-expect_in("rubygems", MANIFEST["rubygems"], [g["number"] for g in gems])
-
-pypi_versions = list(get("https://pypi.org/pypi/parsanol/json")["releases"])
-expect_in("pypi", MANIFEST["pypi"], pypi_versions)
+# Each runtime's version EXISTS on its registry. A scheme change's
+# legacy-line versions can sort ABOVE the new scheme forever (e.g.
+# rubygems 1.3.151 > 1.6.0.0), so a max/latest comparison is wrong here:
+# what the train guarantees is that the manifest's version is published.
+expect_in("wasm", MANIFEST["wasm"],
+          list(get("https://registry.npmjs.org/@parsanol%2Fwasm")["versions"]))
+expect_in("npm", MANIFEST["npm"],
+          list(get("https://registry.npmjs.org/parsanol")["versions"]))
+expect_in("rubygems", MANIFEST["rubygems"],
+          [g["number"] for g in get("https://rubygems.org/api/v1/versions/parsanol.json")])
+expect_in("pypi", MANIFEST["pypi"],
+          list(get("https://pypi.org/pypi/parsanol/json")["releases"]))
 
 if failures:
     print("\n".join(failures), file=sys.stderr)
     sys.exit(f"{len(failures)} engine-compat drift(s) -- update ENGINE-COMPAT.json with the train")
-print(f"engine-compat: manifest matches all registries "
-      f"(crates {MANIFEST['crates']}, npm {MANIFEST['npm']}, "
-      f"rubygems {MANIFEST['rubygems']}, pypi {MANIFEST['pypi']})")
+print("engine-compat: manifest matches all registries "
+      f"({', '.join(f'{runtime} {MANIFEST[runtime]}' for runtime in RUNTIMES)}, "
+      f"engine {MANIFEST['crates']})")
