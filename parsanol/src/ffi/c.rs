@@ -805,6 +805,23 @@ impl PreparedPargGrammar {
             analysis,
         })
     }
+
+    /// An entry of a loaded PACKED artifact (format v2): the entry's
+    /// grammar block decodes here, once, with the same construction as
+    /// [`Self::decode`].
+    fn from_artifact_entry(
+        artifact: &crate::parg::PargArtifact,
+        entry: &str,
+    ) -> Result<Self, String> {
+        let grammar = artifact.grammar(entry).map_err(|e| e.to_string())?;
+        let analysis = std::sync::Arc::new(
+            crate::portable::parser_analysis::ParserAnalysis::compute(&grammar),
+        );
+        Ok(Self {
+            grammar: Box::new(grammar),
+            analysis,
+        })
+    }
 }
 
 fn to_c(string: String) -> *mut c_char {
@@ -948,6 +965,121 @@ pub unsafe extern "C" fn parsanol_parg_error_prepared(
 pub unsafe extern "C" fn parsanol_parg_grammar_free(prepared: *mut PreparedPargGrammar) {
     if !prepared.is_null() {
         drop(Box::from_raw(prepared));
+    }
+}
+
+/// # Safety
+/// `bytes` must point to `len` readable bytes of a packed artifact
+/// (format v2). Returns an owned artifact handle -- the digest over the
+/// bytes and the envelope checks ran here -- or NULL and sets the last
+/// error.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_artifact_load(
+    bytes: *const u8,
+    len: usize,
+) -> *mut crate::parg::PargArtifact {
+    let result = if bytes.is_null() {
+        Err("artifact bytes must be non-NULL".to_string())
+    } else {
+        crate::parg::PargArtifact::from_bytes(std::slice::from_raw_parts(bytes, len))
+            .map_err(|e| e.to_string())
+    };
+    match result {
+        Ok(artifact) => {
+            c_set_error("");
+            Box::into_raw(Box::new(artifact))
+        }
+        Err(error) => {
+            c_set_error(&error);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// Free a handle from `parsanol_parg_artifact_load` exactly once, and
+/// never use it afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_artifact_free(artifact: *mut crate::parg::PargArtifact) {
+    if !artifact.is_null() {
+        drop(Box::from_raw(artifact));
+    }
+}
+
+/// # Safety
+/// `artifact` must come from `parsanol_parg_artifact_load` and stay
+/// alive; `entry` must be a valid C string. Returns an owned prepared
+/// grammar for the prepared ABI above (`parsanol_parg_parse_prepared`,
+/// `parsanol_parg_error_prepared`, `parsanol_parg_grammar_free`), or
+/// NULL and sets the last error.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_artifact_prepare(
+    artifact: *const crate::parg::PargArtifact,
+    entry: *const c_char,
+) -> *mut PreparedPargGrammar {
+    let result = if artifact.is_null() || entry.is_null() {
+        Err("artifact and entry must be non-NULL".to_string())
+    } else {
+        CStr::from_ptr(entry)
+            .to_str()
+            .map_err(|e| e.to_string())
+            .and_then(|entry| PreparedPargGrammar::from_artifact_entry(&*artifact, entry))
+    };
+    match result {
+        Ok(prepared) => {
+            c_set_error("");
+            Box::into_raw(Box::new(prepared))
+        }
+        Err(error) => {
+            c_set_error(&error);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `artifact_json` must be a non-NULL valid UTF-8 C string holding a
+/// JSON artifact; `out_len` must be non-NULL. The artifact is verified
+/// with the JSON load's own tiers, then packed (format v2). Returns an
+/// owned buffer of `*out_len` bytes (free with `parsanol_parg_pack_free`),
+/// or NULL and sets the last error.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_pack(
+    artifact_json: *const c_char,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let result = if artifact_json.is_null() || out_len.is_null() {
+        Err("artifact_json and out_len must be non-NULL".to_string())
+    } else {
+        CStr::from_ptr(artifact_json)
+            .to_str()
+            .map_err(|e| e.to_string())
+            .and_then(|text| crate::parg::PargArtifact::pack(text).map_err(|e| e.to_string()))
+    };
+    match result {
+        Ok(bytes) => {
+            c_set_error("");
+            let mut bytes = bytes.into_boxed_slice();
+            let pointer = bytes.as_mut_ptr();
+            unsafe { *out_len = bytes.len() };
+            std::mem::forget(bytes);
+            pointer
+        }
+        Err(error) => {
+            c_set_error(&error);
+            unsafe { *out_len = 0 };
+            ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// Free a buffer from `parsanol_parg_pack` exactly once, with the length
+/// it reported.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_pack_free(bytes: *mut u8, len: usize) {
+    if !bytes.is_null() {
+        drop(Box::from_raw(ptr::slice_from_raw_parts_mut(bytes, len)));
     }
 }
 

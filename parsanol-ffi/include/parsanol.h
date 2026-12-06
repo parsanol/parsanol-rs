@@ -72,6 +72,33 @@ char *parsanol_parg_error_prepared(const void *prepared, const char *input);
 void parsanol_parg_grammar_free(void *prepared);
 
 /* -------------------------------------------------------------------------
+ * Packed artifacts (format v2). A JSON artifact is NUL-free text and
+ * travels through the functions above; a packed artifact is bytes with
+ * one digest over them. A load verifies the digest and decodes only the
+ * small envelope -- an entry's grammar decodes when it is prepared.
+ * ------------------------------------------------------------------------- */
+
+/* Load a packed artifact once (verified): an owned handle, or NULL and
+ * sets the last error. */
+void *parsanol_parg_artifact_load(const unsigned char *bytes, size_t len);
+
+/* Frees a handle from parsanol_parg_artifact_load, exactly once. */
+void parsanol_parg_artifact_free(void *artifact);
+
+/* Prepares one entry of a loaded packed artifact: an owned handle for
+ * the prepared ABI above, or NULL and sets the last error. */
+void *parsanol_parg_artifact_prepare(const void *artifact, const char *entry);
+
+/* Verifies `artifact_json` (a JSON artifact) with the JSON load's own
+ * tiers, then packs it. Returns an owned buffer of *out_len bytes, or
+ * NULL and sets the last error. */
+unsigned char *parsanol_parg_pack(const char *artifact_json, size_t *out_len);
+
+/* Frees a buffer from parsanol_parg_pack, exactly once, with the length
+ * it reported. */
+void parsanol_parg_pack_free(unsigned char *bytes, size_t len);
+
+/* -------------------------------------------------------------------------
  * Batch ABI (register once, parse many): results cross the boundary as a
  * flat u64 array decoded by the caller (the Ruby ffi tier's format).
  * ------------------------------------------------------------------------- */
