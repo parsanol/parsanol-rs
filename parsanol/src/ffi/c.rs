@@ -684,10 +684,10 @@ enum Outcome {
     },
 }
 
-fn execute(text: &str, input: &str) -> Result<Outcome, String> {
-    crate::parg::suite::with_parser_stack(|| execute_inner(text, input))?
+fn execute(text: &str, input: &str, collect: bool) -> Result<Outcome, String> {
+    crate::parg::suite::with_parser_stack(|| execute_inner(text, input, collect))?
 }
-fn execute_inner(text: &str, input: &str) -> Result<Outcome, String> {
+fn execute_inner(text: &str, input: &str, collect: bool) -> Result<Outcome, String> {
     // Artifact-first: a full parsanol-tree/v2 envelope (checksum-verified)
     // parses through the artifact's default entry; a bare portable grammar
     // JSON keeps the historical behavior. One surface, both callers.
@@ -717,16 +717,26 @@ fn execute_inner(text: &str, input: &str) -> Result<Outcome, String> {
         grammar: Box::new(grammar),
         analysis,
     };
-    parse_prepared_inner(&prepared, input)
+    parse_prepared_inner(&prepared, input, collect)
 }
 
 /// The bare-grammar parse. The one-shot `parsanol_parg_parse` and the
 /// prepared handle both run this, so a prepared grammar returns exactly
 /// what its grammar wire returns.
-fn parse_prepared_inner(prepared: &PreparedPargGrammar, input: &str) -> Result<Outcome, String> {
+fn parse_prepared_inner(
+    prepared: &PreparedPargGrammar,
+    input: &str,
+    collect: bool,
+) -> Result<Outcome, String> {
     let mut arena = AstArena::for_input(input.len().max(1 << 12));
     let mut parser =
         PortableParser::with_analysis(&prepared.grammar, input, &mut arena, &prepared.analysis);
+    if collect {
+        // The failure-wire entry point only ever runs a failing parse:
+        // one collecting derivation instead of the light pass plus the
+        // cold label pass (#847).
+        parser.set_deferred_failure_labels(false);
+    }
     match parser.parse() {
         Ok(raw) => {
             let shaped =
@@ -753,14 +763,18 @@ fn parse_prepared_inner(prepared: &PreparedPargGrammar, input: &str) -> Result<O
     }
 }
 
-fn run(grammar_json: *const c_char, input: *const c_char) -> Result<Outcome, String> {
+fn run(
+    grammar_json: *const c_char,
+    input: *const c_char,
+    collect: bool,
+) -> Result<Outcome, String> {
     let grammar_json = unsafe { CStr::from_ptr(grammar_json) }
         .to_str()
         .map_err(|e| e.to_string())?;
     let input = unsafe { CStr::from_ptr(input) }
         .to_str()
         .map_err(|e| e.to_string())?;
-    execute(grammar_json, input)
+    execute(grammar_json, input, collect)
 }
 
 /// A portable grammar decoded and analyzed once, for a caller that
@@ -845,7 +859,7 @@ pub unsafe extern "C" fn parsanol_parg_parse(
     grammar_json: *const c_char,
     input: *const c_char,
 ) -> *mut c_char {
-    finish_shape(run(grammar_json, input))
+    finish_shape(run(grammar_json, input, false))
 }
 
 /// # Safety
@@ -856,7 +870,7 @@ pub unsafe extern "C" fn parsanol_parg_error(
     grammar_json: *const c_char,
     input: *const c_char,
 ) -> *mut c_char {
-    finish_wire(run(grammar_json, input))
+    finish_wire(run(grammar_json, input, true))
 }
 
 /// # Safety
@@ -891,6 +905,7 @@ pub unsafe extern "C" fn parsanol_parg_grammar_prepare(
 fn run_prepared(
     prepared: *const PreparedPargGrammar,
     input: *const c_char,
+    collect: bool,
 ) -> Result<Outcome, String> {
     if prepared.is_null() || input.is_null() {
         return Err("prepared grammar and input must be non-NULL".into());
@@ -899,7 +914,7 @@ fn run_prepared(
         .to_str()
         .map_err(|e| e.to_string())?;
     let prepared = unsafe { &*prepared };
-    crate::parg::suite::with_parser_stack(|| parse_prepared_inner(prepared, input))?
+    crate::parg::suite::with_parser_stack(|| parse_prepared_inner(prepared, input, collect))?
 }
 
 /// # Safety
@@ -911,7 +926,7 @@ pub unsafe extern "C" fn parsanol_parg_parse_prepared(
     prepared: *const PreparedPargGrammar,
     input: *const c_char,
 ) -> *mut c_char {
-    finish_shape(run_prepared(prepared, input))
+    finish_shape(run_prepared(prepared, input, false))
 }
 
 /// # Safety
@@ -923,7 +938,7 @@ pub unsafe extern "C" fn parsanol_parg_error_prepared(
     prepared: *const PreparedPargGrammar,
     input: *const c_char,
 ) -> *mut c_char {
-    finish_wire(run_prepared(prepared, input))
+    finish_wire(run_prepared(prepared, input, true))
 }
 
 /// # Safety

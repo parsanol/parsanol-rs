@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::portable::arena::AstArena;
-use crate::portable::parser_dsl::{str, GrammarBuilder};
+use crate::portable::parser_dsl::{choice, str, GrammarBuilder};
 
 #[test]
 fn test_parse_with_rich_error_success() {
@@ -1922,6 +1922,76 @@ fn literal_failure_labels_are_quoted_and_survive_buffer_reuse() {
     assert_eq!(
         *parser.expected_labels,
         vec!["'ab'".to_string(), "'é'".to_string()]
+    );
+}
+
+/// #847: the switch that keeps the single collecting pass for the whole
+/// process. Its value semantics, driven without the environment (which
+/// is global to the test process).
+#[test]
+fn the_defer_switch_reads_its_values() {
+    use std::ffi::OsStr;
+    assert!(super::defer_switch_is_on(None), "unset: the deferral is on");
+    assert!(super::defer_switch_is_on(Some(OsStr::new("1"))));
+    for off in ["0", "false", "OFF", "No"] {
+        assert!(
+            !super::defer_switch_is_on(Some(OsStr::new(off))),
+            "{off} keeps the single pass"
+        );
+    }
+}
+
+/// #847: the per-parser opt-out restores the single collecting pass, and
+/// its failure surface IS the deferred pass's surface -- the cold label
+/// pass and the collecting note are two routes to the same labels.
+#[test]
+fn the_label_opt_out_keeps_the_single_pass_and_the_same_surface() {
+    let grammar = GrammarBuilder::new()
+        .rule("test", choice(vec![str("ab"), str("cd")]))
+        .build();
+    let input = "ax";
+
+    let mut arena = AstArena::new();
+    let mut deferred = PortableParser::new(&grammar, input, &mut arena);
+    assert!(
+        deferred.deferred_failure_labels(),
+        "a plain grammar defers by default"
+    );
+    let deferred_error = format!("{:?}", deferred.parse().unwrap_err());
+    let deferred_wire = deferred.failure_wire();
+    let deferred_ranks = deferred.failure_ranks().to_vec();
+    assert!(
+        deferred_wire
+            .as_ref()
+            .is_some_and(|(pos, labels)| *pos == 0 && labels.len() == 2),
+        "the deferred pass produced a real surface: {deferred_wire:?}"
+    );
+
+    let mut arena = AstArena::new();
+    let mut collecting = PortableParser::new(&grammar, input, &mut arena);
+    collecting.set_deferred_failure_labels(false);
+    assert!(!collecting.deferred_failure_labels());
+    let collecting_error = format!("{:?}", collecting.parse().unwrap_err());
+    assert_eq!(collecting_error, deferred_error);
+    assert_eq!(collecting.failure_wire(), deferred_wire);
+    assert_eq!(collecting.failure_ranks().to_vec(), deferred_ranks);
+}
+
+/// #847: the deferral cannot be switched on where construction withheld
+/// it -- a dynamic callback is user code and a second derivation of it
+/// need not be idempotent.
+#[test]
+fn the_label_deferral_cannot_be_switched_on_for_a_stateful_grammar() {
+    let mut grammar = Grammar::new();
+    let callback = grammar.add_atom(Atom::Dynamic { callback_id: 7 });
+    grammar.root = callback;
+    let mut arena = AstArena::new();
+    let mut parser = PortableParser::new(&grammar, "b", &mut arena);
+    assert!(!parser.deferred_failure_labels());
+    parser.set_deferred_failure_labels(true);
+    assert!(
+        !parser.deferred_failure_labels(),
+        "a stateful grammar always collects"
     );
 }
 
