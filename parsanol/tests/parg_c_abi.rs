@@ -22,6 +22,82 @@ fn take(ptr: *mut std::os::raw::c_char) -> String {
     text
 }
 
+/// The packed-artifact ABI (format v2): `parsanol_parg_pack` verifies a
+/// JSON artifact and packs it, `parsanol_parg_artifact_load` verifies the
+/// bytes, and an entry prepared from the loaded artifact parses exactly
+/// like the same entry prepared from its grammar JSON. A flipped byte
+/// refuses with NULL and the last error.
+#[test]
+fn c_abi_packed_artifact_matches_the_json_path() {
+    use parsanol::ffi::c::{
+        parsanol_c_last_error, parsanol_parg_artifact_free, parsanol_parg_artifact_load,
+        parsanol_parg_artifact_prepare, parsanol_parg_grammar_free, parsanol_parg_grammar_prepare,
+        parsanol_parg_pack, parsanol_parg_pack_free, parsanol_parg_parse_prepared,
+    };
+    let Some(dir) = corpus_dir() else {
+        eprintln!("skipping: corpus not present outside the workspace");
+        return;
+    };
+    let text = std::fs::read_to_string(dir.join("recovery_resync_declared.json"))
+        .expect("artifact readable");
+    let reference = PargArtifact::from_json(&text).expect("the JSON verifies");
+    let json = CString::new(text).expect("NUL-free JSON");
+    let entry = CString::new(reference.default_entry().expect("default entry")).expect("entry");
+
+    let mut len = 0usize;
+    let packed = unsafe { parsanol_parg_pack(json.as_ptr(), &mut len) };
+    assert!(!packed.is_null(), "pack: {}", unsafe {
+        CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
+    });
+    assert!(
+        len > 44,
+        "a packed artifact carries its header, got {len} bytes"
+    );
+    let bytes = unsafe { std::slice::from_raw_parts(packed, len) }.to_vec();
+    unsafe { parsanol_parg_pack_free(packed, len) };
+
+    let artifact = unsafe { parsanol_parg_artifact_load(bytes.as_ptr(), bytes.len()) };
+    assert!(!artifact.is_null(), "load: {}", unsafe {
+        CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
+    });
+    let prepared = unsafe { parsanol_parg_artifact_prepare(artifact, entry.as_ptr()) };
+    assert!(!prepared.is_null(), "prepare: {}", unsafe {
+        CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
+    });
+    unsafe { parsanol_parg_artifact_free(artifact) };
+
+    let grammar_json = CString::new(
+        serde_json::to_string(
+            &serde_json::to_value(reference.grammar(entry.to_str().unwrap()).unwrap()).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let reference_prepared = unsafe { parsanol_parg_grammar_prepare(grammar_json.as_ptr()) };
+    assert!(!reference_prepared.is_null());
+
+    let input = CString::new("a=1;b=2;c=3;").unwrap();
+    let via_packed = take(unsafe { parsanol_parg_parse_prepared(prepared, input.as_ptr()) });
+    let via_json =
+        take(unsafe { parsanol_parg_parse_prepared(reference_prepared, input.as_ptr()) });
+    assert_eq!(via_packed, via_json);
+    assert_ne!(via_packed, "", "the sample parses");
+    unsafe {
+        parsanol_parg_grammar_free(prepared);
+        parsanol_parg_grammar_free(reference_prepared);
+    }
+
+    let mut damaged = bytes.clone();
+    *damaged.last_mut().unwrap() ^= 0x01;
+    let refused = unsafe { parsanol_parg_artifact_load(damaged.as_ptr(), damaged.len()) };
+    assert!(refused.is_null(), "a flipped byte must refuse");
+    assert!(unsafe {
+        !CStr::from_ptr(parsanol_c_last_error())
+            .to_string_lossy()
+            .is_empty()
+    });
+}
+
 #[test]
 fn c_abi_recovery_matches_the_artifact_wire() {
     let Some(dir) = corpus_dir() else {
