@@ -109,6 +109,11 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- A name the spell check reads
+- The token certificate (the fast path's stage 1, unwired)
+- Packed-artifact entry points for the C ABI and wasm
+- The packed artifact (format v2)
+- Replay the capture kind in the corpus gate
 - The failure note is linear in a position's labels
 - Pin the canonical digest to the canonical text; slice 2 measured negative
 - The failure-label opt-out -- a single collecting pass where failures dominate
