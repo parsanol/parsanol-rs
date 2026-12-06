@@ -295,6 +295,10 @@ pub struct PortableParser<'a> {
     /// keeps the collecting pass (a callback is user code and may be
     /// stateful: a second derivation need not be idempotent).
     defer_labels: bool,
+    /// The construction gate alone (grammar, retained cache): whether this
+    /// parser MAY defer. `defer_labels` is this gate AND the process
+    /// default; the setter below can only switch deferral off.
+    deferrable: bool,
     // Reporter state belongs to the whole reporting pass, independently of
     // causal application frames and raw memo outcomes. Ruby Deepest#succ is
     // a no-op: successful speculative applications do not rewind this state.
@@ -554,6 +558,29 @@ pub(crate) type StringShapeMemo = std::sync::Arc<
     >,
 >;
 
+/// #847: the process default of the deferred failure labels. A consumer
+/// that parses mostly-INVALID input (an editor re-parsing a broken
+/// document on every keystroke, a linter over broken sources) pays two
+/// derivations for every failure under the deferral; it can keep the
+/// single collecting pass with `PARG_DEFER_LABELS=0` (or `false`, `off`,
+/// `no`) -- the only knob every runtime can set without new bindings.
+/// Read once per process.
+fn deferred_failure_labels_default() -> bool {
+    static DEFAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEFAULT.get_or_init(|| defer_switch_is_on(std::env::var_os("PARG_DEFER_LABELS").as_deref()))
+}
+
+/// The switch's value semantics, split out so a test can drive it
+/// without touching the process environment (which is global).
+fn defer_switch_is_on(value: Option<&std::ffi::OsStr>) -> bool {
+    !value.is_some_and(|raw| {
+        matches!(
+            raw.to_string_lossy().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
+}
+
 impl<'a> PortableParser<'a> {
     /// Create a new parser with default security limits
     #[inline]
@@ -718,6 +745,16 @@ impl<'a> PortableParser<'a> {
         // Enable rollback when cache is effectively empty (parse_fresh scenario).
         // This allows arena cleanup on failed alternatives without corrupting cache.
         let rollback_on_failure = cache.is_empty();
+        // A parser built over a RETAINED cache keeps the collecting
+        // pass: its derivation rides warm entries the cold label pass
+        // would have to re-explore (the constrained-decoding oracle's
+        // pruned-cache parses), and the session's splice attempts never
+        // materialize a root error anyway.
+        let deferrable = !snapshots_in_live
+            && !grammar
+                .atoms
+                .iter()
+                .any(|a| matches!(a, Atom::Dynamic { .. } | Atom::StateMatch { .. }));
 
         Self {
             grammar,
@@ -740,16 +777,8 @@ impl<'a> PortableParser<'a> {
             compatibility: ParserCompatibility::Strict,
             diagnostics_policy: DiagnosticsPolicy::Legacy,
             failure_reporter: FailureReporter::Default,
-            // A parser built over a RETAINED cache keeps the collecting
-            // pass: its derivation rides warm entries the cold label
-            // pass would have to re-explore (the constrained-decoding
-            // oracle's pruned-cache parses), and the session's splice
-            // attempts never materialize a root error anyway.
-            defer_labels: !snapshots_in_live
-                && !grammar
-                    .atoms
-                    .iter()
-                    .any(|a| matches!(a, Atom::Dynamic { .. } | Atom::StateMatch { .. })),
+            deferrable,
+            defer_labels: deferrable && deferred_failure_labels_default(),
             reporter_failure: pending::PendingFailure::default(),
             ascii_state_match_atoms: Vec::new(),
             legacy_cache: std::collections::HashMap::new(),
@@ -833,6 +862,14 @@ impl<'a> PortableParser<'a> {
         let governor = ResourceGovernor::new()
             .with_max_input_size(max_input_size)
             .with_max_recursion_depth(max_recursion_depth);
+        // The artifact layer's grammars (dynamic callbacks, ASCII
+        // state-match atoms) and the recovery passes keep the collecting
+        // note: their derivations feed recovery surfaces the deferral
+        // would have to reproduce cold.
+        let deferrable = !grammar
+            .atoms
+            .iter()
+            .any(|a| matches!(a, Atom::Dynamic { .. } | Atom::StateMatch { .. }));
 
         Self {
             grammar,
@@ -855,14 +892,8 @@ impl<'a> PortableParser<'a> {
             compatibility: ParserCompatibility::Strict,
             diagnostics_policy: DiagnosticsPolicy::Legacy,
             failure_reporter: FailureReporter::Default,
-            // The artifact layer's grammars (dynamic callbacks, ASCII
-            // state-match atoms) and the recovery passes keep the
-            // collecting note: their derivations feed recovery surfaces
-            // the deferral would have to reproduce cold.
-            defer_labels: !grammar
-                .atoms
-                .iter()
-                .any(|a| matches!(a, Atom::Dynamic { .. } | Atom::StateMatch { .. })),
+            deferrable,
+            defer_labels: deferrable && deferred_failure_labels_default(),
             reporter_failure: pending::PendingFailure::default(),
             ascii_state_match_atoms: Vec::new(),
             legacy_cache: std::collections::HashMap::new(),
@@ -983,6 +1014,23 @@ impl<'a> PortableParser<'a> {
     /// The explicitly selected failure reporter.
     pub fn failure_reporter(&self) -> FailureReporter {
         self.failure_reporter
+    }
+
+    /// #847: keep (or restore) the single collecting failure pass for
+    /// this parser. The deferral gives successful parses the cheap path
+    /// at the price of a second derivation when the root FAILS; a
+    /// consumer that parses mostly-invalid input turns it off and pays
+    /// the per-note bookkeeping instead, so a failure costs one pass.
+    /// Turning it on is refused where construction withheld it (a
+    /// grammar with dynamic or state-match atoms, a retained cache):
+    /// those derivations are not reproducible cold and must collect.
+    pub fn set_deferred_failure_labels(&mut self, deferred: bool) {
+        self.defer_labels = deferred && self.deferrable;
+    }
+
+    /// Whether this parser defers its failure labels to a second pass.
+    pub fn deferred_failure_labels(&self) -> bool {
+        self.defer_labels
     }
 
     fn reset_policy_state(&mut self, compatibility: ParserCompatibility) {
