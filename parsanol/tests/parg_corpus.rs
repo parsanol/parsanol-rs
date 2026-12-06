@@ -73,7 +73,7 @@ fn every_corpus_case_replays_identically() {
                         ctx()
                     );
                 }
-                "accept" | "example" => {
+                "accept" | "example" | "capture" => {
                     let shape = artifact
                         .parse_shape(&entry, input)
                         .unwrap_or_else(|err| panic!("{}: {err}", ctx()));
