@@ -2597,6 +2597,13 @@ impl<'a> PortableParser<'a> {
         // position collapsed native reports to the root sequence
         // (parsanol-ruby#171). Trivia still affects rendering
         // downstream.
+        // The deepest set decides ONCE whether the label is new there; the
+        // ranked list's deepest entry mirrors that set (note, merge,
+        // restore and clear keep them paired), so it must not rescan its
+        // labels. A keyword grammar notes every alternative at one
+        // position: the rescans made the note quadratic in the
+        // alternative count (a 1,024-way choice: 26x the deferred pass).
+        let mut deepest_new = false;
         if !self.has_failure || pos > self.deepest_failure_pos {
             self.has_failure = true;
             self.deepest_failure_pos = pos;
@@ -2605,11 +2612,17 @@ impl<'a> PortableParser<'a> {
                 None => self.expected_labels = std::sync::Arc::new(vec![label.to_owned()]),
             }
             self.expected_label_hashes = None;
+            deepest_new = true;
         } else if pos == self.deepest_failure_pos && !self.label_seen(label) {
             std::sync::Arc::make_mut(&mut self.expected_labels).push(label.to_owned());
             if let Some(shadow) = self.expected_label_hashes.as_mut() {
                 shadow.insert(label);
             }
+            deepest_new = true;
+        }
+        if pos == self.deepest_failure_pos && !deepest_new {
+            // Already held by the set and by its mirror.
+            return;
         }
         // C4: keep every distinct position for ranked multi-error
         // reporting; the deepest entry mirrors failure_wire.
@@ -2621,7 +2634,12 @@ impl<'a> PortableParser<'a> {
         }
         match ranks.iter_mut().find(|(p, _)| *p == pos) {
             Some((_, labels)) => {
-                if !labels.iter().any(|l| Self::same_label(l, label)) {
+                let new = if pos == self.deepest_failure_pos {
+                    deepest_new
+                } else {
+                    !labels.iter().any(|l| Self::same_label(l, label))
+                };
+                if new {
                     labels.push(label.to_owned());
                 }
             }
