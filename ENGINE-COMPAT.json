@@ -1,10 +1,10 @@
 {
- "engine_commit": "872816845f6fd26ed0c771b932363e599485044d",
- "crates": "1.6.1",
- "wasm": "1.6.10",
- "npm": "1.6.10",
- "rubygems": "1.6.1.0",
- "pypi": "1.6.1.0",
+ "engine_commit": "8a198daf8832cd19fd17c448e5f2f4352a3716d9",
+ "crates": "1.6.2",
+ "wasm": "1.6.20",
+ "npm": "1.6.20",
+ "rubygems": "1.6.2.0",
+ "pypi": "1.6.2.0",
  "released_at": "2026-12-06T00:00:00Z",
- "_comment": "The 1.6.1 train: THE FAILURE-LABEL OPT-OUT (rs#856, closes #847) -- a consumer that parses mostly-invalid input keeps the single collecting pass (PARG_DEFER_LABELS=0 for the process, set_deferred_failure_labels(false) per parser; the C ABI's failure-wire entry point takes it unconditionally): the failing libraries lanes return to their pre-#840 cost (-30..-41 pct), the succeeding lanes are unchanged, and the deferral's -29 pct corpus win stays the default. Also: the canonical-digest exactness pin (the digest equals sha256 over the canonical text) and the recorded negative for the load's slice 2 (a chunked sink and allocation-free numbers moved nothing; the canonical tier is its traversal). The runtime version scheme: RubyGems and PyPI carry the engine version literally (1.6.1.0), npm folds the revision into the patch digit (1.6.10)."
+ "_comment": "The 1.6.2 train. The runtime version scheme: RubyGems and PyPI carry the engine version literally (1.6.2.0), npm folds the revision into the patch digit (1.6.20). Previous: The 1.6.1 train: THE FAILURE-LABEL OPT-OUT (rs#856, closes #847) -- a consumer that parses mostly-invalid input keeps the single collecting pass (PARG_DEFER_LABELS=0 for the process, set_deferred_failure_labels(false) per parser; the C ABI's failure-wire entry point takes it unconditionally): the failing libraries lanes return to their pre-#840 cost (-30..-41 pct), the succeeding lanes are unchang"
 }
