@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Pin the canonical digest to the canonical text; slice 2 measured negative
+- The failure-label opt-out -- a single collecting pass where failures dominate
 - A prepared-grammar C ABI -- decode and analyze once, parse many
 - The ARTIFACT-LOAD timers exist only when the instrument is on
 - Rustfmt the artifact-load slice
