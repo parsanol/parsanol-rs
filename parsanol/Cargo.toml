@@ -41,6 +41,7 @@ parsanol-derive = { path = "../parsanol-derive", version = "1.6.2" }
 # Core dependencies
 serde = { workspace = true }
 serde_json = { workspace = true }
+rmp-serde = { workspace = true }
 regex = { workspace = true }
 regex-automata = { workspace = true }
 regex-syntax = { workspace = true }

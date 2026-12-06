@@ -59,7 +59,7 @@ impl super::PargArtifact {
     /// junk is emitted deliberately and the grammar closes back over
     /// the continuation.
     pub fn export(&self, target: ExportTarget, recovery: bool) -> Result<String, ExportError> {
-        export_envelope(&self.envelope, target, recovery)
+        export_envelope(self.envelope_value(), target, recovery)
     }
 
     /// XGrammar shorthand.
