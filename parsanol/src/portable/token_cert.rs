@@ -196,7 +196,7 @@ mod tests {
         let cert = TokenCert::compute(&grammar);
         assert!(cert.fastpath_ok(), "the kernel carries no refusing feature");
         assert!(cert.refusals().is_empty());
-        let lits: Vec<usize> = (0..grammar.atoms.len())
+        let literal_slots: Vec<usize> = (0..grammar.atoms.len())
             .filter(|&i| cert.slot(i) == SlotCert::Lit)
             .collect();
         let classes: Vec<usize> = (0..grammar.atoms.len())
@@ -206,7 +206,7 @@ mod tests {
             .filter(|&i| cert.slot(i) == SlotCert::Span)
             .collect();
         assert_eq!(
-            lits.len(),
+            literal_slots.len(),
             11,
             "the quote, the backslash, eight escape literals and the u of the counted form"
         );
