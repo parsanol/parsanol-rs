@@ -2207,3 +2207,42 @@ mod depth_leak_pins {
         }
     }
 }
+
+/// A keyword grammar notes every alternative at one position. The
+/// deepest label set decides which labels are new; the ranked entry for
+/// that position mirrors the set and must hold exactly the same labels,
+/// in first-seen order, with no duplicates -- across the application
+/// frames a choice takes (a frame snapshots the state; a merge extends
+/// it). The rescans this replaced made the note quadratic in the
+/// alternative count.
+#[test]
+fn many_labels_at_one_position_reach_the_set_and_its_ranked_mirror() {
+    for count in [8usize, 64, 300] {
+        let alternatives: Vec<_> = (0..count)
+            .map(|index| str(Box::leak(format!("kw{index:04}").into_boxed_str())))
+            .collect();
+        let grammar = GrammarBuilder::new()
+            .rule("kw", choice(alternatives))
+            .build();
+        let expected: Vec<String> = (0..count).map(|index| format!("'kw{index:04}'")).collect();
+
+        let mut arena = AstArena::new();
+        let mut collecting = PortableParser::new(&grammar, "nope", &mut arena);
+        collecting.set_deferred_failure_labels(false);
+        assert!(collecting.parse().is_err());
+        let (position, labels) = collecting.failure_wire().expect("a failure wire");
+        assert_eq!(position, 0);
+        assert_eq!(labels, expected, "{count} alternatives, collecting pass");
+        assert_eq!(
+            collecting.failure_ranks(),
+            &[(0, expected.clone())][..],
+            "the ranked entry mirrors the deepest set"
+        );
+
+        let mut arena = AstArena::new();
+        let mut deferred = PortableParser::new(&grammar, "nope", &mut arena);
+        assert!(deferred.parse().is_err());
+        assert_eq!(deferred.failure_wire(), Some((0, expected.clone())));
+        assert_eq!(deferred.failure_ranks(), &[(0, expected)][..]);
+    }
+}
