@@ -1,0 +1,188 @@
+# Packed artifacts (format v2)
+
+A compiled grammar is a **checksummed artifact**. Until format v2 every
+runtime loaded it as JSON text. The packed artifact is the same artifact
+as bytes: one digest over the file, and a load that does not build the
+whole tree.
+
+- **The load drops 87-93%** on the real artifacts (the largest, 364 KB:
+  4.44 ms -> 0.32 ms of CPU).
+- **Nothing about the contract changes.** The envelope, its members, the
+  canonical `checksum` the compiler computes and the
+  [parsanol-tree/v2](PARSANOL-SHAPE-v2.md) output contract are exactly
+  what they were; a packed load is indistinguishable from the JSON load
+  of the artifact it was packed from. JSON artifacts stay loadable
+  forever.
+- **Provenance stays.** Only an artifact that passed the JSON load's own
+  verification is ever packed. The digest over the packed bytes is the
+  byte-exact proof (the sealed-bake model); the canonical checksum rides
+  inside as provenance.
+
+## Why a binary encoding alone was not enough
+
+Building the envelope's tree is the cost of a load, not parsing the text.
+Measured on the 364 KB `ieee` artifact (release build, min of 15):
+
+| text -> tree | ms |
+|---|---|
+| JSON text -> `Value` | 3.34 |
+| MessagePack bytes -> the same `Value` | 3.07 |
+| CBOR bytes -> the same `Value` | 4.19 |
+
+The tree is ~45,000 allocations (12k objects, 21k strings, 8.6k numbers).
+So the packed format is organized so that **a load never builds it**: the
+small envelope decodes at load, and each entry's grammar decodes from its
+own block the first time that entry is used.
+
+## The format
+
+```text
+offset  size
+0       8      magic "PARGBIN1"
+8       32     sha256 over everything after it
+40      4      index length, little-endian
+44      ...    index     MessagePack: format version, the SMALL envelope,
+                          the body blocks, each touched entry's member order
+44+n    ...    body      the entry grammar bodies, MessagePack, concatenated
+```
+
+- **The small envelope** is the artifact envelope with every entry's
+  `grammar` and `resync` members taken out: the scalars (`shape`,
+  `version`, `grammar`, `checksum`, `compiler_version`, `edition`,
+  `binding_version`, `source`, `source_hash`, `semantics_hash`), the
+  entries' other members (`root`, `bindings`), `preprocess`, `tables`,
+  `tests`, `render`, `derive`, `lint`, `default_entry`.
+- **The body blocks** are the removed members, one block each, with their
+  offset and length in the index.
+- **The member order** of every touched entry is recorded, so the whole
+  tree reassembles in the order the JSON had it.
+- The encoding is MessagePack through serde (`rmp-serde`): a standard
+  self-describing format. The tree is a `serde_json::Value` on every
+  side of it, so the same bytes decode to the same tree everywhere.
+- **Packing is deterministic**: the same artifact packs to the same
+  bytes, so a `.pack` file diffs and caches like any build output.
+
+The container version is the magic's last byte; the index carries its own
+`format` version (today `1`). A loader refuses any other.
+
+## The verification model
+
+| | JSON artifact | packed artifact |
+|---|---|---|
+| verified by | the byte tier (a sealed bake) or the canonical tier (the JSON walk) | one sha256 over the file's bytes |
+| grammar bodies | in the text | decode on first use |
+| a flipped byte | refuses (`ChecksumMismatch` / `ChecksumCompilerMismatch`) | refuses (`ChecksumMismatch`), whatever region it lies in |
+| canonical `checksum` | verified | carried as provenance; verified before packing |
+
+`PargArtifact::pack(json)` runs `from_json` first -- every JSON tier,
+byte or canonical -- and packs only a verified envelope. There is no
+other way to produce a packed artifact from this engine, so a packed
+file's provenance chain is its JSON's.
+
+## What a load costs
+
+Process CPU p50, 6 rotated rounds x 11 loads, host load 13-17. "First
+use" is `prepared_grammar` on every entry, where the packed load pays its
+block decodes.
+
+| artifact | bytes | load JSON | load packed | | first use JSON -> packed | load + first use |
+|---|---|---|---|---|---|---|
+| ieee | 364,001 | 4.44 ms | **0.32 ms** | -93% | 2.76 -> 4.65 ms | 7.20 -> 4.96 ms (-31%) |
+| nist | 190,025 | 1.94 ms | **0.18 ms** | -91% | 0.99 -> 1.65 ms | 2.93 -> 1.84 ms (-37%) |
+| iso | 174,197 | 2.07 ms | **0.28 ms** | -87% | 0.97 -> 1.71 ms | 3.04 -> 1.99 ms (-35%) |
+| bsi | 139,448 | 1.40 ms | **0.13 ms** | -90% | 0.66 -> 1.17 ms | 2.06 -> 1.30 ms (-37%) |
+| iec | 93,832 | 1.09 ms | **0.11 ms** | -90% | 0.58 -> 1.01 ms | 1.67 -> 1.12 ms (-33%) |
+
+**The trade, stated:** a packed load moves each entry's grammar decode to
+that entry's first use, which costs about what the JSON parse of that
+part cost. Load plus the first use of every entry still drops 31-37%,
+and a consumer that loads an artifact and uses one of several entries
+pays less still. At ~0.9 us/KB a 3 MB artifact loads in ~2.7 ms.
+
+## Rust
+
+```rust,ignore
+use parsanol::PargArtifact;
+
+// Produce: verify the JSON artifact with the JSON load's own tiers,
+// then pack it. Deterministic bytes.
+let text = std::fs::read_to_string("calculator.json")?;
+let bytes = PargArtifact::pack(&text)?;
+
+// Load: the digest over the bytes and the envelope checks.
+let artifact = PargArtifact::from_bytes(&bytes)?;
+assert!(artifact.is_packed());
+
+// Or let the file decide: `from_path` loads whichever format it is.
+let artifact = PargArtifact::from_path("calculator.pack")?;
+```
+
+- `PargArtifact::from_bytes(&[u8])` -- the packed load.
+- `PargArtifact::pack(json: &str)` / `artifact.to_binary()` -- produce
+  the bytes from a verified artifact.
+- `PargArtifact::from_path(path)` -- reads the file; the magic opens a
+  packed artifact, anything else is JSON text.
+- `PargArtifact::is_packed()`, `parsanol::parg::packed::is_packed(&[u8])`,
+  `parsanol::parg::packed::MAGIC`.
+- `artifact.envelope_value()` -- the whole tree; on a packed load it is
+  assembled once, in the original member order, for the pure functions
+  that take it (export, schema).
+- `artifact.small_envelope()` -- the envelope without the grammar bodies
+  on a packed load (the whole envelope otherwise).
+- Everything else -- `grammar`, `prepared_grammar`, `parse_shape`,
+  `apply_bindings`, `render_string`, `derive_string`, `run_tests`,
+  `export`, `entry_names`, `checksum`, `source_hash` -- reads exactly as
+  on a JSON load.
+
+## The C ABI
+
+The artifact functions that take JSON take it as NUL-terminated C
+strings; a packed artifact carries NUL bytes, so it has byte-based doors
+(`parsanol-ffi/include/parsanol.h`):
+
+| function | |
+|---|---|
+| `parsanol_parg_pack(artifact_json, &out_len)` | verify a JSON artifact, then pack it: an owned buffer of `*out_len` bytes |
+| `parsanol_parg_pack_free(bytes, len)` | free that buffer, once |
+| `parsanol_parg_artifact_load(bytes, len)` | load a packed artifact once: an owned handle, or NULL and the last error |
+| `parsanol_parg_artifact_prepare(artifact, entry)` | an entry as the **existing** prepared-grammar handle (`parsanol_parg_parse_prepared`, `parsanol_parg_error_prepared`, `parsanol_parg_grammar_free`); the block decodes here, once |
+| `parsanol_parg_artifact_small_envelope_json(artifact)` | the envelope without the grammar bodies, as JSON text (owned; `parsanol_parg_free`) |
+| `parsanol_parg_artifact_envelope_json(artifact)` | the whole envelope as JSON text (owned; `parsanol_parg_free`) |
+| `parsanol_parg_artifact_free(artifact)` | free the handle, once |
+
+A runtime that holds its envelope as data loads the small envelope once
+and prepares each entry it parses; one that needs the whole tree asks
+for it and pays the decode.
+
+## WebAssembly
+
+| export | |
+|---|---|
+| `packArtifact(artifactJson)` | `Uint8Array`: the packed bytes of a verified JSON artifact |
+| `PargArtifactJs.fromBytes(bytes)` | a loaded packed artifact (the constructor takes JSON text, as before) |
+| `WasmParser.fromPackedArtifact(bytes, entry)` | a parser over one entry; the block decodes here |
+| `artifact.smallEnvelopeJson()` / `artifact.envelopeJson()` | the envelope without the grammar bodies / the whole envelope |
+
+## Compatibility
+
+- **JSON artifacts do not change** and stay loadable by every engine.
+  A `.json` and a `.pack` of the same artifact carry the same envelope
+  and the same canonical `checksum`.
+- The artifact's shape contract
+  ([parsanol-tree/v2](PARSANOL-SHAPE-v2.md)) is untouched: the carrier
+  changed, not the contract.
+- A loader refuses: a damaged magic ("not a packed artifact"), a digest
+  mismatch, an index that overruns the file, an unsupported index format,
+  a block that overruns the body, JSON text handed to `from_bytes`.
+- Adding a packed file beside the JSON is additive: every loader that
+  sniffs the magic (`PargArtifact::from_path`) keeps loading the JSON
+  files it loaded before.
+
+## Provenance
+
+The format and its entry points landed in rs#863 (engine 1.7.0); the
+envelope accessors followed in the same release. The measurements above
+are the PR's rotated A/B -- three arms: v1.6.1's JSON load, the
+branch's JSON load (the control, equal to v1.6.1's) and the branch's
+packed load. The corpus gate replays every pubid-grammar artifact through
+both loads with identical trees, bound maps, renders and derivations.

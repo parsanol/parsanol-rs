@@ -5,6 +5,10 @@ shape; the artifact envelope's `shape` field names it. Changing anything
 below requires a new version string (`parsanol-tree/v3`) and a new
 engine family — artifacts declaring v2 must parse identically forever.
 
+The contract is the same whatever carries the artifact: JSON text, or
+the binary carrier ([packed artifacts, format v2](PACKED-ARTIFACTS.md)),
+which holds this very envelope and only changes how a load reaches it.
+
 ## Node kinds
 
 A parse result is a tree of exactly these node kinds:
