@@ -159,9 +159,13 @@ for it and pays the decode.
 | export | |
 |---|---|
 | `packArtifact(artifactJson)` | `Uint8Array`: the packed bytes of a verified JSON artifact |
-| `PargArtifactJs.fromBytes(bytes)` | a loaded packed artifact (the constructor takes JSON text, as before) |
-| `WasmParser.fromPackedArtifact(bytes, entry)` | a parser over one entry; the block decodes here |
+| `packedArtifactFromBytes(bytes)` | a loaded packed artifact, as a `PargArtifactJs` (whose constructor takes JSON text, as before) |
+| `wasmParserFromPackedArtifact(bytes, entry)` | a `WasmParser` over one entry; the block decodes here |
 | `artifact.smallEnvelopeJson()` / `artifact.envelopeJson()` | the envelope without the grammar bodies / the whole envelope |
+
+The two loaders are free functions on purpose: wasm-bindgen places an
+associated function of an `impl` block on the prototype, where a factory
+cannot be called; a free function returning the type is the door.
 
 ## Compatibility
 

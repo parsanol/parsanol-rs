@@ -65,15 +65,7 @@ impl WasmParser {
     }
 
     /// Create a new parser from a PACKED artifact (format v2) and an
-    /// entry name.
-    ///
-    /// The digest over the bytes is verified before any parsing; the
-    /// entry's grammar decodes here, once.
-    ///
-    /// # Arguments
-    /// * `bytes` - the packed artifact (`packArtifact` produced it)
-    /// * `entry` - entry point name declared in the artifact
-    #[wasm_bindgen(js_name = fromPackedArtifact)]
+    /// entry name: the JS door is `wasmParserFromPackedArtifact`.
     pub fn from_packed_artifact(bytes: &[u8], entry: &str) -> Result<WasmParser, JsValue> {
         let artifact =
             PargArtifact::from_bytes(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -295,11 +287,30 @@ fn check_shape_json_depth(input: &str) -> Result<(), usize> {
 }
 
 /// Verify a JSON artifact with the JSON load's own tiers, then pack it
-/// (format v2). The bytes load through `PargArtifactJs.fromBytes` and
-/// `WasmParser.fromPackedArtifact`.
+/// (format v2). The bytes load through `packedArtifactFromBytes` and
+/// `wasmParserFromPackedArtifact`.
 #[wasm_bindgen(js_name = packArtifact)]
 pub fn pack_artifact(artifact_json: &str) -> Result<Vec<u8>, JsValue> {
     PargArtifact::pack(artifact_json).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Load and digest-verify a PACKED artifact (format v2): the bytes
+/// `packArtifact` produced. An entry's grammar decodes on its first use.
+#[wasm_bindgen(js_name = packedArtifactFromBytes)]
+pub fn packed_artifact_from_bytes(bytes: &[u8]) -> Result<PargArtifactJs, JsValue> {
+    PargArtifactJs::from_bytes(bytes)
+}
+
+/// A parser over one entry of a PACKED artifact (format v2): the digest
+/// over the bytes is verified before any parsing, and the entry's
+/// grammar decodes here, once.
+///
+/// # Arguments
+/// * `bytes` - the packed artifact (`packArtifact` produced it)
+/// * `entry` - entry point name declared in the artifact
+#[wasm_bindgen(js_name = wasmParserFromPackedArtifact)]
+pub fn wasm_parser_from_packed_artifact(bytes: &[u8], entry: &str) -> Result<WasmParser, JsValue> {
+    WasmParser::from_packed_artifact(bytes, entry)
 }
 
 fn binding_shape_from_json(input: &str) -> Result<serde_json::Value, JsValue> {
@@ -364,8 +375,9 @@ impl PargArtifactJs {
     }
 
     /// Load and digest-verify a PACKED artifact (format v2). An entry's
-    /// grammar decodes on its first use.
-    #[wasm_bindgen]
+    /// grammar decodes on its first use. The JS door is the free function
+    /// `packedArtifactFromBytes`: wasm-bindgen places an associated
+    /// function on the prototype, where a factory cannot be called.
     pub fn from_bytes(bytes: &[u8]) -> Result<PargArtifactJs, JsValue> {
         let artifact =
             PargArtifact::from_bytes(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
