@@ -109,6 +109,9 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.7.1
+- The packed artifact doors in the extension ([#869](https://github.com/parsanol/parsanol-rs/pull/869))
+- A packed artifact is `<name>.pargc`
 - The packed artifact doors in the extension ([#869](https://github.com/parsanol/parsanol-rs/pull/869))
 - A packed artifact is `<name>.pargc`
 - The packed loaders are free functions
