@@ -2,9 +2,9 @@
  "engine_commit": "60d0f01137d6397dbd648a16034c46ae6d41ba59",
  "crates": "1.7.1",
  "wasm": "1.7.10",
- "npm": "1.7.10",
- "rubygems": "1.7.1.0",
- "pypi": "1.7.1.0",
+ "npm": "1.7.11",
+ "rubygems": "1.7.1.1",
+ "pypi": "1.7.1.1",
  "released_at": "2026-12-07T00:00:00Z",
- "_comment": "The 1.7.1 train. The runtime version scheme: RubyGems and PyPI carry the engine version literally (1.7.1.0), npm folds the revision into the patch digit (1.7.10). Previous: The 1.6.2 train. The runtime version scheme: RubyGems and PyPI carry the engine version literally (1.6.2.0), npm folds the revision into the patch digit (1.6.20). Previous: The 1.6.1 train: THE FAILURE-LABEL OPT-OUT (rs#856, closes #847) -- a consumer that parses mostly-invalid input keeps the single collecting pass (PARG_DEFER_LABELS=0 for the process, set_deferred_failure_labels(false) per parse"
+ "_comment": "The 1.7.1 train's runtime revisions: the .pargc preference in the Ruby, Python and TypeScript loaders (and the TypeScript packed loader itself). npm folds the runtime revision into the patch digit (1.7.10 + 1 -> 1.7.11); RubyGems and PyPI carry it literally (1.7.1.1). Previous: The 1.7.1 train. The runtime version scheme: RubyGems and PyPI carry the engine version literally (1.7.1.0), npm folds the revision into the patch digit (1.7.10). Previous: The 1.6.2 train. The runtime version scheme: RubyGems and PyPI carry the engine version literally (1.6.2.0), npm folds the revision into the patch digit (1.6.20). Previous: The 1.6.1 train: THE FAILURE-LABEL OPT-OUT (rs#856, cl"
 }
