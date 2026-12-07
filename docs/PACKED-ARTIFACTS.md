@@ -167,6 +167,28 @@ The two loaders are free functions on purpose: wasm-bindgen places an
 associated function of an `impl` block on the prototype, where a factory
 cannot be called; a free function returning the type is the door.
 
+## Ruby (the extension)
+
+The Ruby runtime's engine tier is the Magnus extension, so the packed
+artifact's doors live there (`Parsanol::PARG::Packed` binds them):
+
+| door | |
+|---|---|
+| `_parg_pack(json)` | verify a JSON artifact with the JSON load, then pack it |
+| `_parg_artifact_load(bytes)` | load once: the digest over the bytes and the envelope checks; a handle |
+| `_parg_artifact_small_envelope_json(handle)` | the envelope without the grammar bodies |
+| `_parg_artifact_entry_body_json(handle, entry)` | that entry's `grammar` and `resync` members, decoded on first ask |
+| `_parg_artifact_entry_grammar_json(handle, entry)` | that entry's portable grammar wire as JSON text, nil when absent |
+| `_parg_artifact_envelope_json(handle)` | the whole tree, assembled on this call |
+| `_parg_artifact_release(handle)` | free the handle |
+
+The doors follow the extension's grammar-handle conventions (a
+plain-data registry behind a mutex, an atomic counter), so they are
+Ractor-callable and no Ruby object crosses them. The per-entry doors are
+what let a runtime that reads the envelope as data parse entry by entry
+without assembling the tree: `Parsanol::PARG::Artifact` holds the small
+envelope and takes one entry's wire at a time.
+
 ## Compatibility
 
 - **JSON artifacts do not change** and stay loadable by every engine.
