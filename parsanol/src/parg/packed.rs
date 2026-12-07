@@ -63,6 +63,12 @@ pub(crate) fn is_body_field(field: &str) -> bool {
     BODY_FIELDS.contains(&field)
 }
 
+/// The entry members that live in the body, in the order the whole tree
+/// carries them.
+pub(crate) fn body_fields() -> &'static [&'static str] {
+    &BODY_FIELDS
+}
+
 #[derive(Serialize, Deserialize)]
 struct Index {
     format: u32,
