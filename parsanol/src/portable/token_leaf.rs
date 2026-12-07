@@ -63,20 +63,54 @@ impl LeafTable {
         records: &[(usize, u32, u32)],
         cert: impl Fn(usize) -> SlotCert,
     ) -> Self {
-        // Pair by span in one pass: the FIRST certified record for a
-        // span is the producer (record order is innermost first), so a
-        // span is keyed once and never overwritten. O(leaves + records).
-        let mut producers: std::collections::HashMap<(u32, u32), usize> =
-            std::collections::HashMap::with_capacity(records.len());
+        // Pair by span in one pass, dense over the input and without a
+        // hash: `head[start]` is the first rigid record at a start (an
+        // index into `rigid`, stored + 1), `next` chains the rest.
+        // Record order is innermost first, so a span is keyed once (the
+        // first certified record wins) and never overwritten. Chains are
+        // short (a literal and a class at most). O(leaves + records).
+        let mut head: Vec<u32> = Vec::new();
+        let mut next: Vec<u32> = Vec::new();
+        let mut rigid: Vec<(u32, u32, usize)> = Vec::new(); // (end, start, atom)
         for &(atom, start, end) in records {
-            if cert(atom).is_rigid() {
-                producers.entry((start, end)).or_insert(atom);
+            if !cert(atom).is_rigid() {
+                continue;
             }
+            if head.len() <= start as usize {
+                head.resize(start as usize + 1, 0);
+            }
+            let mut cursor = head[start as usize];
+            let mut present = false;
+            while cursor != 0 {
+                let (e, _, _) = rigid[cursor as usize - 1];
+                if e == end {
+                    present = true;
+                    break;
+                }
+                cursor = next[cursor as usize - 1];
+            }
+            if present {
+                continue;
+            }
+            next.push(head[start as usize]);
+            head[start as usize] = rigid.len() as u32 + 1;
+            rigid.push((end, start, atom));
         }
+        let producer_of = |offset: u32, length: u32| -> Option<usize> {
+            let mut cursor = head.get(offset as usize).copied().unwrap_or(0);
+            while cursor != 0 {
+                let (end, _, atom) = rigid[cursor as usize - 1];
+                if end == offset + length {
+                    return Some(atom);
+                }
+                cursor = next[cursor as usize - 1];
+            }
+            None
+        };
         let mut rows: Vec<LeafRow> = leaves
             .into_iter()
             .map(|(slot, offset, length)| {
-                let producer = producers.get(&(offset, offset + length)).copied();
+                let producer = producer_of(offset, length);
                 LeafRow {
                     offset,
                     length,
@@ -94,11 +128,9 @@ impl LeafTable {
     /// The arena's span shift, applied to the rows: every leaf at or
     /// past `stale_start` moved by `delta` (the same rule as
     /// `AstArena::shift_input_refs`), so the rows stay the tree's.
-    /// Order-stable; a strictly-inside edit changes no length here (the
-    /// fast path's own step rewrites the one edited row).
+    /// Monotonic: the rows below stay, the rest move by one delta, so
+    /// the order stands -- no re-sort.
     pub fn shift(&mut self, stale_start: u32, delta: i64) {
-        // Monotonic: the rows below stay, the rest move by one delta, so
-        // the order stands -- no re-sort.
         for row in &mut self.rows {
             if row.offset >= stale_start {
                 row.offset = ((row.offset as i64) + delta).max(0) as u32;
