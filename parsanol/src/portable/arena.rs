@@ -783,6 +783,41 @@ impl AstArena {
         }
     }
 
+    /// Rewrite ONE leaf's length in place -- the token-width fast
+    /// path's whole patch. The leaf's start is unchanged (the edit lay
+    /// strictly inside it), so the leaf index, which carries offsets,
+    /// stays exact without an update; every container above keeps its
+    /// handle. False when the slot holds no leaf (the caller treats it
+    /// as a refusal).
+    pub fn set_leaf_length(&mut self, slot: u32, length: u32) -> bool {
+        let node = if slot & Self::INDEX_HASH != 0 {
+            &mut self.hash_pool[(slot & !Self::INDEX_HASH) as usize].value
+        } else {
+            &mut self.array_pool[slot as usize].value
+        };
+        match node {
+            AstNode::InputRef { length: at, .. } => {
+                *at = length;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The offset of the leaf a slot holds (None when it holds none):
+    /// the fast path's table-versus-arena coherence check.
+    pub fn leaf_offset(&self, slot: u32) -> Option<u32> {
+        let node = if slot & Self::INDEX_HASH != 0 {
+            &self.hash_pool[(slot & !Self::INDEX_HASH) as usize].value
+        } else {
+            &self.array_pool.get(slot as usize)?.value
+        };
+        match node {
+            AstNode::InputRef { offset, .. } => Some(*offset),
+            _ => None,
+        }
+    }
+
     /// Drop one leaf-index entry, keeping the moved tail entry's
     /// position current for array slots.
     fn remove_leaf_index_entry(&mut self, pos: u32) {
@@ -1119,6 +1154,30 @@ mod tests {
             }
             _ => panic!("Expected StringRef nodes"),
         }
+    }
+
+    /// The fast path's patch rewrites one leaf's length in either pool
+    /// and leaves the leaf index exact (it carries offsets, and the
+    /// start did not move).
+    #[test]
+    fn set_leaf_length_rewrites_a_leaf_in_either_pool() {
+        let mut arena = AstArena::new();
+        let leaf_a = arena.input_ref(10, 1);
+        let leaf_b = arena.input_ref(20, 1);
+        let (start, len) = arena.store_tagged_array(":t", &[leaf_a, leaf_b.clone(), AstNode::Nil]);
+        let slot_a = start as u32 + 1;
+        let (hash_start, _) = arena.store_hash(&[(":k", leaf_b)]);
+        let slot_h = hash_start | AstArena::INDEX_HASH;
+        assert!(arena.set_leaf_length(slot_a, 7));
+        assert!(arena.set_leaf_length(slot_h, 5));
+        assert_eq!(arena.leaf_offset(slot_a), Some(10));
+        assert_eq!(arena.leaf_offset(slot_h), Some(20));
+        let items = arena.get_array(start as usize, len as usize);
+        assert!(matches!(items[1], AstNode::InputRef { offset: 10, length: 7 }));
+        assert_eq!(arena.leaf_offset(start as u32 + 3), None, "the Nil slot holds no leaf");
+        // A later span shift moves the rewritten leaf by its offset.
+        arena.shift_input_refs(10, 2);
+        assert_eq!(arena.leaf_offset(slot_a), Some(12));
     }
 
     /// The splice's in-place spine patch overwrites one slot; the leaf
