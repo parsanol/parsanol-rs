@@ -49,6 +49,7 @@ pub(crate) type LeafRecord = (usize, Vec<Vec<LeafRecordItem>>);
 use crate::portable::capture_state::CaptureState;
 use crate::portable::char_class::{utf8_char_len, CharRanges, CharacterPattern};
 use crate::portable::grammar::{Atom, ConstantValue, Grammar, LookSpec, RepetitionTag};
+use crate::portable::read_marks::ReadMarks;
 use crate::portable::regex_cache;
 use result::AtomResult;
 use std::sync::Arc;
@@ -347,6 +348,11 @@ pub struct PortableParser<'a> {
     /// the session's per-item leaf runs (relative to the item start,
     /// so item shifts never touch the records).
     pub(crate) leaf_watch: bool,
+    /// The session's failed-attempt read extents (token-width fast
+    /// path, stage 3, `portable::read_marks`): the incremental parser
+    /// hands it in for each parse and takes it back after. Recording
+    /// costs a few byte writes per failed terminal.
+    pub(crate) read_marks: Option<ReadMarks>,
     pub(crate) leaf_trace: Vec<(u16, u32, u32)>,
     /// Per watched-body, per-item leaf slices (parallel to
     /// `spine_frames`): each iteration's success captures the leaves
@@ -789,6 +795,7 @@ impl<'a> PortableParser<'a> {
             dyn_cache: std::collections::HashMap::new(),
             spine_watch: None,
             leaf_watch: false,
+            read_marks: None,
             leaf_trace: Vec::new(),
             leaf_frames: Vec::new(),
             leaf_records: Vec::new(),
@@ -904,6 +911,7 @@ impl<'a> PortableParser<'a> {
             dyn_cache: std::collections::HashMap::new(),
             spine_watch: None,
             leaf_watch: false,
+            read_marks: None,
             leaf_trace: Vec::new(),
             leaf_frames: Vec::new(),
             leaf_records: Vec::new(),
@@ -2693,6 +2701,16 @@ impl<'a> PortableParser<'a> {
         }
     }
 
+    /// A failed terminal's read extent (stage 3): the bytes this
+    /// attempt looked at, so a leaf whose interior a failed attempt
+    /// ever read stays contested for the fast path (obligation O5).
+    #[inline]
+    fn mark_failed_read(&mut self, start: usize, end: usize) {
+        if let Some(marks) = &mut self.read_marks {
+            marks.record(start, end);
+        }
+    }
+
     /// `'pattern'` failure label for a literal, built in a reusable buffer.
     fn note_str_failure(&mut self, pos: usize, pattern: &str) {
         let mut label = std::mem::take(&mut self.label_buf);
@@ -2711,6 +2729,9 @@ impl<'a> PortableParser<'a> {
         let end = pos + pattern_len;
 
         if end > self.input.len() {
+            // The attempt wanted the whole pattern span: it reads to the
+            // input's end (clamped by the marks array).
+            self.mark_failed_read(pos, self.input.len());
             self.note_str_failure(pos, pattern);
             return Err(ParseError::Failed { position: pos });
         }
@@ -2725,6 +2746,8 @@ impl<'a> PortableParser<'a> {
                 capture_state: None,
             })
         } else {
+            // The memcmp compared the whole pattern span.
+            self.mark_failed_read(pos, end);
             self.note_str_failure(pos, pattern);
             Err(ParseError::Failed { position: pos })
         }
@@ -2758,6 +2781,7 @@ impl<'a> PortableParser<'a> {
                         capture_state: None,
                     });
                 } else {
+                    self.mark_failed_read(pos, pos + utf8_char_len(b));
                     self.note_terminal_failure(pos, pattern);
                     return Err(ParseError::Failed { position: pos });
                 }
@@ -2775,6 +2799,7 @@ impl<'a> PortableParser<'a> {
                         capture_state: None,
                     }),
                     None => {
+                        self.mark_failed_read(pos, pos + utf8_char_len(b));
                         self.note_terminal_failure(pos, pattern);
                         Err(ParseError::Failed { position: pos })
                     }
@@ -2798,6 +2823,10 @@ impl<'a> PortableParser<'a> {
             });
         }
 
+        // The anchored lazy-DFA scan may read anywhere in the rest of
+        // the input: mark to the end (an over-mark only refuses; the
+        // stage-1 certificate refuses general-regex leaves anyway).
+        self.mark_failed_read(pos, self.input.len());
         self.note_terminal_failure(pos, pattern);
         Err(ParseError::Failed { position: pos })
     }

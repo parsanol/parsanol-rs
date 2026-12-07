@@ -68,6 +68,7 @@ pub mod parser_dsl;
 pub mod parslet_transform;
 pub mod plugin;
 pub mod prepared;
+pub(crate) mod read_marks;
 pub mod regex_cache;
 pub mod scan;
 pub mod source_location;
