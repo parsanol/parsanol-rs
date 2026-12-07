@@ -41,7 +41,12 @@ jobs:
         run: bash scripts/bench-report.sh
 
       - name: Gate regressions against the committed receipt
-        run: python3 scripts/bench-regression.py /tmp/committed.md benchmarks/latest.md --threshold 10 | tee gate.txt
+        # `tee` swallows the script's exit status without pipefail: the
+        # 2026-12-07 receipt opened its PR on 25 regressions the gate had
+        # named (rs#884). The pipeline must fail when the gate does.
+        run: |
+          set -o pipefail
+          python3 scripts/bench-regression.py /tmp/committed.md benchmarks/latest.md --threshold 10 | tee gate.txt
 
       - name: Summary
         if: always()
