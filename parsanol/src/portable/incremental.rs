@@ -344,6 +344,16 @@ pub struct IncrementalParser<'a> {
     /// parser for each parse, taken back after; spliced at the edit
     /// with the memo keys, reset at a cold full parse.
     read_marks: Option<crate::portable::read_marks::ReadMarks>,
+    /// The fast path's session state (token-width fast path, stage 4):
+    /// the stage-1 certificate, computed once per session, and the
+    /// stage-2 leaf table. The table is exact after a seed and a pure
+    /// span shift; a spliced step that re-derived an item marks it
+    /// stale and the next step re-seeds it from the tree. Opt-in
+    /// (`PARG_TOKEN_FASTPATH`) until the fast-path step itself lands.
+    cert: std::sync::Arc<crate::portable::token_cert::TokenCert>,
+    leaf_table: crate::portable::token_leaf::LeafTable,
+    leaf_table_exact: bool,
+    token_fastpath: bool,
 
     /// The edit end in NEW coordinates after the shift applied — the
     /// floor above which the parse's FRESH suffix entries stay
@@ -568,6 +578,41 @@ fn leaves_of(arena: &AstArena, node: &AstNode, out: &mut Vec<(u32, u32)>) {
         AstNode::Hash { pool_index, length } => {
             for v in arena.hash_values(*pool_index as usize, *length as usize) {
                 leaves_of(arena, v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every LIVE leaf of the tree with the pool slot holding it, as
+/// `(slot, offset, length)`: the leaf table's seed (the pool index also
+/// holds superseded trees' dead leaves — only the tree names the live
+/// ones). A hash-pool leaf's slot carries `AstArena::INDEX_HASH`.
+fn leaf_slots_of(arena: &AstArena, node: &AstNode, out: &mut Vec<(u32, u32, u32)>) {
+    match node {
+        AstNode::InputRef { .. } => {}
+        AstNode::Array { pool_index, length } => {
+            let start = *pool_index as usize;
+            for (i, child) in arena.array_iter(start, *length as usize).enumerate() {
+                if let AstNode::InputRef { offset, length } = child {
+                    out.push(((start + i) as u32, (*offset), (*length)));
+                } else {
+                    leaf_slots_of(arena, child, out);
+                }
+            }
+        }
+        AstNode::Hash { pool_index, length } => {
+            let start = *pool_index as usize;
+            for (i, child) in arena.hash_values(start, *length as usize).enumerate() {
+                if let AstNode::InputRef { offset, length } = child {
+                    out.push((
+                        ((start + i) as u32) | AstArena::INDEX_HASH,
+                        (*offset),
+                        (*length),
+                    ));
+                } else {
+                    leaf_slots_of(arena, child, out);
+                }
             }
         }
         _ => {}
@@ -1370,6 +1415,7 @@ impl<'a> IncrementalParser<'a> {
             .iter()
             .any(|a| matches!(a, Atom::Dynamic { .. }));
         let body_reps = body_reps_of(grammar);
+        let cert = std::sync::Arc::new(crate::portable::token_cert::TokenCert::compute(grammar));
         Self {
             grammar: std::borrow::Cow::Borrowed(grammar),
             cache: DenseCache::new(4096),
@@ -1403,6 +1449,10 @@ impl<'a> IncrementalParser<'a> {
             prev_input_len: 0,
             pending_shift: None,
             read_marks: None,
+            cert,
+            leaf_table: crate::portable::token_leaf::LeafTable::default(),
+            leaf_table_exact: false,
+            token_fastpath: std::env::var("PARG_TOKEN_FASTPATH").is_ok(),
             applied_suffix_floor: usize::MAX,
             path_chain: Vec::new(),
             leaf_stash: Vec::new(),
@@ -1440,6 +1490,7 @@ impl<'a> IncrementalParser<'a> {
             .iter()
             .any(|a| matches!(a, Atom::Dynamic { .. }));
         let body_reps = body_reps_of(&grammar);
+        let cert = std::sync::Arc::new(crate::portable::token_cert::TokenCert::compute(&grammar));
         IncrementalParser {
             grammar: std::borrow::Cow::Owned(grammar),
             cache: DenseCache::new(4096),
@@ -1473,6 +1524,10 @@ impl<'a> IncrementalParser<'a> {
             prev_input_len: 0,
             pending_shift: None,
             read_marks: None,
+            cert,
+            leaf_table: crate::portable::token_leaf::LeafTable::default(),
+            leaf_table_exact: false,
+            token_fastpath: std::env::var("PARG_TOKEN_FASTPATH").is_ok(),
             applied_suffix_floor: usize::MAX,
             path_chain: Vec::new(),
             leaf_stash: Vec::new(),
@@ -1881,6 +1936,52 @@ impl<'a> IncrementalParser<'a> {
         self.token_splice = on;
     }
 
+    /// The token-width fast path's session state maintenance (stage 4;
+    /// the step itself lands in stage 4b): on, the leaf table is kept
+    /// exact. Off by default until the fast path's budget is proven.
+    pub fn set_token_fastpath(&mut self, on: bool) {
+        self.token_fastpath = on;
+        self.leaf_table_exact = false;
+    }
+
+    /// The grammar-wide certificate (stage 1): whether every atom the
+    /// fast path could re-lex is rigid and context-free.
+    pub fn token_fastpath_ok(&self) -> bool {
+        self.cert.fastpath_ok()
+    }
+
+    /// The leaf table, exact (stage 2's lookup): re-seeded from the
+    /// tree first when a spliced step left it stale.
+    #[allow(dead_code)] // the stage-4b step reads it; tests do today
+    pub(crate) fn leaf_table(&mut self) -> &crate::portable::token_leaf::LeafTable {
+        if !self.leaf_table_exact {
+            if let Some(root) = self.last_root.clone() {
+                self.reseed_leaf_table(&root);
+            }
+        }
+        &self.leaf_table
+    }
+
+    /// Seed the leaf table from the tree's live leaves paired with the
+    /// session's leaf records by exact span (the innermost certified
+    /// record is the producer; a leaf without one is `Unsafe`).
+    fn reseed_leaf_table(&mut self, root: &AstNode) {
+        let mut leaves: Vec<(u32, u32, u32)> = Vec::new();
+        leaf_slots_of(&self.output_arena, root, &mut leaves);
+        let mut records: Vec<(usize, u32, u32)> = Vec::new();
+        for (run, (_, frames)) in self.spine_runs.iter().zip(self.leaf_stash.iter()) {
+            for (&(istart, _), items) in run.3.iter().zip(frames.iter()) {
+                for &(atom, ls, le) in items.iter() {
+                    records.push((atom as usize, istart + ls, istart + le));
+                }
+            }
+        }
+        let cert = self.cert.clone();
+        self.leaf_table =
+            crate::portable::token_leaf::LeafTable::seed(leaves, &records, |atom| cert.slot(atom));
+        self.leaf_table_exact = true;
+    }
+
     /// (entries, max_entries, recycles-so-far) of the session's memo.
     /// The initial retained parse must run without a recycle (it
     /// sizes the cache for the input); recycles during it mean the
@@ -2078,6 +2179,9 @@ impl<'a> IncrementalParser<'a> {
             if delta != 0 {
                 let __t = std::time::Instant::now();
                 self.output_arena.shift_input_refs(cutoff as u32, delta);
+                if self.token_fastpath && self.leaf_table_exact {
+                    self.leaf_table.shift(cutoff as u32, delta);
+                }
                 __shift_us = __t.elapsed().as_micros();
                 if phases_level() == 3 {
                     let (pa, ph) = self.output_arena.pool_lens();
@@ -3539,6 +3643,7 @@ impl<'a> IncrementalParser<'a> {
                                 leaves.extend(new_leaves);
                                 self.spine_runs = runs;
                                 self.leaf_stash = leaves;
+                                self.leaf_table_exact = false;
                             }
                             // Nothing re-recorded: the bridge touched no
                             // list (the item holds none) — the table stands.
@@ -3853,6 +3958,13 @@ impl<'a> IncrementalParser<'a> {
 
         if let Ok(ast) = &result {
             self.last_root = Some(ast.clone());
+            // A spliced step re-derives items (leaves may be added or
+            // removed), so the table re-seeds; a pure shift keeps it
+            // exact. (The fast-path step in stage 4b maintains the one
+            // edited row instead.)
+            if self.token_fastpath && (!self.leaf_table_exact || was_spliced) {
+                self.reseed_leaf_table(ast);
+            }
         }
         // The L2 step-assembly instrument: the wire's own reach. The
         // patch/assembly/cache slice = the probe phase's end minus the
@@ -4446,6 +4558,107 @@ mod edit_sequence_tests {
         (0..lines)
             .map(|i| format!("key{}={}\n", i, i * 7))
             .collect()
+    }
+
+    /// Stage 4a's invariant: with the fast-path state on, the leaf table
+    /// names exactly the tree's live leaves -- after the seed, after a
+    /// spliced step (re-seeded), and through the lazy consult.
+    #[test]
+    fn the_leaf_table_names_exactly_the_trees_live_leaves() {
+        let grammar = kv_grammar();
+        let mut input = doc(40);
+        let mut inc = IncrementalParser::owned(grammar.clone());
+        inc.set_token_fastpath(true);
+        inc.parse_retained(&input).expect("initial parse");
+        assert!(inc.token_fastpath_ok(), "the kv grammar is context-free");
+
+        let mut seed: u64 = 0x94D049BB133111EB;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let expected = |inc: &IncrementalParser| {
+            let root = inc.last_root.clone().expect("a tree");
+            let mut leaves = Vec::new();
+            leaf_slots_of(inc.retained_arena(), &root, &mut leaves);
+            leaves.sort_unstable_by_key(|&(slot, offset, _)| (offset, slot));
+            leaves
+        };
+        for step in 0..20 {
+            let line = next() % input.lines().count().max(1);
+            let offset = input
+                .lines()
+                .take(line)
+                .map(|l| l.len() + 1)
+                .sum::<usize>()
+                .min(input.len());
+            let text = format!("key{}={}\n", step, step * 3);
+            input.insert_str(offset, &text);
+            inc.parse_with_edit_retained(&input, Edit::insert(offset, text.len()))
+                .expect("step parse");
+
+            let table_rows: Vec<(u32, u32, u32)> = inc
+                .leaf_table()
+                .rows()
+                .iter()
+                .map(|row| (row.slot, row.offset, row.length))
+                .collect();
+            let want: Vec<(u32, u32, u32)> = expected(&inc);
+            assert_eq!(table_rows.len(), want.len(), "row count at step {step}");
+            let mut sorted_table = table_rows.clone();
+            sorted_table.sort_unstable_by_key(|&(slot, offset, _)| (offset, slot));
+            assert_eq!(
+                sorted_table, want,
+                "the table is the tree's leaves at step {step}"
+            );
+
+            // Every row answers for its own span.
+            for &(slot, offset, length) in &table_rows {
+                let row = inc.leaf_table().row_at(offset).expect("its own row");
+                assert_eq!((row.slot, row.offset, row.length), (slot, offset, length));
+                if length > 1 {
+                    assert_eq!(
+                        inc.leaf_table().row_at(offset + length - 1).map(|r| r.slot),
+                        Some(slot)
+                    );
+                }
+            }
+        }
+
+        // The kv grammar's leaves: the literals ("=", "\n") are rigid
+        // (Lit); the key/value regexes are general, so Unsafe.
+        let rigid = inc
+            .leaf_table()
+            .rows()
+            .iter()
+            .filter(|r| r.cert.is_rigid())
+            .count();
+        let unsafe_rows = inc.leaf_table().rows().len() - rigid;
+        assert!(
+            rigid > 0,
+            "the literal leaves pair with a certified producer"
+        );
+        assert!(unsafe_rows > 0, "the general-regex leaves refuse");
+        assert!(!inc.leaf_table().all_certified());
+
+        // The lazy consult: a table marked stale re-seeds to the same.
+        let before: Vec<(u32, u32, u32)> = inc
+            .leaf_table()
+            .rows()
+            .iter()
+            .map(|row| (row.slot, row.offset, row.length))
+            .collect();
+        inc.leaf_table_exact = false;
+        let after: Vec<(u32, u32, u32)> = inc
+            .leaf_table()
+            .rows()
+            .iter()
+            .map(|row| (row.slot, row.offset, row.length))
+            .collect();
+        assert_eq!(before, after);
+        assert!(inc.leaf_table_exact);
     }
 
     /// The recording sites' extents, pinned end to end (the

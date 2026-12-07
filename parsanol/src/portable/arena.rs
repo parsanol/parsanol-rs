@@ -707,7 +707,9 @@ impl AstArena {
     }
 
     /// The hash-pool flag in an index slot.
-    const INDEX_HASH: u32 = 1 << 31;
+    /// The slot flag marking a hash-pool leaf (a leaf table row's slot
+    /// carries it, so the fast path's patch writes the right pool).
+    pub const INDEX_HASH: u32 = 1 << 31;
 
     /// Record a pushed pool node in the leaf index when it is a leaf.
     #[inline]
