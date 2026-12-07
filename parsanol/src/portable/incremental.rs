@@ -339,6 +339,11 @@ pub struct IncrementalParser<'a> {
     /// entries at delta-shifted positions (rs#542). Multi-edit calls
     /// leave it None and keep the cutoff-only window.
     pending_shift: Option<(u32, i64)>,
+    /// The session's failed-attempt read extents (token-width fast
+    /// path, stage 3, `read_marks::ReadMarks`): handed to the portable
+    /// parser for each parse, taken back after; spliced at the edit
+    /// with the memo keys, reset at a cold full parse.
+    read_marks: Option<crate::portable::read_marks::ReadMarks>,
 
     /// The edit end in NEW coordinates after the shift applied — the
     /// floor above which the parse's FRESH suffix entries stay
@@ -1397,6 +1402,7 @@ impl<'a> IncrementalParser<'a> {
             spliced_parses: 0,
             prev_input_len: 0,
             pending_shift: None,
+            read_marks: None,
             applied_suffix_floor: usize::MAX,
             path_chain: Vec::new(),
             leaf_stash: Vec::new(),
@@ -1466,6 +1472,7 @@ impl<'a> IncrementalParser<'a> {
             spliced_parses: 0,
             prev_input_len: 0,
             pending_shift: None,
+            read_marks: None,
             applied_suffix_floor: usize::MAX,
             path_chain: Vec::new(),
             leaf_stash: Vec::new(),
@@ -1491,6 +1498,7 @@ impl<'a> IncrementalParser<'a> {
         self.snapshot_arena = AstArena::new();
         self.dirty_tracker.clear();
         self.prev_input_len = 0;
+        self.read_marks = Some(crate::portable::read_marks::ReadMarks::new(input.len()));
 
         // Initial parse, then snapshot the whole successful cache so
         // the first incremental parse starts from valid cross-parse
@@ -1525,6 +1533,11 @@ impl<'a> IncrementalParser<'a> {
         };
         self.applied_suffix_floor = (edit_end_old as i64 + delta).max(0) as usize;
         self.last_edit = Some((cutoff, edit_end_old, delta));
+        // The marks splice with the memo keys: the replaced span resets
+        // (its bytes are new), the byte-identical suffix shifts.
+        if let Some(marks) = &mut self.read_marks {
+            marks.splice(cutoff, edit_end_old as usize, delta);
+        }
         if self.lazy_frame {
             // The lazy frame: the table keeps its keys, the edit
             // registers its span and its kills; the eager re-key runs
@@ -1624,7 +1637,9 @@ impl<'a> IncrementalParser<'a> {
             Some(&self.snapshot_arena),
             &self.analysis,
         );
+        parser.read_marks = self.read_marks.take();
         let result = parser.parse();
+        self.read_marks = parser.read_marks.take();
         self.cache = parser.into_cache();
         let post_parse = self.cache.len();
 
@@ -1806,6 +1821,15 @@ impl<'a> IncrementalParser<'a> {
         &self.output_arena
     }
 
+    /// The session's failed-attempt read extents (token-width fast
+    /// path, stage 3): the contested-leaf query's data (stage 4) and
+    /// the stage-3 differential spec's view. None before the first
+    /// parse; the marks live on the engine between parses.
+    #[allow(dead_code)] // the stage-4 gate reads it; tests do today
+    pub(crate) fn read_marks(&self) -> Option<&crate::portable::read_marks::ReadMarks> {
+        self.read_marks.as_ref()
+    }
+
     /// The leaf-recording surface's shape (diagnostic): (items with
     /// runs, total leaves, whether every leaf sits inside its item's
     /// relative bounds). The token-width splice's data channel.
@@ -1917,10 +1941,12 @@ impl<'a> IncrementalParser<'a> {
         let __p0 = std::time::Instant::now();
         let before = self.cache.len();
         let cutoff = if fresh {
-            // First (or cold) parse: no edit invalidated anything.
+            // First (or cold) parse: no edit invalidated anything. A
+            // fresh document history resets the read marks with it.
             self.cache = DenseCache::for_input(input.len(), self.grammar.atom_count());
             self.dirty_tracker.clear();
             self.prev_input_len = 0;
+            self.read_marks = Some(crate::portable::read_marks::ReadMarks::new(input.len()));
             usize::MAX
         } else {
             earliest_dirty_offset(&self.dirty_tracker)
@@ -2329,6 +2355,7 @@ impl<'a> IncrementalParser<'a> {
         parser.spine_watch = spine_body.map(|b| (b, 0));
         parser.spine_watch_bodies = self.spine_bodies.clone();
         parser.leaf_watch = true;
+        parser.read_marks = self.read_marks.take();
         parser.share_string_span_rules(self.string_shapes.clone());
         __new_us = __t.elapsed().as_micros();
 
@@ -3545,6 +3572,7 @@ impl<'a> IncrementalParser<'a> {
             let plan = path_plan.as_ref().expect("path data implies a plan");
             let spine = spine_kept.as_ref().expect("path data implies a spine");
             let phase_t = std::time::Instant::now();
+            self.read_marks = parser.read_marks.take();
             self.cache = parser.into_cache();
             self.spliced_parses += 1;
             // The deep surgery runs with the session arena back: the
@@ -3629,6 +3657,7 @@ impl<'a> IncrementalParser<'a> {
                 Some((tag_str, items)) => {
                     // Consume the parser FIRST so the arena borrow ends,
                     // then rebuild the root from grafted + new items.
+                    self.read_marks = parser.read_marks.take();
                     self.cache = parser.into_cache();
                     self.spliced_parses += 1;
                     let (pool_idx, len) = self.output_arena.store_tagged_array(tag_str, &items);
@@ -3741,6 +3770,7 @@ impl<'a> IncrementalParser<'a> {
                             self.spine_runs.len(),
                         );
                     }
+                    self.read_marks = parser.read_marks.take();
                     self.cache = parser.into_cache();
                     r
                 }
@@ -4416,6 +4446,177 @@ mod edit_sequence_tests {
         (0..lines)
             .map(|i| format!("key{}={}\n", i, i * 7))
             .collect()
+    }
+
+    /// The recording sites' extents, pinned end to end (the
+    /// differential spec above pins the session math on top of them).
+    #[test]
+    fn failed_terminal_attempts_record_their_read_extents() {
+        use crate::portable::read_marks::ReadMarks;
+
+        // A Str mismatch marks its whole pattern span.
+        let mut g = Grammar::new();
+        g.root = g.add_atom(Atom::Str {
+            pattern: "abc".to_string(),
+        });
+        let mut arena = AstArena::new();
+        let mut parser = PortableParser::new(&g, "abX", &mut arena);
+        parser.read_marks = Some(ReadMarks::new(3));
+        assert!(parser.parse().is_err());
+        let marks = parser.read_marks.take().expect("marks");
+        assert_eq!(marks.positions(), vec![0, 1, 2]);
+
+        // A pattern overrunning the input marks to the input's end.
+        let mut g = Grammar::new();
+        g.root = g.add_atom(Atom::Str {
+            pattern: "abcdef".to_string(),
+        });
+        let mut arena = AstArena::new();
+        let mut parser = PortableParser::new(&g, "abc", &mut arena);
+        parser.read_marks = Some(ReadMarks::new(3));
+        assert!(parser.parse().is_err());
+        let marks = parser.read_marks.take().expect("marks");
+        assert_eq!(marks.positions(), vec![0, 1, 2]);
+
+        // A class mismatch marks one codepoint (here one byte).
+        let mut g = Grammar::new();
+        g.root = g.add_atom(Atom::Re {
+            pattern: "[0-9]".to_string(),
+        });
+        let mut arena = AstArena::new();
+        let mut parser = PortableParser::new(&g, "x9", &mut arena);
+        parser.read_marks = Some(ReadMarks::new(2));
+        assert!(parser.parse().is_err());
+        let marks = parser.read_marks.take().expect("marks");
+        assert_eq!(marks.positions(), vec![0]);
+
+        // A general anchored regex failing marks to the input's end:
+        // the lazy-DFA scan may read anywhere in the rest.
+        let mut g = Grammar::new();
+        g.root = g.add_atom(Atom::Re {
+            pattern: "[0-9][0-9]*".to_string(),
+        });
+        let mut arena = AstArena::new();
+        let mut parser = PortableParser::new(&g, "xy12", &mut arena);
+        parser.read_marks = Some(ReadMarks::new(4));
+        assert!(parser.parse().is_err());
+        let marks = parser.read_marks.take().expect("marks");
+        assert_eq!(marks.positions(), vec![0, 1, 2, 3]);
+    }
+
+    /// The edit's effect on marked POSITIONS, computed by the test
+    /// independently of `ReadMarks::splice` (the differential's
+    /// reference side): the replaced span's marks die (the bytes are
+    /// new), the byte-identical suffix shifts.
+    fn shift_marked(marked: &mut std::collections::BTreeSet<usize>, edit: &Edit) {
+        let end = edit.offset + edit.old_length;
+        let delta = edit.delta();
+        *marked = marked
+            .iter()
+            .filter(|&&p| p < edit.offset || p >= end)
+            .map(|&p| {
+                if p >= end {
+                    (p as i64 + delta as i64).max(0) as usize
+                } else {
+                    p
+                }
+            })
+            .collect();
+    }
+
+    /// Stage 3's differential spec: over an edit sequence, the
+    /// session's per-byte marks equal an independent recomputation —
+    /// the raw record tuples of every failed attempt (the marks' own
+    /// audit log) replayed through the test's set-transform above.
+    /// The recording SITES' extents are pinned by read_marks.rs's
+    /// unit tests; this spec pins the session math (splice, shift,
+    /// cold reset, the parser hand-back on every parse path).
+    #[test]
+    fn read_marks_match_a_set_recomputation_across_an_edit_sequence() {
+        let grammar = kv_grammar();
+        let mut input = doc(60);
+
+        let mut inc = IncrementalParser::owned(grammar.clone());
+        inc.parse_retained(&input).expect("initial parse");
+
+        let mut marked: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        let mut seed: u64 = 0x9E3779B97F4A7C15;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+
+        for step in 0..25 {
+            let line = next() % input.lines().count().max(1);
+            let offset = input
+                .lines()
+                .take(line)
+                .map(|l| l.len() + 1)
+                .sum::<usize>()
+                .min(input.len());
+            let edit = match next() % 3 {
+                0 => {
+                    let text = format!("x{}={}\n", step, step);
+                    input.insert_str(offset.min(input.len()), &text);
+                    Edit::insert(offset.min(input.len()), text.len())
+                }
+                1 => {
+                    let rest = &input[offset.min(input.len())..];
+                    let len = rest.find('\n').map(|i| i + 1).unwrap_or(0);
+                    if len == 0 {
+                        continue;
+                    }
+                    input.replace_range(offset..offset + len, "");
+                    Edit::delete(offset, len)
+                }
+                _ => {
+                    let rest = &input[offset.min(input.len())..];
+                    let len = rest.find('\n').unwrap_or(rest.len());
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut replacement = format!("k{}={}", next() % 100, next() % 10000);
+                    replacement.truncate(len);
+                    input.replace_range(offset..offset + len, &replacement);
+                    Edit::replace(offset, len, replacement.len())
+                }
+            };
+
+            let n0 = inc.read_marks().map(|m| m.log_len()).unwrap_or(0);
+            inc.parse_with_edit_retained(&input, edit)
+                .expect("step parse");
+            let marks = inc.read_marks().expect("session marks");
+            let mut tuples = marks.log_since(n0).to_vec();
+            // A cold full parse reset the session: its sentinel opens
+            // the new history, which starts with this parse's records
+            // alone.
+            let reset = tuples.first() == Some(&(usize::MAX, usize::MAX));
+            if reset {
+                tuples.remove(0);
+                marked.clear();
+            } else {
+                shift_marked(&mut marked, &edit);
+            }
+            let len = marks.len();
+            for (s, e) in tuples {
+                if s == usize::MAX {
+                    continue;
+                }
+                for p in s..e.min(len) {
+                    marked.insert(p);
+                }
+            }
+            assert_eq!(
+                marked,
+                marks
+                    .positions()
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<usize>>(),
+                "marks diverge from the set recomputation at step {step}"
+            );
+        }
     }
 
     fn walk_strings(node: &AstNode, arena: &AstArena, input: &str, out: &mut Vec<String>) {
