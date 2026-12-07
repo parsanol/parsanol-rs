@@ -351,6 +351,13 @@ pub struct IncrementalParser<'a> {
     /// stale and the next step re-seeds it from the tree. Opt-in
     /// (`PARG_TOKEN_FASTPATH`) until the fast-path step itself lands.
     cert: std::sync::Arc<crate::portable::token_cert::TokenCert>,
+    /// The certified string-kernel atoms with their specs (computed
+    /// once per session): a kernel leaf pairs with the atom whose scan
+    /// reproduces its exact span.
+    span_specs: Vec<(
+        usize,
+        std::sync::Arc<crate::portable::string_shape::StringSpanSpec>,
+    )>,
     leaf_table: crate::portable::token_leaf::LeafTable,
     leaf_table_exact: bool,
     token_fastpath: bool,
@@ -621,6 +628,30 @@ fn leaf_slots_of(arena: &AstArena, node: &AstNode, out: &mut Vec<(u32, u32, u32)
     }
 }
 
+/// The certified string-kernel atoms (stage 1's `Span` slots) with
+/// their scan specs.
+fn span_specs_of(
+    grammar: &Grammar,
+    cert: &crate::portable::token_cert::TokenCert,
+) -> Vec<(
+    usize,
+    std::sync::Arc<crate::portable::string_shape::StringSpanSpec>,
+)> {
+    grammar
+        .atoms
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| cert.slot(i) == crate::portable::token_cert::SlotCert::Span)
+        .filter_map(|(i, atom)| match atom {
+            Atom::Named { atom: inner, .. } => Some((
+                i,
+                std::sync::Arc::new(crate::portable::string_shape::detect(grammar, *inner)?),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The tree's first `InputRef` offset, if it has one (empty
 /// containers are skipped).
 fn first_leaf_offset(arena: &AstArena, node: &AstNode) -> Option<u32> {
@@ -702,6 +733,13 @@ fn phases_level() -> u8 {
 fn splice_diag() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PARG_SPLICE_DIAG").as_deref() == Ok("1"))
+}
+
+/// `PARG_FASTPATH_DIAG` (the fast path's refusal reason per step), read
+/// once.
+fn fastpath_diag() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PARG_FASTPATH_DIAG").is_ok())
 }
 
 thread_local! {
@@ -1418,6 +1456,7 @@ impl<'a> IncrementalParser<'a> {
             .any(|a| matches!(a, Atom::Dynamic { .. }));
         let body_reps = body_reps_of(grammar);
         let cert = std::sync::Arc::new(crate::portable::token_cert::TokenCert::compute(grammar));
+        let span_specs = span_specs_of(grammar, &cert);
         Self {
             grammar: std::borrow::Cow::Borrowed(grammar),
             cache: DenseCache::new(4096),
@@ -1452,6 +1491,7 @@ impl<'a> IncrementalParser<'a> {
             pending_shift: None,
             read_marks: None,
             cert,
+            span_specs,
             leaf_table: crate::portable::token_leaf::LeafTable::default(),
             leaf_table_exact: false,
             token_fastpath: std::env::var("PARG_TOKEN_FASTPATH").is_ok(),
@@ -1494,6 +1534,7 @@ impl<'a> IncrementalParser<'a> {
             .any(|a| matches!(a, Atom::Dynamic { .. }));
         let body_reps = body_reps_of(&grammar);
         let cert = std::sync::Arc::new(crate::portable::token_cert::TokenCert::compute(&grammar));
+        let span_specs = span_specs_of(&grammar, &cert);
         IncrementalParser {
             grammar: std::borrow::Cow::Owned(grammar),
             cache: DenseCache::new(4096),
@@ -1528,6 +1569,7 @@ impl<'a> IncrementalParser<'a> {
             pending_shift: None,
             read_marks: None,
             cert,
+            span_specs,
             leaf_table: crate::portable::token_leaf::LeafTable::default(),
             leaf_table_exact: false,
             token_fastpath: std::env::var("PARG_TOKEN_FASTPATH").is_ok(),
@@ -1984,17 +2026,132 @@ impl<'a> IncrementalParser<'a> {
             return None;
         }
         let index = self.leaf_table.row_index_at(es as u32)?;
+        let edit = crate::portable::token_fastpath::FastEdit {
+            start: es,
+            old_length: ee - es,
+            delta,
+        };
+        if fastpath_diag() {
+            if let Some(reason) = crate::portable::token_fastpath::refusal(
+                &self.grammar,
+                true,
+                &self.leaf_table,
+                self.read_marks.as_ref(),
+                input,
+                edit,
+            ) {
+                let mut detail = String::new();
+                if let Some(row) = self.leaf_table.row_at(es as u32) {
+                    let atom = self.grammar.atoms.get(row.producer).map(|a| match a {
+                        crate::portable::grammar::Atom::Re { pattern } => format!("Re({pattern})"),
+                        crate::portable::grammar::Atom::Str { pattern } => {
+                            format!("Str({pattern:?})")
+                        }
+                        crate::portable::grammar::Atom::Named { name, .. } => {
+                            format!("Named({name})")
+                        }
+                        other => format!("{other:?}").chars().take(40).collect(),
+                    });
+                    let text: String = input[row.offset as usize
+                        ..(row.offset as usize + row.length as usize).min(input.len())]
+                        .chars()
+                        .map(|c| if c.is_whitespace() { '~' } else { c })
+                        .take(16)
+                        .collect();
+                    if row.producer == usize::MAX {
+                        // Which run/item holds the leaf, and what does
+                        // that item's frame say?
+                        let (ls, le) = (
+                            row.offset as usize,
+                            row.offset as usize + row.length as usize,
+                        );
+                        for (ri, (run, (_, frames))) in self
+                            .spine_runs
+                            .iter()
+                            .zip(self.leaf_stash.iter())
+                            .enumerate()
+                        {
+                            for (ii, &(istart, iend)) in run.3.iter().enumerate() {
+                                if istart as usize <= ls && le <= iend as usize {
+                                    let abs = |f: &Vec<crate::portable::parser::LeafRecordItem>| {
+                                        f.iter()
+                                            .map(|&(a, s, e)| {
+                                                format!(
+                                                    "{a}@{},{})",
+                                                    istart as usize + s as usize,
+                                                    istart as usize + e as usize
+                                                )
+                                            })
+                                            .take(8)
+                                            .collect::<Vec<_>>()
+                                    };
+                                    let frames: Vec<String> =
+                                        frames.get(ii).map(abs).unwrap_or_default();
+                                    detail.push_str(&format!(" run={ri} item={ii} [{istart},{iend}) n={} frames={frames:?}", frames.get(ii).map(|f| f.len()).unwrap_or(0)));
+                                    let hits: Vec<String> = self
+                                        .spine_runs
+                                        .iter()
+                                        .zip(self.leaf_stash.iter())
+                                        .flat_map(|(r, (_, fr))| {
+                                            r.3.iter().zip(fr.iter()).flat_map(
+                                                move |(&(is, _), f)| {
+                                                    f.iter().filter_map(move |&(a, s, e)| {
+                                                        let (s, e) = (
+                                                            is as usize + s as usize,
+                                                            is as usize + e as usize,
+                                                        );
+                                                        ((s < le && e > ls)
+                                                            || (e >= ls
+                                                                && e - ls < 3
+                                                                && ls - e < 3))
+                                                            .then(|| format!("{a}@{s},{e}"))
+                                                    })
+                                                },
+                                            )
+                                        })
+                                        .take(10)
+                                        .collect();
+                                    detail.push_str(&format!(" hits={hits:?}"));
+                                }
+                            }
+                        }
+                    }
+                    detail.push_str(&format!(
+                        " leaf=[{},{}) len={} text={text:?} producer={} atom={:?} cert={:?}",
+                        row.offset,
+                        row.offset as usize + row.length as usize,
+                        row.length,
+                        row.producer,
+                        atom,
+                        row.cert
+                    ));
+                    if reason == "U:contested" {
+                        if let Some(marks) = self.read_marks.as_ref() {
+                            let at = marks
+                                .first_mark_inside(
+                                    row.offset as usize,
+                                    row.offset as usize + row.length as usize,
+                                )
+                                .map(|at| (at - row.offset as usize).to_string())
+                                .unwrap_or_else(|| "?".into());
+                            let total = marks
+                                .first_mark_inside(0, marks.len())
+                                .map(|_| "()")
+                                .unwrap_or_default();
+                            detail.push_str(&format!(" first_mark_at=+{at}{total}"));
+                        }
+                    }
+                }
+                eprintln!("FASTPATH-REFUSE es={es} delta={delta} {reason}{detail}");
+            }
+        }
         let plan = crate::portable::token_fastpath::plan(
             &self.grammar,
             true,
             &self.leaf_table,
             self.read_marks.as_ref(),
             input,
-            crate::portable::token_fastpath::FastEdit {
-                start: es,
-                old_length: ee - es,
-                delta,
-            },
+            edit,
         )?;
         // N: the edited row's slot and the next row's each hold a leaf
         // at the offset the table names (a stale slot after a
@@ -2005,6 +2162,13 @@ impl<'a> IncrementalParser<'a> {
             self.output_arena.leaf_offset(row.slot) == Some(row.offset)
         };
         if !coherent(row) || next.is_some_and(|next| !coherent(next)) {
+            if fastpath_diag() {
+                eprintln!(
+                    "FASTPATH-REFUSE es={es} delta={delta} N:slot own={:?} next={:?}",
+                    coherent(row),
+                    next.map(|next| coherent(next))
+                );
+            }
             return None;
         }
         // The patch.
@@ -2059,9 +2223,29 @@ impl<'a> IncrementalParser<'a> {
                 }
             }
         }
+        // A kernel leaf the stash names by a different decomposition
+        // (the trace: content + closing quote from a regular
+        // derivation, while the tree holds the scan's one span) pairs
+        // with the kernel atom whose scan reproduces its exact span --
+        // the re-lex is that same scan (obligation O1 for Span).
+        let bytes = self.output_arena.get_input().as_bytes();
+        let named: std::collections::HashSet<(u32, u32)> =
+            records.iter().map(|&(_, s, e)| (s, e)).collect();
+        let mut paired = records;
+        for &(_, offset, length) in &leaves {
+            if named.contains(&(offset, offset + length)) {
+                continue;
+            }
+            let (ls, le) = (offset as usize, (offset + length) as usize);
+            if let Some(&(atom, _)) = self.span_specs.iter().find(|(_, spec)| {
+                ls <= bytes.len() && le <= bytes.len() && spec.scan(bytes, ls) == Ok(le)
+            }) {
+                paired.push((atom, offset, offset + length));
+            }
+        }
         let cert = self.cert.clone();
         self.leaf_table =
-            crate::portable::token_leaf::LeafTable::seed(leaves, &records, |atom| cert.slot(atom));
+            crate::portable::token_leaf::LeafTable::seed(leaves, &paired, |atom| cert.slot(atom));
         self.leaf_table_exact = true;
     }
 
@@ -2284,6 +2468,16 @@ impl<'a> IncrementalParser<'a> {
         // edit registration, the marks splice, the arena's span shift
         // -- and everything the incumbent builds next is skipped. A
         // refusal (or a stale table) falls through to the incumbent.
+        if self.token_fastpath
+            && fastpath_diag()
+            && !(single_region && !fresh && self.leaf_table_exact && self.last_edit.is_some())
+        {
+            eprintln!(
+                "FASTPATH-SKIP single_region={single_region} fresh={fresh} exact={} last_edit={}",
+                self.leaf_table_exact,
+                self.last_edit.is_some()
+            );
+        }
         if self.token_fastpath && single_region && !fresh && self.leaf_table_exact {
             if let Some((es, ee, delta)) = self.last_edit {
                 let __t = std::time::Instant::now();
