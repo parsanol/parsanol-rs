@@ -1688,7 +1688,7 @@ mod packed_tests {
         std::fs::create_dir_all(&dir).expect("a scratch dir");
         let text = loadable_text();
         let json_path = dir.join("t.json");
-        let packed_path = dir.join("t.pack");
+        let packed_path = dir.join("t.pargc");
         std::fs::write(&json_path, &text).expect("writes the JSON");
         std::fs::write(&packed_path, PargArtifact::pack(&text).expect("packs"))
             .expect("writes the packed artifact");

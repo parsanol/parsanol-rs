@@ -60,7 +60,11 @@ offset  size
   self-describing format. The tree is a `serde_json::Value` on every
   side of it, so the same bytes decode to the same tree everywhere.
 - **Packing is deterministic**: the same artifact packs to the same
-  bytes, so a `.pack` file diffs and caches like any build output.
+  bytes, so a packed file caches and verifies like any build output.
+- **The file is `<name>.pargc`** -- the compiled form of a `<name>.parg`
+  -- and it is a build output: never committed to a source repository;
+  produced locally, or shipped inside a package payload (a gem, a wheel,
+  an npm package) for the runtimes that load it.
 
 The container version is the magic's last byte; the index carries its own
 `format` version (today `1`). A loader refuses any other.
@@ -114,7 +118,7 @@ let artifact = PargArtifact::from_bytes(&bytes)?;
 assert!(artifact.is_packed());
 
 // Or let the file decide: `from_path` loads whichever format it is.
-let artifact = PargArtifact::from_path("calculator.pack")?;
+let artifact = PargArtifact::from_path("calculator.pargc")?;
 ```
 
 - `PargArtifact::from_bytes(&[u8])` -- the packed load.
@@ -170,7 +174,7 @@ cannot be called; a free function returning the type is the door.
 ## Compatibility
 
 - **JSON artifacts do not change** and stay loadable by every engine.
-  A `.json` and a `.pack` of the same artifact carry the same envelope
+  A `.json` and a `.pargc` of the same artifact carry the same envelope
   and the same canonical `checksum`.
 - The artifact's shape contract
   ([parsanol-tree/v2](PARSANOL-SHAPE-v2.md)) is untouched: the carrier

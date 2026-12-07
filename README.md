@@ -2101,7 +2101,7 @@ let artifact = PargArtifact::from_bytes(&bytes)?;
 let shape = artifact.parse_shape("main", "2+3")?;
 
 // `from_path` loads whichever format the file is.
-let artifact = PargArtifact::from_path("calculator.pack")?;
+let artifact = PargArtifact::from_path("calculator.pargc")?;
 ```
 
 | artifact | JSON load | packed load |
