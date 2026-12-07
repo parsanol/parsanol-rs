@@ -14,7 +14,7 @@
 //!    shift, the switch on, and `grammar_ok` (passed in here)
 //! L  the edit lies STRICTLY inside one row of the shifted table
 //! C  the row's producer is certified rigid
-//! U  no failed attempt ever read the row's interior
+//! U  no failed attempt read a byte the edit changed
 //! R  the producer's certified re-lex on the NEW input ends exactly at
 //!    the row's old end plus the edit's delta (the end identity)
 //! ```
@@ -129,10 +129,10 @@ pub(crate) fn plan(
     if !row.cert.is_rigid() || row.producer == usize::MAX {
         return None;
     }
-    // U (O5): a failed attempt that read the row's interior could flip
-    // to success on the edited bytes.
+    // U (O5): a failed attempt flips only if a byte it READ changed --
+    // one that read other bytes cannot.
     if let Some(marks) = marks {
-        if marks.contested(row.offset as usize, le) {
+        if marks.edit_read(es, ol, (ol as i64 + delta).max(0) as usize) {
             return None;
         }
     }
@@ -148,6 +148,51 @@ pub(crate) fn plan(
         length: (end - ls) as u32,
         producer: row.producer,
     })
+}
+
+/// Which gate refused (the instrument: `PARG_FASTPATH_DIAG` names the
+/// first refusal per step). Mirrors [`plan`]; `None` means the plan
+/// would be accepted (the caller's N check decides the rest).
+#[allow(dead_code)] // read under PARG_FASTPATH_DIAG
+pub(crate) fn refusal(
+    grammar: &Grammar,
+    grammar_ok: bool,
+    table: &LeafTable,
+    marks: Option<&ReadMarks>,
+    input: &str,
+    edit: FastEdit,
+) -> Option<&'static str> {
+    let FastEdit {
+        start: es,
+        old_length: ol,
+        delta,
+    } = edit;
+    if !grammar_ok {
+        return Some("S:grammar");
+    }
+    let Some(row) = table.row_at(es as u32) else {
+        return Some("L:no-row");
+    };
+    let (ls, le) = (
+        row.offset as usize,
+        row.offset as usize + row.length as usize,
+    );
+    if !(ls < es && es + ol < le) {
+        return Some("L:boundary");
+    }
+    if !row.cert.is_rigid() || row.producer == usize::MAX {
+        return Some("C:unsafe");
+    }
+    if let Some(marks) = marks {
+        if marks.edit_read(es, ol, (ol as i64 + delta).max(0) as usize) {
+            return Some("U:contested");
+        }
+    }
+    match relex(grammar, row.producer, input, ls) {
+        None => Some("R:no-match"),
+        Some(end) if end != ((le as i64) + delta).max(0) as usize => Some("R:end"),
+        Some(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -438,7 +483,26 @@ mod tests {
             }
         )
         .is_none());
-        // U (O5): a failed attempt read the leaf's interior at byte 4.
+        // U (O5): a failed attempt read the EDITED byte -- it could
+        // flip to success on the new one: refused.
+        let mut marks = ReadMarks::new(16);
+        marks.record(5, 6);
+        assert!(super::plan(
+            &g,
+            true,
+            &table,
+            Some(&marks),
+            "xx_abcdef_zz",
+            FastEdit {
+                start: 5,
+                old_length: 1,
+                delta: 0
+            }
+        )
+        .is_none());
+        // A failed attempt read OTHER bytes of the leaf (byte 4, or the
+        // whole pattern from its start): for it the edited byte is
+        // unchanged, so the plan stands.
         let mut marks = ReadMarks::new(16);
         marks.record(4, 5);
         assert!(super::plan(
@@ -453,13 +517,9 @@ mod tests {
                 delta: 0
             }
         )
-        .is_none());
-        // ... while the common case does not: a ONE-BYTE literal (the
-        // JSON `value` alternatives) failing at the leaf's start reads
-        // that byte alone.
+        .is_some());
         let mut marks = ReadMarks::new(16);
-        marks.record(3, 4);
-        assert!(!marks.contested(3, 9));
+        marks.record(3, 5);
         assert!(super::plan(
             &g,
             true,
@@ -473,11 +533,25 @@ mod tests {
             }
         )
         .is_some());
-        // A multi-byte literal failing there reads its whole pattern,
-        // which reaches inside the leaf: contested (conservative).
+        // An extent reaching the edited byte from before it: refused.
         let mut marks = ReadMarks::new(16);
         marks.record(3, 6);
-        assert!(marks.contested(3, 9));
+        assert!(super::plan(
+            &g,
+            true,
+            &table,
+            Some(&marks),
+            "xx_abcdef_zz",
+            FastEdit {
+                start: 5,
+                old_length: 1,
+                delta: 0
+            }
+        )
+        .is_none());
+        // The insertion cases are read_marks.rs's (`edit_read`): an
+        // extent that read across the insertion point refuses, a
+        // first-byte mark beside it does not.
     }
 
     #[test]
