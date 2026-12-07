@@ -97,12 +97,19 @@ impl LeafTable {
     /// Order-stable; a strictly-inside edit changes no length here (the
     /// fast path's own step rewrites the one edited row).
     pub fn shift(&mut self, stale_start: u32, delta: i64) {
+        // Monotonic: the rows below stay, the rest move by one delta, so
+        // the order stands -- no re-sort.
         for row in &mut self.rows {
             if row.offset >= stale_start {
                 row.offset = ((row.offset as i64) + delta).max(0) as u32;
             }
         }
-        self.rows.sort_unstable_by_key(|row| row.offset);
+    }
+
+    /// Give a row its producer (the lazy kernel pairing at consult).
+    pub fn set_producer_at(&mut self, index: usize, producer: usize, cert: SlotCert) {
+        self.rows[index].producer = producer;
+        self.rows[index].cert = cert;
     }
 
     /// The rows, sorted by offset.

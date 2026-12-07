@@ -2026,6 +2026,32 @@ impl<'a> IncrementalParser<'a> {
             return None;
         }
         let index = self.leaf_table.row_index_at(es as u32)?;
+        // A kernel leaf the stash names by a different decomposition (the
+        // trace: content + closing quote from a regular derivation, while
+        // the tree holds the scan's one span) has no producer: it pairs
+        // here, for this one leaf, with the certified kernel atom whose
+        // scan reproduces its exact span -- the re-lex is that same scan
+        // (obligation O1 for Span). Lazy, so no step pays for every leaf.
+        {
+            let row = self.leaf_table.rows()[index];
+            if row.producer == usize::MAX && !self.span_specs.is_empty() {
+                let (ls, le) = (
+                    row.offset as usize,
+                    row.offset as usize + row.length as usize,
+                );
+                let bytes = self.output_arena.get_input().as_bytes();
+                if ls <= bytes.len() && le <= bytes.len() {
+                    if let Some(&(atom, _)) = self
+                        .span_specs
+                        .iter()
+                        .find(|(_, spec)| spec.scan(bytes, ls) == Ok(le))
+                    {
+                        let cert = self.cert.slot(atom);
+                        self.leaf_table.set_producer_at(index, atom, cert);
+                    }
+                }
+            }
+        }
         let edit = crate::portable::token_fastpath::FastEdit {
             start: es,
             old_length: ee - es,
@@ -2213,6 +2239,7 @@ impl<'a> IncrementalParser<'a> {
     /// session's leaf records by exact span (the innermost certified
     /// record is the producer; a leaf without one is `Unsafe`).
     fn reseed_leaf_table(&mut self, root: &AstNode) {
+        let __t = std::time::Instant::now();
         let mut leaves: Vec<(u32, u32, u32)> = Vec::new();
         leaf_slots_of(&self.output_arena, root, &mut leaves);
         let mut records: Vec<(usize, u32, u32)> = Vec::new();
@@ -2223,30 +2250,22 @@ impl<'a> IncrementalParser<'a> {
                 }
             }
         }
-        // A kernel leaf the stash names by a different decomposition
-        // (the trace: content + closing quote from a regular
-        // derivation, while the tree holds the scan's one span) pairs
-        // with the kernel atom whose scan reproduces its exact span --
-        // the re-lex is that same scan (obligation O1 for Span).
-        let bytes = self.output_arena.get_input().as_bytes();
-        let named: std::collections::HashSet<(u32, u32)> =
-            records.iter().map(|&(_, s, e)| (s, e)).collect();
-        let mut paired = records;
-        for &(_, offset, length) in &leaves {
-            if named.contains(&(offset, offset + length)) {
-                continue;
-            }
-            let (ls, le) = (offset as usize, (offset + length) as usize);
-            if let Some(&(atom, _)) = self.span_specs.iter().find(|(_, spec)| {
-                ls <= bytes.len() && le <= bytes.len() && spec.scan(bytes, ls) == Ok(le)
-            }) {
-                paired.push((atom, offset, offset + length));
-            }
-        }
+        let __t1 = std::time::Instant::now();
+        let n_leaves = leaves.len();
+        let n_records = records.len();
         let cert = self.cert.clone();
         self.leaf_table =
-            crate::portable::token_leaf::LeafTable::seed(leaves, &paired, |atom| cert.slot(atom));
+            crate::portable::token_leaf::LeafTable::seed(leaves, &records, |atom| cert.slot(atom));
         self.leaf_table_exact = true;
+        if fastpath_diag() {
+            eprintln!(
+                "RESEED walk+records={}us seed={}us leaves={} records={}",
+                __t1.duration_since(__t).as_micros(),
+                __t1.elapsed().as_micros(),
+                n_leaves,
+                n_records
+            );
+        }
     }
 
     /// (entries, max_entries, recycles-so-far) of the session's memo.
