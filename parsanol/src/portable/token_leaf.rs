@@ -110,16 +110,35 @@ impl LeafTable {
         &self.rows
     }
 
-    /// The row CONTAINING `offset` (the edit point's leaf): the last
-    /// row starting at or before it, when that row's span covers it.
-    pub fn row_at(&self, offset: u32) -> Option<&LeafRow> {
+    /// The index of the row CONTAINING `offset` (the edit point's
+    /// leaf): the last row starting at or before it, when that row's
+    /// span covers it.
+    pub fn row_index_at(&self, offset: u32) -> Option<usize> {
         let index = match self.rows.binary_search_by_key(&offset, |row| row.offset) {
             Ok(index) => index,
             Err(0) => return None,
             Err(insert) => insert - 1,
         };
-        let row = &self.rows[index];
-        (offset < row.offset + row.length).then_some(row)
+        (offset < self.rows[index].offset + self.rows[index].length).then_some(index)
+    }
+
+    /// The row CONTAINING `offset` (the edit point's leaf).
+    pub fn row_at(&self, offset: u32) -> Option<&LeafRow> {
+        Some(&self.rows[self.row_index_at(offset)?])
+    }
+
+    /// The row after the one at `index` (the next boundary, sorted by
+    /// offset; a dead-leaf twin at the same offset is skipped).
+    pub fn row_after(&self, index: usize) -> Option<&LeafRow> {
+        let end = self.rows[index].offset + self.rows[index].length;
+        self.rows[index + 1..].iter().find(|row| row.offset >= end)
+    }
+
+    /// Rewrite one row's length in place (the fast path's step: the
+    /// edit lay strictly inside the leaf, so its start and the sort
+    /// order stand).
+    pub fn set_length_at(&mut self, index: usize, length: u32) {
+        self.rows[index].length = length;
     }
 
     /// Whether every row carries a certified producer (the fast path's
