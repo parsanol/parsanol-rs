@@ -3,8 +3,8 @@
  "crates": "1.7.1",
  "wasm": "1.7.10",
  "npm": "1.7.11",
- "rubygems": "1.7.1.1",
- "pypi": "1.7.1.1",
+ "rubygems": "1.7.1.2",
+ "pypi": "1.7.1.2",
  "released_at": "2026-12-07T00:00:00Z",
- "_comment": "The 1.7.1 train's runtime revisions: the .pargc preference in the Ruby, Python and TypeScript loaders (and the TypeScript packed loader itself). npm folds the runtime revision into the patch digit (1.7.10 + 1 -> 1.7.11); RubyGems and PyPI carry it literally (1.7.1.1). Previous: The 1.7.1 train. The runtime version scheme: RubyGems and PyPI carry the engine version literally (1.7.1.0), npm folds the revision into the patch digit (1.7.10). Previous: The 1.6.2 train. The runtime version scheme: RubyGems and PyPI carry the engine version literally (1.6.2.0), npm folds the revision into the patch digit (1.6.20). Previous: The 1.6.1 train: THE FAILURE-LABEL OPT-OUT (rs#856, cl"
+ "_comment": "The 1.7.1.2 runtime revisions: a JSON load verifies its canonical checksum through the engine when it is reachable (parsanol-ruby#611, parsanol-python#110; the host-language walk stays the fallback). Runtime-only over engine 1.7.1: crates 1.7.1, wasm 1.7.10 and npm 1.7.11 unchanged. Previous: The 1.7.1 train's runtime revisions: the .pargc preference in the Ruby, Python and TypeScript loaders (and the TypeScript packed loader itself). npm folds the runtime revision into the patch digit (1.7.10 + 1 -> 1.7.11); RubyGems and PyPI carry it literally (1.7.1.1). Previous: The 1.7.1 train. The runtime version scheme: RubyGems and PyPI carry the engine version literally (1.7.1.0), npm folds the revision into the patch digit (1.7.10). Previous: The 1.6.2 train. The runtime version scheme: RubyGems and PyPI carry the engine version literally (1.6.2.0), npm folds the revision into the patch digit (1.6.20). Previous: The 1.6.1 train: THE FAILURE-LABEL OPT-OUT (rs#856, cl"
 }
