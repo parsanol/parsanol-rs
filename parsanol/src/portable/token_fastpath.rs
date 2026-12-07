@@ -1,0 +1,344 @@
+//! The fast path's decision (token-width fast path, stage 4b, part 1).
+//!
+//! The predicate of design section 2 over the session state the earlier
+//! stages built: the certificate's grammar gate (O2/O3), the leaf
+//! table's lookup (L), the producer's rigidity (C, O1), the read-extent
+//! marks (U, O5) and the certified re-lex (R). Pure functions of the
+//! grammar, the table, the marks and the new input: no parser, no
+//! arena, no session. The step that ACTS on a plan -- the one pool
+//! write, the spine bookkeeping, the next-boundary sanity (N) -- is
+//! part 2.
+//!
+//! ```
+//! S  the caller's to prove: not fresh, one dirty region, a pending
+//!    shift, the switch on, and `grammar_ok` (passed in here)
+//! L  the edit lies STRICTLY inside one row of the shifted table
+//! C  the row's producer is certified rigid
+//! U  no failed attempt ever read the row's interior
+//! R  the producer's certified re-lex on the NEW input ends exactly at
+//!    the row's old end plus the edit's delta (the end identity)
+//! ```
+
+use crate::portable::char_class::{utf8_char_len, CharacterPattern};
+use crate::portable::grammar::{Atom, Grammar};
+use crate::portable::read_marks::ReadMarks;
+use crate::portable::regex_cache;
+use crate::portable::string_shape;
+use crate::portable::token_leaf::LeafTable;
+
+/// What an accepted edit becomes: the one leaf and its new extent.
+#[allow(dead_code)] // constructed by the step (stage 4b, part 2)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FastPlan {
+    /// The pool slot holding the leaf (a hash-pool slot carries
+    /// `AstArena::INDEX_HASH`).
+    pub slot: u32,
+    /// The leaf's start (unchanged: the edit is strictly inside).
+    pub offset: u32,
+    /// The leaf's new length.
+    pub length: u32,
+    /// The atom whose derivation the plan re-lexed.
+    pub producer: usize,
+}
+
+/// The certified re-lex (obligation O1): the producer's derivation at
+/// `pos` on `input`, answered as an end only for the admitted classes
+/// and only when it yields exactly one input reference -- a literal's
+/// exact bytes, one class codepoint, or a certified string-shape kernel
+/// (its scan stops at the closing quote and never reads past it).
+/// Everything else, and every failure, is `None`: the incumbent decides.
+#[allow(dead_code)] // called by the step (stage 4b, part 2)
+
+pub(crate) fn relex(grammar: &Grammar, atom: usize, input: &str, pos: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    match grammar.atoms.get(atom)? {
+        Atom::Str { pattern } => bytes
+            .get(pos..)?
+            .starts_with(pattern.as_bytes())
+            .then(|| pos + pattern.len()),
+        Atom::Re { pattern } => {
+            let b = *bytes.get(pos)?;
+            if let Some(char_pattern) = CharacterPattern::from_pattern(pattern) {
+                let char_len = match char_pattern {
+                    CharacterPattern::Any
+                    | CharacterPattern::NonDigit
+                    | CharacterPattern::NonSpace
+                    | CharacterPattern::NonWord => utf8_char_len(b),
+                    _ => 1,
+                };
+                return char_pattern.matches(b).then(|| pos + char_len);
+            }
+            regex_cache::get_or_decode_class(pattern)?.match_at(bytes, pos)
+        }
+        // The scan's Err is the failure extent: the kernel did not
+        // close where the leaf must.
+        Atom::Named { atom: inner, .. } => {
+            string_shape::detect(grammar, *inner)?.scan(bytes, pos).ok()
+        }
+        _ => None,
+    }
+}
+
+/// The predicate over the session state (everything but S and N).
+///
+/// `es` and `ol` are the edit's start and old length (in the
+/// coordinates both the table and the marks were shifted INTO: the
+/// prefix is unchanged, the edit's start is stable), `delta` its
+/// length change; `input` is the NEW text. The table is the shifted
+/// one: the edited row still carries its OLD length (the step rewrites
+/// it), and the marks carry the session's history -- the replaced span
+/// included, which the splice keeps marked when anything in it was
+/// read, so consulting before or after the splice is equally sound.
+#[allow(dead_code)] // called by the step (stage 4b, part 2)
+
+pub(crate) fn plan(
+    grammar: &Grammar,
+    grammar_ok: bool,
+    table: &LeafTable,
+    marks: Option<&ReadMarks>,
+    input: &str,
+    es: usize,
+    ol: usize,
+    delta: i64,
+) -> Option<FastPlan> {
+    if !grammar_ok {
+        return None;
+    }
+    let ee = es + ol;
+    // L: strictly inside one row. An insertion (`es == ee`) is inside
+    // when it is not the row's own start.
+    let row = table.row_at(es as u32)?;
+    let ls = row.offset as usize;
+    let le = ls + row.length as usize;
+    if !(ls < es && ee < le) {
+        return None;
+    }
+    // C: the producer is certified rigid.
+    if !row.cert.is_rigid() || row.producer == usize::MAX {
+        return None;
+    }
+    // U (O5): a failed attempt that read the row's interior could flip
+    // to success on the edited bytes.
+    if let Some(marks) = marks {
+        if marks.contested(row.offset as usize, le) {
+            return None;
+        }
+    }
+    // R: the end identity. A different end means the producer's shape
+    // changed (a quote typed inside the string, an escape broken).
+    let end = relex(grammar, row.producer, input, ls)?;
+    if end != ((le as i64) + delta).max(0) as usize {
+        return None;
+    }
+    Some(FastPlan {
+        slot: row.slot,
+        offset: row.offset,
+        length: (end - ls) as u32,
+        producer: row.producer,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::portable::grammar::RepetitionTag;
+    use crate::portable::token_cert::{SlotCert, TokenCert};
+    use crate::portable::token_leaf::LeafTable;
+
+    /// `Str "abcdef"` at atom 0, `Re "[0-9]"` at atom 1.
+    fn literal_grammar() -> Grammar {
+        let mut g = Grammar::new();
+        let lit = g.add_atom(Atom::Str {
+            pattern: "abcdef".to_string(),
+        });
+        let _digit = g.add_atom(Atom::Re {
+            pattern: "[0-9]".to_string(),
+        });
+        let general = g.add_atom(Atom::Re {
+            pattern: "[0-9][0-9]*".to_string(),
+        });
+        g.root = g.add_atom(Atom::Sequence {
+            atoms: vec![lit, _digit, general],
+        });
+        g
+    }
+
+    /// The canonical JSON string kernel `string_shape` certifies; the
+    /// `Named` rule is the last atom.
+    fn kernel_grammar() -> (Grammar, usize) {
+        let mut g = Grammar::new();
+        let quote = g.add_atom(Atom::Str {
+            pattern: "\"".to_string(),
+        });
+        let plain = g.add_atom(Atom::Re {
+            pattern: "[\\x20\\x21\\x23-\\x5b\\x5d-\\x{10ffff}]".to_string(),
+        });
+        let esc = g.add_atom(Atom::Str {
+            pattern: "\\".to_string(),
+        });
+        let n = g.add_atom(Atom::Str {
+            pattern: "n".to_string(),
+        });
+        let escape_pair = g.add_atom(Atom::Sequence {
+            atoms: vec![esc, n],
+        });
+        let interior = g.add_atom(Atom::Alternative {
+            atoms: vec![plain, escape_pair],
+        });
+        let rep = g.add_atom(Atom::Repetition {
+            atom: interior,
+            min: 0,
+            max: None,
+            tag: RepetitionTag::Repetition,
+        });
+        let body = g.add_atom(Atom::Sequence {
+            atoms: vec![quote, rep, quote],
+        });
+        let named = g.add_atom(Atom::Named {
+            name: "string".to_string(),
+            atom: body,
+        });
+        g.root = named;
+        (g, named)
+    }
+
+    fn table(
+        grammar: &Grammar,
+        leaves: &[(u32, u32, u32)],
+        records: &[(usize, u32, u32)],
+    ) -> LeafTable {
+        let cert = TokenCert::compute(grammar);
+        LeafTable::seed(leaves.iter().copied(), records, |atom| cert.slot(atom))
+    }
+
+    #[test]
+    fn the_relex_is_the_producers_derivation_for_the_admitted_classes_only() {
+        let g = literal_grammar();
+        assert_eq!(relex(&g, 0, "xxabcdef", 2), Some(8));
+        assert_eq!(relex(&g, 0, "abcdeg", 0), None);
+        assert_eq!(
+            relex(&g, 0, "abcde", 0),
+            None,
+            "a pattern past the input fails"
+        );
+        assert_eq!(relex(&g, 1, "a7b", 1), Some(2), "one class codepoint");
+        assert_eq!(relex(&g, 1, "axb", 1), None);
+        assert_eq!(
+            relex(&g, 2, "a12", 1),
+            None,
+            "a general regex is never admitted, matching or not"
+        );
+        assert_eq!(relex(&g, 99, "abc", 0), None, "an index past the atoms");
+    }
+
+    #[test]
+    fn the_relex_scans_a_certified_kernel_to_its_closing_quote() {
+        let (g, named) = kernel_grammar();
+        assert_eq!(SlotCert::Span, TokenCert::compute(&g).slot(named));
+        assert_eq!(relex(&g, named, "x\"ab\\ncd\"  ", 1), Some(9));
+        // An unterminated kernel: the scan never finds the quote.
+        assert_eq!(relex(&g, named, "\"ab\\ncd", 0), None);
+    }
+
+    #[test]
+    fn a_literal_leaf_plans_only_an_edit_that_leaves_its_bytes_alone() {
+        let g = literal_grammar();
+        // The leaf "abcdef" at [3, 9) in slot 7.
+        let table = table(&g, &[(7, 3, 6)], &[(0, 3, 9)]);
+        // A same-length replacement of a byte by itself plans.
+        let plan = super::plan(&g, true, &table, None, "xx_abcdef_zz", 5, 1, 0).expect("a plan");
+        assert_eq!(
+            plan,
+            FastPlan {
+                slot: 7,
+                offset: 3,
+                length: 6,
+                producer: 0
+            }
+        );
+        // Any change to a literal's bytes breaks the match: the re-lex
+        // refuses an insertion or a deletion inside it (the incumbent
+        // then decides, and the tree changes anyway).
+        assert!(super::plan(&g, true, &table, None, "xx_abcQdef_zz", 5, 1, 1).is_none());
+        assert!(super::plan(&g, true, &table, None, "xx_abdef_zz", 5, 1, -1).is_none());
+        assert!(super::plan(&g, true, &table, None, "xx_abcdeQ_zz", 5, 1, 0).is_none());
+    }
+
+    #[test]
+    fn every_refusal_names_its_obligation() {
+        let g = literal_grammar();
+        let table = table(
+            &g,
+            &[(7, 3, 6), (8, 10, 1), (9, 12, 2)],
+            &[(0, 3, 9), (1, 10, 11), (2, 12, 14)],
+        );
+        // L: an edit AT the leaf's start, or spanning its end, is not
+        // strictly inside -- and neither is one past every leaf.
+        assert!(super::plan(&g, true, &table, None, "xx_abcdef_zz", 3, 1, 0).is_none());
+        assert!(
+            super::plan(&g, true, &table, None, "xx_abcdef_zz", 8, 1, 0).is_none(),
+            "ee == le"
+        );
+        assert!(
+            super::plan(&g, true, &table, None, "xx_abcdef_zz", 1, 1, 0).is_none(),
+            "before the first leaf"
+        );
+        // C: the general-regex leaf (atom 2) is Unsafe whatever the edit.
+        let cert = TokenCert::compute(&g);
+        assert_eq!(cert.slot(2), SlotCert::Unsafe);
+        assert!(super::plan(&g, true, &table, None, "xx_abcdef_12zz", 13, 1, 0).is_none());
+        // S: the grammar-wide gate.
+        assert!(super::plan(&g, false, &table, None, "xx_abcdef_zz", 5, 1, 0).is_none());
+        // R: the end identity -- an edit that changes the literal's shape
+        // ("abcdeQ") makes the re-lex fail; one that still matches but
+        // ends elsewhere cannot plan either.
+        assert!(super::plan(&g, true, &table, None, "xx_abcdeQ_zz", 5, 1, 1).is_none());
+        assert!(super::plan(&g, true, &table, None, "xx_abcdefQ_zz", 5, 1, 2).is_none());
+        // U (O5): a failed attempt read the leaf's interior at byte 4.
+        let mut marks = ReadMarks::new(16);
+        marks.record(4, 5);
+        assert!(super::plan(&g, true, &table, Some(&marks), "xx_abcdef_zz", 5, 1, 0).is_none());
+        // ... while the common case does not: a ONE-BYTE literal (the
+        // JSON `value` alternatives) failing at the leaf's start reads
+        // that byte alone.
+        let mut marks = ReadMarks::new(16);
+        marks.record(3, 4);
+        assert!(!marks.contested(3, 9));
+        assert!(super::plan(&g, true, &table, Some(&marks), "xx_abcdef_zz", 5, 1, 0).is_some());
+        // A multi-byte literal failing there reads its whole pattern,
+        // which reaches inside the leaf: contested (conservative).
+        let mut marks = ReadMarks::new(16);
+        marks.record(3, 6);
+        assert!(marks.contested(3, 9));
+    }
+
+    #[test]
+    fn an_edit_inside_a_kernel_string_plans_through_the_scan() {
+        let (g, named) = kernel_grammar();
+        // The string leaf `"ab\ncd"` (8 bytes) at [2, 10) in a
+        // hash-pool slot (flagged).
+        let slot = 4 | crate::portable::arena::AstArena::INDEX_HASH;
+        let table = table(&g, &[(slot, 2, 8)], &[(named, 2, 10)]);
+        // Typing "XY" inside the string body (delta +2): the kernel
+        // grows to [2, 12).
+        let plan =
+            super::plan(&g, true, &table, None, "  \"abXY\\ncd\" ", 5, 0, 2).expect("a plan");
+        assert_eq!(
+            plan,
+            FastPlan {
+                slot,
+                offset: 2,
+                length: 10,
+                producer: named
+            }
+        );
+        // Deleting the "ab" body (delta -2) plans the same way.
+        let plan = super::plan(&g, true, &table, None, "  \"\\ncd\" ", 3, 2, -2).expect("a plan");
+        assert_eq!(plan.length, 6);
+        // Typing a quote INSIDE the string changes the kernel's shape:
+        // the scan stops at the early quote, the end identity refuses.
+        assert!(super::plan(&g, true, &table, None, "  \"ab\"\\ncd\" ", 5, 0, 1).is_none());
+        // Breaking the escape form: the scan fails to close.
+        assert!(super::plan(&g, true, &table, None, "  \"ab\\zcd\" ", 6, 1, 0).is_none());
+    }
+}
