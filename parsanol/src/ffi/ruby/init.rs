@@ -2,6 +2,10 @@
 
 use magnus::{function, Error, Module, Ruby};
 
+use super::artifact::{
+    parg_artifact_entry_body_json, parg_artifact_entry_grammar_json, parg_artifact_envelope_json,
+    parg_artifact_load, parg_artifact_release, parg_artifact_small_envelope_json, parg_pack,
+};
 use super::dynamic::{
     register_ruby_callback_with_global_registry, unregister_ruby_callback_from_global_registry,
 };
@@ -187,6 +191,40 @@ pub fn init(ruby: &Ruby) -> Result<(), Error> {
         .define_module_function("optimized_atom_count", function!(optimized_atom_count, 1))?;
     native_module
         .define_module_function("cacheable_atom_count", function!(cacheable_atom_count, 1))?;
+
+    // =========================================================================
+    // PACKED ARTIFACTS (format v2, #869) - the artifact doors
+    // =========================================================================
+
+    // Verify a JSON artifact with the engine's own load, then pack it
+    native_module.define_module_function("_parg_pack", function!(parg_pack, 1))?;
+    // Load once: the digest over the bytes, the envelope checks
+    native_module
+        .define_module_function("_parg_artifact_load", function!(parg_artifact_load, 1))?;
+    // The envelope without the grammar bodies
+    native_module.define_module_function(
+        "_parg_artifact_small_envelope_json",
+        function!(parg_artifact_small_envelope_json, 1),
+    )?;
+    // One entry's body members, decoded on first ask
+    native_module.define_module_function(
+        "_parg_artifact_entry_body_json",
+        function!(parg_artifact_entry_body_json, 2),
+    )?;
+    // One entry's portable grammar wire, as JSON text
+    native_module.define_module_function(
+        "_parg_artifact_entry_grammar_json",
+        function!(parg_artifact_entry_grammar_json, 2),
+    )?;
+    // The whole tree, assembled on this call
+    native_module.define_module_function(
+        "_parg_artifact_envelope_json",
+        function!(parg_artifact_envelope_json, 1),
+    )?;
+    native_module.define_module_function(
+        "_parg_artifact_release",
+        function!(parg_artifact_release, 1),
+    )?;
 
     Ok(())
 }

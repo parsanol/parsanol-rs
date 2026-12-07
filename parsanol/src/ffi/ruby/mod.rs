@@ -23,6 +23,7 @@
 
 #![allow(missing_docs)]
 
+mod artifact;
 mod builder;
 mod cache;
 mod dynamic;

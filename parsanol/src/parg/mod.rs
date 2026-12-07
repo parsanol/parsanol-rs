@@ -617,6 +617,33 @@ impl PargArtifact {
         &self.envelope
     }
 
+    /// One entry's body members (`grammar`, `resync`: the members a
+    /// packed artifact carries in its body blocks) as a JSON object.
+    /// A packed load decodes that entry's block here, once; a JSON load
+    /// serializes from the tree. An entry that declares neither, or an
+    /// unknown name, answers `{}`. The door for a runtime that reads an
+    /// envelope as data and parses entry by entry: it never assembles
+    /// [`Self::envelope_value`].
+    pub fn entry_body_json(&self, entry: &str) -> String {
+        let mut body = serde_json::Map::new();
+        for field in packed::body_fields() {
+            if let Some(value) = self.entry_value(entry, field) {
+                body.insert(field.to_string(), value.clone());
+            }
+        }
+        // A JSON object of Value members always serializes.
+        serde_json::to_string(&body).expect("a JSON object serializes")
+    }
+
+    /// One entry's portable grammar wire, as JSON text (the engine's
+    /// serialization: a runtime that hands the wire to a parser lane
+    /// needs no round trip through its own JSON). `None` when the entry
+    /// declares no grammar.
+    pub fn entry_grammar_json(&self, entry: &str) -> Option<String> {
+        self.entry_value(entry, "grammar")
+            .map(|grammar| serde_json::to_string(grammar).expect("a JSON value serializes"))
+    }
+
     /// The verified envelope (read-only): the pure functions over the
     /// wire — export, schema, derive — take it from here.
     pub fn envelope_value(&self) -> &Value {
@@ -1659,6 +1686,40 @@ mod packed_tests {
             packed.export(target, false).expect("exports"),
             "the pure functions read the whole tree either way"
         );
+    }
+
+    #[test]
+    fn an_entry_body_decodes_per_entry_on_either_load() {
+        let text = loadable_text();
+        let json = PargArtifact::from_json(&text).expect("the JSON loads");
+        let packed =
+            PargArtifact::from_bytes(&PargArtifact::pack(&text).expect("packs")).expect("loads");
+        let body: Value =
+            serde_json::from_str(&packed.entry_body_json("main")).expect("a JSON object");
+        assert!(body.get("grammar").is_some(), "the entry's grammar decodes");
+        assert_eq!(
+            body,
+            serde_json::from_str::<Value>(&json.entry_body_json("main")).expect("a JSON object"),
+            "the door reads the same members on both loads"
+        );
+        assert!(
+            packed.small_envelope()["entries"]["main"]
+                .get("grammar")
+                .is_none(),
+            "the door does not assemble the whole tree"
+        );
+        assert!(
+            packed.whole_envelope.get().is_none(),
+            "the whole tree stays unassembled"
+        );
+        assert_eq!(packed.entry_body_json("no-such-entry"), "{}");
+        let wire = packed.entry_grammar_json("main").expect("the grammar wire");
+        assert_eq!(
+            Some(wire),
+            json.entry_grammar_json("main"),
+            "the wire reads the same on both loads"
+        );
+        assert_eq!(packed.entry_grammar_json("no-such-entry"), None);
     }
 
     #[test]
