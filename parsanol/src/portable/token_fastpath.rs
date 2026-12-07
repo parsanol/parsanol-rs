@@ -9,7 +9,7 @@
 //! write, the spine bookkeeping, the next-boundary sanity (N) -- is
 //! part 2.
 //!
-//! ```
+//! ```text
 //! S  the caller's to prove: not fresh, one dirty region, a pending
 //!    shift, the switch on, and `grammar_ok` (passed in here)
 //! L  the edit lies STRICTLY inside one row of the shifted table
@@ -25,6 +25,17 @@ use crate::portable::read_marks::ReadMarks;
 use crate::portable::regex_cache;
 use crate::portable::string_shape;
 use crate::portable::token_leaf::LeafTable;
+
+/// The edit under test, in the coordinates the table and the marks
+/// were shifted INTO: `start` is stable, `old_length` is what the edit
+/// replaced, `delta` its length change (so the old end is
+/// `start + old_length` and the new end adds `delta`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FastEdit {
+    pub start: usize,
+    pub old_length: usize,
+    pub delta: i64,
+}
 
 /// What an accepted edit becomes: the one leaf and its new extent.
 #[allow(dead_code)] // constructed by the step (stage 4b, part 2)
@@ -48,7 +59,6 @@ pub(crate) struct FastPlan {
 /// (its scan stops at the closing quote and never reads past it).
 /// Everything else, and every failure, is `None`: the incumbent decides.
 #[allow(dead_code)] // called by the step (stage 4b, part 2)
-
 pub(crate) fn relex(grammar: &Grammar, atom: usize, input: &str, pos: usize) -> Option<usize> {
     let bytes = input.as_bytes();
     match grammar.atoms.get(atom)? {
@@ -90,20 +100,22 @@ pub(crate) fn relex(grammar: &Grammar, atom: usize, input: &str, pos: usize) -> 
 /// included, which the splice keeps marked when anything in it was
 /// read, so consulting before or after the splice is equally sound.
 #[allow(dead_code)] // called by the step (stage 4b, part 2)
-
 pub(crate) fn plan(
     grammar: &Grammar,
     grammar_ok: bool,
     table: &LeafTable,
     marks: Option<&ReadMarks>,
     input: &str,
-    es: usize,
-    ol: usize,
-    delta: i64,
+    edit: FastEdit,
 ) -> Option<FastPlan> {
     if !grammar_ok {
         return None;
     }
+    let FastEdit {
+        start: es,
+        old_length: ol,
+        delta,
+    } = edit;
     let ee = es + ol;
     // L: strictly inside one row. An insertion (`es == ee`) is inside
     // when it is not the row's own start.
@@ -246,7 +258,19 @@ mod tests {
         // The leaf "abcdef" at [3, 9) in slot 7.
         let table = table(&g, &[(7, 3, 6)], &[(0, 3, 9)]);
         // A same-length replacement of a byte by itself plans.
-        let plan = super::plan(&g, true, &table, None, "xx_abcdef_zz", 5, 1, 0).expect("a plan");
+        let plan = super::plan(
+            &g,
+            true,
+            &table,
+            None,
+            "xx_abcdef_zz",
+            FastEdit {
+                start: 5,
+                old_length: 1,
+                delta: 0,
+            },
+        )
+        .expect("a plan");
         assert_eq!(
             plan,
             FastPlan {
@@ -259,9 +283,45 @@ mod tests {
         // Any change to a literal's bytes breaks the match: the re-lex
         // refuses an insertion or a deletion inside it (the incumbent
         // then decides, and the tree changes anyway).
-        assert!(super::plan(&g, true, &table, None, "xx_abcQdef_zz", 5, 1, 1).is_none());
-        assert!(super::plan(&g, true, &table, None, "xx_abdef_zz", 5, 1, -1).is_none());
-        assert!(super::plan(&g, true, &table, None, "xx_abcdeQ_zz", 5, 1, 0).is_none());
+        assert!(super::plan(
+            &g,
+            true,
+            &table,
+            None,
+            "xx_abcQdef_zz",
+            FastEdit {
+                start: 5,
+                old_length: 1,
+                delta: 1
+            }
+        )
+        .is_none());
+        assert!(super::plan(
+            &g,
+            true,
+            &table,
+            None,
+            "xx_abdef_zz",
+            FastEdit {
+                start: 5,
+                old_length: 1,
+                delta: -1
+            }
+        )
+        .is_none());
+        assert!(super::plan(
+            &g,
+            true,
+            &table,
+            None,
+            "xx_abcdeQ_zz",
+            FastEdit {
+                start: 5,
+                old_length: 1,
+                delta: 0
+            }
+        )
+        .is_none());
     }
 
     #[test]
@@ -274,37 +334,145 @@ mod tests {
         );
         // L: an edit AT the leaf's start, or spanning its end, is not
         // strictly inside -- and neither is one past every leaf.
-        assert!(super::plan(&g, true, &table, None, "xx_abcdef_zz", 3, 1, 0).is_none());
+        assert!(super::plan(
+            &g,
+            true,
+            &table,
+            None,
+            "xx_abcdef_zz",
+            FastEdit {
+                start: 3,
+                old_length: 1,
+                delta: 0
+            }
+        )
+        .is_none());
         assert!(
-            super::plan(&g, true, &table, None, "xx_abcdef_zz", 8, 1, 0).is_none(),
+            super::plan(
+                &g,
+                true,
+                &table,
+                None,
+                "xx_abcdef_zz",
+                FastEdit {
+                    start: 8,
+                    old_length: 1,
+                    delta: 0
+                }
+            )
+            .is_none(),
             "ee == le"
         );
         assert!(
-            super::plan(&g, true, &table, None, "xx_abcdef_zz", 1, 1, 0).is_none(),
+            super::plan(
+                &g,
+                true,
+                &table,
+                None,
+                "xx_abcdef_zz",
+                FastEdit {
+                    start: 1,
+                    old_length: 1,
+                    delta: 0
+                }
+            )
+            .is_none(),
             "before the first leaf"
         );
         // C: the general-regex leaf (atom 2) is Unsafe whatever the edit.
         let cert = TokenCert::compute(&g);
         assert_eq!(cert.slot(2), SlotCert::Unsafe);
-        assert!(super::plan(&g, true, &table, None, "xx_abcdef_12zz", 13, 1, 0).is_none());
+        assert!(super::plan(
+            &g,
+            true,
+            &table,
+            None,
+            "xx_abcdef_12zz",
+            FastEdit {
+                start: 13,
+                old_length: 1,
+                delta: 0
+            }
+        )
+        .is_none());
         // S: the grammar-wide gate.
-        assert!(super::plan(&g, false, &table, None, "xx_abcdef_zz", 5, 1, 0).is_none());
+        assert!(super::plan(
+            &g,
+            false,
+            &table,
+            None,
+            "xx_abcdef_zz",
+            FastEdit {
+                start: 5,
+                old_length: 1,
+                delta: 0
+            }
+        )
+        .is_none());
         // R: the end identity -- an edit that changes the literal's shape
         // ("abcdeQ") makes the re-lex fail; one that still matches but
         // ends elsewhere cannot plan either.
-        assert!(super::plan(&g, true, &table, None, "xx_abcdeQ_zz", 5, 1, 1).is_none());
-        assert!(super::plan(&g, true, &table, None, "xx_abcdefQ_zz", 5, 1, 2).is_none());
+        assert!(super::plan(
+            &g,
+            true,
+            &table,
+            None,
+            "xx_abcdeQ_zz",
+            FastEdit {
+                start: 5,
+                old_length: 1,
+                delta: 1
+            }
+        )
+        .is_none());
+        assert!(super::plan(
+            &g,
+            true,
+            &table,
+            None,
+            "xx_abcdefQ_zz",
+            FastEdit {
+                start: 5,
+                old_length: 1,
+                delta: 2
+            }
+        )
+        .is_none());
         // U (O5): a failed attempt read the leaf's interior at byte 4.
         let mut marks = ReadMarks::new(16);
         marks.record(4, 5);
-        assert!(super::plan(&g, true, &table, Some(&marks), "xx_abcdef_zz", 5, 1, 0).is_none());
+        assert!(super::plan(
+            &g,
+            true,
+            &table,
+            Some(&marks),
+            "xx_abcdef_zz",
+            FastEdit {
+                start: 5,
+                old_length: 1,
+                delta: 0
+            }
+        )
+        .is_none());
         // ... while the common case does not: a ONE-BYTE literal (the
         // JSON `value` alternatives) failing at the leaf's start reads
         // that byte alone.
         let mut marks = ReadMarks::new(16);
         marks.record(3, 4);
         assert!(!marks.contested(3, 9));
-        assert!(super::plan(&g, true, &table, Some(&marks), "xx_abcdef_zz", 5, 1, 0).is_some());
+        assert!(super::plan(
+            &g,
+            true,
+            &table,
+            Some(&marks),
+            "xx_abcdef_zz",
+            FastEdit {
+                start: 5,
+                old_length: 1,
+                delta: 0
+            }
+        )
+        .is_some());
         // A multi-byte literal failing there reads its whole pattern,
         // which reaches inside the leaf: contested (conservative).
         let mut marks = ReadMarks::new(16);
@@ -321,8 +489,19 @@ mod tests {
         let table = table(&g, &[(slot, 2, 8)], &[(named, 2, 10)]);
         // Typing "XY" inside the string body (delta +2): the kernel
         // grows to [2, 12).
-        let plan =
-            super::plan(&g, true, &table, None, "  \"abXY\\ncd\" ", 5, 0, 2).expect("a plan");
+        let plan = super::plan(
+            &g,
+            true,
+            &table,
+            None,
+            "  \"abXY\\ncd\" ",
+            FastEdit {
+                start: 5,
+                old_length: 0,
+                delta: 2,
+            },
+        )
+        .expect("a plan");
         assert_eq!(
             plan,
             FastPlan {
@@ -333,12 +512,48 @@ mod tests {
             }
         );
         // Deleting the "ab" body (delta -2) plans the same way.
-        let plan = super::plan(&g, true, &table, None, "  \"\\ncd\" ", 3, 2, -2).expect("a plan");
+        let plan = super::plan(
+            &g,
+            true,
+            &table,
+            None,
+            "  \"\\ncd\" ",
+            FastEdit {
+                start: 3,
+                old_length: 2,
+                delta: -2,
+            },
+        )
+        .expect("a plan");
         assert_eq!(plan.length, 6);
         // Typing a quote INSIDE the string changes the kernel's shape:
         // the scan stops at the early quote, the end identity refuses.
-        assert!(super::plan(&g, true, &table, None, "  \"ab\"\\ncd\" ", 5, 0, 1).is_none());
+        assert!(super::plan(
+            &g,
+            true,
+            &table,
+            None,
+            "  \"ab\"\\ncd\" ",
+            FastEdit {
+                start: 5,
+                old_length: 0,
+                delta: 1
+            }
+        )
+        .is_none());
         // Breaking the escape form: the scan fails to close.
-        assert!(super::plan(&g, true, &table, None, "  \"ab\\zcd\" ", 6, 1, 0).is_none());
+        assert!(super::plan(
+            &g,
+            true,
+            &table,
+            None,
+            "  \"ab\\zcd\" ",
+            FastEdit {
+                start: 6,
+                old_length: 1,
+                delta: 0
+            }
+        )
+        .is_none());
     }
 }
