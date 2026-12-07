@@ -63,14 +63,20 @@ impl LeafTable {
         records: &[(usize, u32, u32)],
         cert: impl Fn(usize) -> SlotCert,
     ) -> Self {
+        // Pair by span in one pass: the FIRST certified record for a
+        // span is the producer (record order is innermost first), so a
+        // span is keyed once and never overwritten. O(leaves + records).
+        let mut producers: std::collections::HashMap<(u32, u32), usize> =
+            std::collections::HashMap::with_capacity(records.len());
+        for &(atom, start, end) in records {
+            if cert(atom).is_rigid() {
+                producers.entry((start, end)).or_insert(atom);
+            }
+        }
         let mut rows: Vec<LeafRow> = leaves
             .into_iter()
             .map(|(slot, offset, length)| {
-                let end = offset + length;
-                let producer = records
-                    .iter()
-                    .find(|&&(atom, start, e)| start == offset && e == end && cert(atom).is_rigid())
-                    .map(|&(atom, _, _)| atom);
+                let producer = producers.get(&(offset, offset + length)).copied();
                 LeafRow {
                     offset,
                     length,
@@ -83,6 +89,20 @@ impl LeafTable {
             .collect();
         rows.sort_unstable_by_key(|row| row.offset);
         Self { rows }
+    }
+
+    /// The arena's span shift, applied to the rows: every leaf at or
+    /// past `stale_start` moved by `delta` (the same rule as
+    /// `AstArena::shift_input_refs`), so the rows stay the tree's.
+    /// Order-stable; a strictly-inside edit changes no length here (the
+    /// fast path's own step rewrites the one edited row).
+    pub fn shift(&mut self, stale_start: u32, delta: i64) {
+        for row in &mut self.rows {
+            if row.offset >= stale_start {
+                row.offset = ((row.offset as i64) + delta).max(0) as u32;
+            }
+        }
+        self.rows.sort_unstable_by_key(|row| row.offset);
     }
 
     /// The rows, sorted by offset.
@@ -161,6 +181,28 @@ mod tests {
         let table = LeafTable::seed([(1, 4, 2)], &[(7usize, 4u32, 7u32)], cert);
         assert_eq!(table.rows()[0].cert, SlotCert::Unsafe);
         assert_eq!(table.rows()[0].producer, usize::MAX);
+    }
+
+    #[test]
+    fn the_shift_moves_the_suffix_rows_and_keeps_the_order() {
+        let table = LeafTable::seed(
+            [(1, 0, 2), (2, 2, 2), (3, 4, 2)],
+            &[(7, 0, 2), (8, 2, 4)],
+            cert,
+        );
+        let mut table = table;
+        table.shift(2, 3);
+        let offsets: Vec<(u32, u32, u32)> = table
+            .rows()
+            .iter()
+            .map(|r| (r.offset, r.length, r.slot))
+            .collect();
+        assert_eq!(offsets, vec![(0, 2, 1), (5, 2, 2), (7, 2, 3)]);
+        assert_eq!(table.row_at(6).map(|r| r.slot), Some(2));
+        // A deletion moves the suffix back.
+        table.shift(5, -4);
+        let offsets: Vec<(u32, u32)> = table.rows().iter().map(|r| (r.offset, r.slot)).collect();
+        assert_eq!(offsets, vec![(0, 1), (1, 2), (3, 3)]);
     }
 
     #[test]
