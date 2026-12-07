@@ -1165,7 +1165,7 @@ mod tests {
         let leaf_a = arena.input_ref(10, 1);
         let leaf_b = arena.input_ref(20, 1);
         let (start, len) = arena.store_tagged_array(":t", &[leaf_a, leaf_b.clone(), AstNode::Nil]);
-        let slot_a = start as u32 + 1;
+        let slot_a = start + 1;
         let (hash_start, _) = arena.store_hash(&[(":k", leaf_b)]);
         let slot_h = hash_start | AstArena::INDEX_HASH;
         assert!(arena.set_leaf_length(slot_a, 7));
@@ -1173,8 +1173,18 @@ mod tests {
         assert_eq!(arena.leaf_offset(slot_a), Some(10));
         assert_eq!(arena.leaf_offset(slot_h), Some(20));
         let items = arena.get_array(start as usize, len as usize);
-        assert!(matches!(items[1], AstNode::InputRef { offset: 10, length: 7 }));
-        assert_eq!(arena.leaf_offset(start as u32 + 3), None, "the Nil slot holds no leaf");
+        assert!(matches!(
+            items[1],
+            AstNode::InputRef {
+                offset: 10,
+                length: 7
+            }
+        ));
+        assert_eq!(
+            arena.leaf_offset(start + 3),
+            None,
+            "the Nil slot holds no leaf"
+        );
         // A later span shift moves the rewritten leaf by its offset.
         arena.shift_input_refs(10, 2);
         assert_eq!(arena.leaf_offset(slot_a), Some(12));
