@@ -408,6 +408,7 @@ fn incremental_mode(artifact_path: &str, trace_path: &str, source_path: &str) {
 
         let t = Instant::now();
         let cpu0 = cpu_time_ns();
+        let fastpath_before = incr.spliced_fastpath();
         let result = incr
             .parse_with_edit_retained(&next, Edit::new(pos, del, ins.len()))
             .expect("incremental parse");
@@ -439,10 +440,17 @@ fn incremental_mode(artifact_path: &str, trace_path: &str, source_path: &str) {
         if !ok {
             identity_failures += 1;
         }
+        // The tier: F = the token-width fast path (one pool write), else
+        // the incumbent (a splice or a full parse).
         println!(
-            "{} {} {}",
+            "{} {} {} {}",
             i + 1,
             ns,
+            if incr.spliced_fastpath() > fastpath_before {
+                "F"
+            } else {
+                "i"
+            },
             if ok { "identity_ok" } else { "IDENTITY_FAIL" }
         );
         text = next;
