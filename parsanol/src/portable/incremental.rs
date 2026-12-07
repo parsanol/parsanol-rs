@@ -2065,6 +2065,7 @@ impl<'a> IncrementalParser<'a> {
                 self.read_marks.as_ref(),
                 input,
                 edit,
+                &self.span_specs,
             ) {
                 let mut detail = String::new();
                 if let Some(row) = self.leaf_table.row_at(es as u32) {
@@ -2178,6 +2179,7 @@ impl<'a> IncrementalParser<'a> {
             self.read_marks.as_ref(),
             input,
             edit,
+            &self.span_specs,
         )?;
         // N: the edited row's slot and the next row's each hold a leaf
         // at the offset the table names (a stale slot after a
@@ -2501,6 +2503,17 @@ impl<'a> IncrementalParser<'a> {
             if let Some((es, ee, delta)) = self.last_edit {
                 let __t = std::time::Instant::now();
                 if let Some(root) = self.try_fastpath(input, es, ee as usize, delta) {
+                    if fastpath_diag() {
+                        eprintln!(
+                            "FASTPATH-STEP total={}us guard={}us compact={}us invalidate={}us try={}us shift={}us es={es} delta={delta}",
+                            __inv_t0.elapsed().as_micros(),
+                            __guard_us,
+                            __compact_us,
+                            __p0.elapsed().as_micros(),
+                            __t.elapsed().as_micros(),
+                            __shift_us
+                        );
+                    }
                     if phases_level() >= 1 {
                         eprintln!(
                             "FASTPATH {}us es={es} delta={delta}",

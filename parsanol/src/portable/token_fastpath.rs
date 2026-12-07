@@ -26,6 +26,12 @@ use crate::portable::regex_cache;
 use crate::portable::string_shape;
 use crate::portable::token_leaf::LeafTable;
 
+/// The session's certified kernel atoms with their scan specs (computed
+/// once per grammar): the re-lex reads them instead of re-detecting the
+/// kernel on every step (a detection per call measured as most of the
+/// fast-path step).
+pub(crate) type SpanSpecs = [(usize, std::sync::Arc<string_shape::StringSpanSpec>)];
+
 /// The edit under test, in the coordinates the table and the marks
 /// were shifted INTO: `start` is stable, `old_length` is what the edit
 /// replaced, `delta` its length change (so the old end is
@@ -59,7 +65,13 @@ pub(crate) struct FastPlan {
 /// (its scan stops at the closing quote and never reads past it).
 /// Everything else, and every failure, is `None`: the incumbent decides.
 #[allow(dead_code)] // called by the step (stage 4b, part 2)
-pub(crate) fn relex(grammar: &Grammar, atom: usize, input: &str, pos: usize) -> Option<usize> {
+pub(crate) fn relex(
+    grammar: &Grammar,
+    atom: usize,
+    input: &str,
+    pos: usize,
+    span_specs: &SpanSpecs,
+) -> Option<usize> {
     let bytes = input.as_bytes();
     match grammar.atoms.get(atom)? {
         Atom::Str { pattern } => bytes
@@ -83,7 +95,12 @@ pub(crate) fn relex(grammar: &Grammar, atom: usize, input: &str, pos: usize) -> 
         // The scan's Err is the failure extent: the kernel did not
         // close where the leaf must.
         Atom::Named { atom: inner, .. } => {
-            string_shape::detect(grammar, *inner)?.scan(bytes, pos).ok()
+            let spec = match span_specs.iter().find(|&&(i, _)| i == atom) {
+                Some((_, spec)) => spec.clone(),
+                // Not memoized (a bare predicate call): detect here.
+                None => std::sync::Arc::new(string_shape::detect(grammar, *inner)?),
+            };
+            spec.scan(bytes, pos).ok()
         }
         _ => None,
     }
@@ -107,6 +124,7 @@ pub(crate) fn plan(
     marks: Option<&ReadMarks>,
     input: &str,
     edit: FastEdit,
+    span_specs: &SpanSpecs,
 ) -> Option<FastPlan> {
     if !grammar_ok {
         return None;
@@ -138,7 +156,7 @@ pub(crate) fn plan(
     }
     // R: the end identity. A different end means the producer's shape
     // changed (a quote typed inside the string, an escape broken).
-    let end = relex(grammar, row.producer, input, ls)?;
+    let end = relex(grammar, row.producer, input, ls, span_specs)?;
     if end != ((le as i64) + delta).max(0) as usize {
         return None;
     }
@@ -161,6 +179,7 @@ pub(crate) fn refusal(
     marks: Option<&ReadMarks>,
     input: &str,
     edit: FastEdit,
+    span_specs: &SpanSpecs,
 ) -> Option<&'static str> {
     let FastEdit {
         start: es,
@@ -188,7 +207,7 @@ pub(crate) fn refusal(
             return Some("U:contested");
         }
     }
-    match relex(grammar, row.producer, input, ls) {
+    match relex(grammar, row.producer, input, ls, span_specs) {
         None => Some("R:no-match"),
         Some(end) if end != ((le as i64) + delta).max(0) as usize => Some("R:end"),
         Some(_) => None,
@@ -271,30 +290,34 @@ mod tests {
     #[test]
     fn the_relex_is_the_producers_derivation_for_the_admitted_classes_only() {
         let g = literal_grammar();
-        assert_eq!(relex(&g, 0, "xxabcdef", 2), Some(8));
-        assert_eq!(relex(&g, 0, "abcdeg", 0), None);
+        assert_eq!(relex(&g, 0, "xxabcdef", 2, &[]), Some(8));
+        assert_eq!(relex(&g, 0, "abcdeg", 0, &[]), None);
         assert_eq!(
-            relex(&g, 0, "abcde", 0),
+            relex(&g, 0, "abcde", 0, &[]),
             None,
             "a pattern past the input fails"
         );
-        assert_eq!(relex(&g, 1, "a7b", 1), Some(2), "one class codepoint");
-        assert_eq!(relex(&g, 1, "axb", 1), None);
+        assert_eq!(relex(&g, 1, "a7b", 1, &[]), Some(2), "one class codepoint");
+        assert_eq!(relex(&g, 1, "axb", 1, &[]), None);
         assert_eq!(
-            relex(&g, 2, "a12", 1),
+            relex(&g, 2, "a12", 1, &[]),
             None,
             "a general regex is never admitted, matching or not"
         );
-        assert_eq!(relex(&g, 99, "abc", 0), None, "an index past the atoms");
+        assert_eq!(
+            relex(&g, 99, "abc", 0, &[]),
+            None,
+            "an index past the atoms"
+        );
     }
 
     #[test]
     fn the_relex_scans_a_certified_kernel_to_its_closing_quote() {
         let (g, named) = kernel_grammar();
         assert_eq!(SlotCert::Span, TokenCert::compute(&g).slot(named));
-        assert_eq!(relex(&g, named, "x\"ab\\ncd\"  ", 1), Some(9));
+        assert_eq!(relex(&g, named, "x\"ab\\ncd\"  ", 1, &[]), Some(9));
         // An unterminated kernel: the scan never finds the quote.
-        assert_eq!(relex(&g, named, "\"ab\\ncd", 0), None);
+        assert_eq!(relex(&g, named, "\"ab\\ncd", 0, &[]), None);
     }
 
     #[test]
@@ -314,6 +337,7 @@ mod tests {
                 old_length: 1,
                 delta: 0,
             },
+            &[],
         )
         .expect("a plan");
         assert_eq!(
@@ -338,7 +362,8 @@ mod tests {
                 start: 5,
                 old_length: 1,
                 delta: 1
-            }
+            },
+            &[]
         )
         .is_none());
         assert!(super::plan(
@@ -351,7 +376,8 @@ mod tests {
                 start: 5,
                 old_length: 1,
                 delta: -1
-            }
+            },
+            &[]
         )
         .is_none());
         assert!(super::plan(
@@ -364,7 +390,8 @@ mod tests {
                 start: 5,
                 old_length: 1,
                 delta: 0
-            }
+            },
+            &[]
         )
         .is_none());
     }
@@ -389,7 +416,8 @@ mod tests {
                 start: 3,
                 old_length: 1,
                 delta: 0
-            }
+            },
+            &[]
         )
         .is_none());
         assert!(
@@ -403,7 +431,8 @@ mod tests {
                     start: 8,
                     old_length: 1,
                     delta: 0
-                }
+                },
+                &[]
             )
             .is_none(),
             "ee == le"
@@ -419,7 +448,8 @@ mod tests {
                     start: 1,
                     old_length: 1,
                     delta: 0
-                }
+                },
+                &[]
             )
             .is_none(),
             "before the first leaf"
@@ -437,7 +467,8 @@ mod tests {
                 start: 13,
                 old_length: 1,
                 delta: 0
-            }
+            },
+            &[]
         )
         .is_none());
         // S: the grammar-wide gate.
@@ -451,7 +482,8 @@ mod tests {
                 start: 5,
                 old_length: 1,
                 delta: 0
-            }
+            },
+            &[]
         )
         .is_none());
         // R: the end identity -- an edit that changes the literal's shape
@@ -467,7 +499,8 @@ mod tests {
                 start: 5,
                 old_length: 1,
                 delta: 1
-            }
+            },
+            &[]
         )
         .is_none());
         assert!(super::plan(
@@ -480,7 +513,8 @@ mod tests {
                 start: 5,
                 old_length: 1,
                 delta: 2
-            }
+            },
+            &[]
         )
         .is_none());
         // U (O5): a failed attempt read the EDITED byte -- it could
@@ -497,7 +531,8 @@ mod tests {
                 start: 5,
                 old_length: 1,
                 delta: 0
-            }
+            },
+            &[]
         )
         .is_none());
         // A failed attempt read OTHER bytes of the leaf (byte 4, or the
@@ -515,7 +550,8 @@ mod tests {
                 start: 5,
                 old_length: 1,
                 delta: 0
-            }
+            },
+            &[]
         )
         .is_some());
         let mut marks = ReadMarks::new(16);
@@ -530,7 +566,8 @@ mod tests {
                 start: 5,
                 old_length: 1,
                 delta: 0
-            }
+            },
+            &[]
         )
         .is_some());
         // An extent reaching the edited byte from before it: refused.
@@ -546,7 +583,8 @@ mod tests {
                 start: 5,
                 old_length: 1,
                 delta: 0
-            }
+            },
+            &[]
         )
         .is_none());
         // The insertion cases are read_marks.rs's (`edit_read`): an
@@ -574,6 +612,7 @@ mod tests {
                 old_length: 0,
                 delta: 2,
             },
+            &[],
         )
         .expect("a plan");
         assert_eq!(
@@ -597,6 +636,7 @@ mod tests {
                 old_length: 2,
                 delta: -2,
             },
+            &[],
         )
         .expect("a plan");
         assert_eq!(plan.length, 6);
@@ -612,7 +652,8 @@ mod tests {
                 start: 5,
                 old_length: 0,
                 delta: 1
-            }
+            },
+            &[]
         )
         .is_none());
         // Breaking the escape form: the scan fails to close.
@@ -626,7 +667,8 @@ mod tests {
                 start: 6,
                 old_length: 1,
                 delta: 0
-            }
+            },
+            &[]
         )
         .is_none());
     }
