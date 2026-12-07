@@ -80,16 +80,24 @@ impl ReadMarks {
         self.marks[from..end].iter().any(|&byte| byte != 0)
     }
 
-    /// The edit's splice: the replaced span `[edit_start, edit_end_old)`
-    /// resets to `delta` zeros (the new bytes are unread; the old
-    /// marks there described bytes that no longer exist), and the
-    /// suffix — byte-identical, like the memo keys — shifts with the
-    /// array. `delta` may be negative (a deletion).
+    /// The edit's splice. The suffix — byte-identical, like the memo
+    /// keys — shifts with the array. The replaced span
+    /// `[edit_start, edit_end_old)` becomes the new bytes' span, and
+    /// that span INHERITS the old span's history: a failed attempt
+    /// that read inside the replaced span could flip to success on the
+    /// new bytes (obligation O5 -- THE case the marks exist for), so
+    /// when any old byte there was marked the whole new span is. A
+    /// stale mark only refuses, which is the safe direction; zeroing
+    /// the span would forget the attempt ever read there. An insertion
+    /// (an empty old span) brings no history: its bytes start unread.
+    /// `delta` may be negative (a deletion).
     pub(crate) fn splice(&mut self, edit_start: usize, edit_end_old: usize, delta: i64) {
         let end = edit_end_old.min(self.marks.len());
         let start = edit_start.min(end);
+        let read_before = self.marks[start..end].iter().any(|&byte| byte != 0);
+        let fill = u8::from(read_before);
         self.marks
-            .splice(start..end, std::iter::repeat_n(0u8, delta.max(0) as usize));
+            .splice(start..end, std::iter::repeat_n(fill, delta.max(0) as usize));
     }
 
     /// A cold full parse: the document history starts over. The audit
@@ -171,36 +179,63 @@ mod tests {
     }
 
     #[test]
-    fn the_splice_resets_the_replaced_span_and_shifts_the_suffix() {
+    fn the_splice_shifts_the_suffix_and_the_replaced_span_inherits_its_marks() {
         let seed = || {
             let mut marks = ReadMarks::new(10);
             marks.record(1, 2); // prefix
-            marks.record(4, 6); // the edit span
+            marks.record(5, 6); // INSIDE the edit span [4, 6): a failed attempt read byte 5
             marks.record(8, 9); // suffix
             marks
         };
-        // An insertion of 3 bytes at 3: everything at or past 3 shifts
-        // by 3.
+        // An insertion of 3 bytes at 3 (an empty old span: no history
+        // to inherit): everything at or past 3 shifts by 3, the new
+        // bytes start unread.
         let mut marks = seed();
         marks.splice(3, 3, 3);
-        assert_eq!(marks.positions(), vec![1, 7, 8, 11]);
+        assert_eq!(marks.positions(), vec![1, 8, 11]);
         assert_eq!(marks.len(), 13);
-        // A replace of [4, 6) with 3 bytes: the old span's marks die
-        // (its bytes are new), the suffix shifts by the net delta (+1).
+        // A replace of [4, 6) with 3 bytes: a failed attempt read
+        // byte 5, so the leaf stays contested -- the whole new span
+        // carries the mark (it may flip to success on the new bytes).
+        // The suffix shifts by the net delta (+1).
         let mut marks = seed();
         marks.splice(4, 6, 3);
-        assert_eq!(marks.positions(), vec![1, 9]);
+        assert_eq!(marks.positions(), vec![1, 4, 5, 6, 9]);
         assert_eq!(marks.len(), 11);
-        // A replace of [4, 6) with 1 byte: the suffix shifts by -1.
-        let mut marks = seed();
+        // A replace of an UNREAD span with 1 byte: nothing to inherit,
+        // the new byte is unread; the suffix shifts by -1.
+        let mut marks = ReadMarks::new(10);
+        marks.record(1, 2);
+        marks.record(8, 9);
         marks.splice(4, 6, 1);
         assert_eq!(marks.positions(), vec![1, 7]);
         assert_eq!(marks.len(), 9);
-        // The old marks inside a re-spliced span do not resurface.
+        // A deletion of the read span [4, 6): the leaf lost its
+        // interior; the suffix shifts back and nothing resurfaces.
         let mut marks = seed();
         marks.splice(4, 6, 0);
         assert_eq!(marks.positions(), vec![1, 6]);
         assert_eq!(marks.len(), 8);
+    }
+
+    /// The O5 construct end to end on the array: the leaf [3, 9) with
+    /// a failed attempt that read its byte 5; an edit strictly inside
+    /// the leaf at [5, 6) keeps the leaf contested on the new bytes.
+    #[test]
+    fn an_edit_inside_a_leaf_the_attempts_read_keeps_it_contested() {
+        let mut marks = ReadMarks::new(12);
+        marks.record(3, 9); // the design's `Str "{\"aX"` reading into the kernel
+        assert!(marks.contested(3, 9));
+        // Replace byte 5 (one byte for three): the leaf is now [3, 11).
+        marks.splice(5, 6, 3);
+        assert!(marks.contested(3, 11));
+        // The common case stays clear: a first-byte failure at a leaf's
+        // start never contests it, before or after an edit inside.
+        let mut marks = ReadMarks::new(12);
+        marks.record(3, 4);
+        assert!(!marks.contested(3, 9));
+        marks.splice(5, 6, 0);
+        assert!(!marks.contested(3, 8));
     }
 
     #[test]

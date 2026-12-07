@@ -4724,7 +4724,10 @@ mod edit_sequence_tests {
     fn shift_marked(marked: &mut std::collections::BTreeSet<usize>, edit: &Edit) {
         let end = edit.offset + edit.old_length;
         let delta = edit.delta();
-        *marked = marked
+        // The replaced span inherits its history (obligation O5): a
+        // read anywhere in it keeps the whole new span marked.
+        let read_before = (edit.offset..end).any(|p| marked.contains(&p));
+        let mut next: std::collections::BTreeSet<usize> = marked
             .iter()
             .filter(|&&p| p < edit.offset || p >= end)
             .map(|&p| {
@@ -4735,6 +4738,11 @@ mod edit_sequence_tests {
                 }
             })
             .collect();
+        if read_before {
+            let new_len = (edit.old_length as i64 + delta as i64).max(0) as usize;
+            next.extend(edit.offset..edit.offset + new_len);
+        }
+        *marked = next;
     }
 
     /// Stage 3's differential spec: over an edit sequence, the
