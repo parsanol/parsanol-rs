@@ -354,6 +354,8 @@ pub struct IncrementalParser<'a> {
     leaf_table: crate::portable::token_leaf::LeafTable,
     leaf_table_exact: bool,
     token_fastpath: bool,
+    /// Steps the token-width fast path took (the S0 counter).
+    spliced_fastpath: usize,
 
     /// The edit end in NEW coordinates after the shift applied — the
     /// floor above which the parse's FRESH suffix entries stay
@@ -1453,6 +1455,7 @@ impl<'a> IncrementalParser<'a> {
             leaf_table: crate::portable::token_leaf::LeafTable::default(),
             leaf_table_exact: false,
             token_fastpath: std::env::var("PARG_TOKEN_FASTPATH").is_ok(),
+            spliced_fastpath: 0,
             applied_suffix_floor: usize::MAX,
             path_chain: Vec::new(),
             leaf_stash: Vec::new(),
@@ -1528,6 +1531,7 @@ impl<'a> IncrementalParser<'a> {
             leaf_table: crate::portable::token_leaf::LeafTable::default(),
             leaf_table_exact: false,
             token_fastpath: std::env::var("PARG_TOKEN_FASTPATH").is_ok(),
+            spliced_fastpath: 0,
             applied_suffix_floor: usize::MAX,
             path_chain: Vec::new(),
             leaf_stash: Vec::new(),
@@ -1962,6 +1966,85 @@ impl<'a> IncrementalParser<'a> {
         &self.leaf_table
     }
 
+    /// Steps the token-width fast path took (the S0 counter).
+    pub fn spliced_fastpath(&self) -> usize {
+        self.spliced_fastpath
+    }
+
+    /// The token-width fast path's step (stage 4b). The predicate
+    /// (S, L, C, U, R) is `token_fastpath::plan` over the exact table
+    /// and the marks; N checks the table against the arena before a
+    /// byte is written; the patch is the one leaf's length (its start
+    /// did not move, so the leaf index stays exact and every container
+    /// keeps its handle); the bookkeeping moves the item bounds above
+    /// the edit, which a parse would have re-recorded. `None` is a
+    /// refusal -- nothing was written -- and the incumbent decides.
+    fn try_fastpath(&mut self, input: &str, es: usize, ee: usize, delta: i64) -> Option<AstNode> {
+        if !self.cert.fastpath_ok() {
+            return None;
+        }
+        let index = self.leaf_table.row_index_at(es as u32)?;
+        let plan = crate::portable::token_fastpath::plan(
+            &self.grammar,
+            true,
+            &self.leaf_table,
+            self.read_marks.as_ref(),
+            input,
+            crate::portable::token_fastpath::FastEdit {
+                start: es,
+                old_length: ee - es,
+                delta,
+            },
+        )?;
+        // N: the edited row's slot and the next row's each hold a leaf
+        // at the offset the table names (a stale slot after a
+        // compaction, or a diverged table, refuses here).
+        let row = self.leaf_table.rows()[index];
+        let next = self.leaf_table.row_after(index).copied();
+        let coherent = |row: crate::portable::token_leaf::LeafRow| {
+            self.output_arena.leaf_offset(row.slot) == Some(row.offset)
+        };
+        if !coherent(row) || next.is_some_and(|next| !coherent(next)) {
+            return None;
+        }
+        // The patch.
+        if !self.output_arena.set_leaf_length(plan.slot, plan.length) {
+            return None;
+        }
+        self.output_arena.set_input(input.to_owned());
+        // The bookkeeping.
+        self.leaf_table.set_length_at(index, plan.length);
+        self.shift_item_bounds(ee, delta);
+        self.spliced_fastpath += 1;
+        self.dirty_tracker.clear();
+        self.last_root.clone()
+    }
+
+    /// The items' bounds at or above an edit's old end move by its
+    /// delta (the fast path re-records nothing: no parse ran). An item
+    /// containing the edit keeps its start and grows; items below stay.
+    fn shift_item_bounds(&mut self, ee: usize, delta: i64) {
+        let shifted = |value: u32| ((value as i64) + delta).max(0) as u32;
+        for run in &mut self.spine_runs {
+            for bound in run.3.iter_mut() {
+                if bound.0 as usize >= ee {
+                    bound.0 = shifted(bound.0);
+                }
+                if bound.1 as usize >= ee {
+                    bound.1 = shifted(bound.1);
+                }
+            }
+        }
+        for pair in self.path_chain.iter_mut().chain(self.body_chain.iter_mut()) {
+            if pair.0 as usize >= ee {
+                pair.0 = shifted(pair.0);
+            }
+            if pair.1 as usize >= ee {
+                pair.1 = shifted(pair.1);
+            }
+        }
+    }
+
     /// Seed the leaf table from the tree's live leaves paired with the
     /// session's leaf records by exact span (the innermost certified
     /// record is the producer; a leaf without one is `Unsafe`).
@@ -2148,6 +2231,9 @@ impl<'a> IncrementalParser<'a> {
                         if have_root {
                             self.last_root = roots.pop();
                         }
+                        // Every slot moved: the leaf table re-seeds from
+                        // the tree before it is consulted again.
+                        self.leaf_table_exact = false;
                         self.cache.remap_live_entries(&remap);
                         let (na, nh) = self.output_arena.pool_lens();
                         self.pool_live_estimate = na + nh;
@@ -2191,6 +2277,32 @@ impl<'a> IncrementalParser<'a> {
                     );
                 }
             }
+        }
+        // The token-width fast path (stage 4b): a single edit strictly
+        // inside one certified leaf is ONE pool write. Everything the
+        // step needs is already done -- the budget guard, the memo's
+        // edit registration, the marks splice, the arena's span shift
+        // -- and everything the incumbent builds next is skipped. A
+        // refusal (or a stale table) falls through to the incumbent.
+        if self.token_fastpath && single_region && !fresh && self.leaf_table_exact {
+            if let Some((es, ee, delta)) = self.last_edit {
+                let __t = std::time::Instant::now();
+                if let Some(root) = self.try_fastpath(input, es, ee as usize, delta) {
+                    if phases_level() >= 1 {
+                        eprintln!(
+                            "FASTPATH {}us es={es} delta={delta}",
+                            __t.elapsed().as_micros()
+                        );
+                    }
+                    return (Ok(root), before, self.cache.len());
+                }
+            }
+            // The incumbent runs: it re-derives leaves (a splice) or a
+            // whole tree (a non-fresh full parse), allocates new slots
+            // and may leave the old tree's slots dead. The table is
+            // stale until the step's end re-seeds it -- a stale table
+            // is never consulted.
+            self.leaf_table_exact = false;
         }
         let __invalidate_us = __p0.elapsed().as_micros();
         let __p1 = std::time::Instant::now();
@@ -3958,11 +4070,11 @@ impl<'a> IncrementalParser<'a> {
 
         if let Ok(ast) = &result {
             self.last_root = Some(ast.clone());
-            // A spliced step re-derives items (leaves may be added or
-            // removed), so the table re-seeds; a pure shift keeps it
-            // exact. (The fast-path step in stage 4b maintains the one
-            // edited row instead.)
-            if self.token_fastpath && (!self.leaf_table_exact || was_spliced) {
+            // An incumbent step that produced a tree re-seeds the table
+            // from it (leaves may have been added, removed or moved to
+            // new slots). The fast-path step returns before this and
+            // maintains its one row instead.
+            if self.token_fastpath {
                 self.reseed_leaf_table(ast);
             }
         }
@@ -4659,6 +4771,240 @@ mod edit_sequence_tests {
             .collect();
         assert_eq!(before, after);
         assert!(inc.leaf_table_exact);
+    }
+
+    /// A JSON-shaped list whose spine items carry a certified string
+    /// kernel: `"s0","s1",` ... The kernel's leaf is the Named rule's
+    /// one input reference (a Span).
+    fn string_list_grammar() -> Grammar {
+        let mut g = Grammar::new();
+        let quote = g.add_atom(Atom::Str {
+            pattern: "\"".to_string(),
+        });
+        let plain = g.add_atom(Atom::Re {
+            pattern: "[^\"\\\\]".to_string(),
+        });
+        let esc = g.add_atom(Atom::Str {
+            pattern: "\\".to_string(),
+        });
+        let n = g.add_atom(Atom::Str {
+            pattern: "n".to_string(),
+        });
+        let escape_pair = g.add_atom(Atom::Sequence {
+            atoms: vec![esc, n],
+        });
+        let interior = g.add_atom(Atom::Alternative {
+            atoms: vec![plain, escape_pair],
+        });
+        let rep = g.add_atom(Atom::Repetition {
+            atom: interior,
+            min: 0,
+            max: None,
+            tag: crate::portable::grammar::RepetitionTag::Repetition,
+        });
+        let body = g.add_atom(Atom::Sequence {
+            atoms: vec![quote, rep, quote],
+        });
+        let string = g.add_atom(Atom::Named {
+            name: "string".to_string(),
+            atom: body,
+        });
+        let comma = g.add_atom(Atom::Str {
+            pattern: ",".to_string(),
+        });
+        let item = g.add_atom(Atom::Sequence {
+            atoms: vec![string, comma],
+        });
+        let root = g.add_atom(Atom::Repetition {
+            atom: item,
+            min: 0,
+            max: None,
+            tag: crate::portable::grammar::RepetitionTag::Repetition,
+        });
+        g.root = root;
+        g
+    }
+
+    fn retained_root(inc: &IncrementalParser) -> AstNode {
+        inc.last_root.clone().expect("a retained tree")
+    }
+
+    /// A LOGICAL tree: leaves as their text, containers as their shape
+    /// -- never a pool index (an in-place patch and a re-store land on
+    /// different slots for the same tree).
+    fn logical(node: &AstNode, arena: &AstArena, input: &str, out: &mut Vec<String>) {
+        match node {
+            AstNode::InputRef { offset, length } => {
+                out.push(input[*offset as usize..(*offset + *length) as usize].to_string())
+            }
+            AstNode::Array { pool_index, length } => {
+                out.push("[".to_string());
+                for child in arena.array_iter(*pool_index as usize, *length as usize) {
+                    logical(child, arena, input, out);
+                }
+                out.push("]".to_string());
+            }
+            AstNode::Hash { pool_index, length } => {
+                out.push("{".to_string());
+                for (key, value) in arena.get_hash_items(*pool_index as usize, *length as usize) {
+                    out.push(key);
+                    logical(&value, arena, input, out);
+                }
+                out.push("}".to_string());
+            }
+            other => out.push(format!("{other:?}")),
+        }
+    }
+
+    /// A cold parse's logical tree (the reference side).
+    fn cold_tree(grammar: &Grammar, input: &str) -> Option<Vec<String>> {
+        let mut arena = AstArena::new();
+        let mut parser = PortableParser::new(grammar, input, &mut arena);
+        let root = parser.parse().ok()?;
+        let mut out = Vec::new();
+        logical(&root, &arena, input, &mut out);
+        Some(out)
+    }
+
+    fn logical_tree(inc: &IncrementalParser, input: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        logical(&retained_root(inc), inc.retained_arena(), input, &mut out);
+        out
+    }
+
+    /// Stage 4b's gate: with the fast path on, an edit sequence inside
+    /// the kernel strings takes the fast-path step every time, and the
+    /// tree after every step equals the incumbent's (the switch off)
+    /// and a cold full parse's -- identity 0. Edits that change a
+    /// kernel's shape (a quote typed inside) fall back and still agree.
+    #[test]
+    fn the_fast_path_step_keeps_the_tree_identical_to_the_incumbent_and_a_cold_parse() {
+        let grammar = string_list_grammar();
+        let mut input: String = (0..40).map(|i| format!("\"s{}\",", i)).collect();
+        let mut fast = IncrementalParser::owned(grammar.clone());
+        fast.set_token_fastpath(true);
+        assert!(
+            fast.token_fastpath_ok(),
+            "the list grammar carries no refusing feature"
+        );
+        fast.parse_retained(&input).expect("initial parse (fast)");
+        let mut slow = IncrementalParser::owned(grammar.clone());
+        slow.parse_retained(&input)
+            .expect("initial parse (incumbent)");
+        let mut reference = Vec::new();
+        let mut cold = AstArena::new();
+        let mut parser = PortableParser::new(&grammar, &input, &mut cold);
+        logical(
+            &parser.parse().expect("initial reference"),
+            &cold,
+            &input,
+            &mut reference,
+        );
+        let flat = |inc: &IncrementalParser, input: &str| logical_tree(inc, input);
+        assert_eq!(flat(&fast, &input), reference);
+        assert_eq!(flat(&slow, &input), reference);
+
+        // Typing inside the strings: one character inserted, one
+        // replaced, one deleted per string, each strictly inside the
+        // kernel.
+        let mut fired = 0usize;
+        for i in 0..40usize {
+            // The string i starts at i * 5 + 1 ("sN", is 5 bytes for
+            // N < 10 and 6 for N >= 10): locate it by search instead.
+            let nth = input
+                .match_indices("\"")
+                .nth(2 * i)
+                .expect("the opening quote")
+                .0;
+            let open = nth + 1;
+            let close = input[open..].find('"').expect("the closing quote") + open;
+            assert!(close - open >= 2);
+            let edits = [
+                (Edit::insert(open + 1, 1), "X"),
+                (Edit::replace(open + 1, 1, 1), "Y"),
+                (Edit::delete(open + 1, 1), ""),
+            ];
+            for (edit, inserted) in edits {
+                let before = fast.spliced_fastpath();
+                match edit.old_length {
+                    0 => input.insert_str(edit.offset, inserted),
+                    l if l == edit.new_length => {
+                        input.replace_range(edit.offset..edit.offset + l, inserted)
+                    }
+                    l => input.replace_range(edit.offset..edit.offset + l, ""),
+                }
+                fast.parse_with_edit_retained(&input, edit)
+                    .expect("fast step parses");
+                slow.parse_with_edit_retained(&input, edit)
+                    .expect("incumbent step parses");
+                let reference = cold_tree(&grammar, &input).expect("reference parses");
+                assert_eq!(
+                    flat(&fast, &input),
+                    reference,
+                    "fast path diverged at string {i} ({edit:?})"
+                );
+                assert_eq!(
+                    flat(&slow, &input),
+                    reference,
+                    "incumbent diverged at string {i}"
+                );
+                assert_eq!(
+                    fast.spliced_fastpath(),
+                    before + 1,
+                    "the step inside string {i} ({edit:?}) did not take the fast path"
+                );
+                fired += 1;
+            }
+        }
+        assert_eq!(fired, 120);
+
+        // An edit that changes a kernel's SHAPE -- a quote typed inside
+        // the string -- is refused by the end identity, falls back to
+        // the incumbent, and the trees still agree (the tree changes:
+        // one string becomes two).
+        let open = input.find('"').expect("a quote") + 1;
+        let edit = Edit::insert(open + 1, 1);
+        let before = fast.spliced_fastpath();
+        input.insert(open + 1, '"');
+        let r_fast = fast.parse_with_edit_retained(&input, edit);
+        let r_slow = slow.parse_with_edit_retained(&input, edit);
+        let reference = cold_tree(&grammar, &input);
+        match (&reference, &r_fast, &r_slow) {
+            (Some(reference), Ok(_), Ok(_)) => {
+                assert_eq!(flat(&fast, &input), *reference);
+                assert_eq!(flat(&slow, &input), *reference);
+            }
+            (None, Err(_), Err(_)) => {}
+            other => panic!("acceptance mismatch on the shape edit: {other:?}"),
+        }
+        assert_eq!(
+            fast.spliced_fastpath(),
+            before,
+            "a shape change never takes the fast path"
+        );
+
+        // Back to a parseable document for the table check: undo the
+        // quote. Then the fast path's table names the tree's leaves.
+        input.replace_range(open + 1..open + 2, "");
+        let undo = Edit::delete(open + 1, 1);
+        fast.parse_with_edit_retained(&input, undo)
+            .expect("undo parses");
+        let mut leaves = Vec::new();
+        leaf_slots_of(fast.retained_arena(), &retained_root(&fast), &mut leaves);
+        let table_leaves: Vec<_> = fast
+            .leaf_table()
+            .rows()
+            .iter()
+            .map(|row| (row.slot, row.offset, row.length))
+            .collect();
+        let mut sorted = leaves.clone();
+        sorted.sort_by_key(|&(slot, offset, _)| (offset, slot));
+        let mut table_sorted = table_leaves.clone();
+        table_sorted.sort_by_key(|&(slot, offset, _)| (offset, slot));
+        assert_eq!(
+            table_sorted, sorted,
+            "the fast-path steps kept the table exact"
+        );
     }
 
     /// The recording sites' extents, pinned end to end (the
