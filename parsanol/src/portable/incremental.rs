@@ -2068,7 +2068,7 @@ impl<'a> IncrementalParser<'a> {
                 &self.span_specs,
             ) {
                 let mut detail = String::new();
-                if let Some(row) = self.leaf_table.row_at(es as u32) {
+                if let Some(row) = self.leaf_table.effective_row_at(es as u32) {
                     let atom = self.grammar.atoms.get(row.producer).map(|a| match a {
                         crate::portable::grammar::Atom::Re { pattern } => format!("Re({pattern})"),
                         crate::portable::grammar::Atom::Str { pattern } => {
@@ -2185,7 +2185,7 @@ impl<'a> IncrementalParser<'a> {
         // at the offset the table names (a stale slot after a
         // compaction, or a diverged table, refuses here).
         let row = self.leaf_table.row_at_index(index);
-        let next = self.leaf_table.row_after(index);
+        let next = self.leaf_table.effective_row_after(index);
         let coherent = |row: crate::portable::token_leaf::LeafRow| {
             self.output_arena.leaf_offset(row.slot) == Some(row.offset)
         };
@@ -4954,11 +4954,16 @@ mod edit_sequence_tests {
 
             // Every row answers for its own span.
             for &(slot, offset, length) in &table_rows {
-                let row = inc.leaf_table().row_at(offset).expect("its own row");
+                let row = inc
+                    .leaf_table()
+                    .effective_row_at(offset)
+                    .expect("its own row");
                 assert_eq!((row.slot, row.offset, row.length), (slot, offset, length));
                 if length > 1 {
                     assert_eq!(
-                        inc.leaf_table().row_at(offset + length - 1).map(|r| r.slot),
+                        inc.leaf_table()
+                            .effective_row_at(offset + length - 1)
+                            .map(|r| r.slot),
                         Some(slot)
                     );
                 }
