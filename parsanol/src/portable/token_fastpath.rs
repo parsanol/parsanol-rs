@@ -137,7 +137,7 @@ pub(crate) fn plan(
     let ee = es + ol;
     // L: strictly inside one row. An insertion (`es == ee`) is inside
     // when it is not the row's own start.
-    let row = table.row_at(es as u32)?;
+    let row = table.effective_row_at(es as u32)?;
     let ls = row.offset as usize;
     let le = ls + row.length as usize;
     if !(ls < es && ee < le) {
@@ -189,7 +189,7 @@ pub(crate) fn refusal(
     if !grammar_ok {
         return Some("S:grammar");
     }
-    let Some(row) = table.row_at(es as u32) else {
+    let Some(row) = table.effective_row_at(es as u32) else {
         return Some("L:no-row");
     };
     let (ls, le) = (

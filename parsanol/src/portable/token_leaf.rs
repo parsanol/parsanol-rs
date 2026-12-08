@@ -194,6 +194,13 @@ impl LeafTable {
         self.rows[index].cert = cert;
     }
 
+    /// The rows, sorted by offset, in the table's STORED coordinates --
+    /// before any pending shift (the step defers shifts; the engine reads
+    /// the current coordinates through the `effective_` readers).
+    pub fn rows(&self) -> &[LeafRow] {
+        &self.rows
+    }
+
     /// The rows, sorted by offset, in the current coordinates (the
     /// pending shifts applied; tests and diagnostics).
     pub fn effective_rows(&self) -> Vec<LeafRow> {
@@ -219,15 +226,36 @@ impl LeafTable {
         (offset < self.key(row) + row.length).then_some(last)
     }
 
-    /// The row CONTAINING `offset` (the edit point's leaf), in the
-    /// current coordinates.
-    pub fn row_at(&self, offset: u32) -> Option<LeafRow> {
+    /// The row CONTAINING `offset` in the table's stored coordinates
+    /// (before any pending shift).
+    pub fn row_at(&self, offset: u32) -> Option<&LeafRow> {
+        let index = self.rows.binary_search_by_key(&offset, |row| row.offset);
+        let index = match index {
+            Ok(index) => index,
+            Err(0) => return None,
+            Err(insert) => insert - 1,
+        };
+        let row = &self.rows[index];
+        (offset < row.offset + row.length).then_some(row)
+    }
+
+    /// The row CONTAINING `offset` (the edit point's leaf) in the CURRENT
+    /// coordinates -- what the fast path consults.
+    pub fn effective_row_at(&self, offset: u32) -> Option<LeafRow> {
         Some(self.row_at_index(self.row_index_at(offset)?))
     }
 
     /// The row after the one at `index` (the next boundary, sorted by
-    /// offset), in the current coordinates.
-    pub fn row_after(&self, index: usize) -> Option<LeafRow> {
+    /// offset) in the table's stored coordinates.
+    pub fn row_after(&self, index: usize) -> Option<&LeafRow> {
+        let end = self.rows[index].offset + self.rows[index].length;
+        self.rows[index + 1..].iter().find(|row| row.offset >= end)
+    }
+
+    /// The row after the one at `index` (the next boundary, sorted by
+    /// offset) in the CURRENT coordinates -- what the fast path's
+    /// boundary check reads.
+    pub fn effective_row_after(&self, index: usize) -> Option<LeafRow> {
         let end = self.key(&self.rows[index]) + self.rows[index].length;
         self.rows[index + 1..]
             .iter()
@@ -284,10 +312,10 @@ mod tests {
             "the certified frame wins over the earlier unsafe one"
         );
         assert_eq!(table.effective_rows()[1].cert, SlotCert::Lit);
-        assert_eq!(table.row_at(5).map(|row| row.slot), Some(2));
-        assert_eq!(table.row_at(6).map(|row| row.slot), Some(2));
-        assert_eq!(table.row_at(11).map(|row| row.slot), Some(2));
-        assert_eq!(table.row_at(15), None);
+        assert_eq!(table.effective_row_at(5).map(|row| row.slot), Some(2));
+        assert_eq!(table.effective_row_at(6).map(|row| row.slot), Some(2));
+        assert_eq!(table.effective_row_at(11).map(|row| row.slot), Some(2));
+        assert_eq!(table.effective_row_at(15), None);
         assert!(!table.all_certified());
     }
 
@@ -296,7 +324,7 @@ mod tests {
         let table = LeafTable::seed([(9, 3, 2)], &[], cert);
         assert_eq!(table.effective_rows()[0].cert, SlotCert::Unsafe);
         assert_eq!(table.effective_rows()[0].producer, usize::MAX);
-        assert_eq!(table.row_at(3).map(|row| row.length), Some(2));
+        assert_eq!(table.effective_row_at(3).map(|row| row.length), Some(2));
     }
 
     #[test]
@@ -322,7 +350,7 @@ mod tests {
             .map(|r| (r.offset, r.length, r.slot))
             .collect();
         assert_eq!(offsets, vec![(0, 2, 1), (5, 2, 2), (7, 2, 3)]);
-        assert_eq!(table.row_at(6).map(|r| r.slot), Some(2));
+        assert_eq!(table.effective_row_at(6).map(|r| r.slot), Some(2));
         // A deletion moves the suffix back.
         table.shift(5, -4);
         let offsets: Vec<(u32, u32)> = table
@@ -332,11 +360,14 @@ mod tests {
             .collect();
         assert_eq!(offsets, vec![(0, 1), (1, 2), (3, 3)]);
         // Lookups see the current coordinates while the shifts pend.
-        assert_eq!(table.row_at(1).map(|r| r.slot), Some(2));
-        assert_eq!(table.row_at(0).map(|r| (r.slot, r.offset)), Some((1, 0)));
+        assert_eq!(table.effective_row_at(1).map(|r| r.slot), Some(2));
+        assert_eq!(
+            table.effective_row_at(0).map(|r| (r.slot, r.offset)),
+            Some((1, 0))
+        );
         // (The two artificial shifts made the rows overlap: the next row
         // starting at or after row 0's end [0, 2) is slot 3's at 3.)
-        assert_eq!(table.row_after(0).map(|r| r.offset), Some(3));
+        assert_eq!(table.effective_row_after(0).map(|r| r.offset), Some(3));
         // Many shifts materialize once and agree with the lookups.
         for i in 0..10 {
             table.shift(100 + i, 1);
