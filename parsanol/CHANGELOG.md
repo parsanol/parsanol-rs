@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- The token-width fast path is the default
+- The incumbent step repairs the leaf table item-scoped
 - The leaf table's public surface stays additive
 - The table's shift is deferred (token-width fast path)
 - The step reads the session's kernel specs; the seed pairs without a hash
