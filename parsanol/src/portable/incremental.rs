@@ -2033,7 +2033,7 @@ impl<'a> IncrementalParser<'a> {
         // scan reproduces its exact span -- the re-lex is that same scan
         // (obligation O1 for Span). Lazy, so no step pays for every leaf.
         {
-            let row = self.leaf_table.rows()[index];
+            let row = self.leaf_table.row_at_index(index);
             if row.producer == usize::MAX && !self.span_specs.is_empty() {
                 let (ls, le) = (
                     row.offset as usize,
@@ -2184,8 +2184,8 @@ impl<'a> IncrementalParser<'a> {
         // N: the edited row's slot and the next row's each hold a leaf
         // at the offset the table names (a stale slot after a
         // compaction, or a diverged table, refuses here).
-        let row = self.leaf_table.rows()[index];
-        let next = self.leaf_table.row_after(index).copied();
+        let row = self.leaf_table.row_at_index(index);
+        let next = self.leaf_table.row_after(index);
         let coherent = |row: crate::portable::token_leaf::LeafRow| {
             self.output_arena.leaf_offset(row.slot) == Some(row.offset)
         };
@@ -4939,7 +4939,7 @@ mod edit_sequence_tests {
 
             let table_rows: Vec<(u32, u32, u32)> = inc
                 .leaf_table()
-                .rows()
+                .effective_rows()
                 .iter()
                 .map(|row| (row.slot, row.offset, row.length))
                 .collect();
@@ -4969,11 +4969,11 @@ mod edit_sequence_tests {
         // (Lit); the key/value regexes are general, so Unsafe.
         let rigid = inc
             .leaf_table()
-            .rows()
+            .effective_rows()
             .iter()
             .filter(|r| r.cert.is_rigid())
             .count();
-        let unsafe_rows = inc.leaf_table().rows().len() - rigid;
+        let unsafe_rows = inc.leaf_table().effective_rows().len() - rigid;
         assert!(
             rigid > 0,
             "the literal leaves pair with a certified producer"
@@ -4984,14 +4984,14 @@ mod edit_sequence_tests {
         // The lazy consult: a table marked stale re-seeds to the same.
         let before: Vec<(u32, u32, u32)> = inc
             .leaf_table()
-            .rows()
+            .effective_rows()
             .iter()
             .map(|row| (row.slot, row.offset, row.length))
             .collect();
         inc.leaf_table_exact = false;
         let after: Vec<(u32, u32, u32)> = inc
             .leaf_table()
-            .rows()
+            .effective_rows()
             .iter()
             .map(|row| (row.slot, row.offset, row.length))
             .collect();
@@ -5219,7 +5219,7 @@ mod edit_sequence_tests {
         leaf_slots_of(fast.retained_arena(), &retained_root(&fast), &mut leaves);
         let table_leaves: Vec<_> = fast
             .leaf_table()
-            .rows()
+            .effective_rows()
             .iter()
             .map(|row| (row.slot, row.offset, row.length))
             .collect();

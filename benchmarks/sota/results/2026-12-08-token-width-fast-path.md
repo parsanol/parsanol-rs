@@ -60,6 +60,25 @@ until then the fast path ships opt-in. The lazy table shift (a monotonic
 transform applied at lookup, materialized at the re-seed) is the second
 lever for doc3, whose step is bounded by the arena shift.
 
+## 5. The deferred shift (rs#887)
+
+The step's largest slice after section 2 was the table's O(rows) shift
+pass (7 of 15 us on doc0; ~15 us on doc3's 15k rows). The shift is
+monotonic -- the rows below the edit stay, the rest move by one delta --
+so the rows stay sorted under it: `LeafTable` now keeps up to four
+pending shifts and applies them to a row's key at lookup (binary search
+included), materializing in one pass only when they accumulate.
+
+| step (internal, p50) | doc0 | doc3 |
+|---|---|---|
+| shift (arena + marks + table) | 7 -> **4 us** | 45 us (the arena's and the marks'; the table's pass is gone) |
+| `try` | 2 us | 21 us (the 152 KB `set_input` copy; the incumbent pays it too) |
+| total | 15 -> **12 us** | 128 us (tier F, external) |
+
+Identity 0 on both traces. On doc0 the fast-path step's own cost now sits
+at the design's band; the incumbent steps' re-seed (section 3) remains
+the blocker for the default flip on larger documents.
+
 Reproduce: `cd benchmarks/sota && PARG_TOKEN_FASTPATH=1 PARG_FASTPATH_DIAG=1
 runners/parsanol/target/release/run_parsanol incremental json-artifact.json
 corpora/traces/doc0-trace.json corpora/json/doc0.json` -- the per-step line
