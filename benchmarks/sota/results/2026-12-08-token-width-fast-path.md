@@ -79,6 +79,21 @@ Identity 0 on both traces. On doc0 the fast-path step's own cost now sits
 at the design's band; the incumbent steps' re-seed (section 3) remains
 the blocker for the default flip on larger documents.
 
+## 6. The quiet bake (load 4.5-4.9, three repetitions, rs#885 + rs#887)
+
+| p50 per step | fast path on (tier F) | control (switch off) | identity |
+|---|---|---|---|
+| doc0 (184 of 200 steps) | **10.0 / 12.5 / 13.2 us** | 28.7 / 30.3 / 33.3 us | 0 / 0 / 0 |
+| doc3 (170 of 200 steps) | **83.0 / 79.4 / 85.5 us** | 132.0 / 129.4 / 131.7 us | 0 / 0 / 0 |
+
+The fast-path step is **2.4-3.0x the incumbent's token step on doc0** and
+below criterion 1's 14.3 us (tree-sitter's ~12 us band), and 1.6x on doc3.
+The incumbent steps inside a fast-path session still pay the re-seed
+(doc0 ~260 us x 16, doc3 ~2.5 ms x 30): in TOTAL per 200 edits doc0 is a
+wash (6.4 vs 6.0 ms) and doc3 a net loss (89 vs 26 ms). So the stated p50
+criterion is met with the switch on, and the switch stays opt-in until the
+re-seed is incremental (section 4).
+
 Reproduce: `cd benchmarks/sota && PARG_TOKEN_FASTPATH=1 PARG_FASTPATH_DIAG=1
 runners/parsanol/target/release/run_parsanol incremental json-artifact.json
 corpora/traces/doc0-trace.json corpora/json/doc0.json` -- the per-step line
