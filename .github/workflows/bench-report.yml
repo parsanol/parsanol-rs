@@ -101,9 +101,12 @@ jobs:
           branch="bench-receipt/$stamp-$GITHUB_RUN_ID"
           gh api -X POST "repos/$repo/git/refs" \
             -f ref="refs/heads/$branch" -f sha="$GITHUB_SHA"
+          # The file exists on the branch (it is main's): the contents API
+          # names the blob it replaces.
+          blob="$(gh api "repos/$repo/contents/benchmarks/latest.md?ref=$branch" -q .sha)"
           gh api -X PUT "repos/$repo/contents/benchmarks/latest.md" \
             -f message="Bench receipt $stamp: refresh benchmarks/latest.md" \
-            -f content="$(base64 -w0 benchmarks/latest.md)" -f branch="$branch"
+            -f content="$(base64 -w0 benchmarks/latest.md)" -f branch="$branch" -f sha="$blob"
           gh api -X POST "repos/$repo/pulls" \
             -f title="Bench receipt $stamp" -f head="$branch" -f base="main" \
             -f body="The benchmark receipt (rs#463). The regression gate compared this run against the committed receipt's commit BUILT AND RUN IN THE SAME JOB (rs#884: runner-to-runner variance of +25..60% on \`ubuntu-latest\` dwarfs the 10% gate), and it ran green. The absolutes are this runner's; the next run's baseline is the commit recorded in the receipt."
