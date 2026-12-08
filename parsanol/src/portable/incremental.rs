@@ -539,6 +539,31 @@ struct SpliceOutcome {
     bridge: AstNode,
     tails: Vec<Vec<AstNode>>,
     deep: Option<DeepPatch>,
+    /// The tails whose roots this step re-derived (fresh pool
+    /// allocations) with their spans — a memo-hit tail changed
+    /// nothing. The bridge's fresh region is found by the walk (the
+    /// drop spans derive from the fresh leaves' extents), so the item
+    /// span itself is not needed.
+    fresh_tails: Vec<(u32, u32, AstNode)>,
+    /// This step's fresh records, absolute input coordinates in
+    /// recording order (bridge and deep paths alike). Empty refuses
+    /// the repair.
+    records: Vec<(usize, u32, u32)>,
+}
+
+/// What the item-scoped leaf-table repair needs at the step's end:
+/// the re-derived nodes (the bridge — for the deep surgery, the
+/// patched item — and the fresh tail atoms, the only nodes the repair
+/// walks), the fresh tails' spans, this step's fresh records, and the
+/// pool watermark the step started with.
+struct SpliceRepair {
+    /// The nodes this step re-derived (the bridge — for the deep
+    /// surgery, the patched container whose rebuilt members carry
+    /// fresh slots — and the fresh tails): the only nodes the repair
+    /// walks.
+    nodes: Vec<AstNode>,
+    records: Vec<(usize, u32, u32)>,
+    pool_before: (usize, usize),
 }
 
 /// One recorded spine run: `(body atom, run start, watched depth,
@@ -621,6 +646,150 @@ fn leaf_slots_of(arena: &AstArena, node: &AstNode, out: &mut Vec<(u32, u32, u32)
                     ));
                 } else {
                     leaf_slots_of(arena, child, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a container was allocated at or after the step's pool
+/// watermark: a child's slot sits at or above its container's pool
+/// index, so the container decides its subtree's freshness.
+fn fresh_rooted(node: &AstNode, wm: (usize, usize)) -> bool {
+    match node {
+        AstNode::Array { pool_index, .. } => (*pool_index as usize) >= wm.0,
+        AstNode::Hash { pool_index, .. } => (*pool_index as usize) >= wm.1,
+        _ => true,
+    }
+}
+
+/// A node's leaf span, by leftmost/rightmost descent only — O(depth),
+/// not O(subtree). None when the subtree holds no leaves.
+fn region_span(arena: &AstArena, node: &AstNode) -> Option<(u32, u32)> {
+    fn leaf(arena: &AstArena, node: &AstNode, last: bool) -> Option<(u32, u32)> {
+        // The pool iterators are opaque `impl Iterator` (not
+        // DoubleEnded), so the rightmost descent collects the run.
+        match node {
+            AstNode::InputRef { offset, length } => Some((*offset, *length)),
+            AstNode::Array { pool_index, length } => {
+                let items: Vec<&AstNode> = arena
+                    .array_iter(*pool_index as usize, *length as usize)
+                    .collect();
+                if last {
+                    items.into_iter().rev().find_map(|c| leaf(arena, c, last))
+                } else {
+                    items.into_iter().find_map(|c| leaf(arena, c, last))
+                }
+            }
+            AstNode::Hash { pool_index, length } => {
+                let items: Vec<&AstNode> = arena
+                    .hash_values(*pool_index as usize, *length as usize)
+                    .collect();
+                if last {
+                    items.into_iter().rev().find_map(|c| leaf(arena, c, last))
+                } else {
+                    items.into_iter().find_map(|c| leaf(arena, c, last))
+                }
+            }
+            _ => None,
+        }
+    }
+    let (first_off, _) = leaf(arena, node, false)?;
+    let last = leaf(arena, node, true)?;
+    Some((first_off, last.0 + last.1))
+}
+
+/// The re-derived region's leaf walk, in two phases. A CONTAINER
+/// descends when it was allocated at or after the step's pool
+/// watermark (fresh — this step's derivation, the deep surgery's
+/// rebuilt containers and copied leaf members included); an old
+/// container's subtree is untouched tree (its rows survive). Phase 1
+/// (`drops` None) collects the fresh leaves — their extents define
+/// the drop spans. Phase 2 (`Some`) additionally collects the
+/// restores: an old container under the walk descends ONLY when its
+/// own span intersects a drop span (a memo-hit subtree inside the
+/// re-derived stretch — its rows are dropped and restored here by
+/// slot); an old container's direct leaves restore only in-drop.
+fn region_walk(
+    arena: &AstArena,
+    node: &AstNode,
+    wm: (usize, usize),
+    drops: Option<&[(u32, u32)]>,
+    fresh: &mut Vec<(u32, u32, u32)>,
+    restore: &mut Vec<(u32, u32, u32)>,
+) {
+    let slot_fresh = |slot: u32| {
+        if slot & AstArena::INDEX_HASH != 0 {
+            ((slot & !AstArena::INDEX_HASH) as usize) >= wm.1
+        } else {
+            slot as usize >= wm.0
+        }
+    };
+    let in_drop =
+        |off: u32, spans: &[(u32, u32)]| spans.iter().any(|&(lo, hi)| off >= lo && off < hi);
+    match node {
+        AstNode::InputRef { .. } => {}
+        AstNode::Array { pool_index, length } => {
+            let start = *pool_index as usize;
+            for (i, child) in arena.array_iter(start, *length as usize).enumerate() {
+                let slot = (start + i) as u32;
+                match child {
+                    AstNode::InputRef { offset, length } => {
+                        if slot_fresh(slot) {
+                            fresh.push((slot, *offset, *length));
+                        } else if let Some(spans) = drops {
+                            if in_drop(*offset, spans) {
+                                restore.push((slot, *offset, *length));
+                            }
+                        }
+                    }
+                    other => {
+                        if !fresh_rooted(other, wm) {
+                            match drops {
+                                // Phase 1: the untouched bulk skips.
+                                None => continue,
+                                // Phase 2: descend only into a
+                                // memo-hit subtree the drop touches.
+                                Some(spans) => match region_span(arena, other) {
+                                    Some((lo, hi))
+                                        if spans.iter().any(|&(a, b)| lo < b && a < hi) => {}
+                                    _ => continue,
+                                },
+                            }
+                        }
+                        region_walk(arena, other, wm, drops, fresh, restore);
+                    }
+                }
+            }
+        }
+        AstNode::Hash { pool_index, length } => {
+            let start = *pool_index as usize;
+            for (i, child) in arena.hash_values(start, *length as usize).enumerate() {
+                let slot = ((start + i) as u32) | AstArena::INDEX_HASH;
+                match child {
+                    AstNode::InputRef { offset, length } => {
+                        if slot_fresh(slot) {
+                            fresh.push((slot, *offset, *length));
+                        } else if let Some(spans) = drops {
+                            if in_drop(*offset, spans) {
+                                restore.push((slot, *offset, *length));
+                            }
+                        }
+                    }
+                    other => {
+                        if !fresh_rooted(other, wm) {
+                            match drops {
+                                None => continue,
+                                Some(spans) => match region_span(arena, other) {
+                                    Some((lo, hi))
+                                        if spans.iter().any(|&(a, b)| lo < b && a < hi) => {}
+                                    _ => continue,
+                                },
+                            }
+                        }
+                        region_walk(arena, other, wm, drops, fresh, restore);
+                    }
                 }
             }
         }
@@ -2244,14 +2413,7 @@ impl<'a> IncrementalParser<'a> {
         let __t = std::time::Instant::now();
         let mut leaves: Vec<(u32, u32, u32)> = Vec::new();
         leaf_slots_of(&self.output_arena, root, &mut leaves);
-        let mut records: Vec<(usize, u32, u32)> = Vec::new();
-        for (run, (_, frames)) in self.spine_runs.iter().zip(self.leaf_stash.iter()) {
-            for (&(istart, _), items) in run.3.iter().zip(frames.iter()) {
-                for &(atom, ls, le) in items.iter() {
-                    records.push((atom as usize, istart + ls, istart + le));
-                }
-            }
-        }
+        let records = self.seed_records();
         let __t1 = std::time::Instant::now();
         let n_leaves = leaves.len();
         let n_records = records.len();
@@ -2268,6 +2430,259 @@ impl<'a> IncrementalParser<'a> {
                 n_records
             );
         }
+    }
+
+    /// Every record of the session's runs, absolute input coordinates
+    /// (the item-relative frames restored by their item's start), in
+    /// run order.
+    fn seed_records(&self) -> Vec<(usize, u32, u32)> {
+        let mut records: Vec<(usize, u32, u32)> = Vec::new();
+        for (run, (_, frames)) in self.spine_runs.iter().zip(self.leaf_stash.iter()) {
+            for (&(istart, _), items) in run.3.iter().zip(frames.iter()) {
+                for &(atom, ls, le) in items.iter() {
+                    records.push((atom as usize, istart + ls, istart + le));
+                }
+            }
+        }
+        records
+    }
+
+    /// The item-scoped table maintenance: the regions this splice
+    /// re-derived (the bridge item, the fresh sibling tails) drop
+    /// their old rows and re-pair from the step's fresh records;
+    /// memo-hit subtrees inside those regions are restored by slot;
+    /// everything outside the regions keeps its row. False = refused
+    /// (an anomaly in the walk or the diag cross-check): the caller
+    /// re-seeds the whole tree, which is always exact.
+    fn repair_leaf_table_region(&mut self, r: &SpliceRepair) -> bool {
+        // Phase 1: the fresh leaves define the drop spans — one span
+        // per leaf (its own span, +1 past the end so a leaf that
+        // merged, split or shrank against the boundary loses its old
+        // row too). No region-span drops: a rebuilt container's copied
+        // members sit far from the edit and must not enlarge it.
+        let mut probe_fresh: Vec<(u32, u32, u32)> = Vec::new();
+        let mut scratch: Vec<(u32, u32, u32)> = Vec::new();
+        for node in &r.nodes {
+            region_walk(
+                &self.output_arena,
+                node,
+                r.pool_before,
+                None,
+                &mut probe_fresh,
+                &mut scratch,
+            );
+        }
+        if probe_fresh.is_empty() {
+            // Nothing re-derived any leaf: the table stands.
+            self.leaf_table_exact = true;
+            return true;
+        }
+        let drops: Vec<(u32, u32)> = probe_fresh
+            .iter()
+            .map(|&(_, o, l)| (o, o + l + 1))
+            .collect();
+        // Phase 2: the fresh leaves and the restores under the known
+        // drops (a memo-hit subtree intersecting a drop span is
+        // enumerated here and restored by slot below).
+        let mut fresh: Vec<(u32, u32, u32)> = Vec::new();
+        let mut restore: Vec<(u32, u32, u32)> = Vec::new();
+        for node in &r.nodes {
+            region_walk(
+                &self.output_arena,
+                node,
+                r.pool_before,
+                Some(&drops),
+                &mut fresh,
+                &mut restore,
+            );
+        }
+        // The roots overlap (the deepest member hangs inside the
+        // rebuilt wrappers): the same leaf enumerates twice, and a
+        // twice-restored slot would find its row already consumed.
+        fresh.sort_unstable_by_key(|&(slot, _, _)| slot);
+        fresh.dedup_by_key(|&mut (slot, _, _)| slot);
+        restore.sort_unstable_by_key(|&(slot, _, _)| slot);
+        restore.dedup_by_key(|&mut (slot, _, _)| slot);
+        let dropped = self.leaf_table.drop_spans(&drops);
+        let fresh_n = fresh.len();
+        let restore_n = restore.len();
+        let mut by_slot: std::collections::HashMap<u32, crate::portable::token_leaf::LeafRow> =
+            dropped.iter().map(|row| (row.slot, *row)).collect();
+        let mut adds: Vec<crate::portable::token_leaf::LeafRow> =
+            Vec::with_capacity(fresh.len() + restore.len());
+        for (slot, offset, length) in restore {
+            match by_slot.remove(&slot) {
+                Some(row) if row.offset == offset && row.length == length => adds.push(row),
+                other => {
+                    if fastpath_diag() {
+                        eprintln!(
+                            "FP-RESTORE-MISS slot={slot} offset={offset} length={length} dropped-row={:?}",
+                            other.map(|row| (row.offset, row.length))
+                        );
+                    }
+                    return false;
+                }
+            }
+        }
+        for (slot, offset, length) in fresh {
+            let producer = r.records.iter().find_map(|&(atom, s, e)| {
+                (s == offset && e == offset + length && self.cert.slot(atom).is_rigid())
+                    .then_some(atom)
+            });
+            adds.push(crate::portable::token_leaf::LeafRow {
+                offset,
+                length,
+                slot,
+                cert: producer
+                    .map(|a| self.cert.slot(a))
+                    .unwrap_or(crate::portable::token_cert::SlotCert::Unsafe),
+                producer: producer.unwrap_or(usize::MAX),
+                run: None,
+            });
+        }
+        self.leaf_table.insert_sorted(adds);
+        self.leaf_table_exact = true;
+        if fastpath_diag() {
+            // The cross-check: a full re-seed into a shadow table must
+            // agree with the repaired table on every row (slot, span,
+            // producer). Any disagreement refuses the repair.
+            let mut leaves: Vec<(u32, u32, u32)> = Vec::new();
+            if let Some(root) = self.last_root.as_ref() {
+                leaf_slots_of(&self.output_arena, root, &mut leaves);
+            }
+            let cert = self.cert.clone();
+            let shadow = crate::portable::token_leaf::LeafTable::seed(
+                leaves,
+                &self.seed_records(),
+                |atom| cert.slot(atom),
+            );
+            let repaired = self.leaf_table.effective_rows();
+            let seeded = shadow.effective_rows();
+            let (mut i, mut j) = (0usize, 0usize);
+            let (mut extra, mut missing, mut stale, mut drift) = (0usize, 0usize, 0usize, 0usize);
+            while i < repaired.len() && j < seeded.len() {
+                match repaired[i].offset.cmp(&seeded[j].offset) {
+                    std::cmp::Ordering::Less => {
+                        extra += 1;
+                        if extra <= 4 {
+                            eprintln!(
+                                "  FP-REPAIR-EXTRA {:?}",
+                                (repaired[i].offset, repaired[i].length, repaired[i].slot)
+                            );
+                        }
+                        i += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        missing += 1;
+                        if missing <= 4 {
+                            eprintln!(
+                                "  FP-REPAIR-MISSING {:?}",
+                                (
+                                    seeded[j].offset,
+                                    seeded[j].length,
+                                    seeded[j].slot,
+                                    seeded[j].producer
+                                )
+                            );
+                        }
+                        j += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if repaired[i].slot != seeded[j].slot
+                            || repaired[i].length != seeded[j].length
+                        {
+                            stale += 1;
+                            if stale <= 2 {
+                                if let Some(root) = self.last_root.as_ref() {
+                                    let chain = Self::leaf_chain(
+                                        &self.output_arena,
+                                        root,
+                                        repaired[i].offset,
+                                        r.pool_before,
+                                    );
+                                    eprintln!(
+                                        "  FP-REPAIR-STALE at {} repaired {:?} seeded {:?} chain {:?}",
+                                        repaired[i].offset,
+                                        (repaired[i].slot, repaired[i].length),
+                                        (seeded[j].slot, seeded[j].length),
+                                        chain
+                                    );
+                                }
+                            }
+                        } else if repaired[i].producer != seeded[j].producer {
+                            // Benign: the consult lazily upgrades an
+                            // Unsafe row with the certified kernel's
+                            // producer; the seed never does.
+                            drift += 1;
+                        }
+                        i += 1;
+                        j += 1;
+                    }
+                }
+            }
+            extra += repaired.len() - i;
+            missing += seeded.len() - j;
+            let ok = extra == 0 && missing == 0 && stale == 0;
+            eprintln!(
+                "FP-REPAIR drops={} dropped={} fresh={} restore={} extra={extra} missing={missing} stale={stale} drift={drift} {}",
+                drops.len(),
+                dropped.len(),
+                fresh_n,
+                restore_n,
+                if ok { "ok" } else { "REFUSE" }
+            );
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Diagnostics: the container chain from `root` down to the leaf
+    /// holding `offset`, as (kind, pool index, fresh-at-watermark).
+    fn leaf_chain(
+        arena: &AstArena,
+        root: &AstNode,
+        offset: u32,
+        wm: (usize, usize),
+    ) -> Vec<(char, usize, bool)> {
+        fn descend(
+            arena: &AstArena,
+            node: &AstNode,
+            offset: u32,
+            wm: (usize, usize),
+            out: &mut Vec<(char, usize, bool)>,
+        ) -> bool {
+            match node {
+                AstNode::InputRef { offset: o, length } => *o <= offset && offset < *o + *length,
+                AstNode::Array { pool_index, length } => {
+                    let fresh = (*pool_index as usize) >= wm.0;
+                    out.push(('A', *pool_index as usize, fresh));
+                    for child in arena.array_iter(*pool_index as usize, *length as usize) {
+                        if descend(arena, child, offset, wm, out) {
+                            return true;
+                        }
+                    }
+                    out.pop();
+                    false
+                }
+                AstNode::Hash { pool_index, length } => {
+                    let fresh = (*pool_index as usize) >= wm.1;
+                    out.push(('H', *pool_index as usize, fresh));
+                    for child in arena.hash_values(*pool_index as usize, *length as usize) {
+                        if descend(arena, child, offset, wm, out) {
+                            return true;
+                        }
+                    }
+                    out.pop();
+                    false
+                }
+                _ => false,
+            }
+        }
+        let mut out = Vec::new();
+        descend(arena, root, offset, wm, &mut out);
+        out
     }
 
     /// (entries, max_entries, recycles-so-far) of the session's memo.
@@ -2397,6 +2812,11 @@ impl<'a> IncrementalParser<'a> {
         // its 16x backstop: on doc0 the pool grew 8.4k -> 30k over the
         // 200-step trace with no fire, and the shift paid for all of it
         // (9 -> 35 us per edit).
+        // The table's exactness at the step's start: compaction marks it
+        // stale (slots remapped) and only a full re-seed recovers that;
+        // the item-scoped repair is allowed only when the table was
+        // exact on entry.
+        let table_exact_at_start = self.leaf_table_exact;
         {
             let (pa, ph) = self.output_arena.pool_lens();
             if !self.pool_seeded {
@@ -2777,6 +3197,10 @@ impl<'a> IncrementalParser<'a> {
         });
 
         let __t = std::time::Instant::now();
+        // The step's pool watermark: nodes allocated from here on were
+        // derived by this step (the item-scoped table repair's
+        // fresh/old test); everything below is reused tree.
+        let pool_at_step = self.output_arena.pool_lens();
         let mut parser = super::parser::PortableParser::new_with_cache_in_place_and_analysis(
             &self.grammar,
             input,
@@ -3845,6 +4269,20 @@ impl<'a> IncrementalParser<'a> {
                     // between the bridge and the list's tail).
                     let s_pos = bounds.last().map(|b| b.1).unwrap_or(splice_pos);
                     let mut tails: Vec<Vec<AstNode>> = Vec::new();
+                    // The tails whose roots this step re-derived (fresh
+                    // pool allocations): their old rows die and the
+                    // item-scoped repair re-adds their leaves. A
+                    // memo-hit tail (an old root) changed nothing.
+                    let mut fresh_tails: Vec<(u32, u32, AstNode)> = Vec::new();
+                    let node_fresh = |n: &AstNode| match n {
+                        AstNode::Array { pool_index, .. } => {
+                            (*pool_index as usize) >= pool_at_step.0
+                        }
+                        AstNode::Hash { pool_index, .. } => {
+                            (*pool_index as usize) >= pool_at_step.1
+                        }
+                        _ => true,
+                    };
                     let mut tail_cursor = s_pos;
                     let mut tails_ok = true;
                     for step in spine.path.iter().rev() {
@@ -3859,6 +4297,13 @@ impl<'a> IncrementalParser<'a> {
                                 __tails_us += __t.elapsed().as_micros();
                                 match r {
                                     Ok(r) => {
+                                        if node_fresh(&r.value) {
+                                            fresh_tails.push((
+                                                tail_cursor as u32,
+                                                r.end_pos as u32,
+                                                r.value.clone(),
+                                            ));
+                                        }
                                         vals.push(r.value.clone());
                                         tail_cursor = r.end_pos;
                                     }
@@ -3926,6 +4371,34 @@ impl<'a> IncrementalParser<'a> {
                                 }
                             }
                         }
+                        // This step's fresh records (absolute, in
+                        // recording order): empty on the deep path and
+                        // when nothing re-recorded — both refuse the
+                        // item-scoped repair.
+                        let mut splice_records: Vec<(usize, u32, u32)> = Vec::new();
+                        // This step's fresh records (absolute, in
+                        // recording order): the bridge and the deep
+                        // surgery both re-derive the item through the
+                        // memo and record what missed. Empty (nothing
+                        // re-recorded, or unpaired sides) refuses the
+                        // item-scoped repair.
+                        let new_runs = std::mem::take(&mut parser.spine_records);
+                        let mut new_leaves = std::mem::take(&mut parser.leaf_records);
+                        if new_runs.len() == new_leaves.len() && !new_runs.is_empty() {
+                            splice_records = new_runs
+                                .iter()
+                                .zip(new_leaves.iter())
+                                .flat_map(|(run, (_, frames))| {
+                                    run.3.iter().zip(frames.iter()).flat_map(
+                                        move |(&(istart, _), items)| {
+                                            items.iter().map(move |&(atom, ls, le)| {
+                                                (atom as usize, istart + ls, istart + le)
+                                            })
+                                        },
+                                    )
+                                })
+                                .collect();
+                        }
                         if deep.is_none() {
                             // The level-0 bridge re-derived the item
                             // through the memo: the lists on the edit's
@@ -3938,8 +4411,6 @@ impl<'a> IncrementalParser<'a> {
                             // here left the next keystroke's walk with no
                             // candidate, so every later step took the
                             // bridge too (doc3: 133 of 200 steps).
-                            let new_runs = std::mem::take(&mut parser.spine_records);
-                            let mut new_leaves = std::mem::take(&mut parser.leaf_records);
                             if new_runs.len() != new_leaves.len() {
                                 // Unpaired: refuse the table rather than
                                 // trust either side of it.
@@ -3994,6 +4465,8 @@ impl<'a> IncrementalParser<'a> {
                             bridge: bridge.clone().unwrap_or(AstNode::Nil),
                             tails,
                             deep,
+                            fresh_tails,
+                            records: splice_records,
                         });
                     }
                 }
@@ -4001,11 +4474,17 @@ impl<'a> IncrementalParser<'a> {
         }
 
         let was_spliced = spliced.is_some() || path_data.is_some();
+        // The item-scoped leaf-table repair, when a splice re-derived
+        // the item and the table was exact on entry (no compaction
+        // remapped the slots under it).
+        let mut splice_repair: Option<SpliceRepair> = None;
         let result = if let Some(SpliceOutcome {
             k,
             bridge,
             tails,
             deep,
+            fresh_tails,
+            records,
         }) = path_data
         {
             // Consume the parser first so the arena borrow ends (the
@@ -4021,11 +4500,30 @@ impl<'a> IncrementalParser<'a> {
             // The deep surgery runs with the session arena back: the
             // deep list's items come from the previous tree, the
             // bridge rides in from the derivation probe.
+            let mut deep_records: Vec<(usize, u32, u32)> = Vec::new();
+            let mut deepest_root: Option<AstNode> = None;
             let bridge = match deep.as_ref() {
                 Some(dp) => {
                     self.spliced_deep += 1;
                     let pt0 = std::time::Instant::now();
-                    let patched = self.deep_patch(dp);
+                    let (patched, deepest) = self.deep_patch(dp);
+                    // The patched member may hang inside a memo-hit
+                    // old list (the in-place set_array_slot target):
+                    // phase 1 skips old containers, so the member's
+                    // fresh subtree is an explicit walk root.
+                    deepest_root = Some(deepest);
+                    // The probe's fresh frame is the deep path's
+                    // records (the parser records nothing for a
+                    // watched-list probe): absolute by the item's
+                    // refreshed start.
+                    if let Some((item_idx, frame)) = &dp.fresh_leaves {
+                        if let Some(&(istart, _)) = dp.new_run_items.get(*item_idx) {
+                            deep_records = frame
+                                .iter()
+                                .map(|&(atom, ls, le)| (atom as usize, istart + ls, istart + le))
+                                .collect();
+                        }
+                    }
                     if phases_level() == 2 && self.spliced_deep < 4 {
                         eprintln!(
                             "DEEP-PATCH ns {} (items_prev {} run_items {})",
@@ -4092,6 +4590,90 @@ impl<'a> IncrementalParser<'a> {
                     "SPLICE-PHASES cache+setup {}us total {}us",
                     phase_t.elapsed().as_micros(),
                     phase_t.elapsed().as_micros()
+                );
+            }
+            // The item-scoped repair's inputs, assembled after the
+            // rebuild: the walk root is the FINAL wrapper chain (`inner`
+            // — rebuilt every splice, so its direct leaf members carry
+            // fresh slots), which contains the patched containers, the
+            // bridge and the re-parsed tails. The drop spans derive
+            // inside the repair from the fresh leaves' extents.
+            if table_exact_at_start && !(records.is_empty() && deep_records.is_empty()) {
+                let mut repair_records = records;
+                repair_records.extend(deep_records);
+                // The patched deep container is an OLD pool slot
+                // (patched in place): phase 1 would skip it, so it is
+                // an explicit walk root beside the rebuilt wrappers.
+                // (`bridge` itself is consumed into `suffix` above; the
+                // k-th member of `all` is that same node.)
+                let mut nodes = vec![inner.clone()];
+                match deepest_root.take() {
+                    Some(deepest) => nodes.push(deepest),
+                    None if k < all.len() => nodes.push(all[k].clone()),
+                    None => {}
+                }
+                nodes.extend(fresh_tails.iter().map(|(_, _, n)| n.clone()));
+                splice_repair = Some(SpliceRepair {
+                    nodes,
+                    records: repair_records,
+                    pool_before: pool_at_step,
+                });
+            } else if fastpath_diag() {
+                eprintln!(
+                    "FP-NO-ASSEMBLE exact-at-start={} records={} deep-records={}",
+                    table_exact_at_start,
+                    records.len(),
+                    deep_records.len()
+                );
+            }
+            // The region shape of this splice (fast-path diagnostics):
+            // what an item-scoped leaf-table repair would have to walk
+            // (the fresh bridge + the tails) versus what survives by
+            // slot identity (the prefix, the shifted suffix items).
+            if fastpath_diag() {
+                let region = |node: &AstNode| -> (usize, u32, u32) {
+                    let mut ls: Vec<(u32, u32, u32)> = Vec::new();
+                    leaf_slots_of(&self.output_arena, node, &mut ls);
+                    let (mut lo, mut hi) = (u32::MAX, 0u32);
+                    for &(_, o, l) in &ls {
+                        lo = lo.min(o);
+                        hi = hi.max(o + l);
+                    }
+                    (ls.len(), lo, hi)
+                };
+                let mut prefix_n = 0usize;
+                for item in plan.items_prev.iter().take(k) {
+                    prefix_n += region(item).0;
+                }
+                let (old_n, old_lo, old_hi) = if k < plan.items_prev.len() {
+                    region(&plan.items_prev[k])
+                } else {
+                    (0, 0, 0)
+                };
+                let (bridge_n, bridge_lo, bridge_hi) = if k < all.len() {
+                    region(&all[k])
+                } else {
+                    (0, 0, 0)
+                };
+                let mut suffix_n = 0usize;
+                for item in all.iter().skip(k + 1) {
+                    suffix_n += region(item).0;
+                }
+                let mut tail_sizes: Vec<usize> = Vec::new();
+                let mut tail_n = 0usize;
+                for atoms in tails.iter() {
+                    for a in atoms {
+                        let (n, _, _) = region(a);
+                        tail_sizes.push(n);
+                        tail_n += n;
+                    }
+                }
+                let tail_head: Vec<String> =
+                    tail_sizes.iter().take(8).map(|n| n.to_string()).collect();
+                eprintln!(
+                    "FP-REGION k={k}/{} prefix_n={prefix_n} old_k=({old_n},{old_lo}..{old_hi}) bridge=({bridge_n},{bridge_lo}..{bridge_hi}) suffix_n={suffix_n} tail_n={tail_n} tails={}",
+                    plan.items_prev.len(),
+                    tail_head.join(",")
                 );
             }
             Ok(inner)
@@ -4299,9 +4881,19 @@ impl<'a> IncrementalParser<'a> {
             // An incumbent step that produced a tree re-seeds the table
             // from it (leaves may have been added, removed or moved to
             // new slots). The fast-path step returns before this and
-            // maintains its one row instead.
+            // maintains its one row instead. The item-scoped repair
+            // covers the plain splice: the regions it re-derived drop
+            // and re-pair, everything else keeps its row. Anything else
+            // (compaction remapped the slots, the deep surgery, nothing
+            // re-recorded) still takes the whole-tree re-seed.
             if self.token_fastpath {
-                self.reseed_leaf_table(ast);
+                let repaired = match splice_repair.as_ref() {
+                    Some(r) if table_exact_at_start => self.repair_leaf_table_region(r),
+                    _ => false,
+                };
+                if !repaired {
+                    self.reseed_leaf_table(ast);
+                }
             }
         }
         // The L2 step-assembly instrument: the wire's own reach. The
@@ -4348,7 +4940,7 @@ impl<'a> IncrementalParser<'a> {
     /// so on up to the level-0 item. Every level's run takes its
     /// straddling item's new end; the deepest run also takes its derived
     /// bounds and the item's fresh leaf run.
-    fn deep_patch(&mut self, dp: &DeepPatch) -> AstNode {
+    fn deep_patch(&mut self, dp: &DeepPatch) -> (AstNode, AstNode) {
         self.deep_levels = dp.levels.len();
         if std::env::var("PARG_DEEP_DUMP").is_ok() {
             for (li, level) in dp.levels.iter().enumerate() {
@@ -4385,7 +4977,7 @@ impl<'a> IncrementalParser<'a> {
             }
             None => dp.bridge_node.clone(),
         };
-        let mut patched = patched_deepest;
+        let mut patched = patched_deepest.clone();
         for level in dp.levels.iter().rev() {
             patched = self.splice_into_level(level, patched);
         }
@@ -4401,7 +4993,7 @@ impl<'a> IncrementalParser<'a> {
                 }
             }
         }
-        patched
+        (patched, patched_deepest)
     }
 
     /// One nesting level of the surgery: the list's item `item_idx`
