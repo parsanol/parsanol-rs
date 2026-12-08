@@ -1,10 +1,20 @@
 name: Bench Report
 
 # rs#463: the public benchmark receipts. Weekly + manual: run the
-# receipt benches on this fixed runner class, gate >10% regressions
-# against the committed receipt, and open a PR with the refreshed
+# receipt benches, gate >10% regressions, and open a PR with the refreshed
 # benchmarks/latest.md (receipts land through review, like any other
 # change to main).
+#
+# The gate compares against a baseline built and run in THIS job -- the
+# commit the committed receipt was measured at -- because `ubuntu-latest`
+# is not a fixed machine: two 2026-12 runs read +50% and +25% against a
+# receipt from a faster runner while the engine measured flat on one
+# machine (rs#884, run 47948197510). The receipt still records the new
+# absolutes and the commit they measure, which is the next run's baseline.
+#
+# The PR is opened as the `parsanol-ci` account (the owner's decision
+# 2026-12-08): the commit is created through the API with the CI token,
+# which attributes it to that user -- no configured git identity.
 
 on:
   schedule:
@@ -21,6 +31,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -30,23 +42,42 @@ jobs:
         with:
           cache-on-failure: true
 
-      - name: Snapshot the committed receipt
+      - name: Snapshot the committed receipt and name its baseline commit
         run: |
           git show HEAD:benchmarks/latest.md > /tmp/committed.md \
-            || echo "no committed receipt yet — the first run only records" \
-            > /tmp/committed.md
+            || echo "no committed receipt yet" > /tmp/committed.md
           [ -s /tmp/committed.md ] || echo "no committed receipt yet" > /tmp/committed.md
+          base="$(sed -nE 's/^- commit: `([0-9a-f]{7,40})`.*/\1/p' /tmp/committed.md | head -1)"
+          if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            git rev-parse "$base" > /tmp/baseline_commit
+            echo "baseline commit: $(cat /tmp/baseline_commit)"
+          else
+            echo "none" > /tmp/baseline_commit
+            echo "baseline: the committed receipt (its commit is not in history)"
+          fi
+
+      - name: Bench the baseline on this runner
+        run: |
+          base="$(cat /tmp/baseline_commit)"
+          if [ "$base" = none ]; then
+            cp /tmp/committed.md /tmp/baseline.md
+            exit 0
+          fi
+          git worktree add --detach /tmp/baseline "$base"
+          cd /tmp/baseline
+          bash scripts/bench-report.sh
+          cp benchmarks/latest.md /tmp/baseline.md
 
       - name: Run the receipt benches
         run: bash scripts/bench-report.sh
 
-      - name: Gate regressions against the committed receipt
+      - name: Gate regressions against the same-runner baseline
         # `tee` swallows the script's exit status without pipefail: the
         # 2026-12-07 receipt opened its PR on 25 regressions the gate had
         # named (rs#884). The pipeline must fail when the gate does.
         run: |
           set -o pipefail
-          python3 scripts/bench-regression.py /tmp/committed.md benchmarks/latest.md --threshold 10 | tee gate.txt
+          python3 scripts/bench-regression.py /tmp/baseline.md benchmarks/latest.md --threshold 10 | tee gate.txt
 
       - name: Summary
         if: always()
@@ -55,20 +86,25 @@ jobs:
             echo; sed -n '1,12p' benchmarks/latest.md; } >> $GITHUB_STEP_SUMMARY
 
       - name: Open the receipt PR
+        # As `parsanol-ci`, through the API: a commit the token creates is
+        # attributed to the token's user, so no git identity is configured.
+        env:
+          GH_TOKEN: ${{ secrets.PARSANOL_CI_PAT_TOKEN }}
         run: |
           set -eu
           if git diff --quiet benchmarks/latest.md; then
             echo "receipt unchanged"
             exit 0
           fi
-          branch="bench-receipt/$(date -u +%Y-%m-%d)"
-          git config user.name "parsanol-bot"
-          git config user.email "bot@parsanol.org"
-          git checkout -b "$branch"
-          git add benchmarks/latest.md
-          git commit -m "Bench receipt $(date -u +%Y-%m-%d): refresh benchmarks/latest.md"
-          git push -u origin "$branch"
-          gh pr create --head "$branch" --title "Bench receipt $(date -u +%Y-%m-%d)" \
-            --body "The weekly benchmark receipt (rs#463); the regression gate ran green in the workflow. Trends on the ubuntu-latest runner class only — never compare across machines."
-        env:
-          GH_TOKEN: ${{ github.token }}
+          repo="$GITHUB_REPOSITORY"
+          stamp="$(date -u +%Y-%m-%d)"
+          branch="bench-receipt/$stamp-$GITHUB_RUN_ID"
+          gh api -X POST "repos/$repo/git/refs" \
+            -f ref="refs/heads/$branch" -f sha="$GITHUB_SHA"
+          gh api -X PUT "repos/$repo/contents/benchmarks/latest.md" \
+            -f message="Bench receipt $stamp: refresh benchmarks/latest.md" \
+            -f content="$(base64 -w0 benchmarks/latest.md)" -f branch="$branch"
+          gh api -X POST "repos/$repo/pulls" \
+            -f title="Bench receipt $stamp" -f head="$branch" -f base="main" \
+            -f body="The benchmark receipt (rs#463). The regression gate compared this run against the committed receipt's commit BUILT AND RUN IN THE SAME JOB (rs#884: runner-to-runner variance of +25..60% on \`ubuntu-latest\` dwarfs the 10% gate), and it ran green. The absolutes are this runner's; the next run's baseline is the commit recorded in the receipt."
+          echo "receipt PR opened on $branch as $(gh api user -q .login)"
