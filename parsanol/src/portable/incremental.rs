@@ -348,8 +348,9 @@ pub struct IncrementalParser<'a> {
     /// the stage-1 certificate, computed once per session, and the
     /// stage-2 leaf table. The table is exact after a seed and a pure
     /// span shift; a spliced step that re-derived an item marks it
-    /// stale and the next step re-seeds it from the tree. Opt-in
-    /// (`PARG_TOKEN_FASTPATH`) until the fast-path step itself lands.
+    /// stale and the item-scoped repair re-pairs it at the step's
+    /// end. Default ON; `PARG_NO_TOKEN_FASTPATH` opts out (receipt
+    /// 2026-12-08 section 9: the switch wins on both traces).
     cert: std::sync::Arc<crate::portable::token_cert::TokenCert>,
     /// The certified string-kernel atoms with their specs (computed
     /// once per session): a kernel leaf pairs with the atom whose scan
@@ -1663,7 +1664,7 @@ impl<'a> IncrementalParser<'a> {
             span_specs,
             leaf_table: crate::portable::token_leaf::LeafTable::default(),
             leaf_table_exact: false,
-            token_fastpath: std::env::var("PARG_TOKEN_FASTPATH").is_ok(),
+            token_fastpath: !std::env::var("PARG_NO_TOKEN_FASTPATH").is_ok(),
             spliced_fastpath: 0,
             applied_suffix_floor: usize::MAX,
             path_chain: Vec::new(),
@@ -1741,7 +1742,7 @@ impl<'a> IncrementalParser<'a> {
             span_specs,
             leaf_table: crate::portable::token_leaf::LeafTable::default(),
             leaf_table_exact: false,
-            token_fastpath: std::env::var("PARG_TOKEN_FASTPATH").is_ok(),
+            token_fastpath: !std::env::var("PARG_NO_TOKEN_FASTPATH").is_ok(),
             spliced_fastpath: 0,
             applied_suffix_floor: usize::MAX,
             path_chain: Vec::new(),
