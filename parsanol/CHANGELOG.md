@@ -109,6 +109,21 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- The leaf table's public surface stays additive
+- The table's shift is deferred (token-width fast path)
+- The step reads the session's kernel specs; the seed pairs without a hash
+- The kernel pairing moves to the consult; the shift keeps its order
+- Kernel leaves pair at seed; the fast path's refusal instrument
+- The marks splice keeps the array's length; U reads the edited bytes
+- The length-rewrite test's two casts and a cloned leaf
+- The fast-path step (token-width fast path, stage 4b, part 2)
+- A leaf's length rewritten in place, and a slot's offset read
+- The decision's lint budget -- the edit as one value, the fence as text
+- The fast path's decision (token-width fast path, stage 4b, part 1)
+- The replaced span inherits its read marks (token-width fast path, stage 3)
+- The fast path's session state (token-width fast path, stage 4a)
+- The read-extent marks (token-width fast path, stage 3)
+- The leaf table (token-width fast path, stage 2)
 - The packed artifact doors in the extension ([#869](https://github.com/parsanol/parsanol-rs/pull/869))
 - A packed artifact is `<name>.pargc`
 - The packed loaders are free functions
