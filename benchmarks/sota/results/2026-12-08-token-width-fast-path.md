@@ -150,3 +150,22 @@ refusal costs only the old price on that step. The incumbent p50 with
 the diag instruments ON (which include the shadow seed!): doc0 ~51 us,
 doc3 ~152 us -- the repair itself is the small remainder on top of the
 step's own parse.
+
+## 9. The quiet bake with the repair (rs#894 merged, load ~9, three reps)
+
+| all-step p50 per edit | fast path on (opt-in) | switch off | identity |
+|---|---|---|---|
+| doc0 (184 FP steps, 16 repaired incumbents) | **12.6 / 13.8 / 14.7 us** | 27.6 / 30.2 / 33.3 us | 0 |
+| doc3 (170 FP steps, 30 repaired incumbents) | **88.1 / 89.3 / 90.1 us** | 133.2 / 134.0 / 135.3 us | 0 |
+
+The switch now WINS on both traces: ~2.2x on doc0 (the criterion's
+document; the FP step's own p50 11.3-14.1 us at load 9, 10.0-13.2 at
+load 4.5 in section 6 -- the 14.3 us criterion) and ~1.5x on doc3
+(the repaired incumbent steps brought the total under the control's).
+The p95: doc0 on 30-36 us vs off 92 us; doc3 on 266-297 us vs off
+301 us -- parity or better at the tail. Twelve runs, identity 0.
+
+Reproduce: `cd benchmarks/sota && PARG_TOKEN_FASTPATH=1
+runners/parsanol/target/release/run_parsanol incremental
+json-artifact.json corpora/traces/doc0-trace.json corpora/json/doc0.json`
+(no diagnostics) -- the SUMMARY line carries `incr_p50`.
