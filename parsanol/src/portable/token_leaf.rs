@@ -48,7 +48,16 @@ pub struct LeafRow {
 #[derive(Debug, Default, Clone)]
 pub struct LeafTable {
     rows: Vec<LeafRow>,
+    /// The arena's span shifts not yet applied to the rows (the step's
+    /// O(rows) pass deferred: a shift is monotonic, so the rows stay
+    /// sorted under it and lookups apply the pending shifts to a key).
+    /// Materialized when a few accumulate.
+    pending: Vec<(u32, i64)>,
 }
+
+/// Pending shifts kept before a materialization (each lookup applies
+/// them per probe; a materialization is one O(rows) pass).
+const PENDING_MAX: usize = 4;
 
 impl LeafTable {
     /// Seed from a parse.
@@ -122,19 +131,60 @@ impl LeafTable {
             })
             .collect();
         rows.sort_unstable_by_key(|row| row.offset);
-        Self { rows }
+        Self {
+            rows,
+            pending: Vec::new(),
+        }
     }
 
-    /// The arena's span shift, applied to the rows: every leaf at or
-    /// past `stale_start` moved by `delta` (the same rule as
-    /// `AstArena::shift_input_refs`), so the rows stay the tree's.
-    /// Monotonic: the rows below stay, the rest move by one delta, so
-    /// the order stands -- no re-sort.
-    pub fn shift(&mut self, stale_start: u32, delta: i64) {
-        for row in &mut self.rows {
-            if row.offset >= stale_start {
-                row.offset = ((row.offset as i64) + delta).max(0) as u32;
+    /// A row's offset in the CURRENT coordinates: the pending shifts
+    /// applied in order (each cutoff is in the coordinates the earlier
+    /// shifts produced).
+    #[inline]
+    fn key(&self, row: &LeafRow) -> u32 {
+        let mut offset = row.offset as i64;
+        for &(cutoff, delta) in &self.pending {
+            if offset >= cutoff as i64 {
+                offset += delta;
             }
+        }
+        offset.max(0) as u32
+    }
+
+    /// The row as the current coordinates see it.
+    #[inline]
+    fn effective(&self, row: &LeafRow) -> LeafRow {
+        let mut row = *row;
+        row.offset = self.key(&row);
+        row
+    }
+
+    /// The arena's span shift (the same rule as `AstArena::shift_input_refs`):
+    /// every leaf at or past `stale_start` moved by `delta`. Monotonic --
+    /// the rows below stay, the rest move by one delta, so the order
+    /// stands. Deferred: the rows are not walked until a few shifts
+    /// accumulate; lookups apply the pending shifts to their key.
+    pub fn shift(&mut self, stale_start: u32, delta: i64) {
+        if self.pending.len() >= PENDING_MAX {
+            self.materialize();
+        }
+        self.pending.push((stale_start, delta));
+    }
+
+    /// Apply the pending shifts to the rows (one O(rows) pass).
+    fn materialize(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending);
+        for row in &mut self.rows {
+            let mut offset = row.offset as i64;
+            for &(cutoff, delta) in &pending {
+                if offset >= cutoff as i64 {
+                    offset += delta;
+                }
+            }
+            row.offset = offset.max(0) as u32;
         }
     }
 
@@ -144,33 +194,45 @@ impl LeafTable {
         self.rows[index].cert = cert;
     }
 
-    /// The rows, sorted by offset.
-    pub fn rows(&self) -> &[LeafRow] {
-        &self.rows
+    /// The rows, sorted by offset, in the current coordinates (the
+    /// pending shifts applied; tests and diagnostics).
+    pub fn effective_rows(&self) -> Vec<LeafRow> {
+        self.rows.iter().map(|row| self.effective(row)).collect()
+    }
+
+    /// The row at `index` in the current coordinates.
+    pub fn row_at_index(&self, index: usize) -> LeafRow {
+        self.effective(&self.rows[index])
     }
 
     /// The index of the row CONTAINING `offset` (the edit point's
     /// leaf): the last row starting at or before it, when that row's
     /// span covers it.
     pub fn row_index_at(&self, offset: u32) -> Option<usize> {
-        let index = match self.rows.binary_search_by_key(&offset, |row| row.offset) {
-            Ok(index) => index,
-            Err(0) => return None,
-            Err(insert) => insert - 1,
-        };
-        (offset < self.rows[index].offset + self.rows[index].length).then_some(index)
+        // The last row whose (current) offset is at or before `offset`.
+        let index = self.rows.partition_point(|row| self.key(row) <= offset);
+        if index == 0 {
+            return None;
+        }
+        let last = index - 1;
+        let row = &self.rows[last];
+        (offset < self.key(row) + row.length).then_some(last)
     }
 
-    /// The row CONTAINING `offset` (the edit point's leaf).
-    pub fn row_at(&self, offset: u32) -> Option<&LeafRow> {
-        Some(&self.rows[self.row_index_at(offset)?])
+    /// The row CONTAINING `offset` (the edit point's leaf), in the
+    /// current coordinates.
+    pub fn row_at(&self, offset: u32) -> Option<LeafRow> {
+        Some(self.row_at_index(self.row_index_at(offset)?))
     }
 
     /// The row after the one at `index` (the next boundary, sorted by
-    /// offset; a dead-leaf twin at the same offset is skipped).
-    pub fn row_after(&self, index: usize) -> Option<&LeafRow> {
-        let end = self.rows[index].offset + self.rows[index].length;
-        self.rows[index + 1..].iter().find(|row| row.offset >= end)
+    /// offset), in the current coordinates.
+    pub fn row_after(&self, index: usize) -> Option<LeafRow> {
+        let end = self.key(&self.rows[index]) + self.rows[index].length;
+        self.rows[index + 1..]
+            .iter()
+            .map(|row| self.effective(row))
+            .find(|row| row.offset >= end)
     }
 
     /// Rewrite one row's length in place (the fast path's step: the
@@ -208,16 +270,20 @@ mod tests {
         // skips the unsafe frame and takes the literal.
         let records = [(3usize, 5u32, 12u32), (7, 5, 12), (8, 0, 5)];
         let table = LeafTable::seed(leaves, &records, cert);
-        let offsets: Vec<u32> = table.rows().iter().map(|row| row.offset).collect();
+        let offsets: Vec<u32> = table
+            .effective_rows()
+            .iter()
+            .map(|row| row.offset)
+            .collect();
         assert_eq!(offsets, [0, 5, 12]);
-        assert_eq!(table.rows()[0].cert, SlotCert::Class);
-        assert_eq!(table.rows()[0].producer, 8);
+        assert_eq!(table.effective_rows()[0].cert, SlotCert::Class);
+        assert_eq!(table.effective_rows()[0].producer, 8);
         assert_eq!(
-            table.rows()[1].producer,
+            table.effective_rows()[1].producer,
             7,
             "the certified frame wins over the earlier unsafe one"
         );
-        assert_eq!(table.rows()[1].cert, SlotCert::Lit);
+        assert_eq!(table.effective_rows()[1].cert, SlotCert::Lit);
         assert_eq!(table.row_at(5).map(|row| row.slot), Some(2));
         assert_eq!(table.row_at(6).map(|row| row.slot), Some(2));
         assert_eq!(table.row_at(11).map(|row| row.slot), Some(2));
@@ -228,8 +294,8 @@ mod tests {
     #[test]
     fn a_leaf_without_records_is_unsafe() {
         let table = LeafTable::seed([(9, 3, 2)], &[], cert);
-        assert_eq!(table.rows()[0].cert, SlotCert::Unsafe);
-        assert_eq!(table.rows()[0].producer, usize::MAX);
+        assert_eq!(table.effective_rows()[0].cert, SlotCert::Unsafe);
+        assert_eq!(table.effective_rows()[0].producer, usize::MAX);
         assert_eq!(table.row_at(3).map(|row| row.length), Some(2));
     }
 
@@ -237,8 +303,8 @@ mod tests {
     fn a_span_mismatch_does_not_pair() {
         // The record ends one byte past the leaf: not the same leaf.
         let table = LeafTable::seed([(1, 4, 2)], &[(7usize, 4u32, 7u32)], cert);
-        assert_eq!(table.rows()[0].cert, SlotCert::Unsafe);
-        assert_eq!(table.rows()[0].producer, usize::MAX);
+        assert_eq!(table.effective_rows()[0].cert, SlotCert::Unsafe);
+        assert_eq!(table.effective_rows()[0].producer, usize::MAX);
     }
 
     #[test]
@@ -251,7 +317,7 @@ mod tests {
         let mut table = table;
         table.shift(2, 3);
         let offsets: Vec<(u32, u32, u32)> = table
-            .rows()
+            .effective_rows()
             .iter()
             .map(|r| (r.offset, r.length, r.slot))
             .collect();
@@ -259,14 +325,33 @@ mod tests {
         assert_eq!(table.row_at(6).map(|r| r.slot), Some(2));
         // A deletion moves the suffix back.
         table.shift(5, -4);
-        let offsets: Vec<(u32, u32)> = table.rows().iter().map(|r| (r.offset, r.slot)).collect();
+        let offsets: Vec<(u32, u32)> = table
+            .effective_rows()
+            .iter()
+            .map(|r| (r.offset, r.slot))
+            .collect();
         assert_eq!(offsets, vec![(0, 1), (1, 2), (3, 3)]);
+        // Lookups see the current coordinates while the shifts pend.
+        assert_eq!(table.row_at(1).map(|r| r.slot), Some(2));
+        assert_eq!(table.row_at(0).map(|r| (r.slot, r.offset)), Some((1, 0)));
+        // (The two artificial shifts made the rows overlap: the next row
+        // starting at or after row 0's end [0, 2) is slot 3's at 3.)
+        assert_eq!(table.row_after(0).map(|r| r.offset), Some(3));
+        // Many shifts materialize once and agree with the lookups.
+        for i in 0..10 {
+            table.shift(100 + i, 1);
+        }
+        let materialized: Vec<u32> = table.effective_rows().iter().map(|r| r.offset).collect();
+        let by_lookup: Vec<u32> = (0..materialized.len())
+            .map(|i| table.row_at_index(i).offset)
+            .collect();
+        assert_eq!(materialized, by_lookup);
     }
 
     #[test]
     fn a_fully_certified_table_reports_it() {
         let table = LeafTable::seed([(1, 0, 2), (2, 2, 2)], &[(7, 0, 2), (8, 2, 4)], cert);
         assert!(table.all_certified());
-        assert!(table.rows().iter().all(|row| row.run.is_none()));
+        assert!(table.effective_rows().iter().all(|row| row.run.is_none()));
     }
 }
