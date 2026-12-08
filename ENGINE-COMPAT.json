@@ -1,10 +1,10 @@
 {
- "engine_commit": "0b984ed46d21549c35da243ba9aa87775b7fd3ea",
- "crates": "1.7.2",
- "wasm": "1.7.20",
- "npm": "1.7.20",
- "rubygems": "1.7.2.0",
- "pypi": "1.7.2.0",
+ "engine_commit": "b57b3f7436327752dd87670a066d82e83fc8e3ec",
+ "crates": "1.7.3",
+ "wasm": "1.7.30",
+ "npm": "1.7.30",
+ "rubygems": "1.7.3.0",
+ "pypi": "1.7.3.0",
  "released_at": "2026-12-08T00:00:00Z",
- "_comment": "The 1.7.2 train: the token-width fast path's step (opt-in) -- read marks, the leaf table, the single-leaf step -- plus its relex memo, dense seed and deferred shift. No loader changes, so the runtime revision is 0. npm folds the runtime revision into the patch digit (1.7.2 -> 1.7.20); RubyGems and PyPI carry it literally (1.7.2.0). Previous: The 1.7.1.2 runtime revisions: a JSON load verifies its canonical checksum through the engine when it is reachable (parsanol-ruby#611, parsanol-python#110; the host-language walk stays the fallback). Runtime-only over engine 1.7.1: crates 1.7.1, wasm 1.7.10 and npm 1.7.11 unchanged. Previous: The 1.7.1 train's runtime revisions: the .pargc preference in the Ruby, Python and TypeScript loaders (and"
+ "_comment": "The 1.7.2 train: the token-width fast path's step (opt-in) -- read marks, the leaf table, the single-leaf step -- plus its relex memo, dense seed and deferred shift. No loader changes, so the runtime revision is 0. npm folds the runtime revision into the patch digit (1.7.3 -> 1.7.30); RubyGems and PyPI carry it literally (1.7.2.0). Previous: The 1.7.2 train: the token-width fast path's step (opt-in) -- read marks, the leaf table, the single-leaf step -- plus its relex memo, dense seed and deferred shift. No loader changes, so the runtime revision is 0. npm folds the runtime revision into the patch digit (1.7.2 -> 1.7.20); RubyGems and PyPI carry it literally (1.7.2.0). Previous: The 1.7.1.2 runtime revisions: a JSON load verifies its "
 }
