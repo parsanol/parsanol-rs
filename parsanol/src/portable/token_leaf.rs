@@ -188,6 +188,60 @@ impl LeafTable {
         }
     }
 
+    /// Force the pending shifts into the stored coordinates (the
+    /// item-scoped repair works on stored offsets; the incumbent step
+    /// pays one O(rows) pass either way).
+    pub fn materialize_now(&mut self) {
+        self.materialize();
+    }
+
+    /// Remove the rows whose offset lies inside one of `drop_spans`
+    /// (the item the step re-derived, and the fresh sibling tails) and
+    /// return them (the caller restores the memo-hit survivors by
+    /// slot). Rows keep their order.
+    pub fn drop_spans(&mut self, drop_spans: &[(u32, u32)]) -> Vec<LeafRow> {
+        self.materialize();
+        if drop_spans.is_empty() {
+            return Vec::new();
+        }
+        let mut rows = std::mem::take(&mut self.rows);
+        let mut dropped = Vec::new();
+        let mut kept = Vec::with_capacity(rows.len());
+        for row in rows.drain(..) {
+            let dead = drop_spans
+                .iter()
+                .any(|&(lo, hi)| row.offset >= lo && row.offset < hi);
+            if dead {
+                dropped.push(row);
+            } else {
+                kept.push(row);
+            }
+        }
+        self.rows = kept;
+        dropped
+    }
+
+    /// Insert rows (already sorted by offset) keeping the table's
+    /// order: the item-scoped repair's adds, merged with the survivors.
+    pub fn insert_sorted(&mut self, mut add: Vec<LeafRow>) {
+        if add.is_empty() {
+            return;
+        }
+        add.sort_unstable_by_key(|row| row.offset);
+        let mut rows = std::mem::take(&mut self.rows);
+        let mut out = Vec::with_capacity(rows.len() + add.len());
+        let mut ai = 0usize;
+        for row in rows.drain(..) {
+            while ai < add.len() && add[ai].offset < row.offset {
+                out.push(add[ai]);
+                ai += 1;
+            }
+            out.push(row);
+        }
+        out.extend_from_slice(&add[ai..]);
+        self.rows = out;
+    }
+
     /// Give a row its producer (the lazy kernel pairing at consult).
     pub fn set_producer_at(&mut self, index: usize, producer: usize, cert: SlotCert) {
         self.rows[index].producer = producer;
@@ -384,5 +438,67 @@ mod tests {
         let table = LeafTable::seed([(1, 0, 2), (2, 2, 2)], &[(7, 0, 2), (8, 2, 4)], cert);
         assert!(table.all_certified());
         assert!(table.effective_rows().iter().all(|row| row.run.is_none()));
+    }
+
+    fn row(offset: u32, length: u32, slot: u32) -> LeafRow {
+        LeafRow {
+            offset,
+            length,
+            slot,
+            cert: SlotCert::Lit,
+            producer: 7,
+            run: None,
+        }
+    }
+
+    // The item-scoped repair's table ops: the re-derived region drops
+    // its rows and the re-paired rows splice in, one O(rows) pass
+    // each, with pending shifts materialized first.
+    #[test]
+    fn the_region_edits_drop_and_splice_in_order() {
+        let mut table = LeafTable::seed(
+            [(1, 0, 4), (2, 4, 4), (3, 8, 4), (4, 12, 4)],
+            &[(7, 0, 4), (8, 4, 8), (7, 8, 4), (8, 12, 4)],
+            cert,
+        );
+        // Pending shifts apply to the drop test: the rows at 8 and 12
+        // moved +3 by an arena shift before the edit lands.
+        table.shift(8, 3);
+        let dropped = table.drop_spans(&[(9, 14)]);
+        let survivors: Vec<u32> = table.effective_rows().iter().map(|r| r.slot).collect();
+        assert_eq!(survivors, vec![1, 2, 4], "only the rows in the span go");
+        assert_eq!(
+            dropped.iter().map(|r| r.slot).collect::<Vec<_>>(),
+            vec![3],
+            "the dropped row comes back in CURRENT coordinates"
+        );
+        assert_eq!(dropped[0].offset, 11, "8 + the pending shift 3");
+        // The re-paired rows splice in sorted.
+        table.insert_sorted(vec![row(9, 2, 9), row(11, 4, 10)]);
+        let offsets: Vec<u32> = table.effective_rows().iter().map(|r| r.offset).collect();
+        assert_eq!(offsets, vec![0, 4, 9, 11, 15]);
+        assert_eq!(table.effective_row_at(12).map(|r| r.slot), Some(10));
+    }
+
+    #[test]
+    fn a_drop_outside_every_row_is_a_no_op() {
+        let mut table = LeafTable::seed([(1, 0, 4)], &[(7, 0, 4)], cert);
+        let dropped = table.drop_spans(&[(100, 200)]);
+        assert!(dropped.is_empty());
+        assert_eq!(table.effective_rows().len(), 1);
+        table.insert_sorted(vec![]);
+        assert_eq!(table.effective_rows().len(), 1);
+    }
+
+    #[test]
+    fn the_repair_row_of_a_region_carries_the_recorded_producer() {
+        // (the pairing itself is exercised through the engine; here the
+        // table only carries the row it is given)
+        let mut table = LeafTable::seed([(1, 0, 4)], &[(7, 0, 4)], cert);
+        table.drop_spans(&[(0, 5)]);
+        table.insert_sorted(vec![row(0, 4, 1)]);
+        let only = table.row_at_index(0);
+        assert_eq!(only.producer, 7);
+        assert_eq!(only.cert, SlotCert::Lit);
     }
 }

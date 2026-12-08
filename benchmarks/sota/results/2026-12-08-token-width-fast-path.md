@@ -98,3 +98,55 @@ Reproduce: `cd benchmarks/sota && PARG_TOKEN_FASTPATH=1 PARG_FASTPATH_DIAG=1
 runners/parsanol/target/release/run_parsanol incremental json-artifact.json
 corpora/traces/doc0-trace.json corpora/json/doc0.json` -- the per-step line
 carries its tier (`F` / `i`), the summary `fastpath {}`.
+
+## 7. The region shapes (FP-REGION, load-independent)
+
+Every incumbent step on both traces is a DEEP-tier step whose re-derived
+level-0 item IS the whole document:
+
+| | steps | item leaves (min/med/max) | prefix | suffix | tails |
+|---|---|---|---|---|---|
+| doc0 | 16 | 4361 / 4365 / 4367 | 24 | 0 | 1,0,1 |
+| doc3 | 30 | 47107 / 47111 / 47113 | 24 | 0 | 1,0,1 |
+
+So an item-scoped repair CANNOT walk the item: the walk must be
+fresh-only, keyed on the step's pool watermark (a child's pool slot is
+at or above its container's, so container freshness decides subtree
+freshness). The structures that hide fresh slots under old containers,
+each found by the FP-REPAIR cross-check refusing:
+
+1. the deep surgery patches a member into a MEMO-HIT old list IN
+   PLACE (set_array_slot) -- the fresh member needs its own walk root
+   (`deep_patch`'s deepest);
+2. the splice's own wrapper rebuild (`:sequence`/`:repetition`/hash,
+   every step) re-copies its direct leaf members -- leading siblings
+   at offset 0 change slots every step -- so the walk root is the
+   final `inner`;
+3. the two roots overlap, so the walk lists dedupe by slot (a
+   twice-restored slot would find its row already consumed).
+
+## 8. The repair (2026-12-08, PARG_FASTPATH_DIAG runs)
+
+Phase 1 walks the roots' fresh containers only, collecting the fresh
+leaves; each fresh leaf's own span (+1 past the end) is a drop span --
+no region-span drops, so a rebuilt member far from the edit cannot
+enlarge them. Phase 2 repeats the walk: a memo-hit old container
+descends only when its span intersects a drop (its rows are dropped
+and restored BY SLOT), everything else keeps its row. Fresh leaves
+pair from the step's own records (the bridge path's capture, the deep
+path's probe frame made absolute); a leaf with no exact record stays
+Unsafe exactly like the seed and pairs lazily at the consult. The
+cross-check (`FP-REPAIR`) seeds a shadow table and refuses on any
+stale/missing/extra row; producer drift counts but is benign (the
+consult lazily upgrades an Unsafe row with the kernel producer).
+
+| | repairs ok | refused by the cross-check | identity failures |
+|---|---|---|---|
+| doc0 | 15 / 16 | 1 (a kept row the new tree lacks -- a dead-row leak) | 0 |
+| doc3 | 29 / 30 | 1 | 0 |
+
+The refusing steps re-seed (the whole-tree path, always exact), so a
+refusal costs only the old price on that step. The incumbent p50 with
+the diag instruments ON (which include the shadow seed!): doc0 ~51 us,
+doc3 ~152 us -- the repair itself is the small remainder on top of the
+step's own parse.
