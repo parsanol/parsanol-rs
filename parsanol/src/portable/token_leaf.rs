@@ -198,7 +198,8 @@ impl LeafTable {
     /// Remove the rows whose offset lies inside one of `drop_spans`
     /// (the item the step re-derived, and the fresh sibling tails) and
     /// return them (the caller restores the memo-hit survivors by
-    /// slot). Rows keep their order.
+    /// slot). `drop_spans` must be SORTED by start (the repair sorts
+    /// the fresh leaves' spans); rows keep their order.
     pub fn drop_spans(&mut self, drop_spans: &[(u32, u32)]) -> Vec<LeafRow> {
         self.materialize();
         if drop_spans.is_empty() {
@@ -208,8 +209,14 @@ impl LeafTable {
         let mut dropped = Vec::new();
         let mut kept = Vec::with_capacity(rows.len());
         for row in rows.drain(..) {
-            let dead = drop_spans
+            // The spans are sorted by start and leaf-sized: the
+            // containing one, if any, is among the last two starting
+            // at or before this offset.
+            let idx = drop_spans.partition_point(|&(lo, _)| lo <= row.offset);
+            let dead = drop_spans[..idx]
                 .iter()
+                .rev()
+                .take(2)
                 .any(|&(lo, hi)| row.offset >= lo && row.offset < hi);
             if dead {
                 dropped.push(row);

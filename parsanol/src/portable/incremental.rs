@@ -669,28 +669,22 @@ fn fresh_rooted(node: &AstNode, wm: (usize, usize)) -> bool {
 /// not O(subtree). None when the subtree holds no leaves.
 fn region_span(arena: &AstArena, node: &AstNode) -> Option<(u32, u32)> {
     fn leaf(arena: &AstArena, node: &AstNode, last: bool) -> Option<(u32, u32)> {
-        // The pool iterators are opaque `impl Iterator` (not
-        // DoubleEnded), so the rightmost descent collects the run.
         match node {
             AstNode::InputRef { offset, length } => Some((*offset, *length)),
             AstNode::Array { pool_index, length } => {
-                let items: Vec<&AstNode> = arena
-                    .array_iter(*pool_index as usize, *length as usize)
-                    .collect();
+                let mut iter = arena.array_iter(*pool_index as usize, *length as usize);
                 if last {
-                    items.into_iter().rev().find_map(|c| leaf(arena, c, last))
+                    iter.rev().find_map(|c| leaf(arena, c, last))
                 } else {
-                    items.into_iter().find_map(|c| leaf(arena, c, last))
+                    iter.find_map(|c| leaf(arena, c, last))
                 }
             }
             AstNode::Hash { pool_index, length } => {
-                let items: Vec<&AstNode> = arena
-                    .hash_values(*pool_index as usize, *length as usize)
-                    .collect();
+                let mut iter = arena.hash_values(*pool_index as usize, *length as usize);
                 if last {
-                    items.into_iter().rev().find_map(|c| leaf(arena, c, last))
+                    iter.rev().find_map(|c| leaf(arena, c, last))
                 } else {
-                    items.into_iter().find_map(|c| leaf(arena, c, last))
+                    iter.find_map(|c| leaf(arena, c, last))
                 }
             }
             _ => None,
@@ -727,8 +721,17 @@ fn region_walk(
             slot as usize >= wm.0
         }
     };
-    let in_drop =
-        |off: u32, spans: &[(u32, u32)]| spans.iter().any(|&(lo, hi)| off >= lo && off < hi);
+    // The spans are sorted by start and leaf-sized: the containing
+    // one, if any, is among the last two starting at or before the
+    // offset.
+    let in_drop = |off: u32, spans: &[(u32, u32)]| {
+        let idx = spans.partition_point(|&(lo, _)| lo <= off);
+        spans[..idx]
+            .iter()
+            .rev()
+            .take(2)
+            .any(|&(lo, hi)| off >= lo && off < hi)
+    };
     match node {
         AstNode::InputRef { .. } => {}
         AstNode::Array { pool_index, length } => {
@@ -2478,6 +2481,7 @@ impl<'a> IncrementalParser<'a> {
             self.leaf_table_exact = true;
             return true;
         }
+        probe_fresh.sort_unstable_by_key(|&(_, o, _)| o);
         let drops: Vec<(u32, u32)> = probe_fresh
             .iter()
             .map(|&(_, o, l)| (o, o + l + 1))
@@ -2485,6 +2489,7 @@ impl<'a> IncrementalParser<'a> {
         // Phase 2: the fresh leaves and the restores under the known
         // drops (a memo-hit subtree intersecting a drop span is
         // enumerated here and restored by slot below).
+        let __walks_t = std::time::Instant::now();
         let mut fresh: Vec<(u32, u32, u32)> = Vec::new();
         let mut restore: Vec<(u32, u32, u32)> = Vec::new();
         for node in &r.nodes {
@@ -2505,8 +2510,19 @@ impl<'a> IncrementalParser<'a> {
         restore.sort_unstable_by_key(|&(slot, _, _)| slot);
         restore.dedup_by_key(|&mut (slot, _, _)| slot);
         let dropped = self.leaf_table.drop_spans(&drops);
+        let __drops_t = std::time::Instant::now();
         let fresh_n = fresh.len();
         let restore_n = restore.len();
+        // The first rigid record per span, in recording order (the
+        // seed's pairing rule, indexed once instead of scanned per
+        // fresh leaf).
+        let mut record_of_span: std::collections::HashMap<(u32, u32), usize> =
+            std::collections::HashMap::with_capacity(r.records.len());
+        for &(atom, ls, le) in &r.records {
+            if self.cert.slot(atom).is_rigid() {
+                record_of_span.entry((ls, le)).or_insert(atom);
+            }
+        }
         let mut by_slot: std::collections::HashMap<u32, crate::portable::token_leaf::LeafRow> =
             dropped.iter().map(|row| (row.slot, *row)).collect();
         let mut adds: Vec<crate::portable::token_leaf::LeafRow> =
@@ -2526,10 +2542,7 @@ impl<'a> IncrementalParser<'a> {
             }
         }
         for (slot, offset, length) in fresh {
-            let producer = r.records.iter().find_map(|&(atom, s, e)| {
-                (s == offset && e == offset + length && self.cert.slot(atom).is_rigid())
-                    .then_some(atom)
-            });
+            let producer = record_of_span.get(&(offset, offset + length)).copied();
             adds.push(crate::portable::token_leaf::LeafRow {
                 offset,
                 length,
@@ -2543,6 +2556,13 @@ impl<'a> IncrementalParser<'a> {
         }
         self.leaf_table.insert_sorted(adds);
         self.leaf_table_exact = true;
+        if fastpath_diag() {
+            eprintln!(
+                "FP-REPAIR-TIME walks {}us drops+pair+insert {}us",
+                __walks_t.elapsed().as_micros(),
+                __drops_t.elapsed().as_micros()
+            );
+        }
         if fastpath_diag() {
             // The cross-check: a full re-seed into a shadow table must
             // agree with the repaired table on every row (slot, span,

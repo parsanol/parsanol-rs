@@ -151,21 +151,55 @@ the diag instruments ON (which include the shadow seed!): doc0 ~51 us,
 doc3 ~152 us -- the repair itself is the small remainder on top of the
 step's own parse.
 
-## 9. The quiet bake with the repair (rs#894 merged, load ~9, three reps)
+## 10. The sums, the incumbent premium, and the cheap fixes (2026-12-09)
 
-| all-step p50 per edit | fast path on (opt-in) | switch off | identity |
-|---|---|---|---|
-| doc0 (184 FP steps, 16 repaired incumbents) | **12.6 / 13.8 / 14.7 us** | 27.6 / 30.2 / 33.3 us | 0 |
-| doc3 (170 FP steps, 30 repaired incumbents) | **88.1 / 89.3 / 90.1 us** | 133.2 / 134.0 / 135.3 us | 0 |
+The section 9 table compared MEDIANS and hid the tail. The honest
+comparison is the SUM over the trace (same logs):
 
-The switch now WINS on both traces: ~2.2x on doc0 (the criterion's
-document; the FP step's own p50 11.3-14.1 us at load 9, 10.0-13.2 at
-load 4.5 in section 6 -- the 14.3 us criterion) and ~1.5x on doc3
-(the repaired incumbent steps brought the total under the control's).
-The p95: doc0 on 30-36 us vs off 92 us; doc3 on 266-297 us vs off
-301 us -- parity or better at the tail. Twelve runs, identity 0.
+| sum over 200 edits | fast path on | switch off |
+|---|---|---|
+| doc0 (3 reps) | 6.80 / 6.84 / 7.68 s | 9.00 / 9.63 / 10.68 s |
+| doc3 (3 reps) | 69.4 / 69.5 / 72.1 s | 78.2 / 81.5 / 81.7 s |
 
-Reproduce: `cd benchmarks/sota && PARG_TOKEN_FASTPATH=1
-runners/parsanol/target/release/run_parsanol incremental
-json-artifact.json corpora/traces/doc0-trace.json corpora/json/doc0.json`
-(no diagnostics) -- the SUMMARY line carries `incr_p50`.
+The flip wins in totals on both traces (doc0 ~1.3-1.4x, doc3
+~1.1-1.2x) -- a smaller, real margin. The incumbent steps inside a
+fast-path session cost 4-8x the control's same steps (doc0 177 vs 43
+us, doc3 1155 vs 140 us p50): the item-scoped repair machinery, not
+the re-lex. Instrumented (`FP-REPAIR-TIME`): the walks dominate
+(~800 us of the ~1000), the table ops ~260 us.
+
+Three semantics-identical fixes (the FP-REPAIR cross-check unchanged,
+29-30/30 ok, identity 0): the drop spans and the walk's in-drop
+filter binary-search over SORTED leaf-sized spans (`drop_spans`
+documents the requirement); the fresh-leaf pairing indexes the first
+rigid record per span once (the seed's rule preserved); the arena's
+pool iterators gained `DoubleEndedIterator` (additive) so the walk's
+span probes allocate nothing. doc3's incumbent p50 1155 -> 906 us.
+The remaining premium (~760 us) is the probe count itself -- the
+walk visits every memo-hit container beside the fresh stretch; a
+structural fix (spans on nodes, or liveness via the leaf index) is a
+design task, not a patch.
+
+The candidate-neighbor rewrite (phase 2 probing only the old
+containers BESIDE fresh children) was built, measured (walks
+unchanged), and FALSIFIED by the cross-check at 9/30 ok: an old
+container can wrap fresh content several levels down (a memo-hit
+member of the patched container), so neighbor-candidates undercount.
+Reverted; the working walk kept.
+
+## 11. S5's premise, falsified for this grammar family (2026-12-09)
+
+The refusal census (all 20 refusals on both traces are `L:boundary`
+DELETIONS): doc0's 8 = five whole-leaf deletions of single-space
+atoms (`Re([ ])`, one byte) + two Span edge deletions + one Lit
+edge deletion; doc3's 12 all `L:boundary`. S5's design premise --
+"certified Class runs cover the 8% ws edits" -- assumes ws leaves
+are RUNS; in this grammar they are one-byte class atoms, and
+deleting one VANISHES the atom: the tree's shape changes (the
+parent list loses an item), which no `set_leaf_length` write can
+express (a zero-width leaf is not the incumbent's shape; identity
+would fail). Whole-leaf deletions need the item-level splice the
+incumbent's deep surgery already performs. What remains coverable
+parser-free: edge deletions of Span leaves (2 of 20 on doc0) --
+marginal on these traces; S5's run form stays valuable only for
+grammars whose ws IS a run (a corpus question, not a patch).
