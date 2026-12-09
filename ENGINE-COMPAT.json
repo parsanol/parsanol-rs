@@ -1,10 +1,10 @@
 {
- "engine_commit": "b57b3f7436327752dd87670a066d82e83fc8e3ec",
- "crates": "1.7.3",
- "wasm": "1.7.30",
- "npm": "1.7.30",
- "rubygems": "1.7.3.0",
- "pypi": "1.7.3.0",
- "released_at": "2026-12-08T00:00:00Z",
- "_comment": "The 1.7.2 train: the token-width fast path's step (opt-in) -- read marks, the leaf table, the single-leaf step -- plus its relex memo, dense seed and deferred shift. No loader changes, so the runtime revision is 0. npm folds the runtime revision into the patch digit (1.7.3 -> 1.7.30); RubyGems and PyPI carry it literally (1.7.2.0). Previous: The 1.7.2 train: the token-width fast path's step (opt-in) -- read marks, the leaf table, the single-leaf step -- plus its relex memo, dense seed and deferred shift. No loader changes, so the runtime revision is 0. npm folds the runtime revision into the patch digit (1.7.3 -> 1.7.30); RubyGems and PyPI carry it literally (1.7.2.0). Previous: The 1.7.2 train: the token-width fast path's step (opt-i"
+ "engine_commit": "49cc63492e41a58a852d3b2456cd99cd65330876",
+ "crates": "1.7.4",
+ "wasm": "1.7.40",
+ "npm": "1.7.40",
+ "rubygems": "1.7.4.0",
+ "pypi": "1.7.4.0",
+ "released_at": "2026-12-09T00:00:00Z",
+ "_comment": "The 1.7.2 train: the token-width fast path's step (opt-in) -- read marks, the leaf table, the single-leaf step -- plus its relex memo, dense seed and deferred shift. No loader changes, so the runtime revision is 0. npm folds the runtime revision into the patch digit (1.7.4 -> 1.7.40); RubyGems and PyPI carry it literally (1.7.2.0). Previous: The 1.7.2 train: the token-width fast path's step (opt-in) -- read marks, the leaf table, the single-leaf step -- plus its relex memo, dense seed and deferred shift. No loader changes, so the runtime revision is 0. npm folds the runtime revision into the patch digit (1.7.3 -> 1.7.30); RubyGems and PyPI carry it literally (1.7.2.0). Previous: The 1.7.2 train: the token-width fast path's step (opt-i"
 }
