@@ -109,6 +109,7 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- The leaf-table repair's cheap diet -- sorted spans, indexed pairing, allocation-free probes
 - The token-width fast path is the default
 - The incumbent step repairs the leaf table item-scoped
 - The leaf table's public surface stays additive
