@@ -203,3 +203,35 @@ incumbent's deep surgery already performs. What remains coverable
 parser-free: edge deletions of Span leaves (2 of 20 on doc0) --
 marginal on these traces; S5's run form stays valuable only for
 grammars whose ws IS a run (a corpus question, not a patch).
+
+## 12. The span-probe cache, falsified (2026-12-09)
+
+A session-level probe cache (container -> end-leaf SLOTS, offsets read
+fresh so shifts and length writes cannot stale it, cleared on
+compaction) was built and measured: the late incumbent steps are NOT
+cheaper than the early ones (1119 vs 1198 us p50 within one doc3 run).
+The cache removed the probe DESCENTS, but the walk's cost is the
+ITERATION -- every step's phase 2 visits every child of every fresh
+and probed container, and the memo-hit bulk's members number in the
+thousands. A cache cannot skip iteration; only stored container spans
+can (jump straight to the drop neighborhood, children being in input
+order). That is the recorded design task: spans recorded at
+store_tagged_array/store_hash from the parser's own derivation bounds,
+read O(1) by the probe, remapped at compaction, shifted with the
+arena. Reverted (dead complexity without a measured win).
+
+## 12. The span-probe cache, falsified (2026-12-09)
+
+A session-level probe cache (container -> end-leaf SLOTS, offsets read
+fresh so shifts and length writes cannot stale it, cleared on
+compaction) was built and measured: the late incumbent steps are NOT
+cheaper than the early ones (1119 vs 1198 us p50 within one doc3 run).
+The cache removed the probe DESCENTS, but the walk's cost is the
+ITERATION -- every step's phase 2 visits every child of every fresh
+and probed container, and the memo-hit bulk's members number in the
+thousands. A cache cannot skip iteration; only stored container spans
+can (jump straight to the drop neighborhood, children being in input
+order). That is the recorded design task: spans recorded at
+store_tagged_array/store_hash from the parser's own derivation bounds,
+read O(1) by the probe, remapped at compaction, shifted with the
+arena. Reverted (dead complexity without a measured win).
