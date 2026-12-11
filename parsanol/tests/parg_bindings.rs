@@ -5,6 +5,7 @@
 
 use parsanol::PargArtifact;
 use serde_json::Value;
+use std::ffi::{CStr, CString};
 use std::path::PathBuf;
 
 /// Where the baked pubid-grammar artifacts live: PARG_ARTIFACT_DIR when
@@ -578,7 +579,7 @@ fn c_abi_bindings_rejections() {
     };
     let case = &fixture()["cases"][1]; // iso
     let envelope_text = serde_json::to_string(&case["envelope"]).unwrap();
-    let envelope = CString::new(envelope_text).unwrap();
+    let envelope = CString::new(envelope_text.as_str()).unwrap();
     let entry = CString::new("identifier").unwrap();
 
     // A rejected input: NULL, and the last error names the failure.

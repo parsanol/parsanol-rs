@@ -436,7 +436,6 @@ pub fn parse_and_transform_flat(
     Ok(flatten_ast(&transformed, &arena, input))
 }
 
-#[cfg(test)]
 // ============================================================================
 // Bindings-shape decoding: one decoder behind the wasm `applyBindings`
 // export and the C ABI's `parsanol_parg_apply_bindings` (issue #906),
@@ -546,6 +545,7 @@ mod shape_depth_tests {
     }
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
 
