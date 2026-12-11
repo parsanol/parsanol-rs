@@ -476,6 +476,136 @@ fn c_abi_parse_and_error_wire() {
     assert!(!expected.is_empty());
 }
 
+/// #906 leg 1: the C ABI tier replays the SAME fixture — every case's
+/// bound map must equal the recorded Ruby `bound` value through all
+/// three new entries: `parsanol_parg_apply_bindings` (shape -> bound),
+/// `parsanol_parg_parse_and_bind` (input -> bound) and
+/// `parsanol_parg_artifact_parse_and_bind` (the packed-artifact handle).
+/// This is the parity proof for the C tier: one artifact, the same
+/// attribute map the in-process runtime (and the Ruby tier it pins)
+/// produces.
+#[test]
+fn c_abi_bindings_replay_the_ruby_fixture() {
+    use parsanol::ffi::c::{
+        parsanol_c_last_error, parsanol_parg_apply_bindings, parsanol_parg_artifact_free,
+        parsanol_parg_artifact_load, parsanol_parg_artifact_parse_and_bind, parsanol_parg_free,
+        parsanol_parg_pack, parsanol_parg_pack_free, parsanol_parg_parse_and_bind,
+    };
+    fn take(ptr: *mut std::os::raw::c_char) -> String {
+        assert!(!ptr.is_null());
+        let text = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { parsanol_parg_free(ptr) };
+        text
+    }
+
+    for case in fixture()["cases"].as_array().unwrap() {
+        let envelope_text = serde_json::to_string(&case["envelope"]).unwrap();
+        let envelope = CString::new(envelope_text.as_str()).unwrap();
+        let entry = CString::new(case["entry"].as_str().unwrap()).unwrap();
+        let input = CString::new(case["input"].as_str().unwrap()).unwrap();
+        let shape = CString::new(serde_json::to_string(&case["shape"]).unwrap()).unwrap();
+
+        // The apply half: the fixture's shape binds to the fixture's map.
+        let bound = take(unsafe {
+            parsanol_parg_apply_bindings(envelope.as_ptr(), entry.as_ptr(), shape.as_ptr())
+        });
+        let bound: Value = serde_json::from_str(&bound).expect("the C wire is JSON");
+        assert_eq!(
+            &bound, &case["bound"],
+            "C apply_bindings diverges from Ruby for {} / {:?}",
+            case["grammar"], case["input"]
+        );
+
+        // The parse half: one call takes the document text to the map.
+        let bound = take(unsafe {
+            parsanol_parg_parse_and_bind(envelope.as_ptr(), entry.as_ptr(), input.as_ptr())
+        });
+        let bound: Value = serde_json::from_str(&bound).expect("the C wire is JSON");
+        assert_eq!(
+            &bound, &case["bound"],
+            "C parse_and_bind diverges from Ruby for {} / {:?}",
+            case["grammar"], case["input"]
+        );
+
+        // A NULL entry selects the artifact's default entry, exactly
+        // like parsanol_parg_parse_recovering.
+        let via_default = take(unsafe {
+            parsanol_parg_parse_and_bind(envelope.as_ptr(), std::ptr::null(), input.as_ptr())
+        });
+        let via_default: Value = serde_json::from_str(&via_default).expect("the C wire is JSON");
+        assert_eq!(
+            via_default, bound,
+            "NULL entry must select the default for {}",
+            case["grammar"]
+        );
+
+        // The packed-artifact handle (#851): pack once, load once, bind.
+        let mut packed_len = 0usize;
+        let packed = unsafe { parsanol_parg_pack(envelope.as_ptr(), &mut packed_len) };
+        assert!(!packed.is_null(), "pack: {}", unsafe {
+            CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
+        });
+        let packed_bytes = unsafe { std::slice::from_raw_parts(packed, packed_len) }.to_vec();
+        unsafe { parsanol_parg_pack_free(packed, packed_len) };
+        let artifact =
+            unsafe { parsanol_parg_artifact_load(packed_bytes.as_ptr(), packed_bytes.len()) };
+        assert!(!artifact.is_null(), "load: {}", unsafe {
+            CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
+        });
+        let bound = take(unsafe {
+            parsanol_parg_artifact_parse_and_bind(artifact, entry.as_ptr(), input.as_ptr())
+        });
+        unsafe { parsanol_parg_artifact_free(artifact) };
+        let bound: Value = serde_json::from_str(&bound).expect("the C wire is JSON");
+        assert_eq!(
+            &bound, &case["bound"],
+            "packed-artifact parse_and_bind diverges from Ruby for {} / {:?}",
+            case["grammar"], case["input"]
+        );
+    }
+}
+
+/// The C bindings protocol on rejection: a rejected input is NULL with
+/// the failure diagnosis in the last error, and a tampered envelope is
+/// refused by the checksum gate — no silent empty maps.
+#[test]
+fn c_abi_bindings_rejections() {
+    use parsanol::ffi::c::{
+        parsanol_c_last_error, parsanol_parg_apply_bindings, parsanol_parg_free,
+        parsanol_parg_parse_and_bind,
+    };
+    let case = &fixture()["cases"][1]; // iso
+    let envelope_text = serde_json::to_string(&case["envelope"]).unwrap();
+    let envelope = CString::new(envelope_text).unwrap();
+    let entry = CString::new("identifier").unwrap();
+
+    // A rejected input: NULL, and the last error names the failure.
+    let bad = CString::new("nonsense").unwrap();
+    let refused =
+        unsafe { parsanol_parg_parse_and_bind(envelope.as_ptr(), entry.as_ptr(), bad.as_ptr()) };
+    assert!(refused.is_null(), "a rejected input binds nothing");
+    let error = unsafe { CStr::from_ptr(parsanol_c_last_error()) }
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        error.contains("Parse failed at offset"),
+        "the rejection diagnosis is the failure wire's: {error}"
+    );
+
+    // A tampered envelope is refused by the checksum gate.
+    let tampered =
+        CString::new(envelope_text.replace("parsanol-tree/v2", "parsanol-tree/v9")).unwrap();
+    let shape = CString::new(serde_json::to_string(&case["shape"]).unwrap()).unwrap();
+    assert!(
+        unsafe { parsanol_parg_apply_bindings(tampered.as_ptr(), entry.as_ptr(), shape.as_ptr()) }
+            .is_null(),
+        "a tampered envelope never binds"
+    );
+    unsafe { parsanol_parg_free(std::ptr::null_mut()) };
+}
+
 /// F6 derive: all engines must derive the same string.
 #[test]
 fn derive_string_parity_with_ruby() {

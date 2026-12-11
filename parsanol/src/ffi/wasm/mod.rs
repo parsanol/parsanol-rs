@@ -252,38 +252,31 @@ fn parg_error_to_js(error: crate::parg::PargError) -> JsValue {
     }
 }
 
-/// Bound JSON container nesting before using serde's recursive Value decoder.
-/// This scans structural bytes only; serde remains the JSON syntax authority.
-/// The explicit budget replaces serde's implicit 127-container budget for the
-/// shape bridge, allowing parser-produced depth-64 trees to round-trip.
-const MAX_SHAPE_JSON_DEPTH: usize = 512;
-
-fn check_shape_json_depth(input: &str) -> Result<(), usize> {
-    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
-    for byte in input.bytes() {
-        if quoted {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                quoted = false;
+/// The wasm half of the shared bindings-shape decoder: the depth
+/// budget surfaces as a js Error carrying the category fields, the
+/// syntax errors as plain strings.
+fn binding_shape_from_json(input: &str) -> Result<serde_json::Value, JsValue> {
+    match crate::ffi::shared::decode_binding_shape(input) {
+        Ok(shape) => Ok(shape),
+        Err(crate::ffi::shared::ShapeDecodeError::DepthLimit { depth }) => {
+            let error = js_sys::Error::new("Binding shape exceeds the JSON container depth budget");
+            error.set_name("ShapeDepthLimitExceeded");
+            for (key, value) in [
+                ("category", JsValue::from_str("shape_depth_limit")),
+                ("depth", JsValue::from_f64(depth as f64)),
+                (
+                    "max_depth",
+                    JsValue::from_f64(crate::ffi::shared::MAX_SHAPE_JSON_DEPTH as f64),
+                ),
+            ] {
+                let _ = js_sys::Reflect::set(&error, &JsValue::from_str(key), &value);
             }
-        } else {
-            match byte {
-                b'"' => quoted = true,
-                b'[' | b'{' => {
-                    depth += 1;
-                    if depth > MAX_SHAPE_JSON_DEPTH {
-                        return Err(depth);
-                    }
-                }
-                b']' | b'}' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
+            Err(error.into())
+        }
+        Err(crate::ffi::shared::ShapeDecodeError::Invalid(message)) => {
+            Err(JsValue::from_str(&message))
         }
     }
-    Ok(())
 }
 
 /// Verify a JSON artifact with the JSON load's own tiers, then pack it
@@ -336,24 +329,6 @@ fn binding_shape_from_json(input: &str) -> Result<serde_json::Value, JsValue> {
         .end()
         .map_err(|error| JsValue::from_str(&format!("Invalid shape JSON: {error}")))?;
     Ok(shape)
-}
-
-#[cfg(test)]
-mod shape_depth_tests {
-    use super::*;
-    #[test]
-    fn structural_budget_ignores_quoted_and_escaped_delimiters() {
-        assert_eq!(
-            check_shape_json_depth(&format!("{}0{}", "[".repeat(512), "]".repeat(512))),
-            Ok(())
-        );
-        assert_eq!(
-            check_shape_json_depth(&format!("{}0{}", "[".repeat(513), "]".repeat(513))),
-            Err(513)
-        );
-        assert_eq!(check_shape_json_depth(r#"{"text":"[\"{{]"}"#), Ok(()));
-        assert_eq!(check_shape_json_depth("[[]] [[],[]]"), Ok(()));
-    }
 }
 
 /// A verified PARG artifact exposed to JavaScript: checksum-verified
@@ -492,14 +467,8 @@ impl PargArtifactJs {
     /// Apply an entry's bindings to a parsanol-shape tree (JSON text).
     #[wasm_bindgen(js_name = applyBindings)]
     pub fn apply_bindings(&self, entry: &str, shape_json: &str) -> Result<JsString, JsValue> {
-        let shape = binding_shape_from_json(shape_json)?;
-        let bound = self
-            .artifact
-            .apply_bindings(entry, &shape)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        serde_json::to_string(&bound)
+        self.apply_bindings_json(entry, shape_json)
             .map(JsString::from)
-            .map_err(|_| JsValue::from_str("Failed to serialize bindings"))
     }
 
     /// Apply an entry's DECLARED bindings artifact (parsanol-ruby#432)
@@ -534,13 +503,7 @@ impl PargArtifactJs {
     /// parse succeeded, there was simply nothing to bind.
     #[wasm_bindgen(js_name = parseAndBind)]
     pub fn parse_and_bind(&self, entry: &str, input: &str) -> Result<JsString, JsValue> {
-        let bound = self
-            .artifact
-            .parse_and_bind(entry, input)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        serde_json::to_string(&bound)
-            .map(JsString::from)
-            .map_err(|_| JsValue::from_str("Failed to serialize bindings"))
+        self.parse_and_bind_json(entry, input).map(JsString::from)
     }
 
     /// Run the artifact's embedded tests; returns the failure list as
@@ -642,6 +605,27 @@ pub fn set_panic_hook() {
 }
 
 impl PargArtifactJs {
+    /// The applyBindings wire without the JS-value boundary: shape JSON
+    /// in, bound-map JSON out. The export wraps this in JsString; the
+    /// wasm-feature tests run it natively (the JS stubs panic off-wasm).
+    fn apply_bindings_json(&self, entry: &str, shape_json: &str) -> Result<String, JsValue> {
+        let shape = binding_shape_from_json(shape_json)?;
+        let bound = self
+            .artifact
+            .apply_bindings(entry, &shape)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        serde_json::to_string(&bound).map_err(|_| JsValue::from_str("Failed to serialize bindings"))
+    }
+
+    /// The parseAndBind wire without the JS-value boundary.
+    fn parse_and_bind_json(&self, entry: &str, input: &str) -> Result<String, JsValue> {
+        let bound = self
+            .artifact
+            .parse_and_bind(entry, input)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        serde_json::to_string(&bound).map_err(|_| JsValue::from_str("Failed to serialize bindings"))
+    }
+
     fn parse_shape_report(
         &self,
         entry: &str,
@@ -683,5 +667,57 @@ impl PargArtifactJs {
         serde_json::to_string(&value)
             .map(JsString::from)
             .map_err(|_| JsValue::from_str("Failed to serialize parse result"))
+    }
+}
+
+#[cfg(test)]
+mod bindings_tests {
+    use super::*;
+
+    fn fixture() -> serde_json::Value {
+        let text = include_str!("../../../tests/fixtures/parg_bindings.json");
+        serde_json::from_str(text).expect("fixture is valid JSON")
+    }
+
+    /// #906 leg 1: the wasm tier replays the SAME fixture the in-process
+    /// runtime and the Ruby tier pin — every non-empty case's bound map
+    /// equals the recorded Ruby output through both wire helpers the
+    /// `applyBindings` / `parseAndBind` exports wrap (the JS stubs panic
+    /// off-wasm, so the native wasm-feature tests drive these).
+    #[test]
+    fn bindings_wire_replays_the_ruby_fixture() {
+        for case in fixture()["cases"].as_array().unwrap() {
+            if case["bound"]
+                .as_object()
+                .is_none_or(|bound| bound.is_empty())
+            {
+                continue; // grammars without bindings have nothing to compare
+            }
+            let envelope_text = serde_json::to_string(&case["envelope"]).unwrap();
+            let artifact =
+                PargArtifactJs::new(&envelope_text).expect("the envelope checksum verifies");
+            let entry = case["entry"].as_str().unwrap();
+            let shape_json = serde_json::to_string(&case["shape"]).unwrap();
+
+            let bound = artifact
+                .apply_bindings_json(entry, &shape_json)
+                .expect("applyBindings succeeds");
+            let bound: serde_json::Value = serde_json::from_str(&bound).expect("wire is JSON");
+            assert_eq!(
+                &bound, &case["bound"],
+                "applyBindings diverges from Ruby for {} / {:?}",
+                case["grammar"], case["input"]
+            );
+
+            let bound = artifact
+                .parse_and_bind_json(entry, case["input"].as_str().unwrap())
+                .expect("parseAndBind succeeds");
+            let bound: serde_json::Value = serde_json::from_str(&bound).expect("wire is JSON");
+            assert_eq!(
+                &bound, &case["bound"],
+                "parseAndBind diverges from Ruby for {}",
+                case["grammar"]
+            );
+        }
     }
 }

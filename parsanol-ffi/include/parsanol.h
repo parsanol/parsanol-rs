@@ -49,6 +49,40 @@ char *parsanol_parg_parse_recovering(const char *envelope_json,
                                      const char *entry,
                                      const char *input);
 
+/* -------------------------------------------------------------------------
+ * Bindings ABI (issue #906, leg 1): parse AND apply an entry's bindings.
+ * The bound attribute map crosses as owned JSON text -- the same wire the
+ * shaped tree uses, and the same map the wasm `parseAndBind` /
+ * `applyBindings` exports render -- so every runtime turns a parse into
+ * its attribute model from one artifact. NULL and sets the last error on
+ * rejection or error; free a non-NULL result with parsanol_parg_free.
+ * `entry` may be NULL for the artifact's default entry.
+ * ------------------------------------------------------------------------- */
+
+/* Parses `input` against `envelope_json` (checksum-verified here) and
+ * applies the entry's bindings: the bound map as JSON text (owned;
+ * parsanol_parg_free). */
+char *parsanol_parg_parse_and_bind(const char *envelope_json,
+                                   const char *entry,
+                                   const char *input);
+
+/* Applies the entry's bindings to an ALREADY parsed parsanol-shape
+ * tree (`shape_json`, what parsanol_parg_parse returns): the bound map
+ * as JSON text (owned; parsanol_parg_free). The shape may be deep: the
+ * decoder carries the same explicit structural budget (512 containers)
+ * as the wasm `applyBindings` export. */
+char *parsanol_parg_apply_bindings(const char *envelope_json,
+                                   const char *entry,
+                                   const char *shape_json);
+
+/* The parse-and-bind of a LOADED packed artifact (the
+ * parsanol_parg_artifact_load handle): the prepared-artifact path of
+ * the bindings ABI. Same wire and ownership as
+ * parsanol_parg_parse_and_bind. */
+char *parsanol_parg_artifact_parse_and_bind(const void *artifact,
+                                            const char *entry,
+                                            const char *input);
+
 /* Frees any string returned by the parsanol_parg_* functions. */
 void parsanol_parg_free(char *ptr);
 

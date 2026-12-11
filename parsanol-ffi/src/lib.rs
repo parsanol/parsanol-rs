@@ -13,8 +13,9 @@
 use parsanol::ffi::c::{
     parsanol_c_last_error, parsanol_c_parse, parsanol_c_parse_len, parsanol_c_register,
     parsanol_c_release, parsanol_mask_free, parsanol_mask_open, parsanol_mask_step,
-    parsanol_parg_error, parsanol_parg_error_prepared, parsanol_parg_free,
-    parsanol_parg_grammar_free, parsanol_parg_grammar_prepare, parsanol_parg_parse,
+    parsanol_parg_apply_bindings, parsanol_parg_artifact_parse_and_bind, parsanol_parg_error,
+    parsanol_parg_error_prepared, parsanol_parg_free, parsanol_parg_grammar_free,
+    parsanol_parg_grammar_prepare, parsanol_parg_parse, parsanol_parg_parse_and_bind,
     parsanol_parg_parse_prepared, parsanol_parg_parse_recovering,
 };
 
@@ -95,6 +96,28 @@ mod tests {
         };
         assert_eq!(rc, -1, "null handle is a NULL_POINTER rejection");
         unsafe { parsanol_mask_free(std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn bindings_exports_link_and_reject_nulls() {
+        // Compile-time link check for the #906 bindings ABI (leg 1): all
+        // three exports resolve from this cdylib crate — each is CALLED
+        // here, or the linker strips it — and the NULL contracts hold.
+        let null = std::ptr::null();
+        assert!(unsafe { parsanol_parg_parse_and_bind(null, null, null) }.is_null());
+        assert!(unsafe { parsanol_parg_apply_bindings(null, null, null) }.is_null());
+        assert!(unsafe { parsanol_parg_artifact_parse_and_bind(null, null, null) }.is_null());
+        assert!(
+            !take_last_error_string().is_empty(),
+            "every NULL rejection names itself"
+        );
+        unsafe { parsanol_parg_free(std::ptr::null_mut()) };
+    }
+
+    fn take_last_error_string() -> String {
+        unsafe { CStr::from_ptr(parsanol_c_last_error()) }
+            .to_string_lossy()
+            .into_owned()
     }
 
     #[test]

@@ -1350,16 +1350,8 @@ fn run_recovering(
 
     // The envelope is checksum-verified here, exactly like every other
     // loader — the caller passes the artifact file's bytes unchanged.
-    let artifact =
-        crate::parg::PargArtifact::from_json(envelope_json).map_err(|e| e.to_string())?;
-    let resolved = match entry {
-        Some(name) => name.to_string(),
-        None => artifact
-            .default_entry()
-            .or_else(|| artifact.entry_names().first().copied())
-            .ok_or_else(|| "envelope has no entries".to_string())?
-            .to_string(),
-    };
+    let artifact = load_artifact(envelope_json)?;
+    let resolved = resolve_entry(&artifact, entry)?;
     let value = artifact
         .parse_shape_recovering(&resolved, input)
         .map_err(|e| e.to_string())?;
@@ -1389,6 +1381,191 @@ pub unsafe extern "C" fn parsanol_parg_parse_recovering(
             std::ptr::null_mut()
         }
     }
+}
+
+// ============================================================================
+// Bindings ABI (issue #906, leg 1): a parse that carries the entry's bound
+// attribute map across the boundary. The bound map crosses as owned JSON
+// text — the same wire the shaped tree uses (parsanol_parg_parse) and the
+// same map the wasm `parseAndBind`/`applyBindings` exports render — so a
+// runtime turns a parse into its attribute model without a port of the
+// bindings runtime. Owned returns are freed with parsanol_parg_free; a
+// rejection or error returns NULL and sets `parsanol_c_last_error`.
+// ============================================================================
+
+/// The entry a caller named, or the artifact's default: the shared
+/// resolution behind the one-shot envelope calls (NULL entry = default).
+fn resolve_entry(
+    artifact: &crate::parg::PargArtifact,
+    entry: Option<&str>,
+) -> Result<String, String> {
+    match entry {
+        Some(name) => Ok(name.to_string()),
+        None => artifact
+            .default_entry()
+            .or_else(|| artifact.entry_names().first().copied())
+            .map(|name| name.to_string())
+            .ok_or_else(|| "envelope has no entries".to_string()),
+    }
+}
+
+/// The owned-JSON-text tail of the bindings calls: the payload on
+/// success (with a clean last_error), NULL and the message on failure.
+fn finish_string(result: Result<String, String>) -> *mut c_char {
+    match result {
+        Ok(text) => {
+            c_set_error("");
+            to_c(text)
+        }
+        Err(error) => {
+            c_set_error(&error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// The checksum-verified envelope load of the bindings calls.
+fn load_artifact(envelope_json: &str) -> Result<crate::parg::PargArtifact, String> {
+    crate::parg::PargArtifact::from_json(envelope_json).map_err(|e| e.to_string())
+}
+
+fn parse_and_bind_run(
+    envelope_json: *const c_char,
+    entry: *const c_char,
+    input: *const c_char,
+) -> Result<String, String> {
+    if envelope_json.is_null() || input.is_null() {
+        return Err("envelope and input must be non-NULL".into());
+    }
+    let envelope = unsafe { CStr::from_ptr(envelope_json) }
+        .to_str()
+        .map_err(|e| e.to_string())?;
+    let entry = if entry.is_null() {
+        None
+    } else {
+        Some(
+            unsafe { CStr::from_ptr(entry) }
+                .to_str()
+                .map_err(|e| e.to_string())?,
+        )
+    };
+    let input = unsafe { CStr::from_ptr(input) }
+        .to_str()
+        .map_err(|e| e.to_string())?;
+    let artifact = load_artifact(envelope)?;
+    let resolved = resolve_entry(&artifact, entry)?;
+    let bound = artifact.parse_and_bind(&resolved, input)?;
+    serde_json::to_string(&bound).map_err(|e| e.to_string())
+}
+
+fn apply_bindings_run(
+    envelope_json: *const c_char,
+    entry: *const c_char,
+    shape_json: *const c_char,
+) -> Result<String, String> {
+    if envelope_json.is_null() || shape_json.is_null() {
+        return Err("envelope and shape must be non-NULL".into());
+    }
+    let envelope = unsafe { CStr::from_ptr(envelope_json) }
+        .to_str()
+        .map_err(|e| e.to_string())?;
+    let entry = if entry.is_null() {
+        None
+    } else {
+        Some(
+            unsafe { CStr::from_ptr(entry) }
+                .to_str()
+                .map_err(|e| e.to_string())?,
+        )
+    };
+    let shape_json = unsafe { CStr::from_ptr(shape_json) }
+        .to_str()
+        .map_err(|e| e.to_string())?;
+    let artifact = load_artifact(envelope)?;
+    let resolved = resolve_entry(&artifact, entry)?;
+    let shape =
+        crate::ffi::shared::decode_binding_shape(shape_json).map_err(|error| match error {
+            crate::ffi::shared::ShapeDecodeError::DepthLimit { depth } => format!(
+                "binding shape exceeds the JSON container depth budget (depth {depth} > {})",
+                crate::ffi::shared::MAX_SHAPE_JSON_DEPTH
+            ),
+            crate::ffi::shared::ShapeDecodeError::Invalid(message) => message,
+        })?;
+    let bound = artifact.apply_bindings(&resolved, &shape)?;
+    serde_json::to_string(&bound).map_err(|e| e.to_string())
+}
+
+/// Parse `input` against a checksum-verified artifact envelope and apply
+/// the entry's bindings: the bound attribute map as owned JSON text
+/// (free with `parsanol_parg_free`). `entry` may be NULL for the
+/// artifact's default entry. A rejected input or an artifact/entry
+/// error returns NULL and sets the last error — a rejection renders the
+/// failure wire's diagnosis (the offset/line/column/expected set).
+///
+/// # Safety
+/// `envelope_json` and `input` must be valid UTF-8 C strings (`entry`
+/// may be NULL). Free a non-NULL result exactly once with
+/// `parsanol_parg_free`.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_parse_and_bind(
+    envelope_json: *const c_char,
+    entry: *const c_char,
+    input: *const c_char,
+) -> *mut c_char {
+    finish_string(parse_and_bind_run(envelope_json, entry, input))
+}
+
+/// Apply an entry's bindings to an ALREADY parsed parsanol-shape tree —
+/// the shape JSON `parsanol_parg_parse` returned. The bound attribute
+/// map as owned JSON text (free with `parsanol_parg_free`). `entry` may
+/// be NULL for the artifact's default entry. The shape may be deep: the
+/// decoder carries the same explicit structural budget (512 containers)
+/// as the wasm `applyBindings` export.
+///
+/// # Safety
+/// `envelope_json` and `shape_json` must be valid UTF-8 C strings
+/// (`entry` may be NULL). Free a non-NULL result exactly once with
+/// `parsanol_parg_free`.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_apply_bindings(
+    envelope_json: *const c_char,
+    entry: *const c_char,
+    shape_json: *const c_char,
+) -> *mut c_char {
+    finish_string(apply_bindings_run(envelope_json, entry, shape_json))
+}
+
+/// The parse-and-bind of a LOADED packed artifact (the
+/// `parsanol_parg_artifact_load` handle): the prepared-artifact path of
+/// the bindings ABI — an entry's grammar decodes once, on the first
+/// parse, and the artifact's checksum ran at load. Same wire, ownership
+/// and error protocol as `parsanol_parg_parse_and_bind`.
+///
+/// # Safety
+/// `artifact` must come from `parsanol_parg_artifact_load` and stay
+/// alive; `input` must be a valid UTF-8 C string (`entry` may be NULL).
+/// Free a non-NULL result exactly once with `parsanol_parg_free`.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_artifact_parse_and_bind(
+    artifact: *const crate::parg::PargArtifact,
+    entry: *const c_char,
+    input: *const c_char,
+) -> *mut c_char {
+    let result = (|| -> Result<String, String> {
+        if artifact.is_null() || input.is_null() {
+            return Err("artifact and input must be non-NULL".into());
+        }
+        let entry = if entry.is_null() {
+            None
+        } else {
+            Some(CStr::from_ptr(entry).to_str().map_err(|e| e.to_string())?)
+        };
+        let input = CStr::from_ptr(input).to_str().map_err(|e| e.to_string())?;
+        let resolved = resolve_entry(&*artifact, entry)?;
+        let bound = (*artifact).parse_and_bind(&resolved, input)?;
+        serde_json::to_string(&bound).map_err(|e| e.to_string())
+    })();
+    finish_string(result)
 }
 
 // ============================================================================
