@@ -306,31 +306,6 @@ pub fn wasm_parser_from_packed_artifact(bytes: &[u8], entry: &str) -> Result<Was
     WasmParser::from_packed_artifact(bytes, entry)
 }
 
-fn binding_shape_from_json(input: &str) -> Result<serde_json::Value, JsValue> {
-    if let Err(depth) = check_shape_json_depth(input) {
-        let error = js_sys::Error::new("Binding shape exceeds the JSON container depth budget");
-        error.set_name("ShapeDepthLimitExceeded");
-        for (key, value) in [
-            ("category", JsValue::from_str("shape_depth_limit")),
-            ("depth", JsValue::from_f64(depth as f64)),
-            ("max_depth", JsValue::from_f64(MAX_SHAPE_JSON_DEPTH as f64)),
-        ] {
-            let _ = js_sys::Reflect::set(&error, &JsValue::from_str(key), &value);
-        }
-        return Err(error.into());
-    }
-    let mut decoder = serde_json::Deserializer::from_str(input);
-    // Safe only after the explicit structural budget above. Keep the default
-    // serde guard on all unrelated JSON/artifact/model decoders.
-    decoder.disable_recursion_limit();
-    let shape = <serde_json::Value as serde::Deserialize>::deserialize(&mut decoder)
-        .map_err(|error| JsValue::from_str(&format!("Invalid shape JSON: {error}")))?;
-    decoder
-        .end()
-        .map_err(|error| JsValue::from_str(&format!("Invalid shape JSON: {error}")))?;
-    Ok(shape)
-}
-
 /// A verified PARG artifact exposed to JavaScript: checksum-verified
 /// load, native parse, bindings application, embedded-suite runs and
 /// the binding-requirements schema (PN 2/4).

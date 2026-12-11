@@ -23,7 +23,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = []
 ruby = ["magnus"]
-wasm = ["wasm-bindgen", "js-sys", "console_error_panic_hook", "serde_json/unbounded_depth"]
+wasm = ["wasm-bindgen", "js-sys", "console_error_panic_hook"]
 logging = ["log"]
 parallel = ["rayon"]
 # Benchmark comparison features
@@ -40,7 +40,11 @@ parsanol-derive = { path = "../parsanol-derive", version = "1.7.4" }
 
 # Core dependencies
 serde = { workspace = true }
-serde_json = { workspace = true }
+# unbounded_depth: the bindings-shape decoder (ffi::shared) disables
+# serde's implicit 127-container budget behind its own explicit scan,
+# in EVERY build — the C ABI and the wasm export must accept the same
+# shapes (issue #906).
+serde_json = { workspace = true, features = ["unbounded_depth"] }
 rmp-serde = { workspace = true }
 regex = { workspace = true }
 regex-automata = { workspace = true }

@@ -106,7 +106,10 @@ mod tests {
         let null = std::ptr::null();
         assert!(unsafe { parsanol_parg_parse_and_bind(null, null, null) }.is_null());
         assert!(unsafe { parsanol_parg_apply_bindings(null, null, null) }.is_null());
-        assert!(unsafe { parsanol_parg_artifact_parse_and_bind(null, null, null) }.is_null());
+        let null_artifact = std::ptr::null::<parsanol::PargArtifact>();
+        assert!(
+            unsafe { parsanol_parg_artifact_parse_and_bind(null_artifact, null, null) }.is_null()
+        );
         assert!(
             !take_last_error_string().is_empty(),
             "every NULL rejection names itself"

@@ -1454,7 +1454,9 @@ fn parse_and_bind_run(
         .map_err(|e| e.to_string())?;
     let artifact = load_artifact(envelope)?;
     let resolved = resolve_entry(&artifact, entry)?;
-    let bound = artifact.parse_and_bind(&resolved, input)?;
+    let bound = artifact
+        .parse_and_bind(&resolved, input)
+        .map_err(|e| e.to_string())?;
     serde_json::to_string(&bound).map_err(|e| e.to_string())
 }
 
@@ -1491,7 +1493,9 @@ fn apply_bindings_run(
             ),
             crate::ffi::shared::ShapeDecodeError::Invalid(message) => message,
         })?;
-    let bound = artifact.apply_bindings(&resolved, &shape)?;
+    let bound = artifact
+        .apply_bindings(&resolved, &shape)
+        .map_err(|e| e.to_string())?;
     serde_json::to_string(&bound).map_err(|e| e.to_string())
 }
 
@@ -1562,7 +1566,9 @@ pub unsafe extern "C" fn parsanol_parg_artifact_parse_and_bind(
         };
         let input = CStr::from_ptr(input).to_str().map_err(|e| e.to_string())?;
         let resolved = resolve_entry(&*artifact, entry)?;
-        let bound = (*artifact).parse_and_bind(&resolved, input)?;
+        let bound = (*artifact)
+            .parse_and_bind(&resolved, input)
+            .map_err(|e| e.to_string())?;
         serde_json::to_string(&bound).map_err(|e| e.to_string())
     })();
     finish_string(result)
