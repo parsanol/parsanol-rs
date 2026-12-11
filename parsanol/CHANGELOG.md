@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.7.5
+- Run deep derivations on the engine's parser stack ([#905](https://github.com/parsanol/parsanol-rs/pull/905))
 - Run deep derivations on the engine's parser stack ([#905](https://github.com/parsanol/parsanol-rs/pull/905))
 - The leaf-table repair's cheap diet -- sorted spans, indexed pairing, allocation-free probes
 - The token-width fast path is the default
