@@ -437,6 +437,115 @@ pub fn parse_and_transform_flat(
 }
 
 #[cfg(test)]
+// ============================================================================
+// Bindings-shape decoding: one decoder behind the wasm `applyBindings`
+// export and the C ABI's `parsanol_parg_apply_bindings` (issue #906),
+// so every tier accepts the same shapes and refuses the same too-deep
+// ones.
+// ============================================================================
+
+/// Bound JSON container nesting before using serde's recursive Value
+/// decoder. This scans structural bytes only; serde remains the JSON
+/// syntax authority. The explicit budget replaces serde's implicit
+/// 127-container budget for the shape bridge, allowing parser-produced
+/// depth-64 trees to round-trip.
+pub(crate) const MAX_SHAPE_JSON_DEPTH: usize = 512;
+
+/// The failure of a bindings-shape decode: the structural depth budget
+/// or serde's syntax error. Each FFI layer maps this to its own wire.
+#[derive(Debug)]
+pub(crate) enum ShapeDecodeError {
+    /// The shape exceeds [`MAX_SHAPE_JSON_DEPTH`] containers; `depth`
+    /// is the observed maximum.
+    DepthLimit {
+        /// Observed container depth.
+        depth: usize,
+    },
+    /// The text is not valid JSON; the message is serde's.
+    Invalid(String),
+}
+
+/// Scan structural bytes for the container budget. Quoted and escaped
+/// delimiters are ignored; serde remains the JSON syntax authority.
+fn check_shape_json_depth(input: &str) -> Result<(), usize> {
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    for byte in input.bytes() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+        } else {
+            match byte {
+                b'"' => quoted = true,
+                b'[' | b'{' => {
+                    depth += 1;
+                    if depth > MAX_SHAPE_JSON_DEPTH {
+                        return Err(depth);
+                    }
+                }
+                b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decode a bindings shape from JSON text with the explicit structural
+/// budget ([`MAX_SHAPE_JSON_DEPTH`]) and serde's recursion limit lifted
+/// underneath it (safe only after the explicit budget above; keep the
+/// default serde guard on all unrelated JSON/artifact/model decoders).
+pub(crate) fn decode_binding_shape(input: &str) -> Result<serde_json::Value, ShapeDecodeError> {
+    if let Err(depth) = check_shape_json_depth(input) {
+        return Err(ShapeDecodeError::DepthLimit { depth });
+    }
+    let mut decoder = serde_json::Deserializer::from_str(input);
+    decoder.disable_recursion_limit();
+    let shape = <serde_json::Value as serde::Deserialize>::deserialize(&mut decoder)
+        .map_err(|error| ShapeDecodeError::Invalid(format!("Invalid shape JSON: {error}")))?;
+    decoder
+        .end()
+        .map_err(|error| ShapeDecodeError::Invalid(format!("Invalid shape JSON: {error}")))?;
+    Ok(shape)
+}
+
+#[cfg(test)]
+mod shape_depth_tests {
+    use super::*;
+
+    #[test]
+    fn structural_budget_ignores_quoted_and_escaped_delimiters() {
+        assert_eq!(
+            check_shape_json_depth(&format!("{}0{}", "[".repeat(512), "]".repeat(512))),
+            Ok(())
+        );
+        assert_eq!(
+            check_shape_json_depth(&format!("{}0{}", "[".repeat(513), "]".repeat(513))),
+            Err(513)
+        );
+        assert_eq!(check_shape_json_depth(r#"{"text":"[\"{{]"}"#), Ok(()));
+        assert_eq!(check_shape_json_depth("[[]] [[],[]]"), Ok(()));
+    }
+
+    #[test]
+    fn decode_binding_shape_round_trips_and_reports_the_budget() {
+        let shape = decode_binding_shape(r#"{"year": {"value": "1997"}}"#).expect("decodes");
+        assert_eq!(shape["year"]["value"], "1997");
+        match decode_binding_shape(&format!("{}0{}", "[".repeat(513), "]".repeat(513))) {
+            Err(ShapeDecodeError::DepthLimit { depth }) => assert_eq!(depth, 513),
+            other => panic!("expected the depth budget, got {other:?}"),
+        }
+        assert!(matches!(
+            decode_binding_shape("{not json"),
+            Err(ShapeDecodeError::Invalid(_))
+        ));
+    }
+}
+
 mod tests {
     use super::*;
 
