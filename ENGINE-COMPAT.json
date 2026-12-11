@@ -1,10 +1,10 @@
 {
- "engine_commit": "49cc63492e41a58a852d3b2456cd99cd65330876",
- "crates": "1.7.4",
- "wasm": "1.7.40",
- "npm": "1.7.40",
- "rubygems": "1.7.4.0",
- "pypi": "1.7.4.0",
- "released_at": "2026-12-09T00:00:00Z",
- "_comment": "The 1.7.2 train: the token-width fast path's step (opt-in) -- read marks, the leaf table, the single-leaf step -- plus its relex memo, dense seed and deferred shift. No loader changes, so the runtime revision is 0. npm folds the runtime revision into the patch digit (1.7.4 -> 1.7.40); RubyGems and PyPI carry it literally (1.7.2.0). Previous: The 1.7.2 train: the token-width fast path's step (opt-in) -- read marks, the leaf table, the single-leaf step -- plus its relex memo, dense seed and deferred shift. No loader changes, so the runtime revision is 0. npm folds the runtime revision into the patch digit (1.7.3 -> 1.7.30); RubyGems and PyPI carry it literally (1.7.2.0). Previous: The 1.7.2 train: the token-width fast path's step (opt-i"
+ "engine_commit": "4fda511c255a41bad16a39e8d0084087e4e2e8df",
+ "crates": "1.7.5",
+ "wasm": "1.7.50",
+ "npm": "1.7.50",
+ "rubygems": "1.7.5.0",
+ "pypi": "1.7.5.0",
+ "released_at": "2026-12-11T14:30:00Z",
+ "_comment": "The 1.7.5 train: the Windows stack fix (#905/#907) -- deep derivations run on the scoped 64 MiB worker (StackDispatch: Auto = worker on Windows, the caller's stack elsewhere; Dynamic atoms host-affine). No loader changes, so the runtime revision is 0. npm folds the runtime revision into the patch digit (1.7.5 -> 1.7.50); RubyGems and PyPI carry it literally (1.7.5.0). Previous: The 1.7.2 train: the token-width fast path's step (opt-in) -- read marks, the leaf table, the single-leaf step -- plus its relex memo, dense seed and deferred shift. No loader changes, so the runtime revision is 0. npm folds the runtime revision into the patch digit (1.7.4 -> 1.7.40); RubyGems and PyPI carry it literally (1.7.2.0). Previous: The 1.7.2 train: the token-width fast path's step (opt-in) -- read marks, the leaf table, the single-leaf step -- plus its relex memo, dense seed and deferred shift. No loader changes, so the runtime revision is 0. npm folds the runtime revision into the patch digit (1.7.3 -> 1.7.30); RubyGems and PyPI carry it literally (1.7.2.0). Previous: The 1.7.2 train: the token-width fast path's step (opt-i"
 }
