@@ -109,6 +109,9 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Normative ABNF/EBNF text export of a sealed artifact ([#902](https://github.com/parsanol/parsanol-rs/pull/902))
+- Apply_bindings through the C ABI (Part of #906)
+- Preserve local work from worktree cleanup (parsanol/parsanol)
 - Run deep derivations on the engine's parser stack ([#905](https://github.com/parsanol/parsanol-rs/pull/905))
 - The leaf-table repair's cheap diet -- sorted spans, indexed pairing, allocation-free probes
 - The token-width fast path is the default
