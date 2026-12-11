@@ -14,8 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The Ruby compiler's builtin class table (ABNF core rules), mirrored
 /// verbatim — a builtin reference compiles to its class pattern unless
-/// the grammar defines its own rule of the same name.
-fn builtin_ranges(name: &str) -> Option<Vec<(u32, u32)>> {
+/// the grammar defines its own rule of the same name. `pub(crate)`: the
+/// normative text export (#902) resolves the same builtins by name.
+pub(crate) fn builtin_ranges(name: &str) -> Option<Vec<(u32, u32)>> {
     let ranges = match name {
         "DIGIT" => vec![(0x30, 0x39)],
         "ALPHA" => vec![(0x41, 0x5A), (0x61, 0x7A)],

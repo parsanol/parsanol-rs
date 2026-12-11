@@ -54,6 +54,7 @@ pub mod bindings;
 pub mod bindings_artifact;
 pub mod derive;
 pub mod export;
+pub mod export_text;
 pub mod frontend;
 pub mod generate;
 pub mod packed;
