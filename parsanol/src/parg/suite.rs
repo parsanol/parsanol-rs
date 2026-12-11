@@ -18,43 +18,22 @@ use crate::portable::{AstArena, Grammar, PortableParser};
 // High-level artifact parsing must reach its rule-recursion guard on native
 // callers whose OS/language thread may have a much smaller default stack.
 // Results own their data; scoped workers are joined before borrowed input or
-// artifacts can expire. Nested recovery parses reuse the same worker.
-#[cfg(not(target_arch = "wasm32"))]
-thread_local! { static ON_PARSER_STACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-#[cfg(not(target_arch = "wasm32"))]
-struct ParserStackScope;
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for ParserStackScope {
-    fn drop(&mut self) {
-        ON_PARSER_STACK.with(|flag| flag.set(false));
-    }
-}
+// artifacts can expire. Nested recovery parses reuse the same worker. The
+// worker itself — the stack, the re-entrancy flag, the wasm fallback — is
+// the engine's (portable::parser::stack, #905); this is the artifact tier's
+// error-wire adapter over it.
 pub(crate) fn with_parser_stack<T: Send>(
     operation: impl FnOnce() -> T + Send,
 ) -> Result<T, String> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        Ok(operation())
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if ON_PARSER_STACK.with(|flag| flag.get()) {
-            return Ok(operation());
-        }
-        std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .name("parsanol-artifact".into())
-                .stack_size(64 * 1024 * 1024)
-                .spawn_scoped(scope, move || {
-                    ON_PARSER_STACK.with(|flag| flag.set(true));
-                    let _scope = ParserStackScope;
-                    operation()
-                })
-                .map_err(|error| format!("parser worker unavailable: {error}"))?
-                .join()
-                .map_err(|_| "parser worker panicked".to_string())
-        })
-    }
+    use crate::portable::parser::stack::ParserStackFailure;
+    let mut operation = Some(operation);
+    crate::portable::parser::stack::run_on_parser_stack(&mut || {
+        operation.take().expect("the artifact operation runs once")()
+    })
+    .map_err(|failure| match failure {
+        ParserStackFailure::Unavailable(error) => format!("parser worker unavailable: {error}"),
+        ParserStackFailure::Panicked(_) => "parser worker panicked".to_string(),
+    })
 }
 
 /// The wire's line/column at a byte offset: line counts newlines,

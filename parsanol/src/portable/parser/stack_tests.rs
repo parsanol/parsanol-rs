@@ -68,6 +68,11 @@ fn right_recursive_native_walker_accepts_100_and_101_letters() {
                     let mut arena = AstArena::new();
                     let mut parser = PortableParser::new(&grammar, &input, &mut arena);
                     parser.set_compatibility(policy).unwrap();
+                    // This test measures the engine's own inline frames —
+                    // the Windows release step runs it on this 1 MiB
+                    // stack to catch per-level frame growth. It must not
+                    // ride the worker (#905), which would hide that growth.
+                    parser.set_stack_dispatch(StackDispatch::Caller);
                     let node = parser.parse().unwrap();
                     drop(parser);
                     // Walk iteratively so the test measures parser recursion,
@@ -110,6 +115,153 @@ fn right_recursive_native_walker_accepts_100_and_101_letters() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// A host-callback-free right recursion: the same named shape as
+/// [`right_recursive_grammar`] without the dynamic tag alternative, so
+/// a derivation may leave the caller's thread for the parser stack
+/// (#905).
+fn deep_right_recursive_grammar() -> Grammar {
+    let mut grammar = Grammar::new();
+    let rule = grammar.add_atom(Atom::Entity { atom: 0 });
+    let letter = grammar.add_atom(Atom::Str {
+        pattern: "x".into(),
+    });
+    let leaf = grammar.add_atom(Atom::Named {
+        name: "text".into(),
+        atom: letter,
+    });
+    let tail = grammar.add_atom(Atom::Named {
+        name: "expression".into(),
+        atom: rule,
+    });
+    let recursive = grammar.add_atom(Atom::Sequence {
+        atoms: vec![leaf, tail],
+    });
+    let body = grammar.add_atom(Atom::Alternative {
+        atoms: vec![recursive, leaf],
+    });
+    grammar.atoms[rule] = Atom::Entity { atom: body };
+    grammar.root = rule;
+    grammar
+}
+
+/// `text` captures in a parsed right recursion, counted iteratively so
+/// the assertion measures the tree, not another recursion.
+fn text_captures(node: AstNode, arena: &AstArena) -> usize {
+    let mut pending = vec![node];
+    let mut count = 0;
+    while let Some(node) = pending.pop() {
+        match node {
+            AstNode::Array { pool_index, length } => {
+                pending.extend(arena.get_array(pool_index as usize, length as usize));
+            }
+            AstNode::Hash { pool_index, length } => {
+                for (key, value) in arena.get_hash_items(pool_index as usize, length as usize) {
+                    if key.as_str() == "text" {
+                        count += 1;
+                    }
+                    pending.push(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+/// #905: the named-dispatch recursion spends real stack per level — on
+/// an arm64 release build 1 MiB overflows between 150 and 175 levels of
+/// this recursion, and debug and x86-64/MSVC frames are several times
+/// larger — while the native rule-recursion budget is 1000 `Entity`
+/// evaluations. Windows gives its main thread 1 MiB, and deep EXPRESS
+/// schemas died there with `STATUS_STACK_OVERFLOW` (`0xC00000FD`)
+/// before any typed guard could fire. This depth (800 applications)
+/// aborts the whole test process on a 1 MiB caller stack unless the
+/// entry point moves the derivation to the parser stack.
+///
+/// The policy under test is the default on Windows, where it is the
+/// fix; everywhere else it is forced, so the mechanism — not the
+/// target's default — is what every CI lane pins.
+#[test]
+fn deep_derivation_survives_a_one_mib_caller_stack() {
+    const DEPTH: usize = 400;
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let policy = if cfg!(windows) {
+                StackDispatch::Auto
+            } else {
+                StackDispatch::Worker
+            };
+            let grammar = deep_right_recursive_grammar();
+            let input = "x".repeat(DEPTH);
+            let mut arena = AstArena::new();
+            let mut parser = PortableParser::new(&grammar, &input, &mut arena);
+            parser.set_stack_dispatch(policy);
+            assert!(
+                parser.stack_dispatch_uses_worker(),
+                "this derivation must be the one the dispatch moves"
+            );
+            let node = parser
+                .parse()
+                .expect("a deep derivation must not overflow a 1 MiB caller stack (#905)");
+            drop(parser);
+            assert_eq!(text_captures(node, &arena), DEPTH);
+
+            // The end-position entry point — the timed interpreters'
+            // — rides the same dispatch.
+            let mut arena = AstArena::new();
+            let mut parser = PortableParser::new(&grammar, &input, &mut arena);
+            parser.set_stack_dispatch(policy);
+            let result = parser
+                .parse_with_end_pos()
+                .expect("the end-position entry must ride the parser stack too (#905)");
+            drop(parser);
+            assert_eq!(result.end_pos, DEPTH);
+            assert_eq!(text_captures(result.value, &arena), DEPTH);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// The policy table (#905): the worker is the default exactly where
+/// default thread stacks are too small for the depth budget, and a
+/// grammar with a dynamic callback never leaves the caller's thread —
+/// its callback is host-affine, and silently never matching is worse
+/// than the caller managing its own stack.
+#[test]
+fn stack_dispatch_policy_resolves_per_target_and_skips_host_callbacks() {
+    assert!(StackDispatch::Worker.uses_worker_stack());
+    assert!(!StackDispatch::Caller.uses_worker_stack());
+    assert_eq!(
+        StackDispatch::Auto.uses_worker_stack(),
+        cfg!(windows),
+        "Auto is the worker on the 1 MiB-stack target only"
+    );
+
+    let input = "x".repeat(4);
+    let deep_grammar = deep_right_recursive_grammar();
+    let mut arena = AstArena::new();
+    let mut plain = PortableParser::new(&deep_grammar, &input, &mut arena);
+    assert_eq!(
+        plain.stack_dispatch_uses_worker(),
+        cfg!(windows),
+        "a callback-free grammar follows the policy"
+    );
+    plain.set_stack_dispatch(StackDispatch::Worker);
+    assert!(plain.stack_dispatch_uses_worker());
+    drop(plain);
+
+    let host_grammar = right_recursive_grammar();
+    let mut arena = AstArena::new();
+    let mut host_bound = PortableParser::new(&host_grammar, &input, &mut arena);
+    host_bound.set_stack_dispatch(StackDispatch::Worker);
+    assert!(
+        !host_bound.stack_dispatch_uses_worker(),
+        "a dynamic callback keeps the caller's stack under any policy"
+    );
 }
 
 fn state_set_grammar() -> Grammar {

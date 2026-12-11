@@ -18,6 +18,7 @@ mod context;
 mod governor;
 mod pending;
 mod result;
+pub(crate) mod stack;
 
 #[cfg(test)]
 mod compatibility_tests;
@@ -34,6 +35,7 @@ pub use config::{
 };
 pub use context::ParseContext;
 pub use governor::ResourceGovernor;
+pub use stack::StackDispatch;
 
 use super::parser_analysis::ParserAnalysis;
 use crate::portable::arena::AstArena;
@@ -422,6 +424,16 @@ pub struct PortableParser<'a> {
     max_call_depth: u64,
     call_depth_limit_hit: bool,
 
+    /// Where this parser's derivations run their recursion (#905):
+    /// the caller's policy, resolved against the target by
+    /// [`StackDispatch`].
+    stack_dispatch: StackDispatch,
+    /// The grammar carries no `Atom::Dynamic`: its derivation may
+    /// leave the caller's thread for the worker stack. A host callback
+    /// is thread-affine and keeps the caller's stack whatever the
+    /// policy says.
+    host_callback_free: bool,
+
     /// Per-atom dynamic dependence (empty when the grammar has no
     /// Dynamic atoms): memoization is skipped for these atoms. Shared
     /// from the grammar's cached [`crate::portable::grammar::ParserAnalysis`].
@@ -585,6 +597,28 @@ fn defer_switch_is_on(value: Option<&std::ffi::OsStr>) -> bool {
             "0" | "false" | "off" | "no"
         )
     })
+}
+
+/// One construction-time pass over the atoms for the two facts the
+/// recursion needs: whether failure-label deferral applies (no
+/// dynamic-callback or ASCII state-match atom anywhere), and whether
+/// the grammar is free of host callbacks — the one atom kind whose
+/// derivation cannot leave the caller's own thread (the
+/// [`stack`] module docs).
+fn atom_recursion_facts(grammar: &Grammar) -> (bool, bool) {
+    let mut deferrable = true;
+    let mut host_callback_free = true;
+    for atom in &grammar.atoms {
+        match atom {
+            Atom::Dynamic { .. } => {
+                deferrable = false;
+                host_callback_free = false;
+            }
+            Atom::StateMatch { .. } => deferrable = false,
+            _ => {}
+        }
+    }
+    (deferrable, host_callback_free)
 }
 
 impl<'a> PortableParser<'a> {
@@ -756,11 +790,8 @@ impl<'a> PortableParser<'a> {
         // would have to re-explore (the constrained-decoding oracle's
         // pruned-cache parses), and the session's splice attempts never
         // materialize a root error anyway.
-        let deferrable = !snapshots_in_live
-            && !grammar
-                .atoms
-                .iter()
-                .any(|a| matches!(a, Atom::Dynamic { .. } | Atom::StateMatch { .. }));
+        let (defer_safe, host_callback_free) = atom_recursion_facts(grammar);
+        let deferrable = !snapshots_in_live && defer_safe;
 
         Self {
             grammar,
@@ -817,6 +848,8 @@ impl<'a> PortableParser<'a> {
             dbg_depth: 0,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH as u64,
             call_depth_limit_hit: false,
+            stack_dispatch: StackDispatch::Auto,
+            host_callback_free,
             dynamic_dependent: analysis.dynamic_dependent.clone(),
             terminal_direct: analysis.terminal_direct.clone(),
             state_write_dependent: analysis.state_write_dependent.clone(),
@@ -873,10 +906,7 @@ impl<'a> PortableParser<'a> {
         // state-match atoms) and the recovery passes keep the collecting
         // note: their derivations feed recovery surfaces the deferral
         // would have to reproduce cold.
-        let deferrable = !grammar
-            .atoms
-            .iter()
-            .any(|a| matches!(a, Atom::Dynamic { .. } | Atom::StateMatch { .. }));
+        let (deferrable, host_callback_free) = atom_recursion_facts(grammar);
 
         Self {
             grammar,
@@ -933,6 +963,8 @@ impl<'a> PortableParser<'a> {
             dbg_depth: 0,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH as u64,
             call_depth_limit_hit: false,
+            stack_dispatch: StackDispatch::Auto,
+            host_callback_free,
             dynamic_dependent: analysis.dynamic_dependent.clone(),
             terminal_direct: analysis.terminal_direct.clone(),
             state_write_dependent: analysis.state_write_dependent.clone(),
@@ -1141,6 +1173,56 @@ impl<'a> PortableParser<'a> {
         self.max_call_depth = depth as u64;
     }
 
+    /// Choose where this parser's derivations run their recursion
+    /// (#905).
+    ///
+    /// The engine cannot see how much stack its caller has, so a
+    /// caller parsing on a stack smaller than the depth budget needs
+    /// — any default spawned thread, 2 MiB — asks for
+    /// [`StackDispatch::Worker`]; one that provisioned a stack that
+    /// holds it asks for [`StackDispatch::Caller`] and keeps the
+    /// worker out of its measurements. The default
+    /// [`StackDispatch::Auto`] is the worker on Windows, whose
+    /// main-thread stack is 1 MiB, and the caller's stack elsewhere.
+    ///
+    /// A grammar with a dynamic callback always runs on the caller's
+    /// own stack: the callback is host-affine and cannot follow the
+    /// derivation onto the worker.
+    #[inline]
+    pub fn set_stack_dispatch(&mut self, policy: StackDispatch) {
+        self.stack_dispatch = policy;
+    }
+
+    /// Where this parser's next derivation runs its recursion on this
+    /// target: the policy resolved against it, and off for a grammar
+    /// with a host callback.
+    #[inline]
+    pub fn stack_dispatch_uses_worker(&self) -> bool {
+        self.host_callback_free && self.stack_dispatch.uses_worker_stack()
+    }
+
+    /// Run one public derivation on the parser stack (#905): the
+    /// scoped worker when the policy sends it there and this thread is
+    /// not already on it, the caller's own stack otherwise.
+    ///
+    /// A panic keeps its payload — only its reported location moves to
+    /// the re-raise. A worker that cannot be spawned runs the
+    /// derivation on the caller's stack: the behavior every parse had
+    /// before the dispatch existed, and still right for the shallow
+    /// parses that never needed the worker.
+    fn on_parser_stack<T: Send>(&mut self, derive: impl FnOnce(&mut Self) -> T + Send) -> T {
+        if !self.stack_dispatch_uses_worker() || stack::on_parser_stack() {
+            return derive(self);
+        }
+        let mut derive = Some(derive);
+        let mut call = || derive.take().expect("the derivation runs once")(self);
+        match stack::run_on_parser_stack(&mut call) {
+            Ok(result) => result,
+            Err(stack::ParserStackFailure::Panicked(payload)) => std::panic::resume_unwind(payload),
+            Err(stack::ParserStackFailure::Unavailable(_)) => call(),
+        }
+    }
+
     /// Classify a resource error from the immediately preceding parser call.
     pub(crate) fn call_depth_limit_hit(&self) -> bool {
         self.call_depth_limit_hit
@@ -1225,6 +1307,12 @@ impl<'a> PortableParser<'a> {
 
     /// Parse from a specific position (for dynamic atom support)
     pub fn parse_from_pos(&mut self, pos: usize) -> Result<ParseResult, ParseError> {
+        self.on_parser_stack(|this| this.parse_from_pos_inline(pos))
+    }
+
+    /// [`Self::parse_from_pos`]'s derivation, on whatever stack
+    /// dispatched it.
+    fn parse_from_pos_inline(&mut self, pos: usize) -> Result<ParseResult, ParseError> {
         let result = self.root_outcome(pos, false)?;
         Ok(ParseResult {
             value: result.value,
@@ -1318,7 +1406,18 @@ impl<'a> PortableParser<'a> {
     /// 12–14% of some pipelines. The parslet-compatible view remains
     /// available wherever the engine applies it (the Ruby bridge,
     /// `parse_with_builder`).
+    ///
+    /// The derivation runs on the engine's parser stack where the
+    /// [`StackDispatch`] policy sends it (#905): a scoped worker with
+    /// an explicit stack on Windows, whose 1 MiB main-thread stack is
+    /// smaller than the depth budget, and this caller's own stack
+    /// elsewhere.
     pub fn parse(&mut self) -> Result<AstNode, ParseError> {
+        self.on_parser_stack(Self::parse_inline)
+    }
+
+    /// [`Self::parse`]'s derivation, on whatever stack dispatched it.
+    fn parse_inline(&mut self) -> Result<AstNode, ParseError> {
         self.check_input_size()?;
         self.start_timeout_timer();
 
@@ -1371,6 +1470,12 @@ impl<'a> PortableParser<'a> {
     /// Parse with end position
     #[inline]
     pub fn parse_with_end_pos(&mut self) -> Result<ParseResult, ParseError> {
+        self.on_parser_stack(Self::parse_with_end_pos_inline)
+    }
+
+    /// [`Self::parse_with_end_pos`]'s derivation, on whatever stack
+    /// dispatched it.
+    fn parse_with_end_pos_inline(&mut self) -> Result<ParseResult, ParseError> {
         self.check_input_size()?;
         self.start_timeout_timer();
         self.root_outcome(0, false).map(Into::into)
@@ -1500,7 +1605,7 @@ impl<'a> PortableParser<'a> {
     /// have many alternatives (like EXPRESS with 2273 atoms).
     #[inline]
     pub fn try_atom(&mut self, atom_id: usize, pos: usize) -> Result<ParseResult, ParseError> {
-        self.try_atom_impl(atom_id, pos, false).map(Into::into)
+        self.on_parser_stack(|this| this.try_atom_impl(atom_id, pos, false).map(Into::into))
     }
 
     /// consume_all-threading variant (crate-internal): mirrors the
