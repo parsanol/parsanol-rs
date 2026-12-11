@@ -95,6 +95,7 @@ pub use ast::{AstNode, ParseError, ParseResult};
 pub use grammar::{Atom, AtomTypeCounter, AtomVisitor, Grammar};
 pub use parser::{
     DiagnosticsPolicy, ParseContext, ParserCompatibility, ParserConfig, PortableParser,
+    StackDispatch,
 };
 
 // ============================================================================
