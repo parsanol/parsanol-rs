@@ -424,3 +424,70 @@ cursor re-enters freshly inserted bytes).
   before the next lookup); `frame_differential`-style spec.
 - S7 (design first, owner-gated) a lazy arena frame for InputRef offsets —
   doc3's 41 us shift.
+
+## 7. Addendum — rs#917: the deep surgery's identity divergence
+
+Source: the retained randomized differential (120 random single-character
+edits per stream over the recursive object grammar `nested_grammar` /
+`nested_doc(5)`, each step's tree compared with a cold parse's). On `main`
+19 of 60 streams diverged (15 wrong trees, 4 rejected parses). Three
+independent root causes; each fix was checked with the other two reverted.
+
+**7.1 Stale leaf frames (the token-width form).** `leaf_stash` holds each
+spine item's leaf records relative to the item's start, and no step
+maintained them: shifts moved item bounds, never the records. The surgery's
+straddle test reads the records and only CONFIRMS the leaf on the already
+shifted tree — and a stale record can be confirmed. In the un-ignored spec a
+by-one-stale record named a member's closing brace as the edited leaf: the
+arena shift had landed that leaf on the stale record's shifted coordinates,
+and the run form removed it (the retained tree one leaf short).
+Fix, EXACT OR EMPTY: `shifted_frame` / `run_frame` answer `Option` (a record
+meeting the edit unaccounted drops the run), and `edit_recorded_items` drops
+the frame of every item whose bounds meet the edit — on the fast path, the
+path splice and the v1 splice. A dropped frame only refuses: the deep probe
+re-records the item it derives (`leaf_frame_of`).
+
+**7.2 Stale run bounds (the probe form).** The nesting walk locates the
+straddling item by a recorded run's item bounds (`spine_runs`). The run a
+step selects is refreshed; its duplicates in the table are not: an edit
+inside item i leaves a duplicate's end stale while the items above still
+shift. The stale tail past the item's true end is exactly as wide as that
+earlier deletion, so a later deletion of just those bytes — an edit that
+sits AFTER the item — passes the straddle test and the probe's shift
+identity alike (`stale_end + delta == probe_end`). The surgery then
+re-derived an item that did not contain the edit, and the container that did
+(an object's trailing whitespace) kept its old leaf.
+Fix: the tree is the only authority on the previous tree's shape. A
+candidate stands only if its item reaches the edit by its own last leaf
+(`last_leaf_end_old`: rightmost descent, old coordinates from the cutoff and
+the delta). Otherwise the walk stops at that level and the enclosing level's
+candidate takes the edit. The run table itself is unchanged — a stale bound
+can now only cost a surgery, never a tree.
+
+**7.3 The lazy frame's layout for deletions that meet** (not the surgery's
+code; it surfaced as the differential's one REJECTED parse, seed 30 — the
+full-parse fallback refusing a text the cold parser accepts).
+`EditFrame::rebuild` lays `to_frame`'s breakpoints in `(c, e_new)` order,
+the later of two at one position winning. Two deletions adjacent in FRAME
+coordinates collapse onto one current start (the newer took the byte beside
+the older's dead interval); they tie, the newer record's nearer old end
+wins, and every current position from that point maps into the dead
+interval. Entries the next parse stores there are keyed short and read back
+shifted — a hit names another position. The scattered-edit frame
+differentials stayed green without the fix: their edits too rarely meet.
+Fix: ties order by `e_f` too, so the farthest old end owns the plain area
+that follows. Pinned three ways: the map
+(`a_deletion_beside_a_deletion_chains_the_plain_area_to_the_farthest_old_end`),
+the table
+(`an_entry_past_chained_deletions_reads_back_where_it_was_stored`), and a
+typing-runs frame differential (backspace, forward delete, typing at a
+moving caret), which fails without the fix where the scattered-edit
+differentials pass.
+
+**7.4 Gates.** The differential: 19/60 → 0/60 diverging streams on the
+nested grammar (the string list was clean throughout), and 0/200 over
+seeds 100..299 (24,000 edits per grammar). Specs:
+`token_surgery_diverges_on_a_deletion_after_a_member_close` (un-ignored),
+`a_token_width_step_leaves_the_frame_exact_or_empty`,
+`a_stale_run_end_cannot_name_the_straddling_item`, and the three frame specs
+above; seeds 21 and 30 joined the in-tree stream differential.

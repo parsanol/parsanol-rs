@@ -435,8 +435,11 @@ pub struct IncrementalParser<'a> {
     /// end) RELATIVE to the item's start — item shifts never touch the
     /// records. Seeded by one drain after a full parse; a re-derived
     /// item (the deep probe) refreshes its own run from the probe's
-    /// trace. A stale record can only miss: the lookup pairs a leaf by
-    /// its exact span, so a mismatch falls back to the deep probe.
+    /// trace. EXACT OR EMPTY (#917): a step drops the frame of every
+    /// item its edit meets (`edit_recorded_items`). A stale record does
+    /// not only miss — the arena shift can land another leaf on a
+    /// stale record's shifted coordinates, and the tree check then
+    /// confirms the wrong leaf.
     leaf_stash: Vec<crate::portable::parser::LeafRecord>,
 
     /// The applied single edit (cutoff = edit start, edit end in OLD
@@ -677,31 +680,47 @@ fn fresh_rooted(node: &AstNode, wm: (usize, usize)) -> bool {
 /// A node's leaf span, by leftmost/rightmost descent only — O(depth),
 /// not O(subtree). None when the subtree holds no leaves.
 fn region_span(arena: &AstArena, node: &AstNode) -> Option<(u32, u32)> {
-    fn leaf(arena: &AstArena, node: &AstNode, last: bool) -> Option<(u32, u32)> {
-        match node {
-            AstNode::InputRef { offset, length } => Some((*offset, *length)),
-            AstNode::Array { pool_index, length } => {
-                let mut iter = arena.array_iter(*pool_index as usize, *length as usize);
-                if last {
-                    iter.rev().find_map(|c| leaf(arena, c, last))
-                } else {
-                    iter.find_map(|c| leaf(arena, c, last))
-                }
-            }
-            AstNode::Hash { pool_index, length } => {
-                let mut iter = arena.hash_values(*pool_index as usize, *length as usize);
-                if last {
-                    iter.rev().find_map(|c| leaf(arena, c, last))
-                } else {
-                    iter.find_map(|c| leaf(arena, c, last))
-                }
-            }
-            _ => None,
-        }
-    }
-    let (first_off, _) = leaf(arena, node, false)?;
-    let last = leaf(arena, node, true)?;
+    let (first_off, _) = edge_leaf(arena, node, false)?;
+    let last = edge_leaf(arena, node, true)?;
     Some((first_off, last.0 + last.1))
+}
+
+/// The node's first (or last) leaf, as (offset, length).
+fn edge_leaf(arena: &AstArena, node: &AstNode, last: bool) -> Option<(u32, u32)> {
+    match node {
+        AstNode::InputRef { offset, length } => Some((*offset, *length)),
+        AstNode::Array { pool_index, length } => {
+            let mut iter = arena.array_iter(*pool_index as usize, *length as usize);
+            if last {
+                iter.rev().find_map(|c| edge_leaf(arena, c, last))
+            } else {
+                iter.find_map(|c| edge_leaf(arena, c, last))
+            }
+        }
+        AstNode::Hash { pool_index, length } => {
+            let mut iter = arena.hash_values(*pool_index as usize, *length as usize);
+            if last {
+                iter.rev().find_map(|c| edge_leaf(arena, c, last))
+            } else {
+                iter.find_map(|c| edge_leaf(arena, c, last))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The item's last leaf end in the coordinates BEFORE the edit (#917):
+/// the arena shift moved every leaf at or above the cutoff, so a moved
+/// leaf's end carries the delta; one below kept its coordinates. None
+/// when the item holds no leaf.
+fn last_leaf_end_old(arena: &AstArena, node: &AstNode, cutoff: u32, delta: i64) -> Option<usize> {
+    let (offset, length) = edge_leaf(arena, node, true)?;
+    let end = offset as usize + length as usize;
+    Some(if offset >= cutoff {
+        (end as i64 - delta).max(0) as usize
+    } else {
+        end
+    })
 }
 
 /// The repair's span probes over the memo-hit containers: how many the
@@ -1114,23 +1133,29 @@ fn is_pure_matcher_depth(grammar: &Grammar, atom: usize, depth: u8) -> bool {
 
 /// The item's leaf run after a token-width edit: the straddling leaf
 /// (relative span `ls..le`) ends at `le + delta`, every leaf from it on
-/// shifts by `delta`, the leaves before it are untouched.
+/// shifts by `delta`, the leaves before it are untouched. None when a
+/// record meets the straddling leaf without being it (a dead attempt
+/// wider than the leaf): where that span lands on the new input is
+/// unknown, so the run is dropped rather than kept stale — the probe
+/// re-records the item.
 fn shifted_frame(
     frame: &[crate::portable::parser::LeafRecordItem],
     ls: u32,
     le: u32,
     delta: i64,
-) -> Vec<crate::portable::parser::LeafRecordItem> {
+) -> Option<Vec<crate::portable::parser::LeafRecordItem>> {
     let sh = |v: u32| ((v as i64 + delta).max(0)) as u32;
     frame
         .iter()
         .map(|&(a, s, e)| {
             if s == ls && e == le {
-                (a, s, sh(e))
+                Some((a, s, sh(e)))
             } else if s >= le {
-                (a, sh(s), sh(e))
+                Some((a, sh(s), sh(e)))
+            } else if e <= ls {
+                Some((a, s, e))
             } else {
-                (a, s, e)
+                None
             }
         })
         .collect()
@@ -1252,7 +1277,8 @@ struct TokenRun {
 
 /// The item's leaf run after a run-width edit: the replaced leaves'
 /// records give way to the new leaves' (the matcher, relative spans),
-/// and every leaf from the boundary on shifts by delta.
+/// and every leaf from the boundary on shifts by delta. None when a
+/// record meets the edit without being a replaced leaf (`shifted_frame`).
 fn run_frame(
     frame: &[crate::portable::parser::LeafRecordItem],
     atom: u16,
@@ -1260,8 +1286,11 @@ fn run_frame(
     replaced: &[(u32, u32)],
     boundary: u32,
     delta: i64,
-) -> Vec<crate::portable::parser::LeafRecordItem> {
+) -> Option<Vec<crate::portable::parser::LeafRecordItem>> {
     let sh = |v: u32| ((v as i64 + delta).max(0)) as u32;
+    // The edit's old start: the first replaced span's, the insertion
+    // point when nothing was replaced.
+    let edit_start = replaced.first().map_or(boundary, |&(s, _)| s);
     let mut out = Vec::with_capacity(frame.len() + new_leaves.len());
     let mut placed = false;
     for &(a, ls, le) in frame {
@@ -1273,16 +1302,18 @@ fn run_frame(
         if is_replaced {
             continue;
         }
-        out.push(if ls >= boundary {
-            (a, sh(ls), sh(le))
+        if ls >= boundary {
+            out.push((a, sh(ls), sh(le)));
+        } else if le <= edit_start {
+            out.push((a, ls, le));
         } else {
-            (a, ls, le)
-        });
+            return None;
+        }
     }
     if !placed {
         out.extend(new_leaves.iter().map(|&(ns, ne)| (atom, ns, ne)));
     }
-    out
+    Some(out)
 }
 
 /// The applied edit's geometry as the plan sees it: the replaced
@@ -1620,6 +1651,33 @@ fn single_leaf_children(arena: &AstArena, children: &[AstNode]) -> Vec<(usize, (
             (refs.len() == 1).then(|| (ci, refs[0]))
         })
         .collect()
+}
+
+/// The run table after an edit, in one pass: each item's bounds move by
+/// `shift`, and the leaf frame of every item the edit's OLD range
+/// `[es, ee)` meets drops — `keep` excepted, the one item the step
+/// re-records itself. A frame's spans are relative to its item's start,
+/// and an edit inside the item moves them; a stale frame does not only
+/// miss, since the arena shift can land another leaf on a stale record's
+/// shifted coordinates (#917). Dropped, a frame only refuses: the probe's
+/// trace re-records the item it derives. A free function: the splice
+/// gate runs it while the step's parser holds the arena.
+fn edit_recorded_items(
+    runs: &mut [SpineRun],
+    leaf_stash: &mut [crate::portable::parser::LeafRecord],
+    es: usize,
+    ee: usize,
+    keep: Option<(usize, usize)>,
+    shift: impl Fn(&mut (u32, u32)),
+) {
+    for (ri, (run, (_, frames))) in runs.iter_mut().zip(leaf_stash.iter_mut()).enumerate() {
+        for (ii, (bound, frame)) in run.3.iter_mut().zip(frames.iter_mut()).enumerate() {
+            if Some((ri, ii)) != keep && (bound.0 as usize) < ee && (bound.1 as usize) > es {
+                *frame = Vec::new();
+            }
+            shift(bound);
+        }
+    }
 }
 
 /// A persistent output arena past this budget is reset wholesale
@@ -2516,27 +2574,33 @@ impl<'a> IncrementalParser<'a> {
         self.output_arena.set_input(input.to_owned());
         // The bookkeeping.
         self.leaf_table.set_length_at(index, plan.length);
-        self.shift_item_bounds(ee, delta);
+        self.shift_item_bounds(es, ee, delta);
         self.spliced_fastpath += 1;
         self.dirty_tracker.clear();
         self.last_root.clone()
     }
 
-    /// The items' bounds at or above an edit's old end move by its
-    /// delta (the fast path re-records nothing: no parse ran). An item
-    /// containing the edit keeps its start and grows; items below stay.
-    fn shift_item_bounds(&mut self, ee: usize, delta: i64) {
+    /// The fast path's bookkeeping: the items' bounds at or above an
+    /// edit's old end move by its delta (no parse ran, nothing is
+    /// re-recorded). An item containing the edit keeps its start and
+    /// grows; items below stay.
+    fn shift_item_bounds(&mut self, es: usize, ee: usize, delta: i64) {
         let shifted = |value: u32| ((value as i64) + delta).max(0) as u32;
-        for run in &mut self.spine_runs {
-            for bound in run.3.iter_mut() {
+        edit_recorded_items(
+            &mut self.spine_runs,
+            &mut self.leaf_stash,
+            es,
+            ee,
+            None,
+            |bound| {
                 if bound.0 as usize >= ee {
                     bound.0 = shifted(bound.0);
                 }
                 if bound.1 as usize >= ee {
                     bound.1 = shifted(bound.1);
                 }
-            }
-        }
+            },
+        );
         for pair in self.path_chain.iter_mut().chain(self.body_chain.iter_mut()) {
             if pair.0 as usize >= ee {
                 pair.0 = shifted(pair.0);
@@ -3818,22 +3882,54 @@ impl<'a> IncrementalParser<'a> {
                                                         continue;
                                                     }
                                                     let k = below_n;
-                                                    // The tree's item k starts with a
-                                                    // leaf at pd when the pairing is
-                                                    // the live one.
-                                                    let anchored = match prev_deep_list {
+                                                    // The tree's item k: the only
+                                                    // authority on the previous
+                                                    // tree's shape (the run's
+                                                    // bounds are a hint that a
+                                                    // step may have left stale).
+                                                    let tree_item = match &prev_deep_list {
                                                         AstNode::Array { pool_index, length } => {
-                                                            k + 1 < *length as usize
-                                                                && first_leaf_offset(
-                                                                    parser.arena(),
-                                                                    parser.arena().array_item(
-                                                                        *pool_index as usize,
-                                                                        k + 1,
-                                                                    ),
-                                                                ) == Some(pd as u32)
+                                                            (k + 1 < *length as usize).then(|| {
+                                                                parser.arena().array_item(
+                                                                    *pool_index as usize,
+                                                                    k + 1,
+                                                                )
+                                                            })
                                                         }
-                                                        _ => false,
+                                                        _ => None,
                                                     };
+                                                    // It starts with a leaf at pd
+                                                    // when the pairing is the live
+                                                    // one.
+                                                    let anchored = tree_item.is_some_and(|item| {
+                                                        first_leaf_offset(parser.arena(), item)
+                                                            == Some(pd as u32)
+                                                    });
+                                                    // It must REACH the edit by its
+                                                    // own last leaf (#917): a run
+                                                    // whose straddling item's end
+                                                    // is stale names an item the
+                                                    // edit sits past, and the
+                                                    // probe's shift identity then
+                                                    // passes whenever the
+                                                    // staleness cancels the delta.
+                                                    let reaches = tree_item.is_some_and(|item| {
+                                                        last_leaf_end_old(
+                                                            parser.arena(),
+                                                            item,
+                                                            edit_start as u32,
+                                                            delta,
+                                                        )
+                                                        .is_some_and(|end| end > edit_start)
+                                                    });
+                                                    if !reaches {
+                                                        if __dw {
+                                                            __skip.push(format!(
+                                                                "ri{ri} item {k} does not reach the edit"
+                                                            ));
+                                                        }
+                                                        continue;
+                                                    }
                                                     // Anchored outranks unanchored,
                                                     // then the smaller span.
                                                     let rank = |a: bool, sp: usize| {
@@ -4027,6 +4123,9 @@ impl<'a> IncrementalParser<'a> {
                                                                             .expect("a leaf at the offset"),
                                                                         ],
                                                                     },
+                                                                    // None (a record met
+                                                                    // the leaf unaccounted):
+                                                                    // the run drops.
                                                                     shifted_frame(
                                                                         &self.leaf_stash[ri].1
                                                                             [below_d.len()],
@@ -4034,7 +4133,8 @@ impl<'a> IncrementalParser<'a> {
                                                                         (tl.offset + tl.length - pd)
                                                                             as u32,
                                                                         delta,
-                                                                    ),
+                                                                    )
+                                                                    .unwrap_or_default(),
                                                                 ));
                                                             }
                                                         }
@@ -4161,7 +4261,8 @@ impl<'a> IncrementalParser<'a> {
                                                                     &run.replaced,
                                                                     run.boundary,
                                                                     delta,
-                                                                );
+                                                                )
+                                                                .unwrap_or_default();
                                                                 token_patch = Some((
                                                                     TokenPatch {
                                                                         item: item_tree.clone(),
@@ -4511,22 +4612,34 @@ impl<'a> IncrementalParser<'a> {
                         // drain. The spine runs follow the same
                         // coordinates (the deep candidates read them
                         // next keystroke) — shift every bound above
-                        // the edit on every splice.
+                        // the edit on every splice, and drop the frames
+                        // the edit staled (the deep surgery's own item
+                        // is re-recorded by the patch).
                         self.path_chain =
                             bounds.iter().map(|&(p, e)| (p as u32, e as u32)).collect();
                         let (e_old, d) = self
                             .last_edit
                             .map(|(_, e, d)| (e as usize, d))
                             .unwrap_or((0, 0));
+                        let keep = deep.as_ref().and_then(|dp| {
+                            dp.fresh_leaves
+                                .as_ref()
+                                .map(|(item_idx, _)| (dp.run_idx, *item_idx))
+                        });
                         let __t = std::time::Instant::now();
-                        for (_, _, _, items) in &mut self.spine_runs {
-                            for bnd in items.iter_mut() {
+                        edit_recorded_items(
+                            &mut self.spine_runs,
+                            &mut self.leaf_stash,
+                            cutoff,
+                            e_old,
+                            keep,
+                            |bnd| {
                                 if (bnd.0 as i64) >= e_old as i64 {
                                     bnd.0 = (bnd.0 as i64 + d) as u32;
                                     bnd.1 = (bnd.1 as i64 + d) as u32;
                                 }
-                            }
-                        }
+                            },
+                        );
                         // The list this splice rebuilt: its items ARE
                         // the bounds (the straddler's end is the one
                         // the shift alone cannot give).
@@ -4858,6 +4971,16 @@ impl<'a> IncrementalParser<'a> {
                     self.read_marks = parser.read_marks.take();
                     self.cache = parser.into_cache();
                     self.spliced_parses += 1;
+                    // The suffix items were re-parsed and no bound
+                    // moves here: every frame from the edit on is stale.
+                    edit_recorded_items(
+                        &mut self.spine_runs,
+                        &mut self.leaf_stash,
+                        cutoff,
+                        usize::MAX,
+                        None,
+                        |_| {},
+                    );
                     let (pool_idx, len) = self.output_arena.store_tagged_array(tag_str, &items);
                     let array = AstNode::Array {
                         pool_index: pool_idx,
@@ -7404,6 +7527,63 @@ mod deep_splice_tests {
         );
         assert_eq!(probe.spliced_token(), 0);
     }
+
+    /// A frame after a token-width step is exact or empty (rs#917): the
+    /// straddling leaf's records end at `le + delta`, the records from
+    /// its end on shift, the ones before it stay. A record that meets the
+    /// leaf without being it (a dead attempt wider than the leaf) has no
+    /// known span on the new input — the run drops, and the probe
+    /// re-records the item.
+    #[test]
+    fn a_token_width_step_leaves_the_frame_exact_or_empty() {
+        type Item = crate::portable::parser::LeafRecordItem;
+        let frame: [Item; 4] = [(1, 0, 3), (1, 5, 9), (2, 5, 9), (3, 9, 10)];
+        assert_eq!(
+            shifted_frame(&frame, 5, 9, -1),
+            Some(vec![(1, 0, 3), (1, 5, 8), (2, 5, 8), (3, 8, 9)])
+        );
+        assert_eq!(
+            shifted_frame(&[(1, 0, 3), (4, 4, 9), (1, 5, 9)], 5, 9, -1),
+            None,
+            "a dead attempt over the leaf's start drops the run"
+        );
+
+        // The run form: the replaced leaves 5..7 and 7..9 tile the edit,
+        // one new leaf takes their place, the tail shifts.
+        let run: [Item; 4] = [(1, 0, 3), (7, 5, 7), (7, 7, 9), (3, 9, 10)];
+        assert_eq!(
+            run_frame(&run, 7, &[(5, 8)], &[(5, 7), (7, 9)], 9, -1),
+            Some(vec![(1, 0, 3), (7, 5, 8), (3, 8, 9)])
+        );
+        assert_eq!(
+            run_frame(
+                &[(1, 0, 3), (4, 4, 9), (7, 5, 7), (7, 7, 9)],
+                7,
+                &[(5, 8)],
+                &[(5, 7), (7, 9)],
+                9,
+                -1
+            ),
+            None,
+            "a record meeting the edited span unaccounted drops the run"
+        );
+        // The insertion form: nothing replaced, the boundary is the edit.
+        assert_eq!(
+            run_frame(&run, 7, &[(5, 6)], &[], 5, 1),
+            Some(vec![
+                (1, 0, 3),
+                (7, 5, 6),
+                (7, 6, 8),
+                (7, 8, 10),
+                (3, 10, 11)
+            ])
+        );
+        assert_eq!(
+            run_frame(&[(1, 0, 3), (4, 4, 9), (3, 9, 10)], 7, &[(5, 6)], &[], 5, 1),
+            None,
+            "a leaf across the insertion point has no exact span"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -7855,7 +8035,9 @@ mod container_record_tests {
     /// deletions and replacements through the token-width fast path, the
     /// token surgery, the deep surgery's in-place patch and a pool
     /// compaction: the tree is the cold parse's after every step, and
-    /// every record is the descent's.
+    /// every record is the descent's. Seeds 21 and 30 are rs#917's: a
+    /// stale run end naming the straddling item, and the lazy frame's
+    /// layout for deletions that meet.
     #[test]
     fn random_edit_streams_keep_identity_and_the_records_exact() {
         let list: String = (0..60).map(|i| format!("\"s{i}\",")).collect();
@@ -7865,7 +8047,7 @@ mod container_record_tests {
         ];
         for (name, grammar, text) in cases {
             let mut total = Tiers::default();
-            for seed in [0u64, 5, 9] {
+            for seed in [0u64, 5, 9, 21, 30] {
                 let (identities, tiers) = run_stream(&grammar, &text, 120, seed, true);
                 assert_eq!(identities.len(), 120, "{name}, seed {seed}");
                 total.steps += tiers.steps;
@@ -7973,14 +8155,18 @@ mod container_record_tests {
         }
     }
 
-    /// Found by the random differential above, NOT by this change: the
-    /// same stream fails identically on a pristine v1.8.0 `main`
-    /// (d78b95e). Every step takes the token-width deep surgery; the
-    /// tenth — one byte deleted after a member's closing brace — leaves
-    /// the retained tree short of the cold parse's. 19 of 60 such streams
-    /// diverge (15 trees, 4 rejected parses).
+    /// The token-width deep surgery's regression gate (rs#917). The tenth
+    /// edit deletes one byte after a member's closing brace. The ninth
+    /// had edited inside that enclosing member, which moved every leaf
+    /// span from there on — and the surgery read the member's
+    /// UNMAINTAINED frame: the by-one-stale record named the closing
+    /// brace as the edited leaf, the arena shift had landed that leaf on
+    /// the stale record's shifted coordinates, and the run form removed
+    /// it (the retained tree one leaf short of the cold parse's). The
+    /// frame now drops with the edit that staled it: the tenth step
+    /// derives the member instead of re-lexing, and every tree is the
+    /// cold parse's.
     #[test]
-    #[ignore = "pre-existing on main: the token-width deep surgery diverges on this stream"]
     fn token_surgery_diverges_on_a_deletion_after_a_member_close() {
         let grammar = nested_grammar();
         let mut text = nested_doc(5);
@@ -8016,6 +8202,82 @@ mod container_record_tests {
                 Some(identity),
                 "edit {step}: {edit:?}"
             );
+            text = next;
+        }
+        // The staled frame is not consulted: the tenth step (its site's
+        // frame dropped by the ninth) derives the member; the nine steps
+        // before it re-lex one leaf each.
+        assert_eq!(inc.spliced_token(), 9, "nine token re-lexes");
+        assert_eq!(inc.spliced_deep(), 10, "ten deep surgeries");
+    }
+
+    /// The nesting walk's regression gate (rs#917). The twelfth edit
+    /// deletes one byte inside a member: the run the step refreshed then
+    /// carries the member's new end, and a second run recorded for the
+    /// same list keeps the old one. The thirteenth deletes the byte right
+    /// AFTER that member — the enclosing object's closing whitespace.
+    /// The stale run alone claims a straddler there, and the probe's
+    /// shift identity passes on it (`stale_end + delta == probe_end`):
+    /// the surgery re-derived a member the edit never touched, and the
+    /// whitespace leaf kept its old length. A candidate's item now has to
+    /// reach the edit by its own last leaf: the walk stops a level short,
+    /// the enclosing member is derived, and every tree is the cold
+    /// parse's.
+    #[test]
+    fn a_stale_run_end_cannot_name_the_straddling_item() {
+        let grammar = nested_grammar();
+        let mut text = nested_doc(2);
+        let mut inc = IncrementalParser::owned(grammar.clone());
+        inc.set_token_fastpath(true);
+        inc.parse_retained(&text).expect("the initial parse");
+        let edits: [(usize, usize, usize, &str); 13] = [
+            (114, 0, 1, "0"),
+            (13, 2, 0, ""),
+            (92, 1, 0, ""),
+            (82, 1, 0, ""),
+            (100, 0, 1, "-"),
+            (55, 1, 0, ""),
+            (164, 0, 1, "q"),
+            (52, 0, 1, "-"),
+            (175, 0, 1, "-"),
+            (16, 1, 0, ""),
+            (25, 1, 0, ""),
+            (67, 1, 0, ""),
+            (71, 1, 0, ""),
+        ];
+        for (step, &(offset, old_length, new_length, inserted)) in edits.iter().enumerate() {
+            let edit = Edit::new(offset, old_length, new_length);
+            let next = edited(&text, &edit, inserted);
+            let (token, deep) = (inc.spliced_token(), inc.spliced_deep());
+            inc.parse_with_edit_retained(&next, edit)
+                .expect("the incremental parse");
+            let mut identity = Vec::new();
+            signature(
+                &inc.output_arena,
+                inc.last_root.as_ref().expect("a retained tree"),
+                &next,
+                &mut identity,
+            );
+            assert_eq!(
+                cold_signature(&grammar, &next).ok(),
+                Some(identity),
+                "edit {step}: {edit:?}"
+            );
+            if step + 1 == edits.len() {
+                // The stale run is not consulted: none of its item's
+                // leaves re-lexed, and the member around it derived.
+                assert_eq!(
+                    inc.spliced_token(),
+                    token,
+                    "no leaf of the stale run's item re-lexed"
+                );
+                assert_eq!(
+                    inc.spliced_deep(),
+                    deep + 1,
+                    "the enclosing member is derived"
+                );
+                assert_eq!(inc.deep_levels(), 2, "a level short of the stale run");
+            }
             text = next;
         }
     }
