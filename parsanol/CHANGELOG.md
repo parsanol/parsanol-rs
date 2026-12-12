@@ -109,6 +109,7 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- The token-width deep surgery keeps identity across chained deletions ([#917](https://github.com/parsanol/parsanol-rs/pull/917))
 - Arena container records + opt-in O(1) span probe (L3 tranches a+b, #798)
 - RFC 8785 canonical gate, reverse writer, and bindings is_leaf fix ([#906](https://github.com/parsanol/parsanol-rs/pull/906))
 - Normative ABNF/EBNF text export of a sealed artifact ([#902](https://github.com/parsanol/parsanol-rs/pull/902))
