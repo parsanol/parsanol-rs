@@ -85,5 +85,8 @@ Tranches (a) and (b) built on this doc (branch `perf/l3-arena-records-798`):
 
 The same differential surfaced a pre-existing token-surgery identity
 divergence on pristine v1.8.0 (19/60 nested streams; pinned in the
-ignored spec `token_surgery_diverges_on_a_deletion_after_a_member_close`,
-tracked as #917).
+spec `token_surgery_diverges_on_a_deletion_after_a_member_close`,
+tracked as #917 — since FIXED: two deletions meeting at one current
+start chained the plain area to the NEAREST old end; the frame now
+ties to the FARTHEST, and the token-width kill predicate uses the
+same view).

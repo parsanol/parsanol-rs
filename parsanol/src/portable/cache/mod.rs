@@ -2211,18 +2211,43 @@ mod frame_differential {
         }
     }
 
-    fn run(seed: u64, rounds: usize, no_shift_as_prune_before: bool) {
+    /// `typing_runs` lands every edit at a moving caret instead of
+    /// anywhere in the document: a backspace, a forward delete or a few
+    /// typed bytes. Consecutive deletions then meet in frame
+    /// coordinates (rs#917's layout slip), which the scattered edits
+    /// rarely produce.
+    fn run(seed: u64, rounds: usize, no_shift_as_prune_before: bool, typing_runs: bool) {
         let mut rng = Lcg(seed);
         let atoms = 6u16;
         let mut len = 300u32 + (rng.next() % 300) as u32;
         let mut eager = seeded(len, atoms, &mut rng);
         let mut framed = eager.clone();
+        let mut caret = len / 2;
         for step in 0..rounds {
-            let cutoff = (rng.next() % (len as u64 + 1)) as u32;
-            let del = (rng.next() % 4) as u32;
+            let drawn = (
+                (rng.next() % (len as u64 + 1)) as u32,
+                (rng.next() % 4) as u32,
+                (rng.next() % 6) as u32,
+            );
+            let (cutoff, del, ins) = if typing_runs {
+                match drawn.1 % 3 {
+                    // A backspace takes the byte before the caret.
+                    0 => (caret.saturating_sub(1), drawn.2 % 2, 0),
+                    // A forward delete takes bytes at it.
+                    1 => (caret, 1 + drawn.2 % 2, 0),
+                    // Typing puts bytes in at it.
+                    _ => (caret, 0, 1 + drawn.2 % 3),
+                }
+            } else {
+                drawn
+            };
+            let cutoff = cutoff.min(len);
             let del = del.min(len - cutoff);
-            let ins = (rng.next() % 6) as u32;
             let delta = ins as i64 - del as i64;
+            // A backspace moves the caret onto its cutoff.
+            if typing_runs {
+                caret = if cutoff < caret { cutoff } else { caret + ins };
+            }
             let e_old = cutoff + del;
             let ilc = delta != 0;
             // The edit's parse inserts a few entries around the edit.
@@ -2287,14 +2312,68 @@ mod frame_differential {
     #[test]
     fn the_frame_agrees_with_the_eager_shift_prune() {
         for seed in 1u64..=12 {
-            run(seed.wrapping_mul(0x9e3779b9), 80, false);
+            run(seed.wrapping_mul(0x9e3779b9), 80, false, false);
         }
     }
 
     #[test]
     fn the_frame_agrees_with_the_no_shift_prune() {
         for seed in 1u64..=6 {
-            run(seed.wrapping_mul(0x2545f491), 60, true);
+            run(seed.wrapping_mul(0x2545f491), 60, true, false);
+        }
+    }
+
+    #[test]
+    fn the_frame_agrees_with_the_eager_shift_prune_on_typing_runs() {
+        for seed in 1u64..=10 {
+            run(seed.wrapping_mul(0x85eb_ca6b), 120, false, true);
+        }
+    }
+
+    #[test]
+    fn an_entry_past_chained_deletions_reads_back_where_it_was_stored() {
+        // rs#917: "bc" goes, then the byte before that dead interval.
+        // Both collapse onto one current start; the plain area past them
+        // was laid into the dead interval, so the next parse's entries
+        // there were stored short and a hit named another position.
+        // Atom 3 is never seeded: the entry looked up is the one stored.
+        let mut len = 300u32;
+        let atoms = 4u16;
+        let mut eager = seeded(len, 3, &mut Lcg(9));
+        let mut framed = eager.clone();
+        let script = [(100u32, 2u32), (99, 1), (97, 1), (98, 0), (96, 2)];
+        for (step, (cutoff, del)) in script.into_iter().enumerate() {
+            let e_old = cutoff + del;
+            let delta = -(del as i64);
+            len = (len as i64 + delta) as u32;
+            eager.shift_and_prune(cutoff as usize, e_old as usize, delta, 0, delta != 0);
+            framed.begin_edit(
+                FrameEdit {
+                    cutoff,
+                    end_old: e_old,
+                    delta,
+                    input_len: len as usize,
+                    input_len_changed: delta != 0,
+                    kill_to_end: false,
+                },
+                0,
+            );
+            // The edit's parse stores an entry well past the point.
+            eager.insert(leaf(150, 154, 3));
+            framed.insert(leaf(150, 154, 3));
+            let hit = framed
+                .get(150, 3, 0)
+                .copied()
+                .expect("found where it was stored");
+            assert_eq!((hit.pos, hit.end_pos), (150, 154), "step {step}");
+            agree(
+                &mut eager,
+                &mut framed,
+                len,
+                atoms,
+                step,
+                (cutoff, e_old, delta),
+            );
         }
     }
 

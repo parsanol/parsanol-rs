@@ -342,9 +342,14 @@ impl EditFrame {
         // begins at that position must win it, and the deletion's
         // suffix resumes after the region. (Deleting the byte before an
         // inserted one puts the insertion's start at the deletion's
-        // end.)
+        // end.) Two deletions meet at one current start when the newer
+        // one removed the byte beside the older one's dead interval:
+        // the plain area then resumes at the FARTHEST old end (#917) —
+        // the later record's nearer end mapped every position past the
+        // point into the dead interval, and an entry stored there read
+        // back shifted.
         let mut by_cur: Vec<EditRec> = self.edits.clone();
-        by_cur.sort_by_key(|r| (r.c, r.e_new));
+        by_cur.sort_by_key(|r| (r.c, r.e_new, r.e_f));
         let mut points: Vec<(u32, i32)> = Vec::with_capacity(3 * by_cur.len() + 1);
         points.push((0, 0));
         for r in &by_cur {
@@ -800,6 +805,35 @@ mod tests {
         assert_eq!(f.to_cur(a), 0);
         assert_eq!(f.to_cur(b), 1);
         assert!(f.to_frame(2) != a && f.to_frame(2) != b);
+    }
+
+    #[test]
+    fn a_deletion_beside_a_deletion_chains_the_plain_area_to_the_farthest_old_end() {
+        // "abcde": "b" goes, then "c" beside its dead interval, then
+        // "a" on the other side. The three collapse onto one current
+        // start, and the plain area past them resumes at the FARTHEST
+        // old end (rs#917: the newest record's nearer end won the tie,
+        // so every later position mapped into the dead interval, and an
+        // entry stored there read back shifted).
+        let mut f = EditFrame::new(5, 0);
+        assert!(f.register(frame_edit(1, 2, -1, 4, true, false), 0, 0));
+        assert!(f.register(frame_edit(1, 2, -1, 3, true, false), 0, 0));
+        assert!(f.register(frame_edit(0, 1, -1, 2, true, false), 0, 0));
+        assert_eq!(f.to_frame(0), 3);
+        assert_eq!(f.to_frame(1), 4);
+        assert_eq!(f.to_cur(3), 0);
+        assert_eq!(f.to_cur(4), 1);
+        // Either side alone chains the same way.
+        let mut g = EditFrame::new(5, 0);
+        assert!(g.register(frame_edit(1, 2, -1, 4, true, false), 0, 0));
+        assert!(g.register(frame_edit(0, 1, -1, 3, true, false), 0, 0));
+        assert_eq!(g.to_frame(0), 2);
+        assert_eq!(g.to_cur(2), 0);
+        let mut h = EditFrame::new(5, 0);
+        assert!(h.register(frame_edit(1, 2, -1, 4, true, false), 0, 0));
+        assert!(h.register(frame_edit(1, 2, -1, 3, true, false), 0, 0));
+        assert_eq!(h.to_frame(1), 3);
+        assert_eq!(h.to_cur(3), 1);
     }
 
     #[test]
