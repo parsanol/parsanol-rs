@@ -12,6 +12,7 @@ use super::canonical::{
 use super::dynamic::{
     register_ruby_callback_with_global_registry, unregister_ruby_callback_from_global_registry,
 };
+use super::export_text::parg_export_text;
 use super::parser::{
     cacheable_atom_count, clear_grammar_cache, grammar_cache_capacity, grammar_cache_size,
     incremental_parse, incremental_release, incremental_session, incremental_stats, is_available,
@@ -252,6 +253,14 @@ pub fn init(ruby: &Ruby) -> Result<(), Error> {
         "_parg_canonical_available",
         function!(parg_canonical_available, 0),
     )?;
+
+    // =========================================================================
+    // THE NORMATIVE TEXT EXPORT (parsanol-rs#902)
+    // =========================================================================
+
+    // An artifact envelope rendered as RFC 5234 ABNF or W3C EBNF: the
+    // grammar document published beside the artifact
+    native_module.define_module_function("_parg_export_text", function!(parg_export_text, 2))?;
 
     Ok(())
 }

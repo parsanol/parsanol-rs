@@ -1662,6 +1662,45 @@ pub unsafe extern "C" fn parsanol_parg_render_templates(
 }
 
 // ============================================================================
+// Normative text export ABI (parsanol-rs#902): a sealed artifact rendered as
+// the grammar document published beside it. Same ownership and error
+// protocol as the canonical-gate ABI above.
+// ============================================================================
+
+fn export_text_run(envelope_json: *const c_char, format: *const c_char) -> Result<String, String> {
+    if envelope_json.is_null() || format.is_null() {
+        return Err("envelope and format must be non-NULL".into());
+    }
+    let envelope = unsafe { CStr::from_ptr(envelope_json) }
+        .to_str()
+        .map_err(|error| error.to_string())?;
+    let format = unsafe { CStr::from_ptr(format) }
+        .to_str()
+        .map_err(|error| error.to_string())?;
+    crate::ffi::shared::export_text_json(envelope, format)
+}
+
+/// The normative text export: `envelope_json` (an artifact envelope) rendered
+/// in `format` — `"abnf"` (RFC 5234 with RFC 7405 `%i`/`%s` strings) or
+/// `"ebnf"` (the W3C XML notation). A pure function of the envelope: the same
+/// artifact bytes render byte-identical text, the `##` doc comments and the
+/// artifact-checksum header included. The envelope renders as given — this
+/// door verifies no checksum (the loaders do). Returns the owned text (free
+/// with `parsanol_parg_free`) or NULL with last_error set: an unknown format,
+/// or a construct no dialect spells, is named — never silently dropped.
+///
+/// # Safety
+/// envelope_json and format must be non-NULL valid UTF-8 C strings.
+/// Free a non-NULL result exactly once with `parsanol_parg_free`.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_export_text(
+    envelope_json: *const c_char,
+    format: *const c_char,
+) -> *mut c_char {
+    finish_string(export_text_run(envelope_json, format))
+}
+
+// ============================================================================
 // Constrained-decoding mask ABI (rs#530, additive): a TokenOracle/MaskEmitter
 // handle per artifact entry + tokenizer vocabulary. `parsanol_mask_step`
 // returns the next-step token bitmask in the llguidance wire format (bit i of

@@ -28,6 +28,7 @@ mod builder;
 mod cache;
 mod canonical;
 mod dynamic;
+mod export_text;
 mod init;
 mod normalize;
 mod parser;
@@ -54,3 +55,5 @@ pub use transform::transform_ast;
 
 // The canonical gate and the reverse writer (#906, legs 2 and 3)
 pub use canonical::{canonical_available, canonical_json, canonical_sha256, render_templates};
+// The normative text export (parsanol-rs#902)
+pub use export_text::{export_text, parg_export_text};

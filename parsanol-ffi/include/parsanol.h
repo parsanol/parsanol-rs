@@ -109,6 +109,20 @@ char *parsanol_parg_canonical_sha256(const char *value_json);
 char *parsanol_parg_render_templates(const char *values_json,
                                      const char *templates_json);
 
+/* -------------------------------------------------------------------------
+ * Normative text export (parsanol-rs#902). NULL and sets the last error on
+ * error; free a non-NULL result with parsanol_parg_free.
+ * ------------------------------------------------------------------------- */
+
+/* The normative grammar text of an artifact envelope: `format` is "abnf"
+ * (RFC 5234 with RFC 7405 %i/%s strings) or "ebnf" (the W3C XML notation) --
+ * the document published beside the artifact, carrying its "##" doc comments
+ * and a header pinning the artifact checksum. A pure function of the envelope
+ * as given (no checksum verification here). A construct no dialect spells is
+ * NULL with the construct named in the last error -- never silently
+ * dropped. */
+char *parsanol_parg_export_text(const char *envelope_json, const char *format);
+
 /* Frees any string returned by the parsanol_parg_* functions. */
 void parsanol_parg_free(char *ptr);
 

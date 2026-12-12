@@ -20,6 +20,7 @@
 //! | 0x0A | len, data... | inline_string |
 //! | 0x0B | len, data... | symbol |
 
+use crate::parg::export_text::TextFormat;
 use crate::portable::arena::AstArena;
 use crate::portable::ast::AstNode;
 
@@ -510,6 +511,36 @@ pub(crate) fn decode_binding_shape(input: &str) -> Result<serde_json::Value, Sha
         .end()
         .map_err(|error| ShapeDecodeError::Invalid(format!("Invalid shape JSON: {error}")))?;
     Ok(shape)
+}
+
+// ============================================================================
+// Normative text export (parsanol-rs#902): one JSON-text core behind the C
+// ABI's `parsanol_parg_export_text`, the wasm `exportText` export and the
+// Ruby extension's `_parg_export_text`, so every tier renders the same bytes
+// and refuses in one voice.
+// ============================================================================
+
+/// The dialect's wire name: `"abnf"` (RFC 5234 with RFC 7405 strings) or
+/// `"ebnf"` (the W3C XML notation).
+fn text_format(name: &str) -> Result<TextFormat, String> {
+    match name {
+        "abnf" => Ok(TextFormat::Abnf),
+        "ebnf" => Ok(TextFormat::Ebnf),
+        other => Err(format!(
+            "unknown text format {other:?} (supported: abnf, ebnf)"
+        )),
+    }
+}
+
+/// Render an artifact envelope, given as JSON text, as normative grammar
+/// text. A pure function of the envelope AS GIVEN: the door verifies no
+/// checksum (the loaders do), so a hand-built or foreign-baked envelope
+/// renders too.
+pub(crate) fn export_text_json(envelope_json: &str, format: &str) -> Result<String, String> {
+    let envelope: serde_json::Value = serde_json::from_str(envelope_json)
+        .map_err(|error| format!("envelope is not valid JSON: {error}"))?;
+    let format = text_format(format)?;
+    crate::parg::export_text::export_text_envelope(&envelope, format).map_err(|error| error.message)
 }
 
 #[cfg(test)]
