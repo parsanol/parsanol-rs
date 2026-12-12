@@ -54,6 +54,60 @@ pub struct PoolRemap {
     pub hash: Vec<u32>,
 }
 
+/// A container's leaf span as its record answers it
+/// ([`AstArena::container_span`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ContainerSpan {
+    /// (first leaf offset, last leaf end) in the current coordinates.
+    Span(u32, u32),
+    /// The container holds no `InputRef`.
+    Leafless,
+    /// No record answers for this container: the caller descends.
+    Unknown,
+}
+
+/// One container's record in a container-tracked arena: the leaf slots
+/// bounding its subtree and the container holding it, so a span probe is
+/// a read instead of a descent and an in-place patch can walk upward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContainerRecord {
+    /// The container's start slot in its pool.
+    start: u32,
+    /// Its item count.
+    len: u32,
+    /// The container holding this one's handle (`INDEX_HASH` flags the
+    /// hash pool), or `NO_SLOT`.
+    parent: u32,
+    /// The subtree's leftmost and rightmost leaf slot, or `NO_LEAF`.
+    first: u32,
+    last: u32,
+    /// The arena epoch at the container's store: a slot a rollback or a
+    /// reset made reusable starts a new one.
+    epoch: u32,
+    /// The structure clock this record's extremes were last confirmed at.
+    stamp: u32,
+    /// A second container claimed this one as a child.
+    forked: bool,
+}
+
+const NO_SLOT: u32 = u32::MAX - 1;
+const NO_LEAF: u32 = u32::MAX;
+
+fn container_node(hash: bool, start: u32, len: u32) -> AstNode {
+    if hash {
+        AstNode::Hash {
+            pool_index: start,
+            length: len,
+        }
+    } else {
+        AstNode::Array {
+            pool_index: start,
+            length: len,
+        }
+    }
+}
+
 /// The arena allocator
 #[derive(Debug)]
 pub struct AstArena {
@@ -90,6 +144,21 @@ pub struct AstArena {
     /// session's mode, primed after its initial parse). Off for plain
     /// parses: the per-leaf insert measured ~6% of a corpus parse.
     leaf_pos_tracked: bool,
+    /// Container tracking (the L3 tier's arena record). Off for plain
+    /// parses: every store then pays one branch and nothing else. Per
+    /// pool slot, the record's index + 1 (0: no container starts there).
+    array_rec: Vec<u32>,
+    hash_rec: Vec<u32>,
+    /// Each pool's records, sorted by start slot (a rollback truncates
+    /// them by binary search).
+    array_records: Vec<ContainerRecord>,
+    hash_records: Vec<ContainerRecord>,
+    containers_tracked: bool,
+    container_epoch: u32,
+    /// Bumped when an in-place write could not be walked up every chain
+    /// holding its subtree: records confirmed before it are re-derived
+    /// on their next read.
+    structure_clock: u32,
     /// Original input string (for InputRef offset lookup)
     input: Option<String>,
     /// Generation counter for cache invalidation on rollback
@@ -139,6 +208,13 @@ impl AstArena {
             leaf_pos: HashMap::new(),
             leaf_pos_exact: true,
             leaf_pos_tracked: false,
+            array_rec: Vec::new(),
+            hash_rec: Vec::new(),
+            array_records: Vec::new(),
+            hash_records: Vec::new(),
+            containers_tracked: false,
+            container_epoch: 0,
+            structure_clock: 0,
             hash_pool: Vec::with_capacity(capacity),
             input: None,
             generation: 0,
@@ -188,6 +264,13 @@ impl AstArena {
             leaf_pos: HashMap::new(),
             leaf_pos_exact: true,
             leaf_pos_tracked: false,
+            array_rec: Vec::new(),
+            hash_rec: Vec::new(),
+            array_records: Vec::new(),
+            hash_records: Vec::new(),
+            containers_tracked: false,
+            container_epoch: 0,
+            structure_clock: 0,
             hash_pool: Vec::with_capacity(estimated_nodes),
             input: None,
             id: ARENA_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -287,6 +370,7 @@ impl AstArena {
             self.string_pool.clear();
             self.string_hash.clear();
         }
+        self.drop_container_records();
     }
 
     /// Clear only the string pools
@@ -322,6 +406,23 @@ impl AstArena {
     pub fn rollback(&mut self, cp: ArenaCheckpoint) {
         self.array_pool.truncate(cp.array_pool_len);
         self.hash_pool.truncate(cp.hash_pool_len);
+        // A container stored after the checkpoint is gone with its slot
+        // range; every survivor was stored before the children it names.
+        // The epoch separates the reuse of a truncated slot from the
+        // container that held it.
+        if self.containers_tracked {
+            self.array_records.truncate(
+                self.array_records
+                    .partition_point(|r| r.start < cp.array_pool_len as u32),
+            );
+            self.hash_records.truncate(
+                self.hash_records
+                    .partition_point(|r| r.start < cp.hash_pool_len as u32),
+            );
+            self.array_rec.truncate(cp.array_pool_len);
+            self.hash_rec.truncate(cp.hash_pool_len);
+            self.container_epoch = self.container_epoch.wrapping_add(1);
+        }
         // Increment generation to invalidate cache entries referencing old arena data
         self.generation = cp.generation.wrapping_add(1);
     }
@@ -404,6 +505,9 @@ impl AstArena {
             self.array_pool.push(ArrayPoolEntry {
                 value: item.clone(),
             });
+        }
+        if self.containers_tracked {
+            self.track_container(items.iter(), start + 1, start, items.len() as u32 + 1);
         }
         (start, items.len() as u32 + 1)
     }
@@ -699,11 +803,67 @@ impl AstArena {
 
         self.array_pool = new_a;
         self.hash_pool = new_h;
+        if self.containers_tracked {
+            let (slots, records) =
+                self.remapped_records(false, &map_a, &map_h, self.array_pool.len());
+            self.array_rec = slots;
+            self.array_records = records;
+            let (slots, records) =
+                self.remapped_records(true, &map_a, &map_h, self.hash_pool.len());
+            self.hash_rec = slots;
+            self.hash_records = records;
+        }
         self.rebuild_input_ref_index();
         Some(PoolRemap {
             array: map_a,
             hash: map_h,
         })
+    }
+
+    /// One pool's records on the compacted layout: a kept container keeps
+    /// its record and its epoch, a dropped parent link ends, and a dropped
+    /// extreme retires the record's trust.
+    fn remapped_records(
+        &self,
+        hash: bool,
+        map_a: &[u32],
+        map_h: &[u32],
+        new_len: usize,
+    ) -> (Vec<u32>, Vec<ContainerRecord>) {
+        let moved = |slot: u32| -> u32 {
+            if slot >= NO_SLOT {
+                return slot;
+            }
+            let flag = slot & Self::INDEX_HASH;
+            let map = if flag != 0 { map_h } else { map_a };
+            match map.get((slot & !Self::INDEX_HASH) as usize) {
+                Some(&mapped) if mapped != u32::MAX => mapped | flag,
+                _ if slot == NO_LEAF => NO_LEAF,
+                _ => NO_SLOT,
+            }
+        };
+        let map = if hash { map_h } else { map_a };
+        let mut slots = vec![0u32; new_len];
+        let mut records = Vec::with_capacity(self.records(hash).len());
+        for rec in self.records(hash) {
+            let mapped = map[rec.start as usize];
+            if mapped == u32::MAX {
+                continue;
+            }
+            let mut rec = *rec;
+            rec.start = mapped;
+            rec.parent = moved(rec.parent);
+            rec.first = moved(rec.first);
+            rec.last = moved(rec.last);
+            if rec.first == NO_SLOT || rec.last == NO_SLOT {
+                rec.first = NO_LEAF;
+                rec.last = NO_LEAF;
+                rec.stamp = self.structure_clock.wrapping_sub(1);
+            }
+            slots[mapped as usize] = records.len() as u32 + 1;
+            records.push(rec);
+        }
+        (slots, records)
     }
 
     /// The hash-pool flag in an index slot.
@@ -764,7 +924,13 @@ impl AstArena {
             AstNode::InputRef { offset, .. } => Some(*offset),
             _ => None,
         };
+        let link = self
+            .containers_tracked
+            .then(|| self.slot_relink(slot as u32));
         self.array_pool[slot].value = node;
+        if let Some(link) = link.flatten() {
+            self.relink_slot(link, slot as u32);
+        }
         if !was_leaf && new_offset.is_none() {
             return;
         }
@@ -840,6 +1006,9 @@ impl AstArena {
             self.array_pool.push(ArrayPoolEntry {
                 value: item.clone(),
             });
+        }
+        if self.containers_tracked {
+            self.track_container(items.iter(), start, start, items.len() as u32);
         }
         (start, items.len() as u32)
     }
@@ -981,6 +1150,15 @@ impl AstArena {
                 value: value.clone(),
             });
         }
+        if self.containers_tracked {
+            let flagged = start | Self::INDEX_HASH;
+            self.track_container(
+                pairs.iter().map(|(_, value)| value),
+                flagged,
+                flagged,
+                pairs.len() as u32,
+            );
+        }
 
         (start, pairs.len() as u32)
     }
@@ -992,10 +1170,15 @@ impl AstArena {
     pub fn store_hash_indexed_key(&mut self, key_pool_index: u32, value: AstNode) -> (u32, u32) {
         let start = self.hash_pool.len() as u32;
         self.index_leaf(&value, start | Self::INDEX_HASH);
+        let tracked = self.containers_tracked.then(|| value.clone());
         self.hash_pool.push(HashPoolEntry {
             key_pool_index,
             value,
         });
+        if let Some(value) = tracked {
+            let flagged = start | Self::INDEX_HASH;
+            self.track_container(std::iter::once(&value), flagged, flagged, 1);
+        }
         (start, 1)
     }
 
@@ -1037,6 +1220,15 @@ impl AstArena {
                 key_pool_index: *key_pool_index,
                 value: value.clone(),
             });
+        }
+        if self.containers_tracked {
+            let flagged = start | Self::INDEX_HASH;
+            self.track_container(
+                pairs.iter().map(|(_, value)| value),
+                flagged,
+                flagged,
+                pairs.len() as u32,
+            );
         }
         (start, pairs.len() as u32)
     }
@@ -1105,6 +1297,9 @@ impl AstArena {
             + self.string_pool.capacity() * mem::size_of::<StringPoolEntry>()
             + self.array_pool.capacity() * mem::size_of::<ArrayPoolEntry>()
             + self.hash_pool.capacity() * mem::size_of::<HashPoolEntry>()
+            + (self.array_rec.capacity() + self.hash_rec.capacity()) * mem::size_of::<u32>()
+            + (self.array_records.capacity() + self.hash_records.capacity())
+                * mem::size_of::<ContainerRecord>()
     }
 
     /// Allocate an array and return the complete AstNode
@@ -1126,6 +1321,522 @@ impl AstArena {
             pairs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
         let (pool_index, length) = self.store_hash(&refs);
         AstNode::Hash { pool_index, length }
+    }
+}
+
+/// What an in-place slot write has to know about the tree as it stood
+/// before it: the list owning the slot, the node leaving it, and that
+/// node's extreme leaf slots.
+struct SlotRelink {
+    owner: Option<usize>,
+    old: AstNode,
+    from: (u32, u32),
+}
+
+impl AstArena {
+    /// Whether the arena keeps container records
+    /// ([`Self::track_containers`]).
+    #[inline]
+    pub fn containers_tracked(&self) -> bool {
+        self.containers_tracked
+    }
+
+    /// Keep a record per container from now on: the leaf slots bounding
+    /// its subtree and the container holding it. The trees under `roots`
+    /// are registered by one walk and every later store registers its own
+    /// container; a plain parse never calls this and pays one branch per
+    /// store.
+    pub fn track_containers(&mut self, roots: &[AstNode]) {
+        self.containers_tracked = true;
+        self.drop_container_records();
+        self.array_rec.resize(self.array_pool.len(), 0);
+        self.hash_rec.resize(self.hash_pool.len(), 0);
+        for root in roots {
+            self.register_node(root, NO_SLOT);
+        }
+        for hash in [false, true] {
+            self.records_mut(hash).sort_unstable_by_key(|r| r.start);
+            let starts: Vec<u32> = self.records(hash).iter().map(|r| r.start).collect();
+            let slots = self.rec_slots_mut(hash);
+            slots.fill(0);
+            for (i, start) in starts.into_iter().enumerate() {
+                slots[start as usize] = i as u32 + 1;
+            }
+        }
+    }
+
+    /// The container's leaf span from its record: the first and the last
+    /// leaf slot of its subtree, read at their current offsets — a span
+    /// shift or a leaf length written in place needs no maintenance. A
+    /// record no upward walk confirmed since the last forked write is
+    /// re-derived here (one descent) and trusted again. A handle naming
+    /// an unregistered container, or one another container's slot now
+    /// answers for, gets [`ContainerSpan::Unknown`].
+    pub fn container_span(&mut self, node: &AstNode) -> ContainerSpan {
+        let (hash, start, len) = match node {
+            AstNode::Array { pool_index, length } => (false, *pool_index, *length),
+            AstNode::Hash { pool_index, length } => (true, *pool_index, *length),
+            _ => return ContainerSpan::Unknown,
+        };
+        let Some(i) = self.record_index_at(hash, start) else {
+            return ContainerSpan::Unknown;
+        };
+        if self.records(hash)[i].len != len {
+            return ContainerSpan::Unknown;
+        }
+        let (first, last) = self.trusted_extremes(hash, i);
+        if first == NO_LEAF {
+            return ContainerSpan::Leafless;
+        }
+        match (self.leaf_span_at(first), self.leaf_span_at(last)) {
+            (Some(head), Some(tail)) => ContainerSpan::Span(head.0, tail.0 + tail.1),
+            _ => ContainerSpan::Unknown,
+        }
+    }
+
+    fn drop_container_records(&mut self) {
+        self.array_rec.clear();
+        self.hash_rec.clear();
+        self.array_records.clear();
+        self.hash_records.clear();
+        self.container_epoch = self.container_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    fn rec_slots(&self, hash: bool) -> &Vec<u32> {
+        if hash {
+            &self.hash_rec
+        } else {
+            &self.array_rec
+        }
+    }
+
+    #[inline]
+    fn rec_slots_mut(&mut self, hash: bool) -> &mut Vec<u32> {
+        if hash {
+            &mut self.hash_rec
+        } else {
+            &mut self.array_rec
+        }
+    }
+
+    #[inline]
+    fn records(&self, hash: bool) -> &Vec<ContainerRecord> {
+        if hash {
+            &self.hash_records
+        } else {
+            &self.array_records
+        }
+    }
+
+    #[inline]
+    fn records_mut(&mut self, hash: bool) -> &mut Vec<ContainerRecord> {
+        if hash {
+            &mut self.hash_records
+        } else {
+            &mut self.array_records
+        }
+    }
+
+    #[inline]
+    fn record_index_at(&self, hash: bool, start: u32) -> Option<usize> {
+        let idx = *self.rec_slots(hash).get(start as usize)?;
+        (idx != 0).then(|| idx as usize - 1)
+    }
+
+    #[inline]
+    fn node_at(&self, hash: bool, slot: u32) -> &AstNode {
+        let node = if hash {
+            self.hash_pool.get(slot as usize).map(|e| &e.value)
+        } else {
+            self.array_pool.get(slot as usize).map(|e| &e.value)
+        };
+        node.unwrap_or(&AstNode::Nil)
+    }
+
+    /// (offset, length) of the leaf a slot holds; none when it holds
+    /// something else or no slot at all.
+    fn leaf_span_at(&self, slot: u32) -> Option<(u32, u32)> {
+        match self.node_at(slot & Self::INDEX_HASH != 0, slot & !Self::INDEX_HASH) {
+            AstNode::InputRef { offset, length } => Some((*offset, *length)),
+            _ => None,
+        }
+    }
+
+    /// Register one tree's containers bottom-up, `parent` holding its root.
+    fn register_node(&mut self, node: &AstNode, parent: u32) -> (u32, u32) {
+        match *node {
+            AstNode::Array { pool_index, length } => {
+                self.register_container(false, pool_index, length, parent)
+            }
+            AstNode::Hash { pool_index, length } => {
+                self.register_container(true, pool_index, length, parent)
+            }
+            _ => (NO_LEAF, NO_LEAF),
+        }
+    }
+
+    fn register_container(&mut self, hash: bool, start: u32, len: u32, parent: u32) -> (u32, u32) {
+        if let Some(i) = self.record_index_at(hash, start) {
+            return self.adopt_parent(hash, i, parent);
+        }
+        let self_slot = start | if hash { Self::INDEX_HASH } else { 0 };
+        let items: Vec<AstNode> = self.nodes_over(hash, start, len);
+        let (first, last) = self.extremes_over(items.iter(), self_slot, self_slot, true);
+        let record = ContainerRecord {
+            start,
+            len,
+            parent,
+            first,
+            last,
+            epoch: self.container_epoch,
+            stamp: self.structure_clock,
+            forked: false,
+        };
+        self.records_mut(hash).push(record);
+        let n = self.records(hash).len();
+        self.rec_slots_mut(hash)[start as usize] = n as u32;
+        (first, last)
+    }
+
+    /// The `len` items a container's pool range holds, clamped to the pool.
+    fn nodes_over(&self, hash: bool, start: u32, len: u32) -> Vec<AstNode> {
+        let pool_len = self.rec_slots(hash).len();
+        let end = ((start + len) as usize).min(pool_len);
+        let items: Vec<AstNode> = (start as usize..end)
+            .map(|i| self.node_at(hash, i as u32).clone())
+            .collect();
+        items
+    }
+
+    /// `parent` now holds this registered container: the link moves to it
+    /// and a second distinct parent marks the container forked.
+    fn adopt_parent(&mut self, hash: bool, i: usize, parent: u32) -> (u32, u32) {
+        let (first, last) = self.trusted_extremes(hash, i);
+        let rec = &mut self.records_mut(hash)[i];
+        if rec.parent != NO_SLOT && rec.parent != parent {
+            rec.forked = true;
+        }
+        rec.parent = parent;
+        (first, last)
+    }
+
+    /// The record's extreme leaf slots, re-derived by one descent when no
+    /// walk confirmed them since the last forked write.
+    fn trusted_extremes(&mut self, hash: bool, i: usize) -> (u32, u32) {
+        if self.records(hash)[i].stamp != self.structure_clock {
+            let node = self.record_node(hash, i);
+            let (first, last) = self.descend_extremes(&node);
+            let clock = self.structure_clock;
+            let rec = &mut self.records_mut(hash)[i];
+            rec.first = first;
+            rec.last = last;
+            rec.stamp = clock;
+        }
+        let rec = &self.records(hash)[i];
+        (rec.first, rec.last)
+    }
+
+    fn record_node(&self, hash: bool, i: usize) -> AstNode {
+        let rec = &self.records(hash)[i];
+        container_node(hash, rec.start, rec.len)
+    }
+
+    /// The items' extreme leaf slots: item i sits at slot `base + i` (the
+    /// hash pool's flag rides in `base`). A container item becomes the
+    /// child of `self_slot`.
+    fn extremes_over<'b>(
+        &mut self,
+        items: impl Iterator<Item = &'b AstNode>,
+        base: u32,
+        self_slot: u32,
+        register: bool,
+    ) -> (u32, u32) {
+        let (mut first, mut last) = (NO_LEAF, NO_LEAF);
+        for (i, item) in items.enumerate() {
+            let slot = base + i as u32;
+            let (f, l) = match item {
+                AstNode::InputRef { .. } => (slot, slot),
+                AstNode::Array { pool_index, length } => {
+                    self.claim_container(false, *pool_index, *length, self_slot, register)
+                }
+                AstNode::Hash { pool_index, length } => {
+                    self.claim_container(true, *pool_index, *length, self_slot, register)
+                }
+                _ => (NO_LEAF, NO_LEAF),
+            };
+            if f != NO_LEAF {
+                if first == NO_LEAF {
+                    first = f;
+                }
+                last = l;
+            }
+        }
+        (first, last)
+    }
+
+    fn claim_container(
+        &mut self,
+        hash: bool,
+        start: u32,
+        len: u32,
+        parent: u32,
+        register: bool,
+    ) -> (u32, u32) {
+        if let Some(i) = self.record_index_at(hash, start) {
+            if self.records(hash)[i].len != len {
+                // A handle naming a slot another container holds (a tree
+                // rolled back and its range reused): not this container.
+                return self.descend_extremes(&container_node(hash, start, len));
+            }
+            return self.adopt_parent(hash, i, parent);
+        }
+        if register {
+            return self.register_container(hash, start, len, parent);
+        }
+        // Stored before tracking began: measured, never registered.
+        self.descend_extremes(&container_node(hash, start, len))
+    }
+
+    /// The node's extreme leaf slots: its own slot for a leaf, a
+    /// registered container's record, one descent for anything else.
+    fn measured_extremes(&mut self, node: &AstNode, slot: u32) -> (u32, u32) {
+        match node {
+            AstNode::InputRef { .. } => (slot, slot),
+            AstNode::Array { pool_index, .. } => match self.record_index_at(false, *pool_index) {
+                Some(i) => self.trusted_extremes(false, i),
+                None => self.descend_extremes(node),
+            },
+            AstNode::Hash { pool_index, .. } => match self.record_index_at(true, *pool_index) {
+                Some(i) => self.trusted_extremes(true, i),
+                None => self.descend_extremes(node),
+            },
+            _ => (NO_LEAF, NO_LEAF),
+        }
+    }
+
+    /// The subtree's extreme leaf slots by descent alone — the oracle the
+    /// records are held against. `slot` is a leaf's own pool slot.
+    fn leaf_slot_in(&self, node: &AstNode, slot: u32, last: bool) -> Option<u32> {
+        let (hash, start, len) = match node {
+            AstNode::InputRef { .. } => return Some(slot),
+            AstNode::Array { pool_index, length } => (false, *pool_index, *length),
+            AstNode::Hash { pool_index, length } => (true, *pool_index, *length),
+            _ => return None,
+        };
+        let flag = if hash { Self::INDEX_HASH } else { 0 };
+        (0..len as usize).find_map(|k| {
+            let i = if last { len as usize - 1 - k } else { k };
+            let child_slot = (start + i as u32) | flag;
+            let child = self.node_at(hash, child_slot & !Self::INDEX_HASH);
+            self.leaf_slot_in(child, child_slot, last)
+        })
+    }
+
+    fn descend_extremes(&self, node: &AstNode) -> (u32, u32) {
+        (
+            self.leaf_slot_in(node, NO_LEAF, false).unwrap_or(NO_LEAF),
+            self.leaf_slot_in(node, NO_LEAF, true).unwrap_or(NO_LEAF),
+        )
+    }
+
+    /// Register the container just pushed over `len` slots from `self_slot`
+    /// (the hash pool's flag included): the slot table grows to the pool,
+    /// the children take their parent, the record takes the extremes.
+    fn track_container<'b>(
+        &mut self,
+        items: impl Iterator<Item = &'b AstNode>,
+        base: u32,
+        self_slot: u32,
+        len: u32,
+    ) {
+        let hash = self_slot & Self::INDEX_HASH != 0;
+        let start = self_slot & !Self::INDEX_HASH;
+        let pool_len = if hash {
+            self.hash_pool.len()
+        } else {
+            self.array_pool.len()
+        };
+        self.rec_slots_mut(hash).resize(pool_len, 0);
+        let (first, last) = self.extremes_over(items, base, self_slot, false);
+        let record = ContainerRecord {
+            start,
+            len,
+            parent: NO_SLOT,
+            first,
+            last,
+            epoch: self.container_epoch,
+            stamp: self.structure_clock,
+            forked: false,
+        };
+        self.records_mut(hash).push(record);
+        let n = self.records(hash).len();
+        self.rec_slots_mut(hash)[start as usize] = n as u32;
+    }
+
+    /// The list whose range holds `slot`, its record trusted against the
+    /// tree as it stands, and the node leaving the slot with its extremes.
+    fn slot_relink(&mut self, slot: u32) -> Option<SlotRelink> {
+        if slot as usize >= self.array_rec.len() {
+            return None;
+        }
+        let owner = self.array_rec[..=slot as usize]
+            .iter()
+            .rev()
+            .find(|&&x| x != 0)
+            .map(|&x| x as usize - 1)
+            .filter(|&i| {
+                let rec = &self.array_records[i];
+                rec.start <= slot && slot < rec.start + rec.len
+            });
+        if let Some(i) = owner {
+            self.trusted_extremes(false, i);
+        }
+        let old = self.node_at(false, slot).clone();
+        let from = self.measured_extremes(&old, slot);
+        Some(SlotRelink { owner, old, from })
+    }
+
+    /// Complete an in-place slot write: the list's record and every
+    /// ancestor's move the extreme the item bounded onto the new one,
+    /// walking the parent links while an extreme changes. Past a forked
+    /// container the other chain cannot be walked: the structure clock
+    /// then retires every record's trust until re-derived.
+    fn relink_slot(&mut self, link: SlotRelink, slot: u32) {
+        let SlotRelink {
+            owner,
+            old,
+            mut from,
+        } = link;
+        let new = self.node_at(false, slot).clone();
+        let mut to = self.measured_extremes(&new, slot);
+        // The container whose handle left the slot is nobody's child there;
+        // the one arriving answers to the list.
+        let owner_slot = owner.map(|i| self.records(false)[i].start);
+        match (&old, &new) {
+            (AstNode::Array { pool_index, .. }, _) => self.orphan(false, *pool_index),
+            (AstNode::Hash { pool_index, .. }, _) => self.orphan(true, *pool_index),
+            _ => {}
+        }
+        if let Some(owner_slot) = owner_slot {
+            match &new {
+                AstNode::Array { pool_index, .. } => {
+                    if let Some(i) = self.record_index_at(false, *pool_index) {
+                        self.adopt_parent(false, i, owner_slot);
+                    }
+                }
+                AstNode::Hash { pool_index, .. } => {
+                    if let Some(i) = self.record_index_at(true, *pool_index) {
+                        self.adopt_parent(true, i, owner_slot | Self::INDEX_HASH);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(mut i) = owner else { return };
+        let mut hash = false;
+        let mut touched: Vec<(bool, usize)> = Vec::new();
+        let mut forked = false;
+        loop {
+            let rec = self.records(hash)[i];
+            let (mut first, mut last) = (rec.first, rec.last);
+            // The child bounded this extreme: the new node's extreme takes
+            // over. A leafless child that gained one, or one that lost its
+            // last, leaves the neighbour question to a descent.
+            let mut remeasure = false;
+            if from.0 != NO_LEAF {
+                if rec.first == from.0 {
+                    if to.0 == NO_LEAF {
+                        remeasure = true;
+                    } else {
+                        first = to.0;
+                    }
+                }
+            } else if to.0 != NO_LEAF {
+                remeasure = true;
+            }
+            if from.1 != NO_LEAF {
+                if rec.last == from.1 {
+                    if to.1 == NO_LEAF {
+                        remeasure = true;
+                    } else {
+                        last = to.1;
+                    }
+                }
+            } else if to.1 != NO_LEAF {
+                remeasure = true;
+            }
+            if remeasure {
+                let node = self.record_node(hash, i);
+                (first, last) = self.descend_extremes(&node);
+            }
+            if first == rec.first && last == rec.last {
+                break;
+            }
+            forked |= rec.forked;
+            {
+                let r = &mut self.records_mut(hash)[i];
+                r.first = first;
+                r.last = last;
+            }
+            touched.push((hash, i));
+            if rec.parent == NO_SLOT {
+                break;
+            }
+            let (ph, ps) = (
+                rec.parent & Self::INDEX_HASH != 0,
+                rec.parent & !Self::INDEX_HASH,
+            );
+            let Some(pi) = self.record_index_at(ph, ps) else {
+                break;
+            };
+            from = (rec.first, rec.last);
+            to = (first, last);
+            hash = ph;
+            i = pi;
+        }
+        if forked {
+            self.structure_clock = self.structure_clock.wrapping_add(1);
+        }
+        for (h, i) in touched {
+            self.records_mut(h)[i].stamp = self.structure_clock;
+        }
+    }
+
+    fn orphan(&mut self, hash: bool, start: u32) {
+        if let Some(i) = self.record_index_at(hash, start) {
+            self.records_mut(hash)[i].parent = NO_SLOT;
+        }
+    }
+
+    /// The container's record for the specs: (parent slot, first and last
+    /// leaf slot, epoch, forked).
+    #[cfg(test)]
+    pub(crate) fn container_record_of(&self, node: &AstNode) -> Option<(u32, u32, u32, u32, bool)> {
+        let (hash, start) = match node {
+            AstNode::Array { pool_index, .. } => (false, *pool_index),
+            AstNode::Hash { pool_index, .. } => (true, *pool_index),
+            _ => return None,
+        };
+        let rec = &self.records(hash)[self.record_index_at(hash, start)?];
+        Some((rec.parent, rec.first, rec.last, rec.epoch, rec.forked))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arena_epoch(&self) -> u32 {
+        self.container_epoch
+    }
+
+    #[cfg(test)]
+    pub(crate) fn structure_clock(&self) -> u32 {
+        self.structure_clock
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_table_bytes(&self) -> usize {
+        (self.array_rec.capacity() + self.hash_rec.capacity()) * mem::size_of::<u32>()
+            + (self.array_records.capacity() + self.hash_records.capacity())
+                * mem::size_of::<ContainerRecord>()
     }
 }
 
@@ -1421,5 +2132,385 @@ mod tests {
         let arena = AstArena::new();
         let usage = arena.memory_usage();
         assert!(usage > 0);
+    }
+
+    /// The records' oracle: a container's leaf span by descent alone.
+    fn span_by_descent(arena: &AstArena, node: &AstNode) -> Option<(u32, u32)> {
+        fn leaf(arena: &AstArena, node: &AstNode, last: bool) -> Option<(u32, u32)> {
+            match node {
+                AstNode::InputRef { offset, length } => Some((*offset, *length)),
+                AstNode::Array { pool_index, length } => {
+                    let mut items = arena.array_iter(*pool_index as usize, *length as usize);
+                    if last {
+                        items.rev().find_map(|c| leaf(arena, c, last))
+                    } else {
+                        items.find_map(|c| leaf(arena, c, last))
+                    }
+                }
+                AstNode::Hash { pool_index, length } => {
+                    let mut items = arena.hash_values(*pool_index as usize, *length as usize);
+                    if last {
+                        items.rev().find_map(|c| leaf(arena, c, last))
+                    } else {
+                        items.find_map(|c| leaf(arena, c, last))
+                    }
+                }
+                _ => None,
+            }
+        }
+        let (first_off, _) = leaf(arena, node, false)?;
+        let last = leaf(arena, node, true)?;
+        Some((first_off, last.0 + last.1))
+    }
+
+    /// The tree's containers in pre-order, each with the slot of the
+    /// container holding it.
+    fn containers_of(
+        arena: &AstArena,
+        node: &AstNode,
+        parent: Option<u32>,
+        out: &mut Vec<(AstNode, Option<u32>)>,
+    ) {
+        let slot = match node {
+            AstNode::Array { pool_index, .. } => Some(*pool_index),
+            AstNode::Hash { pool_index, .. } => Some(*pool_index | AstArena::INDEX_HASH),
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            out.push((node.clone(), parent));
+            match node {
+                AstNode::Array { pool_index, length } => {
+                    for child in arena.array_iter(*pool_index as usize, *length as usize) {
+                        containers_of(arena, child, Some(slot), out);
+                    }
+                }
+                AstNode::Hash { pool_index, length } => {
+                    for child in arena.hash_values(*pool_index as usize, *length as usize) {
+                        containers_of(arena, child, Some(slot), out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Every container of the tree answers from its record, and the
+    /// answer is the descent's.
+    fn assert_spans_exact(arena: &mut AstArena, root: &AstNode) -> usize {
+        let mut nodes = Vec::new();
+        containers_of(arena, root, None, &mut nodes);
+        for (node, _) in &nodes {
+            let span = arena.container_span(node);
+            let descended = span_by_descent(arena, node);
+            match span {
+                ContainerSpan::Span(lo, hi) => {
+                    assert_eq!(Some((lo, hi)), descended, "the record of {node:?}")
+                }
+                ContainerSpan::Leafless => {
+                    assert_eq!(None, descended, "the record of {node:?}")
+                }
+                ContainerSpan::Unknown => panic!("no record answers for {node:?}"),
+            }
+        }
+        nodes.len()
+    }
+
+    /// The law the record rests on: the spans are the descent's, and the
+    /// parent link names the container holding it in the tree.
+    fn assert_records_exact(arena: &mut AstArena, root: &AstNode) -> usize {
+        let count = assert_spans_exact(arena, root);
+        let mut nodes = Vec::new();
+        containers_of(arena, root, None, &mut nodes);
+        for (node, parent) in &nodes {
+            let (rec_parent, ..) = arena.container_record_of(node).expect("a record");
+            assert_eq!(
+                rec_parent,
+                parent.unwrap_or(NO_SLOT),
+                "the parent link of {node:?} must be the tree's"
+            );
+        }
+        count
+    }
+
+    /// The tree the record tests share, bottom-up:
+    /// `{doc: [:sequence A H B]}` with `A = [:repetition 10..12 12..15 nil]`,
+    /// `H = {k: 19..23}`, `B = [:repetition 24..25 C]`,
+    /// `C = [:sequence 28..33]`.
+    fn record_tree(arena: &mut AstArena) -> (AstNode, AstNode, AstNode) {
+        let (a, al) = arena.store_tagged_array(
+            ":repetition",
+            &[arena.input_ref(10, 2), arena.input_ref(12, 3), AstNode::Nil],
+        );
+        let (h, hl) = arena.store_hash(&[("k", arena.input_ref(19, 4))]);
+        let (c, cl) = arena.store_tagged_array(":sequence", &[arena.input_ref(28, 5)]);
+        let (b, bl) = arena.store_tagged_array(
+            ":repetition",
+            &[
+                arena.input_ref(24, 1),
+                AstNode::Array {
+                    pool_index: c,
+                    length: cl,
+                },
+            ],
+        );
+        let (s, sl) = arena.store_tagged_array(
+            ":sequence",
+            &[
+                AstNode::Array {
+                    pool_index: a,
+                    length: al,
+                },
+                AstNode::Hash {
+                    pool_index: h,
+                    length: hl,
+                },
+                AstNode::Array {
+                    pool_index: b,
+                    length: bl,
+                },
+            ],
+        );
+        let (r, rl) = arena.store_hash(&[(
+            "doc",
+            AstNode::Array {
+                pool_index: s,
+                length: sl,
+            },
+        )]);
+        (
+            AstNode::Hash {
+                pool_index: r,
+                length: rl,
+            },
+            AstNode::Array {
+                pool_index: s,
+                length: sl,
+            },
+            AstNode::Array {
+                pool_index: b,
+                length: bl,
+            },
+        )
+    }
+
+    fn array(arena: &AstArena, node: &AstNode, index: usize) -> AstNode {
+        match node {
+            AstNode::Array { pool_index, .. } => {
+                arena.array_item(*pool_index as usize, index).clone()
+            }
+            _ => panic!("an array"),
+        }
+    }
+
+    /// A plain parse allocates nothing for the records and answers
+    /// `Unknown`: the store path pays its one branch and no more.
+    #[test]
+    fn plain_stores_allocate_no_records() {
+        let mut arena = AstArena::new();
+        let (root, ..) = record_tree(&mut arena);
+        for _ in 0..64 {
+            let _ = arena.store_tagged_array(":sequence", &[arena.input_ref(0, 1)]);
+            let _ = arena.store_hash(&[("k", arena.input_ref(1, 1))]);
+        }
+        assert!(!arena.containers_tracked());
+        assert_eq!(arena.record_table_bytes(), 0);
+        assert_eq!(arena.container_span(&root), ContainerSpan::Unknown);
+    }
+
+    /// Span, parent and epoch across the store, a leaf length written in
+    /// place, the span shift, the in-place slot patch, a rollback, a
+    /// compaction and a reset.
+    #[test]
+    fn records_hold_across_every_arena_mutation() {
+        let mut arena = AstArena::new();
+        let (root, seq, list) = record_tree(&mut arena);
+        let slot_c = match array(&arena, &list, 2) {
+            AstNode::Array { pool_index, .. } => pool_index as usize + 1,
+            _ => panic!("an array"),
+        };
+        arena.track_containers(std::slice::from_ref(&root));
+        assert!(arena.containers_tracked());
+        assert_eq!(assert_records_exact(&mut arena, &root), 6);
+        let epoch = arena.arena_epoch();
+        assert_eq!(arena.container_span(&root), ContainerSpan::Span(10, 33));
+        assert_eq!(arena.container_span(&seq), ContainerSpan::Span(10, 33));
+        assert_eq!(
+            arena.container_span(&array(&arena, &seq, 3)),
+            ContainerSpan::Span(24, 33)
+        );
+        assert_eq!(
+            arena.container_record_of(&root),
+            Some((NO_SLOT, 1, 5, epoch, false))
+        );
+        let seq_start = match seq {
+            AstNode::Array { pool_index, .. } => pool_index,
+            _ => unreachable!(),
+        };
+        for i in 1..4 {
+            let (parent, ..) = arena.container_record_of(&array(&arena, &seq, i)).unwrap();
+            assert_eq!(parent, seq_start, "each item answers to the sequence");
+        }
+
+        // One leaf length written in place: the records name slots.
+        assert!(arena.set_leaf_length(slot_c as u32, 7));
+        assert_eq!(
+            arena.container_span(&array(&arena, &seq, 3)),
+            ContainerSpan::Span(24, 35)
+        );
+        assert_eq!(arena.container_span(&root), ContainerSpan::Span(10, 35));
+
+        // The span shift: a container wholly at or after the cutoff moves,
+        // one straddling it grows at the end, one below stays.
+        arena.shift_input_refs(20, 3);
+        assert_eq!(
+            arena.container_span(&array(&arena, &seq, 1)),
+            ContainerSpan::Span(10, 15)
+        );
+        assert_eq!(
+            arena.container_span(&array(&arena, &seq, 2)),
+            ContainerSpan::Span(19, 23)
+        );
+        assert_eq!(
+            arena.container_span(&array(&arena, &seq, 3)),
+            ContainerSpan::Span(27, 38)
+        );
+        assert_eq!(assert_records_exact(&mut arena, &root), 6);
+
+        // The in-place patch, first item: a container with earlier leaves
+        // takes the slot and the ancestors' leftmost leaf moves with it.
+        let (fresh, fresh_len) =
+            arena.store_tagged_array(":sequence", &[arena.input_ref(5, 2), arena.input_ref(7, 1)]);
+        let first = seq_start as usize + 1;
+        arena.set_array_slot(
+            first,
+            AstNode::Array {
+                pool_index: fresh,
+                length: fresh_len,
+            },
+        );
+        assert_eq!(arena.container_span(&seq), ContainerSpan::Span(5, 38));
+        assert_eq!(arena.container_span(&root), ContainerSpan::Span(5, 38));
+        assert_eq!(
+            arena.structure_clock(),
+            0,
+            "an unshared write walks every chain"
+        );
+        assert_eq!(assert_records_exact(&mut arena, &root), 6);
+
+        // The first item turns leafless: the leftmost leaf is the next
+        // leaf-bearing sibling's.
+        arena.set_array_slot(first, AstNode::Nil);
+        assert_eq!(arena.container_span(&seq), ContainerSpan::Span(19, 38));
+        assert_eq!(assert_records_exact(&mut arena, &root), 5);
+
+        // A leaf where a container stood.
+        arena.set_array_slot(first, arena.input_ref(40, 2));
+        assert_eq!(arena.container_span(&seq), ContainerSpan::Span(40, 38));
+        assert_eq!(arena.container_span(&root), ContainerSpan::Span(40, 38));
+        assert_eq!(assert_records_exact(&mut arena, &root), 5);
+
+        // Rollback: the container stored after the checkpoint leaves with
+        // its slot range, and the slot's next container is a new node.
+        let checkpoint = arena.checkpoint();
+        let (dead, dead_len) = arena.store_tagged_array(":sequence", &[arena.input_ref(1, 1)]);
+        let dead = AstNode::Array {
+            pool_index: dead,
+            length: dead_len,
+        };
+        arena.rollback(checkpoint);
+        assert_eq!(arena.container_span(&dead), ContainerSpan::Unknown);
+        assert_eq!(assert_records_exact(&mut arena, &root), 5);
+        let (again, again_len) = arena.store_tagged_array(":sequence", &[arena.input_ref(1, 1)]);
+        assert_eq!(
+            arena
+                .container_record_of(&AstNode::Array {
+                    pool_index: again,
+                    length: again_len
+                })
+                .map(|r| r.3),
+            Some(epoch.wrapping_add(1)),
+            "a reused slot is a new node: the rollback's epoch follows the priming's"
+        );
+
+        // Compaction: the records move with their containers, epochs kept.
+        let _ = arena.store_tagged_array(":sequence", &[arena.input_ref(60, 1)]);
+        let mut nodes = Vec::new();
+        containers_of(&arena, &root, None, &mut nodes);
+        let epochs: Vec<u32> = nodes
+            .iter()
+            .map(|(n, _)| arena.container_record_of(n).unwrap().3)
+            .collect();
+        let mut roots = [root.clone()];
+        arena.compact(&mut roots).expect("a consistent tree");
+        assert_eq!(assert_records_exact(&mut arena, &roots[0]), 5);
+        let mut after = Vec::new();
+        containers_of(&arena, &roots[0], None, &mut after);
+        let after_epochs: Vec<u32> = after
+            .iter()
+            .map(|(n, _)| arena.container_record_of(n).unwrap().3)
+            .collect();
+        assert_eq!(epochs, after_epochs);
+
+        // A reset empties the pools and the records with them; tracking
+        // stays on for the next tree.
+        arena.reset();
+        assert_eq!(arena.container_span(&roots[0]), ContainerSpan::Unknown);
+        let (root, ..) = record_tree(&mut arena);
+        assert_eq!(assert_records_exact(&mut arena, &root), 6);
+    }
+
+    /// A container two live containers hold is forked: an in-place write
+    /// under it cannot walk the other chain, so every record's trust is
+    /// retired and re-derived on read — and stays the descent's answer.
+    #[test]
+    fn a_forked_write_retires_trust_and_the_reads_stay_exact() {
+        let mut arena = AstArena::new();
+        let (x, xl) = arena.store_tagged_array(
+            ":repetition",
+            &[arena.input_ref(0, 1), arena.input_ref(1, 1)],
+        );
+        let shared = AstNode::Array {
+            pool_index: x,
+            length: xl,
+        };
+        let (p1, p1l) = arena.store_tagged_array(":sequence", std::slice::from_ref(&shared));
+        let (p2, p2l) = arena.store_tagged_array(":sequence", std::slice::from_ref(&shared));
+        let (root, root_len) = arena.store_tagged_array(
+            ":sequence",
+            &[AstNode::Array {
+                pool_index: p1,
+                length: p1l,
+            }],
+        );
+        let root = AstNode::Array {
+            pool_index: root,
+            length: root_len,
+        };
+        let other = AstNode::Array {
+            pool_index: p2,
+            length: p2l,
+        };
+        arena.track_containers(&[root.clone(), other.clone()]);
+        assert!(arena.container_record_of(&shared).unwrap().4, "two parents");
+        assert!(!arena.container_record_of(&root).unwrap().4);
+        assert_eq!(arena.container_span(&root), ContainerSpan::Span(0, 2));
+        assert_eq!(arena.structure_clock(), 0);
+
+        // The shared list's first leaf becomes a container: the stored
+        // parent chain is the other root's, so the walk cannot reach the
+        // tree's sequence.
+        let (inner, inner_len) = arena.store_tagged_array(":sequence", &[arena.input_ref(9, 1)]);
+        arena.set_array_slot(
+            x as usize + 1,
+            AstNode::Array {
+                pool_index: inner,
+                length: inner_len,
+            },
+        );
+        assert_eq!(arena.structure_clock(), 1, "the fork retires the trust");
+        assert_eq!(arena.container_span(&root), ContainerSpan::Span(9, 2));
+        assert_eq!(arena.container_span(&other), ContainerSpan::Span(9, 2));
+        assert_eq!(assert_spans_exact(&mut arena, &root), 4);
+        assert_eq!(assert_spans_exact(&mut arena, &other), 3);
     }
 }

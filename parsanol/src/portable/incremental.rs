@@ -61,7 +61,7 @@
 //! ```
 
 use super::{
-    arena::AstArena,
+    arena::{AstArena, ContainerSpan},
     ast::{AstNode, ParseError},
     cache::{DenseCache, FrameEdit, NodeTag},
     grammar::{Atom, Grammar, RepetitionTag},
@@ -461,6 +461,15 @@ pub struct IncrementalParser<'a> {
     pool_last_len: usize,
     /// The last compaction's wall cost (ns) — C in the budget rule.
     last_compact_cost_ns: u64,
+    /// The leaf-table repair's span probes: answered from the arena's
+    /// container records, answered by descent, and (audited) contradicted
+    /// by one.
+    span_probes: [usize; 3],
+    /// Whether the repair's probes read the container records. Opt-in
+    /// (`PARG_CONTAINER_SPAN`): on the doc0-3 traces the descent those
+    /// probes replaced is cache-hot and the record read is not — the
+    /// record costs more than it saves there.
+    container_span_probe: bool,
 }
 
 /// The containers on a walk path: each entry is the step's index into
@@ -695,6 +704,83 @@ fn region_span(arena: &AstArena, node: &AstNode) -> Option<(u32, u32)> {
     Some((first_off, last.0 + last.1))
 }
 
+/// The repair's span probes over the memo-hit containers: how many the
+/// arena's container records answered, how many needed a descent, and how
+/// many record answers a descent contradicted (always zero: a record is
+/// trusted only where a walk confirmed it).
+#[derive(Debug, Default)]
+struct SpanProbes {
+    enabled: bool,
+    audit: bool,
+    records: usize,
+    descents: usize,
+    mismatches: usize,
+    /// The probes' own wall time (ns) — counted under `PARG_FASTPATH_DIAG`
+    /// only: two clock reads per probe would otherwise price the probe.
+    timed: bool,
+    ns: u64,
+}
+
+/// Whether an old container's leaf span meets a drop span. The container
+/// record answers in O(1); with no trusted record the descent answers.
+/// Under `audit` the descent runs beside the record and the two must
+/// agree.
+fn meets_drop(
+    arena: &mut AstArena,
+    other: &AstNode,
+    spans: &[(u32, u32)],
+    probes: &mut SpanProbes,
+) -> bool {
+    let start = probes.timed.then(std::time::Instant::now);
+    let answer = meets_drop_unclocked(arena, other, spans, probes);
+    if let (Some(start), true) = (start, probes.timed) {
+        probes.ns += start.elapsed().as_nanos() as u64;
+    }
+    answer
+}
+
+fn meets_drop_unclocked(
+    arena: &mut AstArena,
+    other: &AstNode,
+    spans: &[(u32, u32)],
+    probes: &mut SpanProbes,
+) -> bool {
+    let intersects = |lo: u32, hi: u32| spans.iter().any(|&(a, b)| lo < b && a < hi);
+    if !probes.enabled {
+        probes.descents += 1;
+        return region_span(arena, other).is_some_and(|(lo, hi)| intersects(lo, hi));
+    }
+    let span = match arena.container_span(other) {
+        ContainerSpan::Span(lo, hi) => {
+            probes.records += 1;
+            Some((lo, hi))
+        }
+        ContainerSpan::Leafless => {
+            probes.records += 1;
+            None
+        }
+        ContainerSpan::Unknown => {
+            probes.descents += 1;
+            return region_span(arena, other).is_some_and(|(lo, hi)| intersects(lo, hi));
+        }
+    };
+    if probes.audit {
+        let descended = region_span(arena, other);
+        if descended != span {
+            probes.mismatches += 1;
+            eprintln!(
+                "SPAN-RECORD MISMATCH {:?} record {span:?} descent {descended:?}",
+                other
+            );
+        }
+        debug_assert_eq!(
+            descended, span,
+            "the container record must answer what the descent does"
+        );
+    }
+    span.is_some_and(|(lo, hi)| intersects(lo, hi))
+}
+
 /// The re-derived region's leaf walk, in two phases. A CONTAINER
 /// descends when it was allocated at or after the step's pool
 /// watermark (fresh — this step's derivation, the deep surgery's
@@ -707,12 +793,13 @@ fn region_span(arena: &AstArena, node: &AstNode) -> Option<(u32, u32)> {
 /// re-derived stretch — its rows are dropped and restored here by
 /// slot); an old container's direct leaves restore only in-drop.
 fn region_walk(
-    arena: &AstArena,
+    arena: &mut AstArena,
     node: &AstNode,
     wm: (usize, usize),
     drops: Option<&[(u32, u32)]>,
     fresh: &mut Vec<(u32, u32, u32)>,
     restore: &mut Vec<(u32, u32, u32)>,
+    probes: &mut SpanProbes,
 ) {
     let slot_fresh = |slot: u32| {
         if slot & AstArena::INDEX_HASH != 0 {
@@ -736,9 +823,10 @@ fn region_walk(
         AstNode::InputRef { .. } => {}
         AstNode::Array { pool_index, length } => {
             let start = *pool_index as usize;
-            for (i, child) in arena.array_iter(start, *length as usize).enumerate() {
+            for i in 0..*length as usize {
                 let slot = (start + i) as u32;
-                match child {
+                let child = arena.array_item(start, i).clone();
+                match &child {
                     AstNode::InputRef { offset, length } => {
                         if slot_fresh(slot) {
                             fresh.push((slot, *offset, *length));
@@ -755,23 +843,24 @@ fn region_walk(
                                 None => continue,
                                 // Phase 2: descend only into a
                                 // memo-hit subtree the drop touches.
-                                Some(spans) => match region_span(arena, other) {
-                                    Some((lo, hi))
-                                        if spans.iter().any(|&(a, b)| lo < b && a < hi) => {}
-                                    _ => continue,
-                                },
+                                Some(spans) => {
+                                    if !meets_drop(arena, other, spans, probes) {
+                                        continue;
+                                    }
+                                }
                             }
                         }
-                        region_walk(arena, other, wm, drops, fresh, restore);
+                        region_walk(arena, other, wm, drops, fresh, restore, probes);
                     }
                 }
             }
         }
         AstNode::Hash { pool_index, length } => {
             let start = *pool_index as usize;
-            for (i, child) in arena.hash_values(start, *length as usize).enumerate() {
+            for i in 0..*length as usize {
                 let slot = ((start + i) as u32) | AstArena::INDEX_HASH;
-                match child {
+                let child = arena.hash_item(start, i).1.clone();
+                match &child {
                     AstNode::InputRef { offset, length } => {
                         if slot_fresh(slot) {
                             fresh.push((slot, *offset, *length));
@@ -785,14 +874,14 @@ fn region_walk(
                         if !fresh_rooted(other, wm) {
                             match drops {
                                 None => continue,
-                                Some(spans) => match region_span(arena, other) {
-                                    Some((lo, hi))
-                                        if spans.iter().any(|&(a, b)| lo < b && a < hi) => {}
-                                    _ => continue,
-                                },
+                                Some(spans) => {
+                                    if !meets_drop(arena, other, spans, probes) {
+                                        continue;
+                                    }
+                                }
                             }
                         }
-                        region_walk(arena, other, wm, drops, fresh, restore);
+                        region_walk(arena, other, wm, drops, fresh, restore, probes);
                     }
                 }
             }
@@ -1679,6 +1768,8 @@ impl<'a> IncrementalParser<'a> {
             pool_growth_per_edit: 0.0,
             pool_last_len: 0,
             last_compact_cost_ns: 0,
+            span_probes: [0; 3],
+            container_span_probe: std::env::var("PARG_CONTAINER_SPAN").is_ok(),
         }
     }
 
@@ -1757,6 +1848,8 @@ impl<'a> IncrementalParser<'a> {
             last_compact_cost_ns: 0,
             pool_growth_per_edit: 0.0,
             pool_last_len: 0,
+            span_probes: [0; 3],
+            container_span_probe: std::env::var("PARG_CONTAINER_SPAN").is_ok(),
         }
     }
 
@@ -2057,8 +2150,12 @@ impl<'a> IncrementalParser<'a> {
     pub fn parse_retained(&mut self, input: &str) -> Result<AstNode, ParseError> {
         let (result, _, _) = self.retained_parse(input, false);
         // The splice's in-place patch reads the slot->position leaf map;
-        // build it here, outside the per-edit budget.
+        // build it here, outside the per-edit budget. The container
+        // records (the repair's O(1) span probes) start with the session.
         self.output_arena.prime_leaf_pos();
+        if let Ok(root) = &result {
+            self.track_containers(root);
+        }
         result
     }
 
@@ -2184,6 +2281,46 @@ impl<'a> IncrementalParser<'a> {
     /// Steps the token-width fast path took (the S0 counter).
     pub fn spliced_fastpath(&self) -> usize {
         self.spliced_fastpath
+    }
+
+    /// The leaf-table repair's span probes so far: (answered from the
+    /// arena's container records, answered by descent, record answers the
+    /// descent contradicted under the audit).
+    #[inline]
+    pub fn span_probe_stats(&self) -> (usize, usize, usize) {
+        (
+            self.span_probes[0],
+            self.span_probes[1],
+            self.span_probes[2],
+        )
+    }
+
+    /// Whether the repair's span probes read the arena's container
+    /// records (off by default; `PARG_CONTAINER_SPAN` is the same lever at
+    /// construction). The records are kept either way.
+    #[inline]
+    pub fn container_span_probe(&self) -> bool {
+        self.container_span_probe
+    }
+
+    /// Choose whether the repair's span probes read the arena's
+    /// container records (off by default; `PARG_CONTAINER_SPAN` is the
+    /// same lever at construction). The records are kept either way.
+    #[inline]
+    pub fn set_container_span_probe(&mut self, on: bool) {
+        self.container_span_probe = on;
+    }
+
+    /// Start the arena's container records for the retained tree. The
+    /// tree is the only authority: the memo's retained roots are NOT
+    /// walked, because a handle whose range a rollback recycled names a
+    /// container the tree no longer holds (measured on the doc3 trace:
+    /// the phantom claimed a live slot and its leafless extremes with
+    /// it). A container the memo replays later was stored under tracking
+    /// and carries its record already.
+    fn track_containers(&mut self, root: &AstNode) {
+        self.output_arena
+            .track_containers(std::slice::from_ref(root));
     }
 
     /// The token-width fast path's step (stage 4b). The predicate
@@ -2466,14 +2603,21 @@ impl<'a> IncrementalParser<'a> {
         // members sit far from the edit and must not enlarge it.
         let mut probe_fresh: Vec<(u32, u32, u32)> = Vec::new();
         let mut scratch: Vec<(u32, u32, u32)> = Vec::new();
+        let mut probes = SpanProbes {
+            enabled: self.container_span_probe,
+            audit: cfg!(debug_assertions) || fastpath_diag(),
+            timed: fastpath_diag(),
+            ..SpanProbes::default()
+        };
         for node in &r.nodes {
             region_walk(
-                &self.output_arena,
+                &mut self.output_arena,
                 node,
                 r.pool_before,
                 None,
                 &mut probe_fresh,
                 &mut scratch,
+                &mut probes,
             );
         }
         if probe_fresh.is_empty() {
@@ -2494,14 +2638,18 @@ impl<'a> IncrementalParser<'a> {
         let mut restore: Vec<(u32, u32, u32)> = Vec::new();
         for node in &r.nodes {
             region_walk(
-                &self.output_arena,
+                &mut self.output_arena,
                 node,
                 r.pool_before,
                 Some(&drops),
                 &mut fresh,
                 &mut restore,
+                &mut probes,
             );
         }
+        self.span_probes[0] += probes.records;
+        self.span_probes[1] += probes.descents;
+        self.span_probes[2] += probes.mismatches;
         // The roots overlap (the deepest member hangs inside the
         // rebuilt wrappers): the same leaf enumerates twice, and a
         // twice-restored slot would find its row already consumed.
@@ -2558,9 +2706,13 @@ impl<'a> IncrementalParser<'a> {
         self.leaf_table_exact = true;
         if fastpath_diag() {
             eprintln!(
-                "FP-REPAIR-TIME walks {}us drops+pair+insert {}us",
+                "FP-REPAIR-TIME walks {}us drops+pair+insert {}us records={} descents={} mismatches={} probes={}us",
                 __walks_t.elapsed().as_micros(),
-                __drops_t.elapsed().as_micros()
+                __drops_t.elapsed().as_micros(),
+                probes.records,
+                probes.descents,
+                probes.mismatches,
+                probes.ns / 1000,
             );
         }
         if fastpath_diag() {
@@ -4899,6 +5051,11 @@ impl<'a> IncrementalParser<'a> {
 
         if let Ok(ast) = &result {
             self.last_root = Some(ast.clone());
+            // A budget reset replaced the arena cold: its container
+            // records start again with this tree.
+            if !self.output_arena.containers_tracked() {
+                self.track_containers(ast);
+            }
             // An incumbent step that produced a tree re-seeds the table
             // from it (leaves may have been added, removed or moved to
             // new slots). The fast-path step returns before this and
@@ -7305,5 +7462,561 @@ mod dynamic_session_tests {
             format!("{full_tree:?}"),
             "arena-free comparison: both trees are InputRef/Array shapes"
         );
+    }
+}
+
+/// The arena's container record behind the leaf-table repair (#798,
+/// tranches a and b): the session keeps a record per container of its
+/// retained tree, the repair's phase-2 probes read it instead of
+/// descending, and both the record and the tree are held against a cold
+/// parse on every tier — the token-width fast path, the token surgery,
+/// the deep surgery's in-place patch, the bridge, a pool compaction and a
+/// cold arena restart.
+#[cfg(test)]
+mod container_record_tests {
+    use super::*;
+
+    /// A JSON-shaped list whose spine items carry a certified string
+    /// kernel: `"s0","s1",` ... (the fast path's grammar).
+    fn string_list_grammar() -> Grammar {
+        let mut g = Grammar::new();
+        let quote = g.add_atom(Atom::Str {
+            pattern: "\"".to_string(),
+        });
+        let plain = g.add_atom(Atom::Re {
+            pattern: "[^\"\\\\]".to_string(),
+        });
+        let esc = g.add_atom(Atom::Str {
+            pattern: "\\".to_string(),
+        });
+        let n = g.add_atom(Atom::Str {
+            pattern: "n".to_string(),
+        });
+        let escape_pair = g.add_atom(Atom::Sequence {
+            atoms: vec![esc, n],
+        });
+        let interior = g.add_atom(Atom::Alternative {
+            atoms: vec![plain, escape_pair],
+        });
+        let rep = g.add_atom(Atom::Repetition {
+            atom: interior,
+            min: 0,
+            max: None,
+            tag: crate::portable::grammar::RepetitionTag::Repetition,
+        });
+        let body = g.add_atom(Atom::Sequence {
+            atoms: vec![quote, rep, quote],
+        });
+        let string = g.add_atom(Atom::Named {
+            name: "string".to_string(),
+            atom: body,
+        });
+        let comma = g.add_atom(Atom::Str {
+            pattern: ",".to_string(),
+        });
+        let item = g.add_atom(Atom::Sequence {
+            atoms: vec![string, comma],
+        });
+        let root = g.add_atom(Atom::Repetition {
+            atom: item,
+            min: 0,
+            max: None,
+            tag: crate::portable::grammar::RepetitionTag::Repetition,
+        });
+        g.root = root;
+        g
+    }
+
+    /// A recursive object grammar: the SAME member list at every nesting
+    /// level (the deep surgery's premise).
+    fn nested_grammar() -> Grammar {
+        use crate::portable::parser_dsl::{self as d, GrammarBuilder, ParsletExt as _};
+        let ws = || d::dynamic(d::re(r"[ \n]*"));
+        let string = || d::dynamic(d::re(r#""[a-z0-9-]+""#));
+        let member = d::seq([
+            ws(),
+            string(),
+            ws(),
+            d::dynamic(d::str(":")),
+            ws(),
+            d::dynamic(d::ref_("value")),
+        ]);
+        let object = d::seq([
+            d::dynamic(d::str("{")),
+            ws(),
+            d::dynamic(d::ref_("member").repeat(0, None)),
+            ws(),
+            d::dynamic(d::str("}")),
+        ]);
+        let value = d::choice([string(), d::dynamic(d::ref_("object"))]);
+        GrammarBuilder::new()
+            .rule("document", d::ref_("object"))
+            .rule("member", member)
+            .rule("object", object)
+            .rule("value", value)
+            .build()
+    }
+
+    /// `objects` top-level members, each nesting three objects deep; the
+    /// leaf strings carry their coordinates.
+    fn nested_doc(objects: usize) -> String {
+        let mut out = String::from("{\n");
+        for a in 0..objects {
+            out.push_str(&format!("\"a{a}\": {{\n"));
+            for b in 0..3 {
+                out.push_str(&format!("  \"b{a}{b}\": {{\n"));
+                for c in 0..3 {
+                    out.push_str(&format!("    \"c{a}{b}{c}\": {{\n"));
+                    out.push_str(&format!("      \"d0\": \"x0-{a}{b}{c}\"\n"));
+                    out.push_str(&format!("      \"d1\": \"x1-{a}{b}{c}\"\n"));
+                    out.push_str("    }\n");
+                }
+                out.push_str("  }\n");
+            }
+            out.push_str("}\n");
+        }
+        out.push('}');
+        out
+    }
+
+    /// The tree's identity: its shape, its keys and tags, and every
+    /// leaf's exact bytes — never a pool index.
+    fn signature(arena: &AstArena, node: &AstNode, input: &str, out: &mut Vec<String>) {
+        match node {
+            AstNode::InputRef { offset, length } => out.push(
+                input
+                    .get(*offset as usize..(*offset + *length) as usize)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("<{offset}+{length}>")),
+            ),
+            AstNode::Array { pool_index, length } => {
+                out.push("[".to_string());
+                for child in arena.array_iter(*pool_index as usize, *length as usize) {
+                    signature(arena, child, input, out);
+                }
+                out.push("]".to_string());
+            }
+            AstNode::Hash { pool_index, length } => {
+                out.push("{".to_string());
+                for (key, value) in arena.get_hash_items(*pool_index as usize, *length as usize) {
+                    out.push(key);
+                    signature(arena, &value, input, out);
+                }
+                out.push("}".to_string());
+            }
+            AstNode::StringRef { pool_index } => {
+                out.push(arena.get_string(*pool_index as usize).to_string())
+            }
+            other => out.push(format!("{other:?}")),
+        }
+    }
+
+    /// A cold full parse of `input` — the reference side of the identity.
+    fn cold_signature(grammar: &Grammar, input: &str) -> Result<Vec<String>, ParseError> {
+        let mut arena = AstArena::new();
+        let root =
+            crate::portable::parser::PortableParser::new(grammar, input, &mut arena).parse()?;
+        let mut out = Vec::new();
+        signature(&arena, &root, input, &mut out);
+        Ok(out)
+    }
+
+    /// The tree's containers in pre-order, each with the slot of the one
+    /// holding it.
+    fn containers_of(
+        arena: &AstArena,
+        node: &AstNode,
+        parent: Option<u32>,
+        out: &mut Vec<(AstNode, Option<u32>)>,
+    ) {
+        let slot = match node {
+            AstNode::Array { pool_index, .. } => Some(*pool_index),
+            AstNode::Hash { pool_index, .. } => Some(*pool_index | AstArena::INDEX_HASH),
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            out.push((node.clone(), parent));
+            match node {
+                AstNode::Array { pool_index, length } => {
+                    for child in arena.array_iter(*pool_index as usize, *length as usize) {
+                        containers_of(arena, child, Some(slot), out);
+                    }
+                }
+                AstNode::Hash { pool_index, length } => {
+                    for child in arena.hash_values(*pool_index as usize, *length as usize) {
+                        containers_of(arena, child, Some(slot), out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Every container of the session's tree answers from its record with
+    /// the descent's span, and its parent link is the tree's own — unless
+    /// another live tree holds the container too, which the record says.
+    fn assert_records(inc: &mut IncrementalParser<'_>) -> usize {
+        let root = inc.last_root.clone().expect("a retained tree");
+        let mut nodes = Vec::new();
+        containers_of(&inc.output_arena, &root, None, &mut nodes);
+        assert!(
+            !nodes.is_empty(),
+            "the tree holds containers for the records to bound"
+        );
+        for (node, parent) in &nodes {
+            let record = inc.output_arena.container_span(node);
+            let descended = region_span(&inc.output_arena, node);
+            match record {
+                ContainerSpan::Span(lo, hi) => {
+                    assert_eq!(Some((lo, hi)), descended, "the record of {node:?}")
+                }
+                ContainerSpan::Leafless => {
+                    assert_eq!(None, descended, "the record of {node:?}")
+                }
+                ContainerSpan::Unknown => panic!("no record answers for {node:?}"),
+            }
+            let (rec_parent, .., forked) = inc
+                .output_arena
+                .container_record_of(node)
+                .expect("a record per container");
+            if let Some(parent) = parent {
+                assert!(
+                    rec_parent == *parent || forked,
+                    "the parent link of {node:?} is {rec_parent}, the tree's is {parent}"
+                );
+            }
+        }
+        nodes.len()
+    }
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn boundary(&mut self, text: &str) -> usize {
+            let mut at = self.below(text.len() + 1);
+            while !text.is_char_boundary(at) {
+                at = self.below(text.len() + 1);
+            }
+            at
+        }
+    }
+
+    /// A random edit at a character boundary: one character inserted, one
+    /// to three deleted, or one replaced.
+    fn random_edit(text: &str, rng: &mut Lcg) -> (Edit, String) {
+        let at = rng.boundary(text);
+        let kind = rng.below(3);
+        let mut letter = || ['x', 'q', '9', '-', '0'][rng.below(5)].to_string();
+        let room = text.len() - at;
+        if kind == 0 || room == 0 {
+            let inserted = letter();
+            (Edit::insert(at, inserted.len()), inserted)
+        } else if kind == 1 {
+            let len = 1 + rng.below(2).min(room - 1);
+            (Edit::delete(at, len), String::new())
+        } else {
+            let inserted = letter();
+            (Edit::replace(at, 1, inserted.len()), inserted)
+        }
+    }
+
+    fn edited(text: &str, edit: &Edit, inserted: &str) -> String {
+        let mut out = String::from(&text[..edit.offset]);
+        out.push_str(inserted);
+        out.push_str(&text[edit.offset + edit.old_length..]);
+        out
+    }
+
+    /// What one randomized stream covered.
+    #[derive(Debug, Default)]
+    struct Tiers {
+        steps: usize,
+        refused: usize,
+        fastpath: usize,
+        token: usize,
+        deep: usize,
+        spliced: usize,
+        compacted: usize,
+        /// The repair's probes: record reads, descents, contradictions.
+        probes: [usize; 3],
+    }
+
+    /// `edits` random edits through one session. After every step the
+    /// tree is a cold parse of the same text and every record is the
+    /// descent's. A text the grammar rejects never reaches the session.
+    /// Returns the per-step identities (the A/B arm compares them).
+    fn run_stream(
+        grammar: &Grammar,
+        text: &str,
+        edits: usize,
+        seed: u64,
+        records: bool,
+    ) -> (Vec<String>, Tiers) {
+        let mut inc = IncrementalParser::owned(grammar.clone());
+        inc.set_token_fastpath(true);
+        inc.set_container_span_probe(records);
+        let mut text = text.to_string();
+        inc.parse_retained(&text).expect("the initial parse");
+        assert_records(&mut inc);
+        let mut rng = Lcg(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0xA24B_AED4_963E_E407));
+        let mut identities = Vec::new();
+        let mut tiers = Tiers::default();
+        while tiers.steps < edits {
+            let (edit, inserted) = random_edit(&text, &mut rng);
+            let next = edited(&text, &edit, &inserted);
+            // The stream stays on documents the grammar accepts.
+            if cold_signature(grammar, &next).is_err() {
+                tiers.refused += 1;
+                continue;
+            }
+            inc.parse_with_edit_retained(&next, edit)
+                .expect("the incremental parse of an accepted text");
+            let mut identity = Vec::new();
+            signature(
+                &inc.output_arena,
+                inc.last_root.as_ref().expect("a retained tree"),
+                &next,
+                &mut identity,
+            );
+            let cold = cold_signature(grammar, &next).ok();
+            if cold.as_ref() != Some(&identity) {
+                let diff = identity
+                    .iter()
+                    .zip(cold.iter().flatten())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or_else(|| identity.len().min(cold.as_ref().map_or(0, Vec::len)));
+                panic!(
+                    "step {}: edit {edit:?} (inserted {inserted:?}) diverges at {diff}: incremental {:?}, cold {:?}",
+                    tiers.steps,
+                    identity.get(diff),
+                    cold.iter().flatten().nth(diff),
+                );
+            }
+            assert_records(&mut inc);
+            identities.push(identity.join("\u{1}"));
+            text = next;
+            tiers.steps += 1;
+        }
+        tiers.fastpath = inc.spliced_fastpath();
+        tiers.token = inc.spliced_token();
+        tiers.deep = inc.spliced_deep();
+        tiers.spliced = inc.spliced_parses();
+        tiers.compacted = usize::from(inc.last_compact_cost_ns > 0);
+        let (records, descents, mismatches) = inc.span_probe_stats();
+        tiers.probes = [records, descents, mismatches];
+        (identities, tiers)
+    }
+
+    /// The repair's probes read the records on a splice-heavy stream,
+    /// every record answers what the descent does, and the lever changes
+    /// no tree: the descent arm yields the same one, probe for probe.
+    #[test]
+    fn the_repair_probes_read_the_records_and_the_records_read_as_the_descent() {
+        let grammar = nested_grammar();
+        let text = nested_doc(5);
+        assert!(
+            !IncrementalParser::owned(grammar.clone()).container_span_probe(),
+            "the record probe is opt-in"
+        );
+        let (with_records, tiers) = run_stream(&grammar, &text, 120, 0, true);
+        let (by_descent, lever) = run_stream(&grammar, &text, 120, 0, false);
+        eprintln!("records on: {tiers:?} | records off: {lever:?}");
+        assert_eq!(with_records, by_descent, "the probe lever changes no tree");
+        assert_eq!(with_records.len(), 120);
+        assert!(tiers.spliced > 0, "the stream splices: {tiers:?}");
+        assert!(
+            tiers.token + tiers.deep > 0,
+            "the stream rebuilds items: {tiers:?}"
+        );
+        let [records, descents, mismatches] = tiers.probes;
+        let [off_records, off_descents, off_mismatches] = lever.probes;
+        assert!(records > 0, "the repair read the records: {tiers:?}");
+        assert_eq!((mismatches, off_mismatches), (0, 0));
+        assert_eq!(off_records, 0, "the lever off reads no record");
+        assert_eq!(
+            off_descents, records + descents,
+            "the lever swaps the probe, not the walk: on ({records}, {descents}) off {off_descents}"
+        );
+    }
+
+    /// Seeded random edit streams over both grammars — insertions,
+    /// deletions and replacements through the token-width fast path, the
+    /// token surgery, the deep surgery's in-place patch and a pool
+    /// compaction: the tree is the cold parse's after every step, and
+    /// every record is the descent's.
+    #[test]
+    fn random_edit_streams_keep_identity_and_the_records_exact() {
+        let list: String = (0..60).map(|i| format!("\"s{i}\",")).collect();
+        let cases: [(&str, Grammar, String); 2] = [
+            ("string list", string_list_grammar(), list),
+            ("nested objects", nested_grammar(), nested_doc(5)),
+        ];
+        for (name, grammar, text) in cases {
+            let mut total = Tiers::default();
+            for seed in [0u64, 5, 9] {
+                let (identities, tiers) = run_stream(&grammar, &text, 120, seed, true);
+                assert_eq!(identities.len(), 120, "{name}, seed {seed}");
+                total.steps += tiers.steps;
+                total.refused += tiers.refused;
+                total.fastpath += tiers.fastpath;
+                total.token += tiers.token;
+                total.deep += tiers.deep;
+                total.spliced += tiers.spliced;
+                total.compacted += tiers.compacted;
+                total.probes[0] += tiers.probes[0];
+                total.probes[1] += tiers.probes[1];
+                total.probes[2] += tiers.probes[2];
+            }
+            eprintln!("{name}: {total:?}");
+            assert_eq!(
+                total.probes[2], 0,
+                "{name}: a record answer is the descent's"
+            );
+            if name == "nested objects" {
+                assert!(total.probes[0] > 0, "{name}: the repair read the records");
+                assert!(
+                    total.token + total.deep > 0,
+                    "{name}: the stream rebuilds an item in place"
+                );
+                assert!(total.compacted > 0, "{name}: a pool compaction ran");
+            } else {
+                assert!(
+                    total.fastpath > 0,
+                    "{name}: typing inside a kernel takes the fast path"
+                );
+            }
+        }
+    }
+
+    /// The string list's kernel: typing inside the strings takes the
+    /// token-width fast path — one leaf length written in place, no
+    /// record touched — and the records stay the descent's.
+    #[test]
+    fn fast_path_steps_leave_the_records_exact() {
+        let grammar = string_list_grammar();
+        let text: String = (0..60).map(|i| format!("\"s{i}\",")).collect();
+        let (_, tiers) = run_stream(&grammar, &text, 120, 0, true);
+        eprintln!("string list fast path: {tiers:?}");
+        assert!(tiers.fastpath > 0, "{tiers:?}");
+        assert_eq!(tiers.probes[2], 0);
+    }
+
+    /// The budget guard's cold arena restart: the next edit is a full
+    /// parse, the records start again with its tree, and later steps
+    /// walk them.
+    #[test]
+    fn a_cold_arena_restart_restarts_the_records() {
+        let grammar = nested_grammar();
+        let mut text = nested_doc(4);
+        let mut inc = IncrementalParser::owned(grammar.clone());
+        inc.set_token_fastpath(true);
+        inc.parse_retained(&text).expect("the initial parse");
+        let mut rng = Lcg(0xD1B5_4A32_D192_ED03);
+        let mut edits = 0;
+        while edits < 6 {
+            let (edit, inserted) = random_edit(&text, &mut rng);
+            let next = edited(&text, &edit, &inserted);
+            if cold_signature(&grammar, &next).is_err() {
+                continue;
+            }
+            inc.parse_with_edit_retained(&next, edit)
+                .expect("the incremental parse");
+            text = next;
+            edits += 1;
+        }
+        assert_records(&mut inc);
+        // What `retained_parse` does past the arena budget.
+        inc.output_arena = AstArena::new();
+        inc.cache
+            .retain(|entry| matches!(entry.node_tag, NodeTag::Nil | NodeTag::InputRef));
+        inc.last_root = None;
+        inc.body_chain.clear();
+        inc.pool_seeded = false;
+        inc.pool_live_estimate = 0;
+        assert!(!inc.output_arena.containers_tracked());
+        let mut restarted = 0;
+        while restarted < 4 {
+            let (edit, inserted) = random_edit(&text, &mut rng);
+            let next = edited(&text, &edit, &inserted);
+            if cold_signature(&grammar, &next).is_err() {
+                continue;
+            }
+            inc.parse_with_edit_retained(&next, edit)
+                .expect("the incremental parse after the restart");
+            let mut identity = Vec::new();
+            signature(
+                &inc.output_arena,
+                inc.last_root.as_ref().expect("a retained tree"),
+                &next,
+                &mut identity,
+            );
+            assert_eq!(Some(identity), cold_signature(&grammar, &next).ok());
+            assert!(
+                inc.output_arena.containers_tracked(),
+                "the records restart with the first tree after the restart"
+            );
+            assert!(assert_records(&mut inc) > 0);
+            text = next;
+            restarted += 1;
+        }
+    }
+
+    /// Found by the random differential above, NOT by this change: the
+    /// same stream fails identically on a pristine v1.8.0 `main`
+    /// (d78b95e). Every step takes the token-width deep surgery; the
+    /// tenth — one byte deleted after a member's closing brace — leaves
+    /// the retained tree short of the cold parse's. 19 of 60 such streams
+    /// diverge (15 trees, 4 rejected parses).
+    #[test]
+    #[ignore = "pre-existing on main: the token-width deep surgery diverges on this stream"]
+    fn token_surgery_diverges_on_a_deletion_after_a_member_close() {
+        let grammar = nested_grammar();
+        let mut text = nested_doc(5);
+        let mut inc = IncrementalParser::owned(grammar.clone());
+        inc.set_token_fastpath(true);
+        inc.parse_retained(&text).expect("the initial parse");
+        let edits: [(usize, usize, usize, &str); 10] = [
+            (177, 1, 1, "9"),
+            (250, 2, 0, ""),
+            (2838, 1, 0, ""),
+            (2005, 0, 1, "0"),
+            (1824, 1, 1, "9"),
+            (1339, 1, 1, "0"),
+            (1190, 1, 1, "x"),
+            (2192, 1, 1, "-"),
+            (2374, 1, 0, ""),
+            (2445, 1, 0, ""),
+        ];
+        for (step, &(offset, old_length, new_length, inserted)) in edits.iter().enumerate() {
+            let edit = Edit::new(offset, old_length, new_length);
+            let next = edited(&text, &edit, inserted);
+            inc.parse_with_edit_retained(&next, edit)
+                .expect("the incremental parse");
+            let mut identity = Vec::new();
+            signature(
+                &inc.output_arena,
+                inc.last_root.as_ref().expect("a retained tree"),
+                &next,
+                &mut identity,
+            );
+            assert_eq!(
+                cold_signature(&grammar, &next).ok(),
+                Some(identity),
+                "edit {step}: {edit:?}"
+            );
+            text = next;
+        }
     }
 }
