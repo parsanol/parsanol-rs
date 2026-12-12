@@ -66,3 +66,24 @@ independent and stays API-gated. Recommended sequencing:
 (c) the persistent-tree tier's first tranche on top of (a)'s
 identity. #798's tranche list then proceeds on real foundations
 instead of another memo-space approximation.
+
+## Measured addendum (2026-12-12): the record landed; the "760 us closes" premise did not hold
+
+Tranches (a) and (b) built on this doc (branch `perf/l3-arena-records-798`):
+
+- **(a) the arena record** (span via leaf-slot extremes, parent link,
+  epoch, trust stamp) is exact — `identity_failures 0` on doc0/doc3 and
+  three nested-grammar seeds — and within noise of baseline
+  (doc0 all-step p50 12.0 -> 11.7 us; doc3 88.9 -> 88.2; incumbent-step
+  +2.6% median, ranges overlap). Plain parses pay one branch per store.
+- **(b) the O(1) probe** replaced the two O(depth) descents 100%
+  (10,939 doc3 probes, 0 descents, 0 mismatches) — but the record read
+  is ~60 us of cold cache misses against a cache-hot ~21 us descent:
+  **the repair's ~700 us is the walk's ITERATION, not its span probes.**
+  The probes ship opt-in (`PARG_CONTAINER_SPAN`) and off by default.
+  Tranche (c) should be costed against the iteration, not the probes.
+
+The same differential surfaced a pre-existing token-surgery identity
+divergence on pristine v1.8.0 (19/60 nested streams; pinned in the
+ignored spec `token_surgery_diverges_on_a_deletion_after_a_member_close`,
+tracked as #917).
