@@ -1,10 +1,10 @@
 {
- "engine_commit": "2308808175f19b0ad4c55587bea0988320153b3f",
- "crates": "1.8.4",
- "wasm": "1.8.40",
- "npm": "1.8.40",
- "rubygems": "1.8.4.0",
- "pypi": "1.8.4.0",
- "released_at": "2026-12-12T12:29:56Z",
- "_comment": "The 1.8.4 train: the RFC 8785 canonical gate + reverse writer through the Ruby Magnus extension (rs#924) with the Parsanol::PARG wrappers (ruby#620), riding the 1.8.3 token-surgery identity fix (#917/#921). No loader changes, so the runtime revision is 0 everywhere (npm folds: 1.8.4 -> 1.8.40). Previous: The 1.8.2 train (following 1.8.0 ABNF/EBNF export + C ABI bindings, 1.8.1 RFC 8785 canonical gate + reverse writer + bindings is_leaf fix, and 1.8.2 L3 arena container records). npm carries runtime revision 1 (1.8.21) for the TS canonical-gate/writer wrappers (#144); RubyGems and PyPI carry 1.8.2.0 (first PyPI train with the fixed armv7-musl wheel). Previous: The 1.7.5 train: the Windows stack fix"
+ "engine_commit": "c3adb0c6ab1293e091679db43d89ee23fa83800b",
+ "crates": "1.8.5",
+ "wasm": "1.8.50",
+ "npm": "1.8.50",
+ "rubygems": "1.8.5.0",
+ "pypi": "1.8.5.0",
+ "released_at": "2026-12-12T17:31:31Z",
+ "_comment": "The 1.8.5 train: the normative ABNF/EBNF text export (parsanol-rs#902) through the C ABI (parsanol_parg_export_text), wasm (exportText), and the Ruby Magnus extension (_parg_export_text) -- the #902 leg's cross-runtime exposure completing the lockstep law. The runtime wrappers ride the same train (ruby#622, py#126, ts#148, lit up by the 1.8.5 vendor rides). No loader changes, so the runtime revision is 0 everywhere (npm folds: 1.8.5 -> 1.8.50). Previous: The 1.8.4 train: the RFC 8785 canonical gate + reverse writer through the Ruby Magnus extension (rs#924) with the Parsanol::PARG wrappers (ruby#620), riding the 1.8.3 token-surgery identity fix (#917/#921). No loader changes, so the runtime revision is 0 everywhere (npm folds: 1.8.4 -> 1.8.40). Previous: The 1.8.2 train (following 1.8.0 ABNF/EBNF export + C ABI bindings, 1.8.1 RFC 8785 canonical g"
 }
