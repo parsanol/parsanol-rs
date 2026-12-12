@@ -15,9 +15,10 @@ use parsanol::ffi::c::{
     parsanol_c_release, parsanol_mask_free, parsanol_mask_open, parsanol_mask_step,
     parsanol_parg_apply_bindings, parsanol_parg_artifact_parse_and_bind,
     parsanol_parg_canonical_json, parsanol_parg_canonical_sha256, parsanol_parg_error,
-    parsanol_parg_error_prepared, parsanol_parg_free, parsanol_parg_grammar_free,
-    parsanol_parg_grammar_prepare, parsanol_parg_parse, parsanol_parg_parse_and_bind,
-    parsanol_parg_parse_prepared, parsanol_parg_parse_recovering, parsanol_parg_render_templates,
+    parsanol_parg_error_prepared, parsanol_parg_export_text, parsanol_parg_free,
+    parsanol_parg_grammar_free, parsanol_parg_grammar_prepare, parsanol_parg_parse,
+    parsanol_parg_parse_and_bind, parsanol_parg_parse_prepared, parsanol_parg_parse_recovering,
+    parsanol_parg_render_templates,
 };
 
 #[cfg(test)]
@@ -186,6 +187,110 @@ mod tests {
         assert!(
             reason.contains("orphan"),
             "the refusal names the attribute: {reason}"
+        );
+    }
+
+    /// The golden export fixture of parsanol-rs#902, verbatim: docs,
+    /// classes, a fold, bounded and open repetitions, an optional, a
+    /// choice, and a skip declaration -- the grammar every runtime's door
+    /// pins the same bytes for.
+    const GOLDEN: &str = r##"## The golden export fixture: docs, classes, fold, bounded and
+## open repetitions, an optional, a choice, and a skip declaration.
+grammar GoldenExport version "2.3.1" edition "v2" {
+  ## ws = whitespace between tokens.
+  ws = 1*( %x20 / %x09 )
+  ## word = lowercase letters and digits, at least two.
+  word = 2*( %x61-7A / %x30-39 )
+  ## item = a word or a quoted span.
+  item = word / %x22 *%x20-21 %x22
+  ## mode = the case-insensitive keyword, one of off/on.
+  mode = %i"on" / %i"off"
+  ## row = items joined by commas, optionally followed by a bang.
+  row = item *( "," item ) [ "!" ] mode
+
+  skip = ws
+
+  entry row: row
+}
+"##;
+
+    fn envelope_text(source: &str) -> CString {
+        CString::new(
+            parsanol::parg::frontend::envelope::compile_source(source)
+                .expect("the grammar compiles")
+                .to_string(),
+        )
+        .unwrap()
+    }
+
+    /// The normative text export (parsanol-rs#902): the export resolves from
+    /// this cdylib crate -- it is CALLED here, or the linker strips it -- and
+    /// renders the Rust tier's own bytes in both dialects.
+    #[test]
+    fn text_export_links_and_renders_the_rust_tiers_bytes() {
+        let envelope = envelope_text(GOLDEN);
+        let abnf = CString::new("abnf").unwrap();
+        let ebnf = CString::new("ebnf").unwrap();
+        let artifact = parsanol::PargArtifact::from_json(envelope.to_str().unwrap())
+            .expect("the artifact loads");
+
+        let text = take(unsafe { parsanol_parg_export_text(envelope.as_ptr(), abnf.as_ptr()) });
+        assert_eq!(
+            text,
+            artifact
+                .export_text(parsanol::parg::export_text::TextFormat::Abnf)
+                .unwrap(),
+            "the C ABI renders the Rust tier's ABNF"
+        );
+        assert!(
+            text.contains("; grammar: GoldenExport\n; version: 2.3.1\n")
+                && text.contains("mode = %i\"on\" / %i\"off\"\n"),
+            "the header and the fold ride the ABNF: {text}"
+        );
+
+        let text = take(unsafe { parsanol_parg_export_text(envelope.as_ptr(), ebnf.as_ptr()) });
+        assert_eq!(
+            text,
+            artifact
+                .export_text(parsanol::parg::export_text::TextFormat::Ebnf)
+                .unwrap(),
+            "the C ABI renders the Rust tier's EBNF"
+        );
+
+        // The NULL contracts: every rejection returns NULL and names itself.
+        let null = std::ptr::null();
+        assert!(unsafe { parsanol_parg_export_text(null, abnf.as_ptr()) }.is_null());
+        assert!(unsafe { parsanol_parg_export_text(envelope.as_ptr(), null) }.is_null());
+        assert!(!take_last_error_string().is_empty());
+
+        // A dialect nobody renders.
+        let unknown = CString::new("gbnf").unwrap();
+        assert!(
+            unsafe { parsanol_parg_export_text(envelope.as_ptr(), unknown.as_ptr()) }.is_null()
+        );
+        assert_eq!(
+            take_last_error_string(),
+            "unknown text format \"gbnf\" (supported: abnf, ebnf)"
+        );
+
+        // An envelope that is not JSON never reaches the renderer.
+        let malformed = CString::new("{").unwrap();
+        assert!(unsafe { parsanol_parg_export_text(malformed.as_ptr(), ebnf.as_ptr()) }.is_null());
+        assert!(
+            take_last_error_string().starts_with("envelope is not valid JSON: "),
+            "a malformed envelope names itself"
+        );
+
+        // A construct no dialect spells: NULL, the construct named -- the
+        // engine's own refusal, not a runtime's paraphrase.
+        let lookahead = envelope_text(
+            "grammar P version \"1.0.0\" edition \"v2\" {\n  x = &\"ab\" \"cd\"\n  entry main: x\n}\n",
+        );
+        assert!(unsafe { parsanol_parg_export_text(lookahead.as_ptr(), ebnf.as_ptr()) }.is_null());
+        let reason = take_last_error_string();
+        assert!(
+            reason.starts_with("ebnf text export:") && reason.contains("a positive lookahead"),
+            "the rejection names the construct under the dialect prefix: {reason}"
         );
     }
 

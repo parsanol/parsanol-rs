@@ -6,12 +6,15 @@
 //! construct, imported rules rendering from their entry grammars, the
 //! packed and JSON loads rendering identically, and the whole
 //! conformance corpus walking — every grammar exports cleanly or
-//! rejects naming the construct, never silently.
+//! rejects naming the construct, never silently — and the runtime doors
+//! (the C ABI and the Ruby extension tier) rendering the Rust API's own
+//! bytes.
 
 use parsanol::parg::export_text::{export_text_envelope, TextFormat};
 use parsanol::parg::frontend::envelope::compile_source;
 use parsanol::PargArtifact;
 use serde_json::Value;
+use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 
 /// The conformance corpus, shipped with the workspace.
@@ -372,6 +375,187 @@ fn every_conformance_grammar_exports_cleanly_or_names_the_construct() {
         "the clean-export set shrank: {clean} of {} render in both dialects",
         names.len()
     );
+}
+
+// ---------------------------------------------------------------------------
+// The runtime doors (parsanol-rs#902's cross-engine leg): the C ABI and the
+// Ruby extension tier render the Rust API's own bytes -- the pins above --
+// and refuse in one voice. The wasm tier's `exportText` export is pinned in
+// `ffi::wasm`'s own tests (the JS stubs panic off-wasm).
+// ---------------------------------------------------------------------------
+
+/// The golden fixture's envelope as JSON text: what every door takes.
+fn golden_envelope_json() -> String {
+    let envelope = compile_source(GOLDEN).expect("the golden grammar compiles");
+    serde_json::to_string(&envelope).unwrap()
+}
+
+/// Read an owned C ABI string and release it exactly once.
+fn take(ptr: *mut std::os::raw::c_char) -> String {
+    assert!(!ptr.is_null(), "the call returned NULL: {}", last_error());
+    let text = unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { parsanol::ffi::c::parsanol_parg_free(ptr) };
+    text
+}
+
+fn last_error() -> String {
+    unsafe { CStr::from_ptr(parsanol::ffi::c::parsanol_c_last_error()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A grammar whose positive lookahead no normative text can spell.
+const LOOKAHEAD: &str = r#"grammar P version "1.0.0" edition "v2" {
+  x = &"ab" "cd"
+  entry main: x
+}
+"#;
+
+fn lookahead_envelope_json() -> String {
+    let envelope = compile_source(LOOKAHEAD).expect("the lookahead grammar compiles");
+    serde_json::to_string(&envelope).unwrap()
+}
+
+/// The C ABI: `parsanol_parg_export_text` carries the pinned text in both
+/// dialects -- byte-identical to the Rust tier, checksum line included --
+/// and every refusal is NULL with the reason in the last error.
+#[test]
+fn the_c_abi_renders_the_pinned_text() {
+    use parsanol::ffi::c::parsanol_parg_export_text;
+
+    let envelope = CString::new(golden_envelope_json()).unwrap();
+    let abnf = CString::new("abnf").unwrap();
+    let ebnf = CString::new("ebnf").unwrap();
+    let rust = compile_source(GOLDEN).unwrap();
+
+    let text = take(unsafe { parsanol_parg_export_text(envelope.as_ptr(), abnf.as_ptr()) });
+    assert_eq!(strip_checksum(&text), GOLDEN_ABNF);
+    assert_eq!(
+        text,
+        export_text_envelope(&rust, TextFormat::Abnf).unwrap(),
+        "the C ABI renders the Rust tier's bytes"
+    );
+
+    let text = take(unsafe { parsanol_parg_export_text(envelope.as_ptr(), ebnf.as_ptr()) });
+    assert_eq!(strip_checksum(&text), GOLDEN_EBNF);
+    assert_eq!(
+        text,
+        export_text_envelope(&rust, TextFormat::Ebnf).unwrap(),
+        "the C ABI renders the Rust tier's bytes"
+    );
+
+    // An unknown dialect names itself and the supported ones.
+    let unknown = CString::new("gbnf").unwrap();
+    assert!(unsafe { parsanol_parg_export_text(envelope.as_ptr(), unknown.as_ptr()) }.is_null());
+    assert_eq!(
+        last_error(),
+        "unknown text format \"gbnf\" (supported: abnf, ebnf)"
+    );
+
+    // An envelope that is not JSON never reaches the renderer.
+    let malformed = CString::new("{").unwrap();
+    assert!(unsafe { parsanol_parg_export_text(malformed.as_ptr(), abnf.as_ptr()) }.is_null());
+    assert!(
+        last_error().starts_with("envelope is not valid JSON: "),
+        "a malformed envelope names itself"
+    );
+
+    // A construct no dialect spells: the engine's own refusal, the
+    // dialect-prefixed text the Rust tier returns.
+    let lookahead = CString::new(lookahead_envelope_json()).unwrap();
+    for (name, format) in [("abnf", TextFormat::Abnf), ("ebnf", TextFormat::Ebnf)] {
+        let name = CString::new(name).unwrap();
+        assert!(unsafe { parsanol_parg_export_text(lookahead.as_ptr(), name.as_ptr()) }.is_null());
+        assert_eq!(
+            last_error(),
+            export_text_envelope(&compile_source(LOOKAHEAD).unwrap(), format)
+                .unwrap_err()
+                .message,
+            "the tiers must refuse in one voice"
+        );
+    }
+
+    // The NULL contracts.
+    let null: *const std::os::raw::c_char = std::ptr::null();
+    assert!(unsafe { parsanol_parg_export_text(null, abnf.as_ptr()) }.is_null());
+    assert!(unsafe { parsanol_parg_export_text(envelope.as_ptr(), null) }.is_null());
+    assert!(
+        !last_error().is_empty(),
+        "every NULL rejection names itself"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The Ruby extension tier: the door `ffi::ruby::init` registers as
+// Parsanol::Native._parg_export_text. A Ruby envelope reaches it as the JSON
+// text `JSON.generate` writes, so the tier is pinned through the JSON-text
+// core the door wraps, and through the door itself (its success path runs
+// without a Ruby VM; the raise needs one, so the gem's spec drives that).
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "ruby")]
+mod ruby_tier {
+    use super::*;
+    use parsanol::ffi::ruby::{export_text as door_export_text, parg_export_text};
+
+    /// The golden bytes through the door, in both dialects, and through the
+    /// registered function itself.
+    #[test]
+    fn the_door_renders_the_pinned_text() {
+        let envelope = golden_envelope_json();
+        for (name, pinned) in [("abnf", GOLDEN_ABNF), ("ebnf", GOLDEN_EBNF)] {
+            let text = door_export_text(&envelope, name)
+                .unwrap_or_else(|error| panic!("{name}: the door renders: {error}"));
+            assert_eq!(
+                strip_checksum(&text),
+                pinned,
+                "{name}: the door carries the pins"
+            );
+            let registered = parg_export_text(envelope.clone(), name.to_string())
+                .unwrap_or_else(|error| panic!("{name}: the registered door renders: {error}"));
+            assert_eq!(
+                registered, text,
+                "{name}: the registered door is the core it wraps"
+            );
+        }
+    }
+
+    /// The refusals raise the exact text the C ABI leaves in its last
+    /// error: the tiers must refuse in one voice.
+    #[test]
+    fn the_door_refuses_in_the_c_abis_words() {
+        use parsanol::ffi::c::parsanol_parg_export_text;
+
+        let envelope = CString::new(golden_envelope_json()).unwrap();
+        let abnf = CString::new("abnf").unwrap();
+
+        // A dialect nobody renders.
+        let unknown = door_export_text(envelope.to_str().unwrap(), "gbnf").unwrap_err();
+        assert_eq!(
+            unknown,
+            "unknown text format \"gbnf\" (supported: abnf, ebnf)"
+        );
+        let gbnf = CString::new("gbnf").unwrap();
+        assert!(unsafe { parsanol_parg_export_text(envelope.as_ptr(), gbnf.as_ptr()) }.is_null());
+        assert_eq!(last_error(), unknown, "the tiers must refuse in one voice");
+
+        // A construct no dialect spells.
+        let lookahead = lookahead_envelope_json();
+        let refused = door_export_text(&lookahead, "abnf").unwrap_err();
+        assert!(
+            refused.starts_with("abnf text export:") && refused.contains("a positive lookahead"),
+            "the refusal names the construct: {refused}"
+        );
+        let lookahead = CString::new(lookahead).unwrap();
+        assert!(unsafe { parsanol_parg_export_text(lookahead.as_ptr(), abnf.as_ptr()) }.is_null());
+        assert_eq!(last_error(), refused, "the tiers must refuse in one voice");
+
+        // An envelope that is not JSON never reaches the renderer.
+        let malformed = door_export_text("{", "abnf").unwrap_err();
+        assert!(malformed.starts_with("envelope is not valid JSON: "));
+    }
 }
 
 /// The golden ABNF fixture (checksum line blanked): pinned byte-exact.

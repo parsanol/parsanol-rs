@@ -316,6 +316,18 @@ pub fn render_templates_wasm(values_json: &str, templates_json: &str) -> Result<
         .map_err(|error| JsValue::from_str(&error.to_string()))
 }
 
+/// The normative text export (parsanol-rs#902): an artifact envelope
+/// (`envelope_json`) rendered in `format` ("abnf" | "ebnf") — RFC 5234
+/// ABNF or W3C XML EBNF, the grammar document published beside the
+/// artifact. A pure function of the envelope: the same artifact bytes render
+/// the same text, the `##` doc comments and the checksum header included. A
+/// construct no dialect spells throws naming it — never a silent drop.
+#[wasm_bindgen(js_name = exportText)]
+pub fn export_text_wasm(envelope_json: &str, format: &str) -> Result<String, JsValue> {
+    crate::ffi::shared::export_text_json(envelope_json, format)
+        .map_err(|error| JsValue::from_str(&error))
+}
+
 /// Verify a JSON artifact with the JSON load's own tiers, then pack it
 /// (format v2). The bytes load through `packedArtifactFromBytes` and
 /// `wasmParserFromPackedArtifact`.
@@ -756,6 +768,65 @@ mod canonical_writer_tests {
         assert_eq!(
             render_templates_wasm(CANONICAL, TEMPLATES).unwrap(),
             "[core]\n[extra]\nname = x\ndebug = true\n"
+        );
+    }
+}
+
+#[cfg(test)]
+mod export_text_tests {
+    use super::*;
+    use crate::parg::export_text::TextFormat;
+
+    /// The golden export fixture of parsanol-rs#902, verbatim -- the
+    /// grammar every runtime's door pins the same bytes for.
+    const GOLDEN: &str = r##"## The golden export fixture: docs, classes, fold, bounded and
+## open repetitions, an optional, a choice, and a skip declaration.
+grammar GoldenExport version "2.3.1" edition "v2" {
+  ## ws = whitespace between tokens.
+  ws = 1*( %x20 / %x09 )
+  ## word = lowercase letters and digits, at least two.
+  word = 2*( %x61-7A / %x30-39 )
+  ## item = a word or a quoted span.
+  item = word / %x22 *%x20-21 %x22
+  ## mode = the case-insensitive keyword, one of off/on.
+  mode = %i"on" / %i"off"
+  ## row = items joined by commas, optionally followed by a bang.
+  row = item *( "," item ) [ "!" ] mode
+
+  skip = ws
+
+  entry row: row
+}
+"##;
+
+    /// The normative text export rides the wasm tier through the
+    /// `exportText` export: the Rust tier's own bytes in both dialects, the
+    /// envelope arriving as the JSON text `compileSource` hands over (the JS
+    /// stubs panic off-wasm, so only the success paths run here; the
+    /// refusals are the C ABI tier's tests).
+    #[test]
+    fn text_export_carries_the_rust_tiers_bytes() {
+        let envelope_json = compile_source(GOLDEN).expect("the golden grammar compiles");
+        let artifact = PargArtifact::from_json(&envelope_json).expect("the artifact loads");
+
+        let abnf = export_text_wasm(&envelope_json, "abnf").unwrap();
+        assert_eq!(
+            abnf,
+            artifact.export_text(TextFormat::Abnf).unwrap(),
+            "the wasm tier renders the Rust tier's ABNF"
+        );
+        assert!(abnf.contains("; grammar: GoldenExport\n; version: 2.3.1\n"));
+        assert!(abnf.contains("; mode = the case-insensitive keyword, one of off/on.\n"));
+        assert!(abnf.contains("mode = %i\"on\" / %i\"off\"\n"));
+
+        let ebnf = export_text_wasm(&envelope_json, "ebnf").unwrap();
+        assert_eq!(
+            ebnf,
+            artifact.export_text(TextFormat::Ebnf).unwrap(),
+            "the wasm tier renders the Rust tier's EBNF"
+        );
+        assert!(
+            ebnf.contains("mode ::= ( \"O\" / \"o\" ) ( \"N\" / \"n\" ) | ( \"O\" / \"o\" ) ( \"F\" / \"f\" ) ( \"F\" / \"f\" )\n")
         );
     }
 }
