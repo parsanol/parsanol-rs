@@ -1,10 +1,10 @@
 {
- "engine_commit": "b38944324c067d0eb612dc8e1489c977e3be769e",
- "crates": "1.8.2",
- "wasm": "1.8.20",
- "npm": "1.8.21",
- "rubygems": "1.8.2.0",
- "pypi": "1.8.2.0",
- "released_at": "2026-12-12T04:17:08Z",
- "_comment": "The 1.8.2 train (following 1.8.0 ABNF/EBNF export + C ABI bindings, 1.8.1 RFC 8785 canonical gate + reverse writer + bindings is_leaf fix, and 1.8.2 L3 arena container records). npm carries runtime revision 1 (1.8.21) for the TS canonical-gate/writer wrappers (#144); RubyGems and PyPI carry 1.8.2.0 (first PyPI train with the fixed armv7-musl wheel). Previous: The 1.7.5 train: the Windows stack fix (#905/#907) -- deep derivations run on the scoped 64 MiB worker (StackDispatch: Auto = worker on Windows, the caller's stack elsewhere; Dynamic atoms host-affine). No loader changes, so the runtime revision is 0. npm folds the runtime revision into the patch digit (1.7.5 -> 1.7.50); RubyGems and PyPI carry it literally (1.7.5.0). Previous: The 1.7.2 train: th"
+ "engine_commit": "2308808175f19b0ad4c55587bea0988320153b3f",
+ "crates": "1.8.4",
+ "wasm": "1.8.40",
+ "npm": "1.8.40",
+ "rubygems": "1.8.4.0",
+ "pypi": "1.8.4.0",
+ "released_at": "2026-12-12T12:29:56Z",
+ "_comment": "The 1.8.4 train: the RFC 8785 canonical gate + reverse writer through the Ruby Magnus extension (rs#924) with the Parsanol::PARG wrappers (ruby#620), riding the 1.8.3 token-surgery identity fix (#917/#921). No loader changes, so the runtime revision is 0 everywhere (npm folds: 1.8.4 -> 1.8.40). Previous: The 1.8.2 train (following 1.8.0 ABNF/EBNF export + C ABI bindings, 1.8.1 RFC 8785 canonical gate + reverse writer + bindings is_leaf fix, and 1.8.2 L3 arena container records). npm carries runtime revision 1 (1.8.21) for the TS canonical-gate/writer wrappers (#144); RubyGems and PyPI carry 1.8.2.0 (first PyPI train with the fixed armv7-musl wheel). Previous: The 1.7.5 train: the Windows stack fix"
 }
