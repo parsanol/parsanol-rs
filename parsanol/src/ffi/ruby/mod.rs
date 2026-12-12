@@ -26,6 +26,7 @@
 mod artifact;
 mod builder;
 mod cache;
+mod canonical;
 mod dynamic;
 mod init;
 mod normalize;
@@ -50,3 +51,6 @@ pub use parser::{
 };
 pub use traits::RubyObject;
 pub use transform::transform_ast;
+
+// The canonical gate and the reverse writer (#906, legs 2 and 3)
+pub use canonical::{canonical_available, canonical_json, canonical_sha256, render_templates};

@@ -3,7 +3,7 @@
 //! the cross-runtime INI fixture lutaml/lutaml#1577 shipped — the Ruby
 //! lens spec's `INI_CANONICAL_JSON` / `INI_CANONICAL_SHA256` /
 //! `INI_CANONICAL_PUT` are the reference, and every tier of this crate
-//! (Rust API, C ABI) reproduces them here.
+//! (Rust API, C ABI, the Ruby extension's doors) reproduces them here.
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
@@ -440,4 +440,146 @@ fn the_c_abi_writer_matches_the_rust_tier() {
         reason.contains("absent") && reason.contains("sections"),
         "the refusal names the field and the attribute: {reason}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The Ruby extension tier: the doors `ffi::ruby::init` registers as
+// Parsanol::Native._parg_canonical_json / _parg_canonical_sha256 /
+// _parg_render_templates / _parg_canonical_available. A Ruby value map
+// reaches them as JSON text -- the bridge every other door of the
+// extension uses -- so the tier is pinned through the JSON-text cores the
+// doors wrap; a door itself adds only the Magnus argument and the raise.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "ruby")]
+mod ruby_tier {
+    use super::*;
+    use parsanol::ffi::ruby::{
+        canonical_available, canonical_json as door_canonical_json,
+        canonical_sha256 as door_canonical_sha256, render_templates as door_render_templates,
+    };
+
+    #[test]
+    fn the_doors_are_compiled_in() {
+        assert!(canonical_available());
+    }
+
+    /// The cross-runtime pin, through the doors: the fixture's parse and
+    /// bind, handed over as the JSON text Ruby's `JSON.generate` writes,
+    /// carries the Ruby lens spec's canonical form, digest and PUT.
+    #[test]
+    fn the_doors_carry_the_pinned_canonical_identity() {
+        let bound = ini_artifact()
+            .parse_and_bind("main", INI_INPUT)
+            .expect("the fixture input parses and binds");
+        let values = serde_json::to_string(&bound).unwrap();
+
+        assert_eq!(door_canonical_json(&values).unwrap(), INI_CANONICAL_JSON);
+        assert_eq!(
+            door_canonical_sha256(&values).unwrap(),
+            INI_CANONICAL_SHA256
+        );
+        assert_eq!(
+            door_render_templates(&values, INI_TEMPLATES_JSON).unwrap(),
+            INI_CANONICAL_PUT
+        );
+
+        // GetPut: the rendered text parses again to the same identity.
+        let put = door_render_templates(&values, INI_TEMPLATES_JSON).unwrap();
+        let rebound = ini_artifact()
+            .parse_and_bind("main", &put)
+            .expect("the writer's text parses");
+        assert_eq!(
+            door_canonical_sha256(&serde_json::to_string(&rebound).unwrap()).unwrap(),
+            INI_CANONICAL_SHA256
+        );
+    }
+
+    /// RFC 8785's two rules a runtime cannot reproduce on its own: keys
+    /// sort by UTF-16 code unit, and `-0.0` canonicalizes to `0`.
+    #[test]
+    fn the_doors_follow_rfc_8785() {
+        // U+10000 leads with a surrogate, so it sorts BEFORE U+E000 under
+        // UTF-16 code units -- and after it under UTF-8 bytes, the order a
+        // Ruby sort would produce.
+        assert_eq!(
+            door_canonical_json("{\"\u{E000}\":\"b\",\"\u{10000}\":\"a\"}").unwrap(),
+            "{\"\u{10000}\":\"a\",\"\u{E000}\":\"b\"}"
+        );
+        assert_eq!(door_canonical_json("-0.0").unwrap(), "0");
+    }
+
+    /// Why the door exists: Ruby's `JSON.generate` spells a float its own
+    /// way (`1e+20`, `0.0000001`, `-0.0`), RFC 8785 the ECMAScript way --
+    /// the tree below differs on every value but the last.
+    #[test]
+    fn the_door_spells_floats_the_ecmascript_way() {
+        assert_eq!(
+            door_canonical_json(r#"{"big":1e+20}"#).unwrap(),
+            r#"{"big":100000000000000000000}"#
+        );
+        assert_eq!(
+            door_canonical_json(r#"{"small":0.0000001}"#).unwrap(),
+            r#"{"small":1e-7}"#
+        );
+        assert_eq!(
+            door_canonical_json(r#"{"zero":-0.0}"#).unwrap(),
+            r#"{"zero":0}"#
+        );
+
+        // The boundary where RFC 8785 itself goes exponential: 1e+21 is
+        // the one spelling the two agree on.
+        assert_eq!(
+            door_canonical_json(r#"{"edge":1e+21}"#).unwrap(),
+            r#"{"edge":1e+21}"#
+        );
+    }
+
+    /// The writer's two refusals, and a map that is not JSON: the door
+    /// raises the exact text the C ABI leaves in its last error.
+    #[test]
+    fn the_door_refuses_in_the_c_abis_words() {
+        use parsanol::ffi::c::parsanol_parg_render_templates;
+
+        // An attribute with no template.
+        let orphan = r#"{"sections":[{"name":"core"}],"settings":[],"orphan":null}"#;
+        let missing = door_render_templates(orphan, INI_TEMPLATES_JSON).unwrap_err();
+        assert_eq!(missing, "no emission template for the attribute 'orphan'");
+        let c_orphan = CString::new(orphan).unwrap();
+        let templates = CString::new(INI_TEMPLATES_JSON).unwrap();
+        assert!(
+            unsafe { parsanol_parg_render_templates(c_orphan.as_ptr(), templates.as_ptr()) }
+                .is_null()
+        );
+        assert_eq!(last_error(), missing, "the tiers must refuse in one voice");
+
+        // A template naming a field the captures do not carry.
+        let absent_template = r#"{"sections":"[{absent}]\n","settings":"{key} = {value}\n"}"#;
+        let absent = door_render_templates(INI_CANONICAL_JSON, absent_template).unwrap_err();
+        assert_eq!(
+            absent,
+            "the emission template for 'sections' references the absent field 'absent'"
+        );
+        let values = CString::new(INI_CANONICAL_JSON).unwrap();
+        let absent_template = CString::new(absent_template).unwrap();
+        assert!(unsafe {
+            parsanol_parg_render_templates(values.as_ptr(), absent_template.as_ptr())
+        }
+        .is_null());
+        assert_eq!(last_error(), absent, "the tiers must refuse in one voice");
+
+        // A value map that does not decode never reaches the engine: not
+        // JSON, and a non-finite float JSON text cannot carry.
+        assert_eq!(
+            door_canonical_json("{").unwrap_err(),
+            "value is not valid JSON: EOF while parsing an object at line 1 column 1"
+        );
+        assert_eq!(
+            door_canonical_json(r#"{"a": NaN}"#).unwrap_err(),
+            "value is not valid JSON: expected value at line 1 column 7"
+        );
+        assert!(door_canonical_sha256("nope")
+            .unwrap_err()
+            .starts_with("value is not valid JSON: "));
+    }
 }

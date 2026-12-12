@@ -6,6 +6,9 @@ use super::artifact::{
     parg_artifact_entry_body_json, parg_artifact_entry_grammar_json, parg_artifact_envelope_json,
     parg_artifact_load, parg_artifact_release, parg_artifact_small_envelope_json, parg_pack,
 };
+use super::canonical::{
+    parg_canonical_available, parg_canonical_json, parg_canonical_sha256, parg_render_templates,
+};
 use super::dynamic::{
     register_ruby_callback_with_global_registry, unregister_ruby_callback_from_global_registry,
 };
@@ -224,6 +227,30 @@ pub fn init(ruby: &Ruby) -> Result<(), Error> {
     native_module.define_module_function(
         "_parg_artifact_release",
         function!(parg_artifact_release, 1),
+    )?;
+
+    // =========================================================================
+    // THE CANONICAL GATE AND THE REVERSE WRITER (issue #906, legs 2 and 3)
+    // =========================================================================
+
+    // RFC 8785 canonical JSON of a value map, and the sha256 of it: the
+    // cross-runtime identity a runtime checks its own map against
+    native_module
+        .define_module_function("_parg_canonical_json", function!(parg_canonical_json, 1))?;
+    native_module.define_module_function(
+        "_parg_canonical_sha256",
+        function!(parg_canonical_sha256, 1),
+    )?;
+    // A value map rendered through the emission templates keyed by its
+    // attributes: the text a writer emits for a model
+    native_module.define_module_function(
+        "_parg_render_templates",
+        function!(parg_render_templates, 2),
+    )?;
+    // True where the doors above are compiled in
+    native_module.define_module_function(
+        "_parg_canonical_available",
+        function!(parg_canonical_available, 0),
     )?;
 
     Ok(())
