@@ -83,6 +83,32 @@ char *parsanol_parg_artifact_parse_and_bind(const void *artifact,
                                             const char *entry,
                                             const char *input);
 
+/* -------------------------------------------------------------------------
+ * Canonical gate and reverse writer (issue #906, legs 2 and 3). A value
+ * map crosses as JSON text, so a runtime needs no port of either half.
+ * NULL and sets the last error on error; free a non-NULL result with
+ * parsanol_parg_free.
+ * ------------------------------------------------------------------------- */
+
+/* RFC 8785 (JCS) canonical JSON of one JSON value: object keys sorted by
+ * UTF-16 code unit at every depth, no whitespace, floats in the
+ * ECMAScript spelling. The cross-runtime canonical form -- NOT the
+ * artifact checksum's canonicalization. */
+char *parsanol_parg_canonical_json(const char *value_json);
+
+/* Lowercase hex sha256 of parsanol_parg_canonical_json: the canonical
+ * gate a runtime checks its own value map against. */
+char *parsanol_parg_canonical_sha256(const char *value_json);
+
+/* The reverse writer: `values_json` (a JSON object) rendered through the
+ * emission templates keyed by its attributes (`templates_json`, the
+ * object {"attribute": "{field} ..."}), in the value map's own order. A
+ * value with no template, or a template naming an absent field, is NULL
+ * with the reason in the last error -- a value is never dropped
+ * silently. */
+char *parsanol_parg_render_templates(const char *values_json,
+                                     const char *templates_json);
+
 /* Frees any string returned by the parsanol_parg_* functions. */
 void parsanol_parg_free(char *ptr);
 

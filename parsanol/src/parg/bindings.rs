@@ -167,14 +167,22 @@ pub(crate) fn collect_captures(shape: &Value) -> BTreeMap<String, Vec<Value>> {
     found
 }
 
+/// The keys of a wire capture leaf.
+const LEAF_KEYS: [&str; 5] = ["value", "line", "column", "offset", "length"];
+
 /// Native capture leaves arrive as `{value, line, column, offset, length}`
 /// objects. Ruby's FFI hands Bindings opaque leaf objects whose `to_s` is
 /// the captured text and whose internals never join the capture map; the
-/// JSON-serialized equivalent is an object carrying a `value` field.
+/// JSON-serialized equivalent is an object carrying a `value` field — and
+/// carrying ONLY leaf keys: a subtree with any other key is a group even
+/// when one of its captures is named `value`. The INI lens's `setting`
+/// subtree is `{key: <leaf>, value: <leaf>}`; reading it as a leaf
+/// dropped the whole `settings` collection (issue #906 — the engine's own
+/// embedded suite reports it).
 pub(crate) fn is_leaf(value: &Value) -> bool {
-    value
-        .as_object()
-        .is_some_and(|object| object.contains_key("value"))
+    value.as_object().is_some_and(|object| {
+        object.contains_key("value") && object.keys().all(|key| LEAF_KEYS.contains(&key.as_str()))
+    })
 }
 
 pub(crate) fn leaf_scalar(value: &Value) -> &Value {
