@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.4
+- Expose RFC 8785 canonical gate and reverse writer through the Ruby Magnus extension
 - Expose RFC 8785 canonical gate and reverse writer through the Ruby Magnus extension
 - The token-width deep surgery keeps identity across chained deletions ([#917](https://github.com/parsanol/parsanol-rs/pull/917))
 - Arena container records + opt-in O(1) span probe (L3 tranches a+b, #798)
