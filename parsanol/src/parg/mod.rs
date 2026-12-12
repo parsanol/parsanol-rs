@@ -52,6 +52,7 @@ use sha2::{Digest, Sha256};
 
 pub mod bindings;
 pub mod bindings_artifact;
+pub mod canonical;
 pub mod derive;
 pub mod export;
 pub mod export_text;
@@ -61,6 +62,7 @@ pub mod packed;
 pub mod render;
 pub mod schema;
 pub mod suite;
+pub mod writer;
 
 use crate::portable::parser_analysis::ParserAnalysis;
 use crate::portable::prepared::PreparedGrammar;
@@ -1109,7 +1111,7 @@ pub fn canonical_json(value: &Value) -> Result<String, PargError> {
 /// Where the canonical writer emits: the canonical text itself, or a
 /// digest fed straight off the traversal (#799 -- a checksum does not
 /// need the text materialized).
-trait CanonicalSink {
+pub(crate) trait CanonicalSink {
     fn emit(&mut self, text: &str);
 }
 
@@ -1181,7 +1183,10 @@ fn write_canonical(value: &Value, out: &mut impl CanonicalSink) -> Result<(), Pa
     Ok(())
 }
 
-fn write_canonical_string(text: &str, out: &mut impl CanonicalSink) {
+/// The string escaping shared with the RFC 8785 gate (`canonical`): both
+/// canonical forms spell a string the RFC 8785 §3.2.2.2 way, so they must
+/// not drift.
+pub(crate) fn write_canonical_string(text: &str, out: &mut impl CanonicalSink) {
     out.emit("\"");
     for character in text.chars() {
         match character {

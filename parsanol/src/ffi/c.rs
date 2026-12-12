@@ -1575,6 +1575,93 @@ pub unsafe extern "C" fn parsanol_parg_artifact_parse_and_bind(
 }
 
 // ============================================================================
+// Canonical gate and reverse writer ABI (issue #906, legs 2 and 3): the
+// engine halves a runtime calls instead of porting either. A value map
+// crosses as JSON text in both directions, so the gate is one call
+// (`parsanol_parg_canonical_json` / `parsanol_parg_canonical_sha256` carry
+// RFC 8785 + sha256) and the writer is one call
+// (`parsanol_parg_render_templates` renders a value map through the
+// emission templates keyed by its attributes). Same ownership and error
+// protocol as the bindings ABI above.
+// ============================================================================
+
+/// The JSON-text argument of the canonical-gate calls: a non-NULL UTF-8
+/// C string decoding to one value tree.
+fn value_argument(name: &str, json: *const c_char) -> Result<serde_json::Value, String> {
+    if json.is_null() {
+        return Err(format!("{name} must be non-NULL"));
+    }
+    let text = unsafe { CStr::from_ptr(json) }
+        .to_str()
+        .map_err(|error| error.to_string())?;
+    serde_json::from_str(text).map_err(|error| format!("{name} is not valid JSON: {error}"))
+}
+
+/// The RFC 8785 (JCS) canonical JSON of a value tree: object keys sorted
+/// by UTF-16 code unit at every depth, no whitespace, floats in the
+/// ECMAScript spelling. This is the cross-runtime canonical form — every
+/// runtime's canonicalizer reproduces these bytes for the same value map
+/// — and it is NOT the artifact checksum's canonicalization.
+///
+/// # Safety
+/// `value_json` must be a valid UTF-8 C string holding one JSON value.
+/// Free a non-NULL result exactly once with `parsanol_parg_free`.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_canonical_json(value_json: *const c_char) -> *mut c_char {
+    finish_string(value_argument("value", value_json).and_then(|value| {
+        crate::parg::canonical::canonical_json(&value).map_err(|error| error.to_string())
+    }))
+}
+
+/// The lowercase hex sha256 of [`parsanol_parg_canonical_json`]: the
+/// canonical gate a runtime checks its own value map against.
+///
+/// # Safety
+/// `value_json` must be a valid UTF-8 C string holding one JSON value.
+/// Free a non-NULL result exactly once with `parsanol_parg_free`.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_canonical_sha256(value_json: *const c_char) -> *mut c_char {
+    finish_string(value_argument("value", value_json).and_then(|value| {
+        crate::parg::canonical::canonical_sha256(&value).map_err(|error| error.to_string())
+    }))
+}
+
+fn render_templates_run(
+    values_json: *const c_char,
+    templates_json: *const c_char,
+) -> Result<String, String> {
+    if values_json.is_null() || templates_json.is_null() {
+        return Err("values and templates must be non-NULL".into());
+    }
+    let values = unsafe { CStr::from_ptr(values_json) }
+        .to_str()
+        .map_err(|error| error.to_string())?;
+    let templates = unsafe { CStr::from_ptr(templates_json) }
+        .to_str()
+        .map_err(|error| error.to_string())?;
+    crate::parg::writer::render_templates_json(values, templates).map_err(|error| error.to_string())
+}
+
+/// The reverse writer: render a value map (`values_json`) through the
+/// emission templates keyed by its attributes (`templates_json`, the
+/// object `{"attribute": "{field} ..."}`), in the map's own order — the
+/// text a writer emits for a model, and the half of GetPut a runtime
+/// checks by parsing the result again. A value with no template, or a
+/// template naming a field the captures do not carry, returns NULL and
+/// sets the last error: the writer never drops a value silently.
+///
+/// # Safety
+/// `values_json` and `templates_json` must be valid UTF-8 C strings.
+/// Free a non-NULL result exactly once with `parsanol_parg_free`.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_render_templates(
+    values_json: *const c_char,
+    templates_json: *const c_char,
+) -> *mut c_char {
+    finish_string(render_templates_run(values_json, templates_json))
+}
+
+// ============================================================================
 // Constrained-decoding mask ABI (rs#530, additive): a TokenOracle/MaskEmitter
 // handle per artifact entry + tokenizer vocabulary. `parsanol_mask_step`
 // returns the next-step token bitmask in the llguidance wire format (bit i of

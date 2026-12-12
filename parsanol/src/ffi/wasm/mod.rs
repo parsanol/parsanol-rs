@@ -279,6 +279,43 @@ fn binding_shape_from_json(input: &str) -> Result<serde_json::Value, JsValue> {
     }
 }
 
+/// The JSON-text argument of the canonical-gate exports: one value tree.
+fn canonical_value_from_json(input: &str) -> Result<serde_json::Value, JsValue> {
+    serde_json::from_str(input)
+        .map_err(|error| JsValue::from_str(&format!("value is not valid JSON: {error}")))
+}
+
+/// RFC 8785 (JCS) canonical JSON of a value tree (JSON text in, canonical
+/// text out): object keys sorted by UTF-16 code unit, no whitespace,
+/// floats in the ECMAScript spelling — the cross-runtime canonical form
+/// every runtime reproduces for the same value map.
+#[wasm_bindgen(js_name = canonicalJson)]
+pub fn canonical_json_wasm(value_json: &str) -> Result<String, JsValue> {
+    let value = canonical_value_from_json(value_json)?;
+    crate::parg::canonical::canonical_json(&value)
+        .map_err(|error| JsValue::from_str(&error.to_string()))
+}
+
+/// The lowercase hex sha256 of `canonicalJson`: the canonical gate a
+/// runtime checks its own value map against.
+#[wasm_bindgen(js_name = canonicalSha256)]
+pub fn canonical_sha256_wasm(value_json: &str) -> Result<String, JsValue> {
+    let value = canonical_value_from_json(value_json)?;
+    crate::parg::canonical::canonical_sha256(&value)
+        .map_err(|error| JsValue::from_str(&error.to_string()))
+}
+
+/// The reverse writer: a value map (`values_json`) rendered through the
+/// emission templates keyed by its attributes (`templates_json`, the
+/// object `{"attribute": "{field} ..."`), in the map's own order. A value
+/// with no template, or a template naming an absent field, throws — the
+/// writer never drops a value silently.
+#[wasm_bindgen(js_name = renderTemplates)]
+pub fn render_templates_wasm(values_json: &str, templates_json: &str) -> Result<String, JsValue> {
+    crate::parg::writer::render_templates_json(values_json, templates_json)
+        .map_err(|error| JsValue::from_str(&error.to_string()))
+}
+
 /// Verify a JSON artifact with the JSON load's own tiers, then pack it
 /// (format v2). The bytes load through `packedArtifactFromBytes` and
 /// `wasmParserFromPackedArtifact`.
@@ -694,5 +731,31 @@ mod bindings_tests {
                 case["grammar"]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod canonical_writer_tests {
+    use super::*;
+
+    /// #906 legs 2 and 3: the wasm tier carries the same canonical gate
+    /// and writer, so the lutaml/lutaml#1577 INI identity holds through
+    /// the `canonicalJson` / `canonicalSha256` / `renderTemplates` exports
+    /// (the JS stubs panic off-wasm, so only the success paths run here;
+    /// the rejections are the C ABI tier's tests).
+    #[test]
+    fn canonical_gate_and_writer_carry_the_pinned_identity() {
+        const CANONICAL: &str = r#"{"sections":[{"name":"core"},{"name":"extra"}],"settings":[{"key":"name","value":"x"},{"key":"debug","value":"true"}]}"#;
+        const TEMPLATES: &str = r#"{"sections":"[{name}]\n","settings":"{key} = {value}\n"}"#;
+
+        assert_eq!(canonical_json_wasm(CANONICAL).unwrap(), CANONICAL);
+        assert_eq!(
+            canonical_sha256_wasm(CANONICAL).unwrap(),
+            "1ae756ad64921bd8b26a7dbaa237bae4c8a6329b02bb6f86334830f90006b307"
+        );
+        assert_eq!(
+            render_templates_wasm(CANONICAL, TEMPLATES).unwrap(),
+            "[core]\n[extra]\nname = x\ndebug = true\n"
+        );
     }
 }

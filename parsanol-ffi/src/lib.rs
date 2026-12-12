@@ -13,16 +13,24 @@
 use parsanol::ffi::c::{
     parsanol_c_last_error, parsanol_c_parse, parsanol_c_parse_len, parsanol_c_register,
     parsanol_c_release, parsanol_mask_free, parsanol_mask_open, parsanol_mask_step,
-    parsanol_parg_apply_bindings, parsanol_parg_artifact_parse_and_bind, parsanol_parg_error,
+    parsanol_parg_apply_bindings, parsanol_parg_artifact_parse_and_bind,
+    parsanol_parg_canonical_json, parsanol_parg_canonical_sha256, parsanol_parg_error,
     parsanol_parg_error_prepared, parsanol_parg_free, parsanol_parg_grammar_free,
     parsanol_parg_grammar_prepare, parsanol_parg_parse, parsanol_parg_parse_and_bind,
-    parsanol_parg_parse_prepared, parsanol_parg_parse_recovering,
+    parsanol_parg_parse_prepared, parsanol_parg_parse_recovering, parsanol_parg_render_templates,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::{CStr, CString};
+
+    /// The lutaml/lutaml#1577 INI parity fixture's canonical value map:
+    /// the reference every runtime's canonical gate must reproduce.
+    const INI_CANONICAL: &str = r#"{"sections":[{"name":"core"},{"name":"extra"}],"settings":[{"key":"name","value":"x"},{"key":"debug","value":"true"}]}"#;
+
+    /// sha256 of [`INI_CANONICAL`], pinned by the Ruby lens spec.
+    const INI_SHA256: &str = "1ae756ad64921bd8b26a7dbaa237bae4c8a6329b02bb6f86334830f90006b307";
 
     #[test]
     fn test_c_register_parse_batch() {
@@ -121,6 +129,64 @@ mod tests {
         unsafe { CStr::from_ptr(parsanol_c_last_error()) }
             .to_string_lossy()
             .into_owned()
+    }
+
+    /// Read an owned C ABI string and release it exactly once.
+    fn take(ptr: *mut std::os::raw::c_char) -> String {
+        assert!(
+            !ptr.is_null(),
+            "the call returned NULL: {}",
+            take_last_error_string()
+        );
+        let text = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { parsanol_parg_free(ptr) };
+        text
+    }
+
+    /// #906 legs 2 and 3: all three exports resolve from this cdylib
+    /// crate — each is CALLED here, or the linker strips it — and the
+    /// lutaml/lutaml#1577 INI identity holds through the C ABI alone.
+    #[test]
+    fn canonical_gate_and_writer_exports_link_and_carry_the_identity() {
+        let values = CString::new(INI_CANONICAL).unwrap();
+        let json = take(unsafe { parsanol_parg_canonical_json(values.as_ptr()) });
+        assert_eq!(
+            json, INI_CANONICAL,
+            "an already-canonical map is a fixed point"
+        );
+
+        let digest = take(unsafe { parsanol_parg_canonical_sha256(values.as_ptr()) });
+        assert_eq!(digest, INI_SHA256, "the pinned INI identity");
+
+        let templates =
+            CString::new(r#"{"sections":"[{name}]\n","settings":"{key} = {value}\n"}"#).unwrap();
+        let rendered =
+            take(unsafe { parsanol_parg_render_templates(values.as_ptr(), templates.as_ptr()) });
+        assert_eq!(rendered, "[core]\n[extra]\nname = x\ndebug = true\n");
+
+        // The NULL contracts: every rejection returns NULL and names itself.
+        let null = std::ptr::null();
+        assert!(unsafe { parsanol_parg_canonical_json(null) }.is_null());
+        assert!(unsafe { parsanol_parg_canonical_sha256(null) }.is_null());
+        assert!(unsafe { parsanol_parg_render_templates(null, null) }.is_null());
+        assert!(
+            !take_last_error_string().is_empty(),
+            "every NULL rejection names itself"
+        );
+
+        // A value with no template is refused, never dropped.
+        let orphan = CString::new(r#"{"orphan": 1}"#).unwrap();
+        let empty = CString::new("{}").unwrap();
+        assert!(
+            unsafe { parsanol_parg_render_templates(orphan.as_ptr(), empty.as_ptr()) }.is_null()
+        );
+        let reason = take_last_error_string();
+        assert!(
+            reason.contains("orphan"),
+            "the refusal names the attribute: {reason}"
+        );
     }
 
     #[test]
