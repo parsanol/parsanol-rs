@@ -365,6 +365,12 @@ impl<'a> Lowering<'a> {
             }
             "Lookahead" => Err(self.unsupported("lookahead (!x / &x)")),
             "BehindGuard" => Err(self.unsupported("behind-guard (!<x / &<x)")),
+            // The remaining wire atoms no dialect spells, named for what
+            // they are: a decoder grammar has no lexer to inject skip
+            // trivia into, and no way to test the bytes BEHIND the cursor.
+            "Trivia" => Err(self.unsupported("skip trivia (an injected skip body)")),
+            "TriviaCapture" => Err(self.unsupported("captured skip trivia (comment recording)")),
+            "Lookbehind" => Err(self.unsupported("lookbehind (a behind-window test)")),
             "Custom" => Err(self.unsupported("custom atom")),
             "Constant" => Err(self.unsupported("constant atom")),
             other => Err(self.unsupported(&format!("atom {other}"))),

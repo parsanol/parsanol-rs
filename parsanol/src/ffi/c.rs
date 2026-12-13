@@ -1150,6 +1150,33 @@ pub unsafe extern "C" fn parsanol_parg_parse_with_compatibility(
     parsanol_parg_parse_with_reporter(artifact_json, entry, input, compatibility, 0)
 }
 
+/// The envelope of a compatibility parse: `{ok:true,shape}` on
+/// acceptance, `{ok:false,error}` on a rejection or a typed abort. The
+/// one door both the envelope (`parsanol_parg_parse_with_reporter`) and
+/// the loaded-artifact (`parsanol_parg_artifact_parse_with_compatibility`)
+/// entries render, so the two cannot drift.
+fn compatibility_envelope(
+    artifact: &crate::parg::PargArtifact,
+    entry: &str,
+    input: &str,
+    compatibility: crate::portable::parser::ParserCompatibility,
+    reporter: crate::portable::parser::FailureReporter,
+) -> Result<serde_json::Value, String> {
+    match artifact.parse_shape_with_reporter(entry, input, compatibility, reporter) {
+        Ok(shape) => Ok(serde_json::json!({"ok": true, "shape": shape})),
+        Err(crate::parg::PargError::ParseWire { offset, ranked, .. }) => {
+            Ok(serde_json::json!({"ok": false, "error": {"offset": offset, "ranked": ranked}}))
+        }
+        Err(crate::parg::PargError::RecursionLimitExceeded { depth, max_depth }) => Ok(
+            serde_json::json!({"ok": false, "error": {"category": "recursion_limit", "offset": null, "depth": depth, "max_depth": max_depth}}),
+        ),
+        Err(crate::parg::PargError::CallDepthLimitExceeded { depth, max_depth }) => Ok(
+            serde_json::json!({"ok": false, "error": {"category": "call_depth_limit", "offset": null, "depth": depth, "max_depth": max_depth}}),
+        ),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Parse with explicit compatibility (0 = Strict, 1 = Parslet) and failure
 /// reporter (0 = existing default, 1 = Deepest). Deepest retains speculative
 /// reporter-visible failures without changing acceptance or memo ordering.
@@ -1188,19 +1215,7 @@ pub unsafe extern "C" fn parsanol_parg_parse_with_reporter(
         let entry = CStr::from_ptr(entry).to_str().map_err(|e| e.to_string())?;
         let input = CStr::from_ptr(input).to_str().map_err(|e| e.to_string())?;
         let artifact = crate::parg::PargArtifact::from_json(text).map_err(|e| e.to_string())?;
-        match artifact.parse_shape_with_reporter(entry, input, policy, reporter) {
-            Ok(shape) => Ok(serde_json::json!({"ok": true, "shape": shape})),
-            Err(crate::parg::PargError::ParseWire { offset, ranked, .. }) => {
-                Ok(serde_json::json!({"ok": false, "error": {"offset": offset, "ranked": ranked}}))
-            }
-            Err(crate::parg::PargError::RecursionLimitExceeded { depth, max_depth }) => Ok(
-                serde_json::json!({"ok": false, "error": {"category": "recursion_limit", "offset": null, "depth": depth, "max_depth": max_depth}}),
-            ),
-            Err(crate::parg::PargError::CallDepthLimitExceeded { depth, max_depth }) => Ok(
-                serde_json::json!({"ok": false, "error": {"category": "call_depth_limit", "offset": null, "depth": depth, "max_depth": max_depth}}),
-            ),
-            Err(error) => Err(error.to_string()),
-        }
+        compatibility_envelope(&artifact, entry, input, policy, reporter)
     })();
     match result {
         Ok(value) => {
@@ -1212,6 +1227,69 @@ pub unsafe extern "C" fn parsanol_parg_parse_with_reporter(
             std::ptr::null_mut()
         }
     }
+}
+
+/// The compatibility door of a LOADED packed artifact (the
+/// `parsanol_parg_artifact_load` handle): the prepared-artifact path of
+/// `parsanol_parg_parse_with_compatibility`. The artifact's checksum ran at
+/// load, so a caller that parses many inputs pays no re-verification per
+/// call — the same economy `parsanol_parg_artifact_parse_and_bind` gives the
+/// bindings ABI.
+///
+/// `compatibility` names the policy: `"strict"` (the default, and what NULL
+/// selects) or `"parslet"`. The envelope is byte-identical to
+/// `parsanol_parg_parse_with_compatibility`'s for the same policy
+/// (`{ok:true,shape}` on acceptance, `{ok:false,error}` on a rejection or a
+/// typed abort); an unknown policy, an artifact/entry error or a runtime
+/// error returns NULL and sets the last error.
+///
+/// # Safety
+/// `artifact` must come from `parsanol_parg_artifact_load` and stay
+/// alive; `input` must be a valid UTF-8 C string (`entry` may be NULL for
+/// the artifact's default entry, `compatibility` may be NULL for the
+/// default policy). Free a non-NULL result exactly once with
+/// `parsanol_parg_free`.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_artifact_parse_with_compatibility(
+    artifact: *const crate::parg::PargArtifact,
+    entry: *const c_char,
+    input: *const c_char,
+    compatibility: *const c_char,
+) -> *mut c_char {
+    let result = (|| -> Result<String, String> {
+        use crate::portable::parser::{FailureReporter, ParserCompatibility};
+        if artifact.is_null() || input.is_null() {
+            return Err("artifact and input must be non-NULL".into());
+        }
+        let policy = if compatibility.is_null() {
+            ParserCompatibility::Strict
+        } else {
+            match CStr::from_ptr(compatibility)
+                .to_str()
+                .map_err(|e| e.to_string())?
+            {
+                "strict" => ParserCompatibility::Strict,
+                "parslet" => ParserCompatibility::Parslet,
+                _ => return Err("unknown parsing compatibility policy".into()),
+            }
+        };
+        let entry = if entry.is_null() {
+            None
+        } else {
+            Some(CStr::from_ptr(entry).to_str().map_err(|e| e.to_string())?)
+        };
+        let input = CStr::from_ptr(input).to_str().map_err(|e| e.to_string())?;
+        let resolved = resolve_entry(&*artifact, entry)?;
+        let value = compatibility_envelope(
+            &*artifact,
+            &resolved,
+            input,
+            policy,
+            FailureReporter::Default,
+        )?;
+        Ok(value.to_string())
+    })();
+    finish_string(result)
 }
 
 /// # Safety
@@ -1351,7 +1429,21 @@ fn run_recovering(
     // The envelope is checksum-verified here, exactly like every other
     // loader — the caller passes the artifact file's bytes unchanged.
     let artifact = load_artifact(envelope_json)?;
-    let resolved = resolve_entry(&artifact, entry)?;
+    recovering_envelope(&artifact, entry, input)
+}
+
+/// The recovery envelope of one parse: `{ok, shape}` on success and the
+/// best-effort `{ok:false, partial, error, resyncs, captures,
+/// consumed_upto}` wire on failure. The one door both the envelope
+/// (`parsanol_parg_parse_recovering`) and the loaded-artifact
+/// (`parsanol_parg_artifact_parse_recovering`) entries render, so the two
+/// cannot drift.
+fn recovering_envelope(
+    artifact: &crate::parg::PargArtifact,
+    entry: Option<&str>,
+    input: &str,
+) -> Result<String, String> {
+    let resolved = resolve_entry(artifact, entry)?;
     let value = artifact
         .parse_shape_recovering(&resolved, input)
         .map_err(|e| e.to_string())?;
@@ -1383,6 +1475,42 @@ pub unsafe extern "C" fn parsanol_parg_parse_recovering(
     }
 }
 
+/// The recovery door of a LOADED packed artifact (the
+/// `parsanol_parg_artifact_load` handle): the prepared-artifact path of
+/// `parsanol_parg_parse_recovering`. The artifact's checksum ran at load, so
+/// a caller that recovers many inputs pays no re-verification per call.
+///
+/// The envelope is byte-identical to `parsanol_parg_parse_recovering`'s —
+/// `{ok:true,shape}` on acceptance, the best-effort partial/error wire on a
+/// rejection (recovery never fails hard on bad input) — and an artifact or
+/// entry error returns NULL and sets the last error.
+///
+/// # Safety
+/// `artifact` must come from `parsanol_parg_artifact_load` and stay
+/// alive; `input` must be a valid UTF-8 C string (`entry` may be NULL for
+/// the artifact's default entry). Free a non-NULL result exactly once with
+/// `parsanol_parg_free`.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_artifact_parse_recovering(
+    artifact: *const crate::parg::PargArtifact,
+    entry: *const c_char,
+    input: *const c_char,
+) -> *mut c_char {
+    let result = (|| -> Result<String, String> {
+        if artifact.is_null() || input.is_null() {
+            return Err("artifact and input must be non-NULL".into());
+        }
+        let entry = if entry.is_null() {
+            None
+        } else {
+            Some(CStr::from_ptr(entry).to_str().map_err(|e| e.to_string())?)
+        };
+        let input = CStr::from_ptr(input).to_str().map_err(|e| e.to_string())?;
+        recovering_envelope(&*artifact, entry, input)
+    })();
+    finish_string(result)
+}
+
 // ============================================================================
 // Bindings ABI (issue #906, leg 1): a parse that carries the entry's bound
 // attribute map across the boundary. The bound map crosses as owned JSON
@@ -1394,7 +1522,8 @@ pub unsafe extern "C" fn parsanol_parg_parse_recovering(
 // ============================================================================
 
 /// The entry a caller named, or the artifact's default: the shared
-/// resolution behind the one-shot envelope calls (NULL entry = default).
+/// resolution behind the envelope calls and the loaded-artifact doors
+/// (NULL entry = default).
 fn resolve_entry(
     artifact: &crate::parg::PargArtifact,
     entry: Option<&str>,
