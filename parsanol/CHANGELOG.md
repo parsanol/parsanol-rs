@@ -109,6 +109,9 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.6
+- The leaf table shifts and repairs by binary search (#798 tranche c)
+- Reusable 64 MiB parser worker and artifact-handle compatibility/recovery doors
 - The leaf table shifts and repairs by binary search (#798 tranche c)
 - Reusable 64 MiB parser worker and artifact-handle compatibility/recovery doors
 - The normative text export through the C ABI, wasm, and the Ruby extension ([#902](https://github.com/parsanol/parsanol-rs/pull/902))
