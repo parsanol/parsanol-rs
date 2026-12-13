@@ -666,6 +666,24 @@ fn leaf_slots_of(arena: &AstArena, node: &AstNode, out: &mut Vec<(u32, u32, u32)
     }
 }
 
+/// The node's live leaf count (diagnostics only).
+fn count_leaves(arena: &AstArena, node: &AstNode, out: &mut usize) {
+    match node {
+        AstNode::InputRef { .. } => *out += 1,
+        AstNode::Array { pool_index, length } => {
+            for child in arena.array_iter(*pool_index as usize, *length as usize) {
+                count_leaves(arena, child, out);
+            }
+        }
+        AstNode::Hash { pool_index, length } => {
+            for v in arena.hash_values(*pool_index as usize, *length as usize) {
+                count_leaves(arena, v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Whether a container was allocated at or after the step's pool
 /// watermark: a child's slot sits at or above its container's pool
 /// index, so the container decides its subtree's freshness.
@@ -738,6 +756,10 @@ struct SpanProbes {
     /// only: two clock reads per probe would otherwise price the probe.
     timed: bool,
     ns: u64,
+    /// The walk's iteration census (diag only): the containers entered
+    /// and the children visited.
+    calls: usize,
+    iters: usize,
 }
 
 /// Whether an old container's leaf span meets a drop span. The container
@@ -820,6 +842,12 @@ fn region_walk(
     restore: &mut Vec<(u32, u32, u32)>,
     probes: &mut SpanProbes,
 ) {
+    if probes.timed {
+        probes.calls += 1;
+        if let AstNode::Array { length, .. } | AstNode::Hash { length, .. } = node {
+            probes.iters += *length as usize;
+        }
+    }
     let slot_fresh = |slot: u32| {
         if slot & AstArena::INDEX_HASH != 0 {
             ((slot & !AstArena::INDEX_HASH) as usize) >= wm.1
@@ -2673,6 +2701,7 @@ impl<'a> IncrementalParser<'a> {
             timed: fastpath_diag(),
             ..SpanProbes::default()
         };
+        let __p1_t = fastpath_diag().then(std::time::Instant::now);
         for node in &r.nodes {
             region_walk(
                 &mut self.output_arena,
@@ -2684,6 +2713,8 @@ impl<'a> IncrementalParser<'a> {
                 &mut probes,
             );
         }
+        let __p1_us = __p1_t.map(|t| t.elapsed().as_micros()).unwrap_or(0);
+        let p1_census = (probes.calls, probes.iters);
         if probe_fresh.is_empty() {
             // Nothing re-derived any leaf: the table stands.
             self.leaf_table_exact = true;
@@ -2697,7 +2728,7 @@ impl<'a> IncrementalParser<'a> {
         // Phase 2: the fresh leaves and the restores under the known
         // drops (a memo-hit subtree intersecting a drop span is
         // enumerated here and restored by slot below).
-        let __walks_t = std::time::Instant::now();
+        let __walks_t = fastpath_diag().then(std::time::Instant::now);
         let mut fresh: Vec<(u32, u32, u32)> = Vec::new();
         let mut restore: Vec<(u32, u32, u32)> = Vec::new();
         for node in &r.nodes {
@@ -2711,6 +2742,7 @@ impl<'a> IncrementalParser<'a> {
                 &mut probes,
             );
         }
+        let __p2_us = __walks_t.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         self.span_probes[0] += probes.records;
         self.span_probes[1] += probes.descents;
         self.span_probes[2] += probes.mismatches;
@@ -2721,8 +2753,10 @@ impl<'a> IncrementalParser<'a> {
         fresh.dedup_by_key(|&mut (slot, _, _)| slot);
         restore.sort_unstable_by_key(|&(slot, _, _)| slot);
         restore.dedup_by_key(|&mut (slot, _, _)| slot);
-        let dropped = self.leaf_table.drop_spans(&drops);
-        let __drops_t = std::time::Instant::now();
+        let __sort_us = __walks_t.map(|t| t.elapsed().as_micros()).unwrap_or(0) - __p2_us;
+        let __table_t = fastpath_diag().then(std::time::Instant::now);
+        let dropped = self.leaf_table.rows_in_spans(&drops);
+        let __read_us = __table_t.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         let fresh_n = fresh.len();
         let restore_n = restore.len();
         // The first rigid record per span, in recording order (the
@@ -2766,17 +2800,48 @@ impl<'a> IncrementalParser<'a> {
                 run: None,
             });
         }
-        self.leaf_table.insert_sorted(adds);
+        self.leaf_table.replace_spans(&drops, adds);
         self.leaf_table_exact = true;
         if fastpath_diag() {
             eprintln!(
                 "FP-REPAIR-TIME walks {}us drops+pair+insert {}us records={} descents={} mismatches={} probes={}us",
-                __walks_t.elapsed().as_micros(),
-                __drops_t.elapsed().as_micros(),
+                __walks_t
+                    .zip(__table_t)
+                    .map(|(a, b)| b.duration_since(a).as_micros())
+                    .unwrap_or(0),
+                __table_t.map(|t| t.elapsed().as_micros()).unwrap_or(0),
                 probes.records,
                 probes.descents,
                 probes.mismatches,
                 probes.ns / 1000,
+            );
+            let p2_census = (probes.calls - p1_census.0, probes.iters - p1_census.1);
+            let roots: Vec<String> = r
+                .nodes
+                .iter()
+                .map(|node| {
+                    let mut n = 0usize;
+                    count_leaves(&self.output_arena, node, &mut n);
+                    format!(
+                        "{}/{}/{}",
+                        node_kind(&self.output_arena, node),
+                        if fresh_rooted(node, r.pool_before) {
+                            "fresh"
+                        } else {
+                            "old"
+                        },
+                        n
+                    )
+                })
+                .collect();
+            eprintln!(
+                "FP-WALK p1={__p1_us}us p2={__p2_us}us sorts={__sort_us}us table_read={__read_us}us | walk p1 containers={} children={} p2 containers={} children={} | roots={} drops={}",
+                p1_census.0,
+                p1_census.1,
+                p2_census.0,
+                p2_census.1,
+                roots.join(" ; "),
+                drops.len()
             );
         }
         if fastpath_diag() {
@@ -7869,6 +7934,39 @@ mod container_record_tests {
         nodes.len()
     }
 
+    /// The leaf table after a step against a whole-tree seed of the
+    /// same tree, row for row on (offset, length, slot). Returns the row
+    /// count, the live leaves the table lacks a row for, and the dead
+    /// rows it kept. Rows on one offset -- a zero-width leaf beside
+    /// another -- take no canonical order, so the rows compare sorted.
+    fn table_against_seed(inc: &mut IncrementalParser<'_>) -> (usize, usize, usize) {
+        use crate::portable::token_leaf::{LeafRow, LeafTable};
+        let mut leaves = Vec::new();
+        leaf_slots_of(
+            &inc.output_arena,
+            inc.last_root.as_ref().expect("a retained tree"),
+            &mut leaves,
+        );
+        let cert = inc.cert.clone();
+        let seed = LeafTable::seed(leaves, &inc.seed_records(), |atom| cert.slot(atom));
+        let sorted = |rows: &[LeafRow]| {
+            let mut rows: Vec<_> = rows
+                .iter()
+                .map(|row| (row.offset, row.length, row.slot))
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        let had = sorted(&inc.leaf_table.effective_rows());
+        let want = sorted(&seed.effective_rows());
+        let absent = |of: &[(u32, u32, u32)], from: &[(u32, u32, u32)]| {
+            of.iter()
+                .filter(|key| from.binary_search(key).is_err())
+                .count()
+        };
+        (had.len(), absent(&want, &had), absent(&had, &want))
+    }
+
     struct Lcg(u64);
 
     impl Lcg {
@@ -7924,6 +8022,10 @@ mod container_record_tests {
     struct Tiers {
         steps: usize,
         refused: usize,
+        /// The table rows the seed check saw, summed over the steps.
+        rows: usize,
+        /// The dead rows the table kept (a row the tree lacks).
+        kept: usize,
         fastpath: usize,
         token: usize,
         deep: usize,
@@ -7985,6 +8087,14 @@ mod container_record_tests {
                 );
             }
             assert_records(&mut inc);
+            let (rows, missing, kept) = table_against_seed(&mut inc);
+            assert_eq!(
+                missing, 0,
+                "step {}: a live leaf without its row",
+                tiers.steps
+            );
+            tiers.rows += rows;
+            tiers.kept += kept;
             identities.push(identity.join("\u{1}"));
             text = next;
             tiers.steps += 1;
@@ -8052,6 +8162,8 @@ mod container_record_tests {
                 assert_eq!(identities.len(), 120, "{name}, seed {seed}");
                 total.steps += tiers.steps;
                 total.refused += tiers.refused;
+                total.rows += tiers.rows;
+                total.kept += tiers.kept;
                 total.fastpath += tiers.fastpath;
                 total.token += tiers.token;
                 total.deep += tiers.deep;
@@ -8066,6 +8178,10 @@ mod container_record_tests {
                 total.probes[2], 0,
                 "{name}: a record answer is the descent's"
             );
+            assert!(
+                total.rows > total.steps,
+                "{name}: the seed check read every step's table"
+            );
             if name == "nested objects" {
                 assert!(total.probes[0] > 0, "{name}: the repair read the records");
                 assert!(
@@ -8073,7 +8189,16 @@ mod container_record_tests {
                     "{name}: the stream rebuilds an item in place"
                 );
                 assert!(total.compacted > 0, "{name}: a pool compaction ran");
+                // The repair's known dead-row leak: a row the walk's
+                // drop spans miss stays in the table (the diag
+                // cross-check refuses and re-seeds; nothing does outside
+                // a diag run). Pinned so a fix shows as a 0.
+                assert_eq!(
+                    total.kept, 166,
+                    "{name}: dead rows the table kept over the stream"
+                );
             } else {
+                assert_eq!(total.kept, 0, "{name}: no dead row survives");
                 assert!(
                     total.fastpath > 0,
                     "{name}: typing inside a kernel takes the fast path"
