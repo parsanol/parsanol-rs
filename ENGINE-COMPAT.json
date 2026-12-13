@@ -1,10 +1,10 @@
 {
- "engine_commit": "c3adb0c6ab1293e091679db43d89ee23fa83800b",
- "crates": "1.8.5",
- "wasm": "1.8.50",
- "npm": "1.8.50",
- "rubygems": "1.8.5.0",
- "pypi": "1.8.5.0",
- "released_at": "2026-12-12T17:31:31Z",
- "_comment": "The 1.8.5 train: the normative ABNF/EBNF text export (parsanol-rs#902) through the C ABI (parsanol_parg_export_text), wasm (exportText), and the Ruby Magnus extension (_parg_export_text) -- the #902 leg's cross-runtime exposure completing the lockstep law. The runtime wrappers ride the same train (ruby#622, py#126, ts#148, lit up by the 1.8.5 vendor rides). No loader changes, so the runtime revision is 0 everywhere (npm folds: 1.8.5 -> 1.8.50). Previous: The 1.8.4 train: the RFC 8785 canonical gate + reverse writer through the Ruby Magnus extension (rs#924) with the Parsanol::PARG wrappers (ruby#620), riding the 1.8.3 token-surgery identity fix (#917/#921). No loader changes, so the runtime revision is 0 everywhere (npm folds: 1.8.4 -> 1.8.40). Previous: The 1.8.2 train (following 1.8.0 ABNF/EBNF export + C ABI bindings, 1.8.1 RFC 8785 canonical g"
+ "engine_commit": "5e1cafe195683d92ae113282b4964ec04eb8eabb",
+ "crates": "1.8.6",
+ "wasm": "1.8.60",
+ "npm": "1.8.60",
+ "rubygems": "1.8.6.0",
+ "pypi": "1.8.6.0",
+ "released_at": "2026-12-13T21:51:44Z",
+ "_comment": "The 1.8.6 train: parsanol-rs#933 (the reusable thread-local 64 MiB parser worker -- raw dispatch 68 -> ~9 us p50, ~10x, benefiting every C ABI parse; fork guard + Windows loader-lock-safe TLS teardown; artifact-handle parsanol_parg_artifact_parse_with_compatibility / _parse_recovering doors) and parsanol-rs#934 (#798 tranche c -- the leaf table shifts and repairs by binary search: doc3 repair walks 735-935 -> 29-34 us (~27x), doc3 step p95 ~4x lower, identity_failures 0 on every interleaved A/B arm). Python rides the new doors into parse_with_compatibility / parse_recovering (packed compatibility parse ~303 us). No loader changes, so the runtime revision is 0 everywhere (npm folds: 1.8.6 -> 1.8.60). Previous: The 1.8.5 train: the normative ABNF/EBNF text export (parsanol-rs#902) through the C ABI (parsanol_parg_export_text), wasm (exportText), and the Ruby Magnus extension (_parg_export_text) -- the #902 leg's cross-runtime exposure completing the lockstep law. The runtime wrappers ride the same train (ruby#622, py#126, ts#148, lit up by the 1.8.5 vendor rides). No loader changes, so the runtime revisi"
 }
