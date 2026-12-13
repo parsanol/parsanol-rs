@@ -45,7 +45,7 @@ pub struct LeafRow {
 
 /// The leaf table: rows sorted by offset (leaves never overlap at the
 /// same offset; a strictly-inside edit adds or removes none).
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct LeafTable {
     rows: Vec<LeafRow>,
     /// The arena's span shifts not yet applied to the rows (the step's
@@ -53,11 +53,29 @@ pub struct LeafTable {
     /// sorted under it and lookups apply the pending shifts to a key).
     /// Materialized when a few accumulate.
     pending: Vec<(u32, i64)>,
+    /// Whether the rows are known to be non-decreasing by offset. The
+    /// repair's edits locate their rows by binary search, so an
+    /// operation that could invert the order (a deletion's shift) drops
+    /// the claim and the next edit re-proves it with one scan.
+    sorted: bool,
+}
+
+impl Default for LeafTable {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            pending: Vec::new(),
+            sorted: true,
+        }
+    }
 }
 
 /// Pending shifts kept before a materialization (each lookup applies
 /// them per probe; a materialization is one O(rows) pass).
 const PENDING_MAX: usize = 4;
+
+/// A stretch of rows, `[lo, hi)`, and how far it moves.
+type Stretch = (usize, usize, usize);
 
 impl LeafTable {
     /// Seed from a parse.
@@ -134,7 +152,17 @@ impl LeafTable {
         Self {
             rows,
             pending: Vec::new(),
+            sorted: true,
         }
+    }
+
+    /// Whether the rows are non-decreasing by offset; a dropped claim
+    /// is re-proved by one scan.
+    fn sorted(&mut self) -> bool {
+        if !self.sorted {
+            self.sorted = self.rows.windows(2).all(|w| w[0].offset <= w[1].offset);
+        }
+        self.sorted
     }
 
     /// A row's offset in the CURRENT coordinates: the pending shifts
@@ -171,21 +199,55 @@ impl LeafTable {
         self.pending.push((stale_start, delta));
     }
 
-    /// Apply the pending shifts to the rows (one O(rows) pass).
+    /// Apply the pending shifts to the rows. Over sorted rows a shift
+    /// touches only the suffix it moves; the first shift that could
+    /// take a row below zero composes with the rest instead, and every
+    /// row compares (the scan clamps once, after all the shifts).
     fn materialize(&mut self) {
-        if self.pending.is_empty() {
-            return;
-        }
         let pending = std::mem::take(&mut self.pending);
-        for row in &mut self.rows {
-            let mut offset = row.offset as i64;
-            for &(cutoff, delta) in &pending {
-                if offset >= cutoff as i64 {
-                    offset += delta;
+        let mut sorted = self.sorted();
+        let mut k = 0usize;
+        while let Some(&(cutoff, delta)) = pending.get(k) {
+            let start = if sorted {
+                self.rows.partition_point(|row| row.offset < cutoff)
+            } else {
+                0
+            };
+            // The suffix's first row is its least: a shift taking it
+            // below zero composes with the rest, row by row.
+            let below_zero = self
+                .rows
+                .get(start)
+                .is_some_and(|row| (row.offset as i64 + delta) < 0);
+            if !sorted || below_zero {
+                for row in &mut self.rows {
+                    let mut offset = row.offset as i64;
+                    for &(c, d) in &pending[k..] {
+                        if offset >= c as i64 {
+                            offset += d;
+                        }
+                    }
+                    row.offset = offset.max(0) as u32;
                 }
+                // No claim survives a composed pass: the next edit
+                // re-proves the order with one scan.
+                sorted = false;
+                break;
             }
-            row.offset = offset.max(0) as u32;
+            // A deletion moves a row that starts inside the deleted
+            // bytes below the cutoff, past the row before it.
+            let deleted_end = (cutoff as i64 - delta) as u64;
+            if delta < 0
+                && self.rows[start..].partition_point(|row| (row.offset as u64) < deleted_end) > 0
+            {
+                sorted = false;
+            }
+            for row in &mut self.rows[start..] {
+                row.offset = (row.offset as i64 + delta) as u32;
+            }
+            k += 1;
         }
+        self.sorted = sorted;
     }
 
     /// Force the pending shifts into the stored coordinates (the
@@ -201,40 +263,199 @@ impl LeafTable {
     /// slot). `drop_spans` must be SORTED by start (the repair sorts
     /// the fresh leaves' spans); rows keep their order.
     pub fn drop_spans(&mut self, drop_spans: &[(u32, u32)]) -> Vec<LeafRow> {
+        let dropped = self.rows_in_spans(drop_spans);
+        if !dropped.is_empty() {
+            self.replace_spans(drop_spans, Vec::new());
+        }
+        dropped
+    }
+
+    /// The rows whose offset lies inside `drop_spans` (sorted by
+    /// start), in row order; the table stands.
+    pub fn rows_in_spans(&mut self, drop_spans: &[(u32, u32)]) -> Vec<LeafRow> {
         self.materialize();
         if drop_spans.is_empty() {
             return Vec::new();
         }
-        let mut rows = std::mem::take(&mut self.rows);
-        let mut dropped = Vec::new();
-        let mut kept = Vec::with_capacity(rows.len());
-        for row in rows.drain(..) {
-            // The spans are sorted by start and leaf-sized: the
-            // containing one, if any, is among the last two starting
-            // at or before this offset.
-            let idx = drop_spans.partition_point(|&(lo, _)| lo <= row.offset);
-            let dead = drop_spans[..idx]
-                .iter()
-                .rev()
-                .take(2)
-                .any(|&(lo, hi)| row.offset >= lo && row.offset < hi);
-            if dead {
-                dropped.push(row);
-            } else {
-                kept.push(row);
-            }
+        if self.sorted() {
+            let rows = &self.rows;
+            return self
+                .dead_ranges(drop_spans)
+                .into_iter()
+                .flat_map(|(a, b)| rows[a..b].iter().copied())
+                .collect();
         }
-        self.rows = kept;
-        dropped
+        let dead = Self::in_spans(drop_spans);
+        self.rows
+            .iter()
+            .filter(|row| dead(row.offset))
+            .copied()
+            .collect()
+    }
+
+    /// Remove the rows inside `drop_spans` (sorted by start) and merge
+    /// `add` in, keeping the table's order: the item-scoped repair's
+    /// table edit in one pass.
+    pub fn replace_spans(&mut self, drop_spans: &[(u32, u32)], mut add: Vec<LeafRow>) {
+        if drop_spans.is_empty() && add.is_empty() {
+            return;
+        }
+        add.sort_unstable_by_key(|row| row.offset);
+        self.materialize();
+        if self.sorted() {
+            let ranges = self.dead_ranges(drop_spans);
+            self.splice(&ranges, &add);
+        } else {
+            self.drop_unsorted(drop_spans);
+            self.insert_unsorted(add);
+        }
     }
 
     /// Insert rows (already sorted by offset) keeping the table's
     /// order: the item-scoped repair's adds, merged with the survivors.
-    pub fn insert_sorted(&mut self, mut add: Vec<LeafRow>) {
+    pub fn insert_sorted(&mut self, add: Vec<LeafRow>) {
         if add.is_empty() {
             return;
         }
-        add.sort_unstable_by_key(|row| row.offset);
+        self.replace_spans(&[], add);
+    }
+
+    /// The index ranges of the rows inside `spans`: span `j` kills
+    /// `[lo, min(hi, the start of the span two later))`, which is
+    /// exactly what the scan's last-two rule tests, as contiguous
+    /// ranges over rows sorted by offset.
+    fn dead_ranges(&self, spans: &[(u32, u32)]) -> Vec<(usize, usize)> {
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for (j, &(lo, hi)) in spans.iter().enumerate() {
+            let end = spans.get(j + 2).map_or(hi, |&(next, _)| hi.min(next));
+            let a = self.rows.partition_point(|row| row.offset < lo);
+            let b = self.rows.partition_point(|row| row.offset < end);
+            if a >= b {
+                continue;
+            }
+            match ranges.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => ranges.push((a, b)),
+            }
+        }
+        ranges
+    }
+
+    /// The scan's drop test: the spans are sorted by start and
+    /// leaf-sized, so the containing one, if any, is among the last two
+    /// starting at or before the offset.
+    fn in_spans(spans: &[(u32, u32)]) -> impl Fn(u32) -> bool + '_ {
+        move |off| {
+            let idx = spans.partition_point(|&(lo, _)| lo <= off);
+            spans[..idx]
+                .iter()
+                .rev()
+                .take(2)
+                .any(|&(lo, hi)| off >= lo && off < hi)
+        }
+    }
+
+    /// Remove the dead ranges and merge the sorted `add` in, over rows
+    /// sorted by offset. The live rows between two consecutive changes
+    /// share one shift, and such a stretch moves whole (`copy_within`):
+    /// a row moves at most once, and a row between balanced changes --
+    /// the repair's usual shape -- not at all. An add lands after a row
+    /// of equal offset (the forward merge's rule).
+    fn splice(&mut self, ranges: &[(usize, usize)], add: &[LeafRow]) {
+        let n = self.rows.len();
+        let dead: usize = ranges.iter().map(|&(a, b)| b - a).sum();
+        // Each add's place: after every row not above it, past the dead
+        // rows and the adds before it.
+        let mut lands: Vec<usize> = Vec::with_capacity(add.len());
+        let mut places: Vec<usize> = Vec::with_capacity(add.len());
+        let (mut dead_le, mut r) = (0usize, 0usize);
+        for (t, row) in add.iter().enumerate() {
+            let land = self.rows.partition_point(|live| live.offset <= row.offset);
+            while r < ranges.len() && ranges[r].1 <= land {
+                dead_le += ranges[r].1 - ranges[r].0;
+                r += 1;
+            }
+            let partly = ranges
+                .get(r)
+                .filter(|&&(a, _)| a < land)
+                .map_or(0, |&(a, _)| land - a);
+            lands.push(land);
+            places.push(land - dead_le - partly + t);
+        }
+        // The changes as row positions: every dead range's two edges
+        // and every add's land. The rows between two of them move by
+        // `adds below - dead below`, which only a change alters.
+        let mut bounds: Vec<usize> = Vec::with_capacity(2 + 2 * ranges.len() + add.len());
+        bounds.extend([0, n]);
+        bounds.extend(ranges.iter().flat_map(|&(a, b)| [a, b]));
+        bounds.extend(lands.iter().copied());
+        bounds.sort_unstable();
+        bounds.dedup();
+        // A positive shift moves up, highest first; a negative one
+        // moves down, lowest first. Either way the cells a stretch
+        // takes are its own, dead, or already moved: a stretch of the
+        // other direction is never adjacent (dead cells sit between).
+        let (mut up, mut down): (Vec<Stretch>, Vec<Stretch>) = (Vec::new(), Vec::new());
+        let (mut dead_below, mut r) = (0usize, 0usize);
+        for w in bounds.windows(2) {
+            let (lo, hi) = (w[0], w[1]);
+            while r < ranges.len() && ranges[r].1 <= lo {
+                dead_below += ranges[r].1 - ranges[r].0;
+                r += 1;
+            }
+            if ranges.get(r).is_some_and(|&(a, b)| a <= lo && hi <= b) {
+                continue;
+            }
+            let adds_below = add.partition_point(|row| row.offset < self.rows[lo].offset);
+            match adds_below.cmp(&dead_below) {
+                std::cmp::Ordering::Greater => up.push((lo, hi, adds_below - dead_below)),
+                std::cmp::Ordering::Less => down.push((lo, hi, dead_below - adds_below)),
+                std::cmp::Ordering::Equal => {}
+            }
+        }
+        let final_len = n - dead + add.len();
+        self.rows.reserve(add.len());
+        if final_len > n {
+            self.rows.resize_with(final_len, || add[0]);
+        }
+        for &(lo, hi, shift) in up.iter().rev() {
+            self.rows.copy_within(lo..hi, lo + shift);
+        }
+        for &(lo, hi, shift) in down.iter() {
+            self.rows.copy_within(lo..hi, lo - shift);
+        }
+        for (row, place) in add.iter().zip(places) {
+            self.rows[place] = *row;
+        }
+        self.rows.truncate(final_len);
+    }
+
+    /// The order-independent drop: every row takes the scan's test.
+    fn drop_unsorted(&mut self, drop_spans: &[(u32, u32)]) -> Vec<LeafRow> {
+        if drop_spans.is_empty() {
+            return Vec::new();
+        }
+        let dead = Self::in_spans(drop_spans);
+        let mut rows = std::mem::take(&mut self.rows);
+        let mut dropped = Vec::new();
+        let mut kept = Vec::with_capacity(rows.len());
+        let (mut ordered, mut prev) = (true, 0);
+        for row in rows.drain(..) {
+            if dead(row.offset) {
+                dropped.push(row);
+            } else {
+                ordered &= prev <= row.offset;
+                prev = row.offset;
+                kept.push(row);
+            }
+        }
+        self.rows = kept;
+        self.sorted = ordered;
+        dropped
+    }
+
+    /// The order-independent insert: the forward merge into a new table.
+    fn insert_unsorted(&mut self, add: Vec<LeafRow>) {
         let mut rows = std::mem::take(&mut self.rows);
         let mut out = Vec::with_capacity(rows.len() + add.len());
         let mut ai = 0usize;
@@ -459,8 +680,8 @@ mod tests {
     }
 
     // The item-scoped repair's table ops: the re-derived region drops
-    // its rows and the re-paired rows splice in, one O(rows) pass
-    // each, with pending shifts materialized first.
+    // its rows and the re-paired rows splice in, in place, with the
+    // pending shifts materialized first.
     #[test]
     fn the_region_edits_drop_and_splice_in_order() {
         let mut table = LeafTable::seed(
@@ -507,5 +728,239 @@ mod tests {
         let only = table.row_at_index(0);
         assert_eq!(only.producer, 7);
         assert_eq!(only.cert, SlotCert::Lit);
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    fn brief(rows: &[LeafRow]) -> Vec<(u32, u32, u32)> {
+        rows.iter().map(|r| (r.offset, r.length, r.slot)).collect()
+    }
+
+    fn table_of(rows: Vec<LeafRow>) -> LeafTable {
+        LeafTable {
+            rows,
+            pending: Vec::new(),
+            sorted: true,
+        }
+    }
+
+    /// The per-row scan the edit replaced: the drop test on every row,
+    /// then the forward merge.
+    fn scanned(
+        rows: &[LeafRow],
+        spans: &[(u32, u32)],
+        add: &[LeafRow],
+    ) -> (Vec<LeafRow>, Vec<LeafRow>) {
+        let dead = LeafTable::in_spans(spans);
+        let (mut dropped, mut out) = (Vec::new(), Vec::new());
+        let mut ai = 0usize;
+        for row in rows {
+            if dead(row.offset) {
+                dropped.push(*row);
+                continue;
+            }
+            while ai < add.len() && add[ai].offset < row.offset {
+                out.push(add[ai]);
+                ai += 1;
+            }
+            out.push(*row);
+        }
+        out.extend_from_slice(&add[ai..]);
+        (dropped, out)
+    }
+
+    fn a_sorted_table(rng: &mut Rng, n: usize) -> Vec<LeafRow> {
+        let mut rows = Vec::with_capacity(n);
+        let mut offset = 0u32;
+        for slot in 0..n {
+            // A zero step keeps two rows on one offset.
+            offset += rng.below(4) as u32;
+            rows.push(row(offset, 1 + rng.below(5) as u32, slot as u32 + 1));
+        }
+        rows
+    }
+
+    fn random_spans(rng: &mut Rng, span_of: u32) -> Vec<(u32, u32)> {
+        let mut spans: Vec<(u32, u32)> = (0..rng.below(6))
+            .map(|_| {
+                let lo = rng.below(span_of as usize + 3) as u32;
+                // Wide spans overlap several rows: only the scan's
+                // last-two rule decides then.
+                (lo, lo + 1 + rng.below(30) as u32)
+            })
+            .collect();
+        spans.sort_unstable();
+        spans
+    }
+
+    fn random_adds(rng: &mut Rng, span_of: u32) -> Vec<LeafRow> {
+        let mut offsets: Vec<u32> = (0..rng.below(6))
+            .map(|_| rng.below(span_of as usize + 4) as u32)
+            .collect();
+        // One offset per add: the order of equals is the sort's choice.
+        offsets.sort_unstable();
+        offsets.dedup();
+        offsets
+            .into_iter()
+            .map(|offset| row(offset, 1 + rng.below(4) as u32, 10_000 + offset))
+            .collect()
+    }
+
+    /// The per-row composition the suffix shifts replaced: every shift
+    /// per row, clamped once at the end.
+    fn composed(rows: &mut [LeafRow], pending: &[(u32, i64)]) {
+        for row in rows {
+            let mut offset = row.offset as i64;
+            for &(cutoff, delta) in pending {
+                if offset >= cutoff as i64 {
+                    offset += delta;
+                }
+            }
+            row.offset = offset.max(0) as u32;
+        }
+    }
+
+    fn random_shifts(rng: &mut Rng, span_of: u32) -> Vec<(u32, i64)> {
+        (0..rng.below(4))
+            .map(|_| {
+                let delta = rng.below(13) as i64 - 6;
+                (
+                    rng.below(span_of as usize + 1) as u32,
+                    if delta == 0 { 1 } else { delta },
+                )
+            })
+            .collect()
+    }
+
+    fn claims_only_a_real_order(table: &mut LeafTable, case: usize) {
+        let inverted = table.rows.windows(2).any(|w| w[0].offset > w[1].offset);
+        assert!(
+            !inverted || !table.sorted,
+            "case {case}: the order lost is still claimed"
+        );
+        assert_eq!(table.sorted(), !inverted, "case {case}: the re-proof");
+    }
+
+    #[test]
+    fn the_edit_equals_the_scan_it_replaced() {
+        let mut rng = Rng(0x798);
+        for case in 0..6000 {
+            // Every seventh case is a wide table with few changes: the
+            // pass must not even visit the rows between them.
+            let n = rng.below(80) + if case % 7 == 0 { 400 } else { 0 };
+            let rows = a_sorted_table(&mut rng, n);
+            // The repair's shifts pend first: it materializes them,
+            // and a deletion's can leave the rows out of order.
+            let pending = random_shifts(&mut rng, rows.last().map_or(0, |r| r.offset));
+            let mut current = rows.clone();
+            composed(&mut current, &pending);
+            let top = current.last().map_or(0, |r| r.offset);
+            let spans = random_spans(&mut rng, top);
+            let add = random_adds(&mut rng, top);
+            let (want_dropped, want_rows) = scanned(&current, &spans, &add);
+
+            let mut table = table_of(rows.clone());
+            for &(cutoff, delta) in &pending {
+                table.shift(cutoff, delta);
+            }
+            let dropped = table.rows_in_spans(&spans);
+            assert_eq!(
+                brief(&dropped),
+                brief(&want_dropped),
+                "case {case}: pending {pending:?} spans {spans:?} rows {:?}",
+                brief(&current)
+            );
+            table.replace_spans(&spans, add.clone());
+            assert_eq!(
+                brief(&table.rows),
+                brief(&want_rows),
+                "case {case}: pending {pending:?} spans {spans:?} add {:?} rows {:?}",
+                brief(&add),
+                brief(&current)
+            );
+            claims_only_a_real_order(&mut table, case);
+
+            let mut split = table_of(rows);
+            for &(cutoff, delta) in &pending {
+                split.shift(cutoff, delta);
+            }
+            let dropped = split.drop_spans(&spans);
+            assert_eq!(brief(&dropped), brief(&want_dropped), "case {case}");
+            split.insert_sorted(add);
+            assert_eq!(brief(&split.rows), brief(&want_rows), "case {case}");
+            claims_only_a_real_order(&mut split, case);
+        }
+    }
+
+    #[test]
+    fn a_deletions_inverted_rows_fall_back_to_the_scan() {
+        // The edit deletes 11..15, whose rows start at 12 and 14: the
+        // shift moves them below the row at 10.
+        let rows = vec![row(10, 1, 1), row(12, 1, 2), row(14, 1, 3), row(20, 1, 4)];
+        let mut table = table_of(rows.clone());
+        table.shift(11, -4);
+        let spans = [(8, 13)];
+        let (want_dropped, want_rows) = scanned(
+            &[row(10, 1, 1), row(8, 1, 2), row(10, 1, 3), row(16, 1, 4)],
+            &spans,
+            &[row(11, 2, 9)],
+        );
+        assert_eq!(
+            table.rows_in_spans(&spans),
+            want_dropped,
+            "the scan's answer on the inverted rows"
+        );
+        assert!(!table.sorted, "the order is not claimed");
+        table.replace_spans(&spans, vec![row(11, 2, 9)]);
+        assert_eq!(table.rows, want_rows);
+        assert_eq!(
+            table.rows.iter().map(|r| r.offset).collect::<Vec<_>>(),
+            vec![11, 16]
+        );
+        assert!(table.sorted, "the scan re-proves the order it kept");
+    }
+
+    #[test]
+    fn the_suffix_shift_equals_the_per_row_shift() {
+        let mut rng = Rng(0x12_06);
+        for case in 0..6000 {
+            let n = rng.below(60) + if case % 11 == 0 { 500 } else { 0 };
+            let rows = a_sorted_table(&mut rng, n);
+            let mut pending = random_shifts(&mut rng, rows.last().map_or(0, |r| r.offset) + 3);
+            // Past the pending budget the shifts compose in batches.
+            pending.extend(random_shifts(
+                &mut rng,
+                rows.last().map_or(0, |r| r.offset) + 3,
+            ));
+            pending.extend(random_shifts(
+                &mut rng,
+                rows.last().map_or(0, |r| r.offset) + 3,
+            ));
+            let mut table = table_of(rows.clone());
+            for &(cutoff, delta) in &pending {
+                table.shift(cutoff, delta);
+            }
+            let mut want = rows;
+            for batch in pending.chunks(PENDING_MAX) {
+                composed(&mut want, batch);
+            }
+            table.materialize_now();
+            assert_eq!(brief(&table.rows), brief(&want), "case {case}");
+            assert!(table.pending.is_empty());
+            claims_only_a_real_order(&mut table, case);
+        }
     }
 }
