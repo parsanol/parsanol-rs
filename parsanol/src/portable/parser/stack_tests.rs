@@ -317,6 +317,167 @@ fn public_results_keep_the_original_capture_snapshot_type_and_values() {
     }
 }
 
+/// The worker is the calling thread's, and it is ONE worker: a second
+/// dispatch from the same thread lands on the same 64 MiB thread instead
+/// of paying a thread's creation and its mapping on every call.
+#[test]
+fn a_calling_thread_reuses_its_parser_worker() {
+    let caller = std::thread::current().id();
+    let mut worker: Option<std::thread::ThreadId> = None;
+    for round in 0..4u32 {
+        let (value, running_on, running_thread) = stack::run_on_parser_stack(&mut || {
+            (round, stack::on_parser_stack(), std::thread::current().id())
+        })
+        .expect("the dispatch runs");
+        assert_eq!(value, round, "each call returns its own result");
+        assert!(
+            running_on,
+            "the operation runs with the re-entrancy flag set"
+        );
+        assert_ne!(
+            caller, running_thread,
+            "the derivation leaves the caller's own stack"
+        );
+        match worker {
+            None => worker = Some(running_thread),
+            Some(first) => assert_eq!(
+                first, running_thread,
+                "one worker serves every dispatch from one calling thread"
+            ),
+        }
+    }
+}
+
+/// A panic is data, not a dead worker: the payload comes back to the
+/// caller (which re-raises or maps it) and the same worker serves the
+/// next call.
+#[test]
+fn a_panicking_operation_comes_back_as_its_payload_and_keeps_the_worker() {
+    let worker =
+        stack::run_on_parser_stack(&mut || std::thread::current().id()).expect("the worker runs");
+    let failure = stack::run_on_parser_stack(&mut || -> u32 { panic!("the operation panicked") });
+    let payload = match failure {
+        Err(stack::ParserStackFailure::Panicked(payload)) => payload,
+        other => panic!("the panic must come back as its payload, got {other:?}"),
+    };
+    assert_eq!(
+        payload.downcast_ref::<&str>().copied(),
+        Some("the operation panicked"),
+        "the ORIGINAL payload, not a summary"
+    );
+
+    // The worker that panicked is the worker that serves the next call.
+    for round in 0..3u32 {
+        let (value, running_on) =
+            stack::run_on_parser_stack(&mut || (round, std::thread::current().id()))
+                .expect("the worker survives an operation's panic");
+        assert_eq!(value, round);
+        assert_eq!(
+            running_on, worker,
+            "the same worker, not a respawn per call"
+        );
+    }
+}
+
+/// A dispatch made from the worker runs inline on that worker: the
+/// re-entrancy flag is what keeps a nested derivation (the failed-root
+/// label pass, a recovery re-parse, a suite parse reaching back into the
+/// portable parser) from queueing behind itself and deadlocking.
+#[test]
+fn a_nested_dispatch_runs_inline_on_the_same_worker() {
+    let worker =
+        stack::run_on_parser_stack(&mut || std::thread::current().id()).expect("the worker runs");
+    let (outer, inner, nested_flag) = stack::run_on_parser_stack(&mut || {
+        let nested_flag = stack::run_on_parser_stack(&mut || stack::on_parser_stack())
+            .expect("the nested dispatch runs inline");
+        (
+            std::thread::current().id(),
+            stack::run_on_parser_stack(&mut || std::thread::current().id())
+                .expect("the nested dispatch runs inline"),
+            nested_flag,
+        )
+    })
+    .expect("the outer dispatch runs");
+    assert_eq!(
+        outer, worker,
+        "the outer dispatch is the worker's own thread"
+    );
+    assert_eq!(
+        inner, worker,
+        "the nested dispatch runs on the SAME thread, not a second worker"
+    );
+    assert!(
+        nested_flag,
+        "a nested derivation sees itself on the parser stack"
+    );
+}
+
+/// One worker per calling thread: concurrent callers each get their own,
+/// each keeps it across calls (panics included), and each releases it
+/// when the thread exits — the TLS shutdown path, which must never join.
+#[test]
+fn concurrent_calling_threads_each_keep_their_own_worker() {
+    const CALLERS: usize = 8;
+    const ROUNDS: u32 = 24;
+    std::thread::scope(|scope| {
+        // Every caller first, so the eight really are concurrent: each
+        // holds a worker while the others are dispatching.
+        let callers: Vec<_> = (0..CALLERS)
+            .map(|index| {
+                // A 1 MiB caller stack: these callers cannot run the
+                // derivation themselves, so every call must reach a worker.
+                std::thread::Builder::new()
+                    .stack_size(1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let caller = std::thread::current().id();
+                        let mut worker: Option<std::thread::ThreadId> = None;
+                        for round in 0..ROUNDS {
+                            if round % 3 == 2 {
+                                // Every third round panics on the worker: the
+                                // payload comes back and the worker lives on.
+                                let failure = stack::run_on_parser_stack(&mut || -> u32 {
+                                    panic!("caller {index} round {round}")
+                                });
+                                assert!(
+                                    matches!(failure, Err(stack::ParserStackFailure::Panicked(_))),
+                                    "round {round} must come back as a panic payload"
+                                );
+                                continue;
+                            }
+                            let (returned, thread_index, running_on, running_thread) =
+                                stack::run_on_parser_stack(&mut || {
+                                    (
+                                        round,
+                                        index,
+                                        stack::on_parser_stack(),
+                                        std::thread::current().id(),
+                                    )
+                                })
+                                .expect("a healthy worker runs every round");
+                            assert_eq!(returned, round);
+                            assert_eq!(thread_index, index);
+                            assert!(running_on);
+                            assert_ne!(running_thread, caller);
+                            match worker {
+                                None => worker = Some(running_thread),
+                                Some(first) => assert_eq!(
+                                    first, running_thread,
+                                    "caller {index} keeps ONE worker across {ROUNDS} rounds"
+                                ),
+                            }
+                        }
+                    })
+                    .expect("the caller thread spawns")
+            })
+            .collect();
+        for handle in callers {
+            // Joining a caller also runs its TLS destructor, i.e. the
+            // worker shutdown: a hang here is the bug this pins.
+            handle.join().expect("a caller thread exits cleanly");
+        }
+    });
+}
+
 #[test]
 fn recursive_result_layout_stays_within_one_cache_line() {
     let recursive = std::mem::size_of::<Result<AtomResult, ParseError>>();

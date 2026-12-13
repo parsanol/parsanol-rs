@@ -112,6 +112,229 @@ fn recursion_abort_is_not_syntax_or_recovery_captures() {
     }).unwrap().join().unwrap();
 }
 
+/// The artifact-handle compatibility door returns BYTE-IDENTICAL envelopes
+/// to `parsanol_parg_parse_with_compatibility` — on accepted input, on
+/// rejected input under both policies (where the two disagree about the
+/// reported offset), on a typed abort, and with a NULL `entry` (the
+/// default) and a NULL `compatibility` (the default policy). The handle
+/// only moves the checksum verification and the envelope decode out of the
+/// per-call path.
+#[test]
+fn artifact_compatibility_door_is_byte_identical_to_the_envelope_door() {
+    use parsanol::ffi::c::{
+        parsanol_c_last_error, parsanol_parg_artifact_free, parsanol_parg_artifact_load,
+        parsanol_parg_artifact_parse_with_compatibility, parsanol_parg_pack,
+        parsanol_parg_pack_free, parsanol_parg_parse_with_compatibility,
+    };
+    fn take(ptr: *mut std::os::raw::c_char) -> String {
+        assert!(!ptr.is_null(), "the call returned NULL: {}", unsafe {
+            CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
+        });
+        let text = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { parsanol::ffi::c::parsanol_parg_free(ptr) };
+        text
+    }
+
+    // (policy wire name, policy wire number, what a rejection reports)
+    for (prefix, rejected, causal) in [("a", "ab?", 1), ("α", "αb?", 2)] {
+        let text = artifact(prefix);
+        let envelope = CString::new(text.as_str()).unwrap();
+        let entry = CString::new("main").unwrap();
+        let mut len = 0usize;
+        let packed = unsafe { parsanol_parg_pack(envelope.as_ptr(), &mut len) };
+        assert!(!packed.is_null(), "pack: {}", unsafe {
+            CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
+        });
+        let bytes = unsafe { std::slice::from_raw_parts(packed, len) }.to_vec();
+        unsafe { parsanol_parg_pack_free(packed, len) };
+        let artifact = unsafe { parsanol_parg_artifact_load(bytes.as_ptr(), bytes.len()) };
+        assert!(!artifact.is_null(), "load: {}", unsafe {
+            CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
+        });
+
+        for (name, number, expected_offset) in [("strict", 0, causal + 1), ("parslet", 1, causal)] {
+            let name = CString::new(name).unwrap();
+            // Rejected input: the envelope both policies answer with.
+            let bad = CString::new(rejected).unwrap();
+            let by_handle = take(unsafe {
+                parsanol_parg_artifact_parse_with_compatibility(
+                    artifact,
+                    entry.as_ptr(),
+                    bad.as_ptr(),
+                    name.as_ptr(),
+                )
+            });
+            let by_envelope = take(unsafe {
+                parsanol_parg_parse_with_compatibility(
+                    envelope.as_ptr(),
+                    entry.as_ptr(),
+                    bad.as_ptr(),
+                    number,
+                )
+            });
+            assert_eq!(
+                by_handle, by_envelope,
+                "{name:?} rejection envelopes diverge"
+            );
+            let wire: Value = serde_json::from_str(&by_handle).unwrap();
+            assert_eq!(wire["ok"], false);
+            assert_eq!(
+                wire["error"]["offset"], expected_offset,
+                "{name:?} reports its own policy's offset"
+            );
+
+            // Accepted input (the parslet-only tag alternative).
+            let good = CString::new(format!("{prefix}!")).unwrap();
+            let by_handle = take(unsafe {
+                parsanol_parg_artifact_parse_with_compatibility(
+                    artifact,
+                    entry.as_ptr(),
+                    good.as_ptr(),
+                    name.as_ptr(),
+                )
+            });
+            let by_envelope = take(unsafe {
+                parsanol_parg_parse_with_compatibility(
+                    envelope.as_ptr(),
+                    entry.as_ptr(),
+                    good.as_ptr(),
+                    number,
+                )
+            });
+            assert_eq!(by_handle, by_envelope, "{name:?} shapes diverge");
+            assert_eq!(
+                serde_json::from_str::<Value>(&by_handle).unwrap()["ok"],
+                true
+            );
+        }
+
+        // A NULL `compatibility` is the default policy (Strict), and a
+        // NULL `entry` is the default entry: both spell the same envelope.
+        let bad = CString::new(rejected).unwrap();
+        let strict = CString::new("strict").unwrap();
+        let defaulted = take(unsafe {
+            parsanol_parg_artifact_parse_with_compatibility(
+                artifact,
+                std::ptr::null(),
+                bad.as_ptr(),
+                std::ptr::null(),
+            )
+        });
+        let explicit = take(unsafe {
+            parsanol_parg_artifact_parse_with_compatibility(
+                artifact,
+                entry.as_ptr(),
+                bad.as_ptr(),
+                strict.as_ptr(),
+            )
+        });
+        assert_eq!(
+            defaulted, explicit,
+            "NULL entry and NULL compatibility are the defaults"
+        );
+
+        // The contracts: an unknown policy and a NULL handle are named
+        // rejections with a clean last error on the successful calls.
+        let unknown = CString::new("parslet-ish").unwrap();
+        assert!(unsafe {
+            parsanol_parg_artifact_parse_with_compatibility(
+                artifact,
+                entry.as_ptr(),
+                bad.as_ptr(),
+                unknown.as_ptr(),
+            )
+        }
+        .is_null());
+        assert!(
+            unsafe { CStr::from_ptr(parsanol_c_last_error()) }
+                .to_string_lossy()
+                .contains("unknown parsing compatibility policy"),
+            "an unknown policy names itself"
+        );
+        unsafe { parsanol_parg_artifact_free(artifact) };
+        assert!(unsafe {
+            parsanol_parg_artifact_parse_with_compatibility(
+                std::ptr::null(),
+                entry.as_ptr(),
+                bad.as_ptr(),
+                strict.as_ptr(),
+            )
+        }
+        .is_null());
+        assert!(
+            unsafe { CStr::from_ptr(parsanol_c_last_error()) }
+                .to_string_lossy()
+                .contains("non-NULL"),
+            "a NULL artifact names the contract"
+        );
+    }
+}
+
+/// The third envelope arm through the artifact handle: a typed abort (the
+/// rule-recursion budget) renders the same `{ok:false, error:{category}}`
+/// envelope the envelope door renders — not a syntax diagnosis and not a
+/// recovery capture.
+#[test]
+fn artifact_compatibility_door_carries_the_typed_abort_envelope() {
+    use parsanol::ffi::c::{
+        parsanol_c_last_error, parsanol_parg_artifact_free, parsanol_parg_artifact_load,
+        parsanol_parg_artifact_parse_with_compatibility, parsanol_parg_pack,
+        parsanol_parg_pack_free, parsanol_parg_parse_with_compatibility,
+    };
+    fn take(ptr: *mut std::os::raw::c_char) -> String {
+        assert!(!ptr.is_null(), "the call returned NULL: {}", unsafe {
+            CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
+        });
+        let text = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { parsanol::ffi::c::parsanol_parg_free(ptr) };
+        text
+    }
+
+    let mut value = json!({"shape":"parsanol-tree/v2","grammar":"Recursive","version":"1.0.0",
+        "default_entry":"main","entries":{"main":{"root":"main","grammar":{"root":0,"atoms":[
+            {"Entity":{"atom":1}},{"Alternative":{"atoms":[2,5]}},
+            {"Sequence":{"atoms":[3,0,4]}},{"Str":{"pattern":"("}},
+            {"Str":{"pattern":")"}},{"Str":{"pattern":"x"}}]}}}});
+    value["checksum"] = Value::String(parsanol::parg::checksum_hex(&value).unwrap());
+    let envelope = CString::new(value.to_string()).unwrap();
+    let entry = CString::new("main").unwrap();
+    let input = CString::new(format!("{}x{}", "(".repeat(1200), ")".repeat(1200))).unwrap();
+    let strict = CString::new("strict").unwrap();
+
+    let mut len = 0usize;
+    let packed = unsafe { parsanol_parg_pack(envelope.as_ptr(), &mut len) };
+    assert!(!packed.is_null());
+    let bytes = unsafe { std::slice::from_raw_parts(packed, len) }.to_vec();
+    unsafe { parsanol_parg_pack_free(packed, len) };
+    let artifact = unsafe { parsanol_parg_artifact_load(bytes.as_ptr(), bytes.len()) };
+    assert!(!artifact.is_null());
+
+    let by_handle = take(unsafe {
+        parsanol_parg_artifact_parse_with_compatibility(
+            artifact,
+            entry.as_ptr(),
+            input.as_ptr(),
+            strict.as_ptr(),
+        )
+    });
+    let by_envelope = take(unsafe {
+        parsanol_parg_parse_with_compatibility(envelope.as_ptr(), entry.as_ptr(), input.as_ptr(), 0)
+    });
+    assert_eq!(
+        by_handle, by_envelope,
+        "the typed abort envelope diverges between the two doors"
+    );
+    let wire: Value = serde_json::from_str(&by_handle).unwrap();
+    assert_eq!(wire["error"]["category"], "recursion_limit");
+    assert_eq!(wire["error"]["max_depth"], 1000);
+    assert!(wire["error"]["offset"].is_null());
+    unsafe { parsanol_parg_artifact_free(artifact) };
+}
+
 #[test]
 fn scoped_workers_join_and_caller_errors_remain_thread_local() {
     use std::sync::{Arc, Barrier};

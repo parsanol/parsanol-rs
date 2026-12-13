@@ -83,6 +83,29 @@ char *parsanol_parg_artifact_parse_and_bind(const void *artifact,
                                             const char *entry,
                                             const char *input);
 
+/* The recovery door of a LOADED packed artifact: the prepared-artifact
+ * path of parsanol_parg_parse_recovering — the artifact's checksum ran at
+ * load, so recovering many inputs re-verifies nothing. Byte-identical
+ * envelope and same ownership; `entry` may be NULL for the default. NULL and
+ * sets the last error only on an artifact or entry error (bad input is the
+ * {ok: false, ...} wire, never NULL). */
+char *parsanol_parg_artifact_parse_recovering(const void *artifact,
+                                              const char *entry,
+                                              const char *input);
+
+/* The compatibility door of a LOADED packed artifact: the prepared-artifact
+ * path of parsanol_parg_parse_with_reporter. `compatibility` names the
+ * policy — "strict" (the default, and what NULL selects) or "parslet" — and
+ * the envelope is byte-identical to parsanol_parg_parse_with_compatibility
+ * for the same policy: {ok: true, shape} on acceptance, {ok: false, error}
+ * on a rejection or a typed abort. `entry` may be NULL for the default. An
+ * unknown policy, or an artifact/entry error, is NULL with the reason in the
+ * last error. */
+char *parsanol_parg_artifact_parse_with_compatibility(const void *artifact,
+                                                     const char *entry,
+                                                     const char *input,
+                                                     const char *compatibility);
+
 /* -------------------------------------------------------------------------
  * Canonical gate and reverse writer (issue #906, legs 2 and 3). A value
  * map crosses as JSON text, so a runtime needs no port of either half.

@@ -260,6 +260,100 @@ fn c_abi_export_matches_the_artifact_lowering() {
     );
 }
 
+/// The artifact-handle recovery door returns BYTE-IDENTICAL envelopes to the
+/// envelope door (`parsanol_parg_parse_recovering`) on every kind of
+/// outcome — an accepted input, a rejection that resyncs (the partial/error
+/// wire), and a rejection with nothing to resume from — plus the default
+/// entry through a NULL `entry`. The handle only moves the checksum
+/// verification and the envelope decode out of the per-call path.
+#[test]
+fn artifact_recovery_door_is_byte_identical_to_the_envelope_door() {
+    use parsanol::ffi::c::{
+        parsanol_c_last_error, parsanol_parg_artifact_free, parsanol_parg_artifact_load,
+        parsanol_parg_artifact_parse_recovering, parsanol_parg_pack, parsanol_parg_pack_free,
+        parsanol_parg_parse_recovering,
+    };
+    let Some(dir) = corpus_dir() else {
+        eprintln!("skipping: corpus not present outside the workspace");
+        return;
+    };
+    let text =
+        std::fs::read_to_string(dir.join("recovery_resync_declared.json")).expect("artifact");
+    let envelope = CString::new(text.as_str()).expect("NUL-free JSON");
+    let entry = CString::new("main").unwrap();
+
+    let mut len = 0usize;
+    let packed = unsafe { parsanol_parg_pack(envelope.as_ptr(), &mut len) };
+    assert!(!packed.is_null(), "pack: {}", take_last_error());
+    let bytes = unsafe { std::slice::from_raw_parts(packed, len) }.to_vec();
+    unsafe { parsanol_parg_pack_free(packed, len) };
+    let artifact = unsafe { parsanol_parg_artifact_load(bytes.as_ptr(), bytes.len()) };
+    assert!(!artifact.is_null(), "load: {}", take_last_error());
+
+    // An accepted document, a corrupted one with a declared resync, a
+    // rejection with nothing committed, and an empty input: every wire the
+    // recovery door can answer with.
+    for input in [
+        "a=1;b=2;c=3;",
+        "a=1;b=2;@@junk@@;c=3;d=4;",
+        "=1;",
+        "###garbage###",
+        "",
+    ] {
+        let input = CString::new(input).unwrap();
+        let by_handle = take(unsafe {
+            parsanol_parg_artifact_parse_recovering(artifact, entry.as_ptr(), input.as_ptr())
+        });
+        let by_envelope = take(unsafe {
+            parsanol_parg_parse_recovering(envelope.as_ptr(), entry.as_ptr(), input.as_ptr())
+        });
+        assert_eq!(
+            by_handle, by_envelope,
+            "the handle's recovery envelope diverges from the envelope door's"
+        );
+        let wire: serde_json::Value =
+            serde_json::from_str(&by_handle).expect("the recovery wire is JSON");
+        assert!(
+            wire.get("ok").is_some() && (wire["ok"] == true || wire.get("error").is_some()),
+            "every recovery envelope carries its verdict: {wire}"
+        );
+
+        // A NULL entry selects the default entry, exactly like the
+        // envelope door's.
+        let by_default = take(unsafe {
+            parsanol_parg_artifact_parse_recovering(artifact, std::ptr::null(), input.as_ptr())
+        });
+        assert_eq!(by_default, by_handle, "NULL entry selects the default");
+    }
+
+    // The resync case really is the partial/error wire, not a silent
+    // success: the spans of the declared policy ride it.
+    let corrupted = CString::new("a=1;b=2;@@junk@@;c=3;d=4;").unwrap();
+    let wire = take(unsafe {
+        parsanol_parg_artifact_parse_recovering(artifact, entry.as_ptr(), corrupted.as_ptr())
+    });
+    let wire: serde_json::Value = serde_json::from_str(&wire).expect("JSON");
+    assert_eq!(wire["ok"], false);
+    assert_eq!(wire["resyncs"][0]["skipped"], "@@junk@@;");
+
+    unsafe { parsanol_parg_artifact_free(artifact) };
+
+    // A NULL handle is a named rejection, never a crash.
+    assert!(unsafe {
+        parsanol_parg_artifact_parse_recovering(
+            std::ptr::null(),
+            entry.as_ptr(),
+            corrupted.as_ptr(),
+        )
+    }
+    .is_null());
+    assert!(
+        take_last_error().contains("non-NULL"),
+        "the NULL contract names itself: {}",
+        unsafe { CStr::from_ptr(parsanol_c_last_error()) }.to_string_lossy()
+    );
+}
+
 fn take_last_error() -> String {
     let ptr = parsanol::ffi::c::parsanol_c_last_error();
     assert!(!ptr.is_null());

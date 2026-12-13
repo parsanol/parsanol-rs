@@ -14,6 +14,7 @@ use parsanol::ffi::c::{
     parsanol_c_last_error, parsanol_c_parse, parsanol_c_parse_len, parsanol_c_register,
     parsanol_c_release, parsanol_mask_free, parsanol_mask_open, parsanol_mask_step,
     parsanol_parg_apply_bindings, parsanol_parg_artifact_parse_and_bind,
+    parsanol_parg_artifact_parse_recovering, parsanol_parg_artifact_parse_with_compatibility,
     parsanol_parg_canonical_json, parsanol_parg_canonical_sha256, parsanol_parg_error,
     parsanol_parg_error_prepared, parsanol_parg_export_text, parsanol_parg_free,
     parsanol_parg_grammar_free, parsanol_parg_grammar_prepare, parsanol_parg_parse,
@@ -122,6 +123,28 @@ mod tests {
         assert!(
             !take_last_error_string().is_empty(),
             "every NULL rejection names itself"
+        );
+        unsafe { parsanol_parg_free(std::ptr::null_mut()) };
+    }
+
+    /// The two artifact-handle parse doors: each is CALLED here, or the
+    /// linker strips it, and the NULL contracts hold — a NULL artifact is a
+    /// named rejection, never a crash.
+    #[test]
+    fn artifact_parse_doors_link_and_reject_nulls() {
+        let null = std::ptr::null();
+        let null_artifact = std::ptr::null::<parsanol::PargArtifact>();
+        assert!(
+            unsafe { parsanol_parg_artifact_parse_recovering(null_artifact, null, null) }.is_null()
+        );
+        assert!(!take_last_error_string().is_empty());
+        assert!(unsafe {
+            parsanol_parg_artifact_parse_with_compatibility(null_artifact, null, null, null)
+        }
+        .is_null());
+        assert!(
+            take_last_error_string().contains("non-NULL"),
+            "a NULL artifact names the contract"
         );
         unsafe { parsanol_parg_free(std::ptr::null_mut()) };
     }
