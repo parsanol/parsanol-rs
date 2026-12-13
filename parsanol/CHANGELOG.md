@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- The leaf table shifts and repairs by binary search (#798 tranche c)
+- Reusable 64 MiB parser worker and artifact-handle compatibility/recovery doors
 - The normative text export through the C ABI, wasm, and the Ruby extension ([#902](https://github.com/parsanol/parsanol-rs/pull/902))
 - Expose RFC 8785 canonical gate and reverse writer through the Ruby Magnus extension
 - The token-width deep surgery keeps identity across chained deletions ([#917](https://github.com/parsanol/parsanol-rs/pull/917))
