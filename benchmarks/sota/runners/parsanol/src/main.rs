@@ -441,9 +441,11 @@ fn incremental_mode(artifact_path: &str, trace_path: &str, source_path: &str) {
             identity_failures += 1;
         }
         // The tier: F = the token-width fast path (one pool write), else
-        // the incumbent (a splice or a full parse).
+        // the incumbent (a splice or a full parse). The 5th column is the
+        // step's own process CPU (ns) — the load-robust per-step read
+        // (2026-12-14 receipt protocol; additive to the 4-column line).
         println!(
-            "{} {} {} {}",
+            "{} {} {} {} {}",
             i + 1,
             ns,
             if incr.spliced_fastpath() > fastpath_before {
@@ -451,7 +453,8 @@ fn incremental_mode(artifact_path: &str, trace_path: &str, source_path: &str) {
             } else {
                 "i"
             },
-            if ok { "identity_ok" } else { "IDENTITY_FAIL" }
+            if ok { "identity_ok" } else { "IDENTITY_FAIL" },
+            cpu_ns
         );
         text = next;
     }
