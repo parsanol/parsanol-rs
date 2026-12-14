@@ -109,6 +109,9 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.7 ([#944](https://github.com/parsanol/parsanol-rs/pull/944))
+- HIR fixed-sequence regexes + empty Str lowering; complete Program 1 census ([#945](https://github.com/parsanol/parsanol-rs/pull/945))
+- The fast-path band — deferred frame edits, scratch reuse, single-pass leaf shift ([#798](https://github.com/parsanol/parsanol-rs/pull/798)) ([#943](https://github.com/parsanol/parsanol-rs/pull/943))
 - HIR fixed-sequence regexes + empty Str lowering; complete Program 1 census ([#945](https://github.com/parsanol/parsanol-rs/pull/945))
 - The fast-path band — deferred frame edits, scratch reuse, single-pass leaf shift ([#798](https://github.com/parsanol/parsanol-rs/pull/798)) ([#943](https://github.com/parsanol/parsanol-rs/pull/943))
 - The leaf table shifts and repairs by binary search (#798 tranche c)
