@@ -8604,14 +8604,13 @@ mod container_record_tests {
 
         // Drive fast-path edits so deferred_frame_edits is non-empty:
         // one-byte type-ins strictly inside certified string leaves.
-        let mut pos1 = text.find("s1\"").expect("string leaf") + 2;
-        for ch in ["9", "8", "7"] {
-            let edit = Edit::new(pos1, 0, 1);
+        let base_pos = text.find("s1\"").expect("string leaf") + 2;
+        for (offset, ch) in ["9", "8", "7"].into_iter().enumerate() {
+            let edit = Edit::new(base_pos + offset, 0, 1);
             let next = edited(&text, &edit, ch);
             inc.parse_with_edit_retained(&next, edit)
                 .expect("fast-path edit");
             text = next;
-            pos1 += 1;
         }
         assert!(inc.spliced_fastpath() > 0, "expected fast-path steps");
         assert!(
