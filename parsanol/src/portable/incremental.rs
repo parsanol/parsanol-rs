@@ -364,6 +364,15 @@ pub struct IncrementalParser<'a> {
     token_fastpath: bool,
     /// Steps the token-width fast path took (the S0 counter).
     spliced_fastpath: usize,
+    /// The edits of the steps the fast path took, not yet registered
+    /// with the memo's frame (the design's stage 6). A fast-path step
+    /// parses nothing, so the frame's registration — the kills, the two
+    /// axis rebuilds, a compaction at the frame's budget — waits for the
+    /// next step that consults the memo, which registers them in order.
+    /// The sequence is the one the immediate path would have made, so
+    /// the frame it produces is identical; the step that parses pays the
+    /// registration (the incumbent's own cost dwarfs it there).
+    deferred_frame_edits: Vec<FrameEdit>,
 
     /// The edit end in NEW coordinates after the shift applied — the
     /// floor above which the parse's FRESH suffix entries stay
@@ -1051,6 +1060,55 @@ fn fastpath_diag() -> bool {
     *ON.get_or_init(|| std::env::var("PARG_FASTPATH_DIAG").is_ok())
 }
 
+/// `PARG_FASTPATH_DIAG=2`: the fast-path step's sub-phase line beside the
+/// refusal trace. [`fastpath_diag`]'s five components each name several
+/// calls; this splits them (the marks splice and the memo's edit
+/// registration, the arena's shift and the table's, the lookup, the
+/// predicate, the patch, the bookkeeping).
+fn fastpath_sub() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("PARG_FASTPATH_DIAG")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok())
+            .is_some_and(|level| level >= 2)
+    })
+}
+
+/// The fast path's sub-phase timers (`PARG_FASTPATH_DIAG=2`), in
+/// microseconds: what [`fastpath_diag`]'s `invalidate`, `shift` and
+/// `try` are made of.
+#[derive(Debug, Default)]
+struct FpSub {
+    /// `earliest_dirty_offset` (the cutoff).
+    cutoff: u128,
+    /// The read-marks splice (`ReadMarks::splice`).
+    marks: u128,
+    /// The memo's lazy edit registration (`DenseCache::begin_edit`).
+    begin_edit: u128,
+    /// The arena's `shift_input_refs`.
+    ashift: u128,
+    /// The leaf table's shift.
+    tshift: u128,
+    /// The table lookup and the lazy producer pairing.
+    lookup: u128,
+    /// The predicate (`refusal` + `plan`: the diag trace runs it twice).
+    pred: u128,
+    /// The next-boundary coherence (N).
+    nex: u128,
+    /// The patch: the pool write and the arena's input copy.
+    patch: u128,
+    /// The bookkeeping: the item-bound shift and the root clone.
+    bounds: u128,
+}
+
+impl FpSub {
+    #[inline]
+    fn add(field: &mut u128, elapsed: std::time::Duration) {
+        *field += elapsed.as_micros();
+    }
+}
+
 thread_local! {
     static DIAG_WALK_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1713,6 +1771,11 @@ fn edit_recorded_items(
 /// instead of growing without bound across an edit session.
 const OUTPUT_ARENA_BUDGET: usize = 64 * 1024 * 1024;
 
+/// The deferred frame registrations a session holds before it registers
+/// them on the fast-path step itself (the memo's frame keeps at most 32
+/// edits before it re-keys, so a longer log buys nothing).
+const DEFERRED_FRAME_EDITS_MAX: usize = 32;
+
 /// Walk the previous tree through `steps`, collecting each container
 /// node before descending — the surgery's backward map. Named checks
 /// the hash key; Sequence takes slot `index + 1` (tagged arrays);
@@ -1844,6 +1907,7 @@ impl<'a> IncrementalParser<'a> {
             leaf_table_exact: false,
             token_fastpath: !std::env::var("PARG_NO_TOKEN_FASTPATH").is_ok(),
             spliced_fastpath: 0,
+            deferred_frame_edits: Vec::new(),
             applied_suffix_floor: usize::MAX,
             path_chain: Vec::new(),
             leaf_stash: Vec::new(),
@@ -1924,6 +1988,7 @@ impl<'a> IncrementalParser<'a> {
             leaf_table_exact: false,
             token_fastpath: !std::env::var("PARG_NO_TOKEN_FASTPATH").is_ok(),
             spliced_fastpath: 0,
+            deferred_frame_edits: Vec::new(),
             applied_suffix_floor: usize::MAX,
             path_chain: Vec::new(),
             leaf_stash: Vec::new(),
@@ -1948,6 +2013,7 @@ impl<'a> IncrementalParser<'a> {
         // document's tail, so nothing before an edit would ever be
         // retained).
         self.cache = DenseCache::for_input(input.len(), self.grammar.atom_count());
+        self.deferred_frame_edits.clear();
         self.snapshot_arena = AstArena::new();
         self.dirty_tracker.clear();
         self.prev_input_len = 0;
@@ -1980,6 +2046,8 @@ impl<'a> IncrementalParser<'a> {
         root_atom: u16,
         input_len_changed: bool,
         input_len: usize,
+        mut sub: Option<&mut FpSub>,
+        defer: bool,
     ) {
         let Some((edit_end_old, delta)) = self.pending_shift.take() else {
             return;
@@ -1988,24 +2056,44 @@ impl<'a> IncrementalParser<'a> {
         self.last_edit = Some((cutoff, edit_end_old, delta));
         // The marks splice with the memo keys: the replaced span resets
         // (its bytes are new), the byte-identical suffix shifts.
+        let __t = sub.as_ref().map(|_| std::time::Instant::now());
         if let Some(marks) = &mut self.read_marks {
             marks.splice(cutoff, edit_end_old as usize, delta);
+        }
+        if let (Some(sub), Some(__t)) = (sub.as_deref_mut(), __t) {
+            FpSub::add(&mut sub.marks, __t.elapsed());
         }
         if self.lazy_frame {
             // The lazy frame: the table keeps its keys, the edit
             // registers its span and its kills; the eager re-key runs
             // at the frame's budget.
-            self.cache.begin_edit(
-                FrameEdit {
-                    cutoff: cutoff as u32,
-                    end_old: edit_end_old,
-                    delta,
-                    input_len,
-                    input_len_changed,
-                    kill_to_end: false,
-                },
-                root_atom,
-            );
+            let edit = FrameEdit {
+                cutoff: cutoff as u32,
+                end_old: edit_end_old,
+                delta,
+                input_len,
+                input_len_changed,
+                kill_to_end: false,
+            };
+            if defer {
+                // The step may take the fast path and parse nothing: the
+                // registration waits for the step that does consult the
+                // memo. The log stays bounded -- at the frame's own edit
+                // budget it is registered here.
+                if self.deferred_frame_edits.len() >= DEFERRED_FRAME_EDITS_MAX {
+                    self.register_deferred_frame_edits();
+                }
+                self.deferred_frame_edits.push(edit);
+                return;
+            }
+            let __t = sub.as_ref().map(|_| std::time::Instant::now());
+            // An immediate registration must not jump the queue: the
+            // fast path's unregistered edits precede it.
+            self.register_deferred_frame_edits();
+            self.cache.begin_edit(edit, root_atom);
+            if let (Some(sub), Some(__t)) = (sub, __t) {
+                FpSub::add(&mut sub.begin_edit, __t.elapsed());
+            }
             return;
         }
         // One compaction pass (fate + key shift together), one slot
@@ -2020,6 +2108,20 @@ impl<'a> IncrementalParser<'a> {
         );
     }
 
+    /// The edits the fast path took, registered with the memo's frame in
+    /// the order they happened (a no-op when the log is empty). Called
+    /// wherever a step is about to consult the memo — never on the
+    /// fast-path step itself, which is the point.
+    fn register_deferred_frame_edits(&mut self) {
+        if self.deferred_frame_edits.is_empty() {
+            return;
+        }
+        let root_atom = self.grammar.root as u16;
+        for edit in self.deferred_frame_edits.drain(..) {
+            self.cache.begin_edit(edit, root_atom);
+        }
+    }
+
     /// The no-shift edit's invalidation: every entry ending at or after
     /// the edit dies (the suffix included), the root at 0 too when the
     /// input length changed. On the frame this is a kill without a
@@ -2031,6 +2133,10 @@ impl<'a> IncrementalParser<'a> {
         input_len_changed: bool,
         input_len: usize,
     ) {
+        // A no-shift edit can follow fast-path steps whose edits are
+        // still unregistered: the kill's frame coordinates are only
+        // correct on top of them, in order.
+        self.register_deferred_frame_edits();
         if self.lazy_frame {
             self.cache.begin_edit(
                 FrameEdit {
@@ -2075,7 +2181,14 @@ impl<'a> IncrementalParser<'a> {
         // The surviving window is position-stable, so it replays
         // correctly.
         if self.pending_shift.is_some() {
-            self.retain_suffix_shift(cutoff, root_atom, input_len_changed, input.len());
+            self.retain_suffix_shift(
+                cutoff,
+                root_atom,
+                input_len_changed,
+                input.len(),
+                None,
+                false,
+            );
         } else {
             self.applied_suffix_floor = usize::MAX;
             self.last_edit = None;
@@ -2417,10 +2530,18 @@ impl<'a> IncrementalParser<'a> {
     /// keeps its handle); the bookkeeping moves the item bounds above
     /// the edit, which a parse would have re-recorded. `None` is a
     /// refusal -- nothing was written -- and the incumbent decides.
-    fn try_fastpath(&mut self, input: &str, es: usize, ee: usize, delta: i64) -> Option<AstNode> {
+    fn try_fastpath(
+        &mut self,
+        input: &str,
+        es: usize,
+        ee: usize,
+        delta: i64,
+        mut sub: Option<&mut FpSub>,
+    ) -> Option<AstNode> {
         if !self.cert.fastpath_ok() {
             return None;
         }
+        let __lookup_t = sub.as_ref().map(|_| std::time::Instant::now());
         let index = self.leaf_table.row_index_at(es as u32)?;
         // A kernel leaf the stash names by a different decomposition (the
         // trace: content + closing quote from a regular derivation, while
@@ -2453,6 +2574,10 @@ impl<'a> IncrementalParser<'a> {
             old_length: ee - es,
             delta,
         };
+        if let (Some(sub), Some(__t)) = (sub.as_deref_mut(), __lookup_t) {
+            FpSub::add(&mut sub.lookup, __t.elapsed());
+        }
+        let __pred_t = sub.as_ref().map(|_| std::time::Instant::now());
         if fastpath_diag() {
             if let Some(reason) = crate::portable::token_fastpath::refusal(
                 &self.grammar,
@@ -2577,6 +2702,10 @@ impl<'a> IncrementalParser<'a> {
             edit,
             &self.span_specs,
         )?;
+        if let (Some(sub), Some(__t)) = (sub.as_deref_mut(), __pred_t) {
+            FpSub::add(&mut sub.pred, __t.elapsed());
+        }
+        let __nex_t = sub.as_ref().map(|_| std::time::Instant::now());
         // N: the edited row's slot and the next row's each hold a leaf
         // at the offset the table names (a stale slot after a
         // compaction, or a diverged table, refuses here).
@@ -2585,27 +2714,39 @@ impl<'a> IncrementalParser<'a> {
         let coherent = |row: crate::portable::token_leaf::LeafRow| {
             self.output_arena.leaf_offset(row.slot) == Some(row.offset)
         };
-        if !coherent(row) || next.is_some_and(|next| !coherent(next)) {
+        let coherent_own = coherent(row);
+        let coherent_next = next.map(&coherent);
+        if let (Some(sub), Some(__t)) = (sub.as_deref_mut(), __nex_t) {
+            FpSub::add(&mut sub.nex, __t.elapsed());
+        }
+        if !coherent_own || coherent_next.is_some_and(|ok| !ok) {
             if fastpath_diag() {
                 eprintln!(
-                    "FASTPATH-REFUSE es={es} delta={delta} N:slot own={:?} next={:?}",
-                    coherent(row),
-                    next.map(|next| coherent(next))
+                    "FASTPATH-REFUSE es={es} delta={delta} N:slot own={coherent_own:?} next={coherent_next:?}"
                 );
             }
             return None;
         }
         // The patch.
+        let __patch_t = sub.as_ref().map(|_| std::time::Instant::now());
         if !self.output_arena.set_leaf_length(plan.slot, plan.length) {
             return None;
         }
         self.output_arena.set_input(input.to_owned());
+        if let (Some(sub), Some(__t)) = (sub.as_deref_mut(), __patch_t) {
+            FpSub::add(&mut sub.patch, __t.elapsed());
+        }
+        let __bounds_t = sub.as_ref().map(|_| std::time::Instant::now());
         // The bookkeeping.
         self.leaf_table.set_length_at(index, plan.length);
         self.shift_item_bounds(es, ee, delta);
         self.spliced_fastpath += 1;
         self.dirty_tracker.clear();
-        self.last_root.clone()
+        let root = self.last_root.clone();
+        if let (Some(sub), Some(__t)) = (sub, __bounds_t) {
+            FpSub::add(&mut sub.bounds, __t.elapsed());
+        }
+        root
     }
 
     /// The fast path's bookkeeping: the items' bounds at or above an
@@ -3045,11 +3186,17 @@ impl<'a> IncrementalParser<'a> {
 
         __guard_us = __inv_t0.elapsed().as_micros();
         let __p0 = std::time::Instant::now();
+        // The fast path's sub-phase timers (`PARG_FASTPATH_DIAG=2`).
+        let mut fp_sub = fastpath_sub().then(FpSub::default);
         let before = self.cache.len();
+        let __cutoff_t = fp_sub.as_ref().map(|_| std::time::Instant::now());
         let cutoff = if fresh {
             // First (or cold) parse: no edit invalidated anything. A
             // fresh document history resets the read marks with it.
             self.cache = DenseCache::for_input(input.len(), self.grammar.atom_count());
+            // The cache the deferred registrations were for is gone with
+            // its frame: the new history starts clean.
+            self.deferred_frame_edits.clear();
             self.dirty_tracker.clear();
             self.prev_input_len = 0;
             self.read_marks = Some(crate::portable::read_marks::ReadMarks::new(input.len()));
@@ -3057,6 +3204,9 @@ impl<'a> IncrementalParser<'a> {
         } else {
             earliest_dirty_offset(&self.dirty_tracker)
         };
+        if let (Some(sub), Some(__t)) = (fp_sub.as_mut(), __cutoff_t) {
+            FpSub::add(&mut sub.cutoff, __t.elapsed());
+        }
         let root_atom = self.grammar.root as u16;
         let old_len = self.prev_input_len;
         let input_len_changed = self.prev_input_len != input.len();
@@ -3068,7 +3218,14 @@ impl<'a> IncrementalParser<'a> {
             // Nothing to invalidate: seal the parse tail only.
             self.cache.seal_retained();
         } else if self.pending_shift.is_some() {
-            self.retain_suffix_shift(cutoff, root_atom, input_len_changed, input.len());
+            self.retain_suffix_shift(
+                cutoff,
+                root_atom,
+                input_len_changed,
+                input.len(),
+                fp_sub.as_mut(),
+                true,
+            );
         } else {
             self.applied_suffix_floor = usize::MAX;
             self.last_edit = None;
@@ -3192,8 +3349,15 @@ impl<'a> IncrementalParser<'a> {
             if delta != 0 {
                 let __t = std::time::Instant::now();
                 self.output_arena.shift_input_refs(cutoff as u32, delta);
+                if let (Some(sub), Some(__a)) = (fp_sub.as_mut(), Some(__t)) {
+                    FpSub::add(&mut sub.ashift, __a.elapsed());
+                }
+                let __t2 = fp_sub.as_ref().map(|_| std::time::Instant::now());
                 if self.token_fastpath && self.leaf_table_exact {
                     self.leaf_table.shift(cutoff as u32, delta);
+                }
+                if let (Some(sub), Some(__b)) = (fp_sub.as_mut(), __t2) {
+                    FpSub::add(&mut sub.tshift, __b.elapsed());
                 }
                 __shift_us = __t.elapsed().as_micros();
                 if phases_level() == 3 {
@@ -3224,7 +3388,9 @@ impl<'a> IncrementalParser<'a> {
         if self.token_fastpath && single_region && !fresh && self.leaf_table_exact {
             if let Some((es, ee, delta)) = self.last_edit {
                 let __t = std::time::Instant::now();
-                if let Some(root) = self.try_fastpath(input, es, ee as usize, delta) {
+                if let Some(root) =
+                    self.try_fastpath(input, es, ee as usize, delta, fp_sub.as_mut())
+                {
                     if fastpath_diag() {
                         eprintln!(
                             "FASTPATH-STEP total={}us guard={}us compact={}us invalidate={}us try={}us shift={}us es={es} delta={delta}",
@@ -3234,6 +3400,21 @@ impl<'a> IncrementalParser<'a> {
                             __p0.elapsed().as_micros(),
                             __t.elapsed().as_micros(),
                             __shift_us
+                        );
+                    }
+                    if let Some(sub) = fp_sub.as_ref() {
+                        eprintln!(
+                            "FASTPATH-SUB cutoff={} marks={} begin_edit={} | ashift={} tshift={} | lookup={} pred={} nex={} patch={} bounds={} | es={es} delta={delta}",
+                            sub.cutoff,
+                            sub.marks,
+                            sub.begin_edit,
+                            sub.ashift,
+                            sub.tshift,
+                            sub.lookup,
+                            sub.pred,
+                            sub.nex,
+                            sub.patch,
+                            sub.bounds
                         );
                     }
                     if phases_level() >= 1 {
@@ -3252,6 +3433,9 @@ impl<'a> IncrementalParser<'a> {
             // is never consulted.
             self.leaf_table_exact = false;
         }
+        // The incumbent consults the memo from here on: the edits the
+        // fast path took register now, in order, before the first lookup.
+        self.register_deferred_frame_edits();
         let __invalidate_us = __p0.elapsed().as_micros();
         let __p1 = std::time::Instant::now();
         let mut __probe_us: u128 = 0;
@@ -5510,6 +5694,8 @@ impl<'a> IncrementalParser<'a> {
     /// Clear all cached state
     pub fn clear(&mut self) {
         self.cache.clear();
+        self.deferred_frame_edits.clear();
+        self.leaf_table_exact = false;
         self.snapshot_arena = AstArena::new();
         self.output_arena = AstArena::new();
         self.last_root = None;
@@ -8405,5 +8591,79 @@ mod container_record_tests {
             }
             text = next;
         }
+    }
+
+    #[test]
+    fn deferred_frame_edits_flush_before_no_shift_and_clear() {
+        let grammar = string_list_grammar();
+        let base: String = (0..60).map(|i| format!("\"s{i}\",")).collect();
+        let mut text = base.clone();
+        let mut inc = IncrementalParser::owned(grammar.clone());
+        inc.set_token_fastpath(true);
+        inc.parse_retained(&text).expect("initial parse");
+
+        // Drive fast-path edits so deferred_frame_edits is non-empty:
+        // one-byte type-ins strictly inside certified string leaves.
+        let base_pos = text.find("s1\"").expect("string leaf") + 2;
+        for (offset, ch) in ["9", "8", "7"].into_iter().enumerate() {
+            let edit = Edit::new(base_pos + offset, 0, 1);
+            let next = edited(&text, &edit, ch);
+            inc.parse_with_edit_retained(&next, edit)
+                .expect("fast-path edit");
+            text = next;
+        }
+        assert!(inc.spliced_fastpath() > 0, "expected fast-path steps");
+        assert!(
+            !inc.deferred_frame_edits.is_empty(),
+            "expected pending deferred frame edits"
+        );
+
+        // Two disjoint edits bypass single-region suffix shift and
+        // enter prune_no_shift.
+        let a_needle = "\"s1987\",";
+        let b_needle = "\"s45\",";
+        let p_a = text.find(a_needle).expect("first edited leaf");
+        let p_b = text.rfind(b_needle).expect("second leaf");
+        assert!(p_b > p_a + a_needle.len());
+        let mut next = text.clone();
+        next.replace_range(p_b..p_b + b_needle.len(), "\"s45-4321\",");
+        next.replace_range(p_a..p_a + a_needle.len(), "\"xy\",");
+        let edits = [
+            Edit::new(p_a, a_needle.len(), 5),
+            Edit::new(p_b, b_needle.len(), 11),
+        ];
+        inc.parse_with_edits_retained(&next, &edits)
+            .expect("multi-region parse after deferred fast-path edits");
+        assert!(inc.deferred_frame_edits.is_empty());
+        let mut identity = Vec::new();
+        signature(
+            &inc.output_arena,
+            inc.last_root.as_ref().expect("retained root"),
+            &next,
+            &mut identity,
+        );
+        assert_eq!(cold_signature(&grammar, &next).ok(), Some(identity));
+
+        // Drive another fast-path edit, then clear() must drop any
+        // deferred edits.
+        let edit = Edit::new(p_a + 2, 0, 1);
+        let next2 = edited(&next, &edit, "5");
+        inc.parse_with_edit_retained(&next2, edit)
+            .expect("post-no-shift edit");
+        assert!(
+            !inc.deferred_frame_edits.is_empty(),
+            "expected deferred edit before clear"
+        );
+        inc.clear();
+        assert!(inc.deferred_frame_edits.is_empty());
+        inc.parse_retained(&base).expect("re-parse after clear");
+        let mut cleared_id = Vec::new();
+        signature(
+            &inc.output_arena,
+            inc.last_root.as_ref().expect("root after clear"),
+            &base,
+            &mut cleared_id,
+        );
+        assert_eq!(cold_signature(&grammar, &base).ok(), Some(cleared_id));
     }
 }

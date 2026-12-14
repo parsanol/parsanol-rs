@@ -48,10 +48,27 @@ impl PieceShift {
     /// that holds from `pos` on — sorted by position; the later of two
     /// breakpoints at one position wins.
     fn build(points: &[(u32, i32)], axis_len: u32) -> Self {
+        let mut out = Self {
+            base: Vec::new(),
+            off: Vec::new(),
+            splits: Vec::new(),
+        };
+        out.refill(points, axis_len);
+        out
+    }
+
+    /// [`Self::build`] over buffers the axis already owns. A rebuild was
+    /// three allocations (and three frees of the axis it replaced) per
+    /// axis per keystroke — on the fast path every one of them is a cold
+    /// allocator round trip and a cold block the step then reads.
+    fn refill(&mut self, points: &[(u32, i32)], axis_len: u32) {
         let n = Self::buckets(axis_len).max(2);
-        let mut base = Vec::with_capacity(n);
-        let mut off = Vec::with_capacity(n + 1);
-        let mut splits = Vec::with_capacity(points.len());
+        self.base.clear();
+        self.off.clear();
+        self.splits.clear();
+        self.base.reserve(n);
+        self.off.reserve(n + 1);
+        self.splits.reserve(points.len());
         // The value holding at a bucket's start is the last breakpoint
         // at or before it — carried across buckets that hold none.
         let mut current = 0i32;
@@ -62,18 +79,17 @@ impl PieceShift {
                 current = points[pi].1;
                 pi += 1;
             }
-            base.push(current);
-            off.push(splits.len() as u32);
+            self.base.push(current);
+            self.off.push(self.splits.len() as u32);
             let mut prev = current;
             while pi < points.len() && points[pi].0 < start + BUCKET {
-                splits.push((points[pi].0, points[pi].1 - prev));
+                self.splits.push((points[pi].0, points[pi].1 - prev));
                 prev = points[pi].1;
                 pi += 1;
             }
             current = prev;
         }
-        off.push(splits.len() as u32);
-        Self { base, off, splits }
+        self.off.push(self.splits.len() as u32);
     }
 
     #[inline]
@@ -209,6 +225,11 @@ pub(super) struct EditFrame {
     /// input-length change.
     root_atom: u16,
     opened_len: usize,
+    /// [`Self::rebuild`]'s scratch: the records in the axis's own order,
+    /// and the breakpoints. Refilled per edit, never reallocated once
+    /// grown (the frame is bounded at `FRAME_EDITS` records).
+    sorted: Vec<EditRec>,
+    points: Vec<(u32, i32)>,
 }
 
 impl EditFrame {
@@ -228,6 +249,8 @@ impl EditFrame {
             frame_len,
             root_atom: 0,
             opened_len: entries_len,
+            sorted: Vec::new(),
+            points: Vec::new(),
         }
     }
 
@@ -348,44 +371,56 @@ impl EditFrame {
         // the later record's nearer end mapped every position past the
         // point into the dead interval, and an entry stored there read
         // back shifted.
-        let mut by_cur: Vec<EditRec> = self.edits.clone();
-        by_cur.sort_by_key(|r| (r.c, r.e_new, r.e_f));
-        let mut points: Vec<(u32, i32)> = Vec::with_capacity(3 * by_cur.len() + 1);
-        points.push((0, 0));
-        for r in &by_cur {
+        //
+        // The sort copies and the breakpoint lists are the frame's own
+        // scratch, refilled per edit: a per-keystroke clone of the
+        // records plus two fresh point lists were five of the step's
+        // allocations, and both axes then replaced three more each.
+        self.sorted.clear();
+        self.sorted.extend_from_slice(&self.edits);
+        self.sorted.sort_by_key(|r| (r.c, r.e_new, r.e_f));
+        self.points.clear();
+        self.points.reserve(3 * self.sorted.len() + 1);
+        self.points.push((0, 0));
+        for r in &self.sorted {
             let (l_old, l_new) = (r.l_old(), r.l_new());
             // A replaced span (never a pure insertion: its frame
             // interval is empty) maps linearly over its old interval.
             if l_old > 0 && l_new > 0 {
-                points.push((r.c, r.c_f as i32 - r.c as i32));
+                self.points.push((r.c, r.c_f as i32 - r.c as i32));
             }
             if l_new > l_old {
                 // The insertion's excess lives in the overflow arena.
-                points.push((r.c + l_old, r.ov as i32 - (r.c + l_old) as i32));
+                self.points
+                    .push((r.c + l_old, r.ov as i32 - (r.c + l_old) as i32));
             }
             // The plain area after the region resumes at the old end.
-            points.push((r.e_new, r.e_f as i32 - r.e_new as i32));
+            self.points.push((r.e_new, r.e_f as i32 - r.e_new as i32));
         }
-        points.sort_by_key(|p| p.0);
-        self.to_frame = PieceShift::build(&points, (input_len + 1).max(self.high_water));
+        self.points.sort_by_key(|p| p.0);
+        let axis_len = (input_len + 1).max(self.high_water);
+        self.to_frame.refill(&self.points, axis_len);
 
-        let mut by_frame: Vec<EditRec> = self.edits.clone();
-        by_frame.sort_by_key(|r| (r.c_f, r.e_f));
-        let mut points: Vec<(u32, i32)> = Vec::with_capacity(3 * by_frame.len() + 1);
-        points.push((0, 0));
-        for r in &by_frame {
+        self.sorted.clear();
+        self.sorted.extend_from_slice(&self.edits);
+        self.sorted.sort_by_key(|r| (r.c_f, r.e_f));
+        self.points.clear();
+        self.points.reserve(3 * self.sorted.len() + 1);
+        self.points.push((0, 0));
+        for r in &self.sorted {
             let (l_old, l_new) = (r.l_old(), r.l_new());
             // The old interval's live prefix maps into the new span.
             if l_old > 0 && l_new > 0 {
-                points.push((r.c_f, r.c as i32 - r.c_f as i32));
+                self.points.push((r.c_f, r.c as i32 - r.c_f as i32));
             }
             if l_new > l_old {
-                points.push((r.ov, (r.c + l_old) as i32 - r.ov as i32));
+                self.points.push((r.ov, (r.c + l_old) as i32 - r.ov as i32));
             }
-            points.push((r.e_f, r.e_new as i32 - r.e_f as i32));
+            self.points.push((r.e_f, r.e_new as i32 - r.e_f as i32));
         }
-        points.sort_by_key(|p| p.0);
-        self.to_cur = PieceShift::build(&points, self.high_water + 1);
+        self.points.sort_by_key(|p| p.0);
+        let axis_len = self.high_water + 1;
+        self.to_cur.refill(&self.points, axis_len);
     }
 
     /// Current -> frame.
