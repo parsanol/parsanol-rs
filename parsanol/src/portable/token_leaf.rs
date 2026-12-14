@@ -73,7 +73,6 @@ impl Default for LeafTable {
 /// Pending shifts kept before a materialization (each lookup applies
 /// them per probe; a materialization is one O(rows) pass).
 const PENDING_MAX: usize = 4;
-
 /// A stretch of rows, `[lo, hi)`, and how far it moves.
 type Stretch = (usize, usize, usize);
 
@@ -199,13 +198,70 @@ impl LeafTable {
         self.pending.push((stale_start, delta));
     }
 
-    /// Apply the pending shifts to the rows. Over sorted rows a shift
-    /// touches only the suffix it moves; the first shift that could
-    /// take a row below zero composes with the rest instead, and every
-    /// row compares (the scan clamps once, after all the shifts).
+    /// Apply the pending shifts to the rows.
+    ///
+    /// A batch of insertions composes: every one of its shifts moves a
+    /// suffix up, so the map is MONOTONE and the preimage of each shift's
+    /// "at or past the cutoff" is a suffix of the STORED offsets -- the
+    /// batch becomes one ascending breakpoint list, and the pass is a
+    /// merge (the rows and the breakpoints advance together) instead of
+    /// one suffix walk per shift. Nothing can dip below zero, so the
+    /// batch's single clamp is a no-op and the composition is the
+    /// per-shift one exactly.
+    ///
+    /// A batch with a deletion keeps the per-shift suffix walk: that map
+    /// is not monotone (the rows inside the deleted bytes move below the
+    /// row before them), and the first shift that could take a row below
+    /// zero composes with the rest instead, every row comparing (the scan
+    /// clamps once, after all the shifts).
     fn materialize(&mut self) {
         let pending = std::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            return;
+        }
         let mut sorted = self.sorted();
+        if sorted && pending.iter().all(|&(_, d)| d >= 0) {
+            // The batch as breakpoints on the stored axis: per region
+            // `[lower, b)` the shifted offset is `o + shift so far`, so
+            // a shift's own breakpoint is the first region holding
+            // `max(lower, cutoff - shift)`.
+            let mut points = [(0u32, 0i64); PENDING_MAX];
+            let mut n = 0usize;
+            for &(cutoff, delta) in &pending {
+                let target = cutoff as i64;
+                let mut shift = 0i64;
+                let mut lower = 0i64;
+                let mut at = n;
+                let mut point = 0u32;
+                for (i, &(b, d)) in points[..n].iter().enumerate() {
+                    let candidate = (target - shift).max(lower);
+                    if candidate < b as i64 {
+                        at = i;
+                        point = candidate as u32;
+                        break;
+                    }
+                    shift += d;
+                    lower = b as i64;
+                }
+                if at == n {
+                    point = (target - shift).max(lower).max(0) as u32;
+                }
+                points.copy_within(at..n, at + 1);
+                points[at] = (point, delta);
+                n += 1;
+            }
+            let mut at = 0usize;
+            let mut shift = 0i64;
+            for row in &mut self.rows {
+                while at < n && points[at].0 <= row.offset {
+                    shift += points[at].1;
+                    at += 1;
+                }
+                row.offset = (row.offset as i64 + shift) as u32;
+            }
+            // A monotone map keeps the rows' order: the claim stands.
+            return;
+        }
         let mut k = 0usize;
         while let Some(&(cutoff, delta)) = pending.get(k) {
             let start = if sorted {
