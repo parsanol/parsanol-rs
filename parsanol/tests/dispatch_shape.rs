@@ -157,12 +157,29 @@ fn dispatch_count(program: &Program) -> usize {
     n
 }
 
+fn deterministic_table_count(program: &Program) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while let Some(instr) = program.get_instruction(i) {
+        if matches!(
+            instr,
+            Instruction::ByteDispatch { .. } | Instruction::LrRun { .. }
+        ) {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
 /// A disjoint multi-branch value-style choice dispatches — at statement
 /// level AND inside a repetition (rs#574 slice 2: the single-byte
 /// per-char shape that made in-rep dispatch 18x slower on json ws
 /// merges to a charset before eligibility ever runs, so what dispatches
 /// inside reps = exactly the multi-byte-branched choices the table
-/// wins; re-measured -20.6% on the json corpus).
+/// wins; re-measured -20.6% on the json corpus). Rules whose whole
+/// graph lowers cleanly promote further to LrRun (deterministic table
+/// dispatch over the full rule).
 #[test]
 fn dispatch_survives_repetition_depth() {
     let value = "grammar Shape version \"1.0.0\" edition 2 {
@@ -172,8 +189,8 @@ fn dispatch_survives_repetition_depth() {
 }";
     let program = compile_program(value);
     assert!(
-        dispatch_count(&program) >= 1,
-        "the statement-level disjoint choice must lower to ByteDispatch"
+        deterministic_table_count(&program) >= 1,
+        "the statement-level disjoint choice must lower to deterministic table dispatch (ByteDispatch or LrRun)"
     );
 
     let repeated = "grammar Shape version \"1.0.0\" edition 2 {
@@ -182,7 +199,7 @@ fn dispatch_survives_repetition_depth() {
 }";
     let program = compile_program(repeated);
     assert!(
-        dispatch_count(&program) >= 1,
+        deterministic_table_count(&program) >= 1,
         "the multi-byte-branched choice inside a repetition dispatches (the charset merge absorbed the per-char shape)"
     );
 
@@ -200,7 +217,8 @@ fn dispatch_survives_repetition_depth() {
 }
 
 /// Case-insensitive literals (?i:... -> Concat of folded classes) are
-/// provable first sets, so they participate in dispatch analysis.
+/// provable first sets, so they participate in deterministic table
+/// dispatch (ByteDispatch or promoted LrRun).
 #[test]
 fn case_folded_literals_are_provable_first_sets() {
     let source = "grammar Shape version \"1.0.0\" edition 2 {
@@ -209,7 +227,7 @@ fn case_folded_literals_are_provable_first_sets() {
 }";
     let program = compile_program(source);
     assert!(
-        dispatch_count(&program) >= 1,
+        deterministic_table_count(&program) >= 1,
         "case-folded literal branches are disjoint non-nullable and must dispatch"
     );
 }

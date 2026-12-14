@@ -3517,6 +3517,330 @@ mod tests {
         assert!(sites_total > 0, "the survey saw no loop sites");
     }
 
+    /// Program 1's rule-site census (PLAN-2027): every Named rule over the
+    /// in-repo grammars (the conformance corpus, the SOTA json artifact)
+    /// and the fleet artifacts, by the strictest construction that lowers
+    /// it. A refused site's class is the lowering's OWN refusal reason and
+    /// its first refusing atom — the residue table the routing tail reads.
+    /// `PARG_SURVEY_DIAG=1` prints each refused site with the refusing
+    /// atom's shape.
+    #[test]
+    fn lr_routing_tail_census() {
+        use std::path::{Path, PathBuf};
+        fn atom_kind(grammar: &Grammar, idx: usize) -> &'static str {
+            match grammar.get_atom(idx) {
+                Some(Atom::Str { pattern }) if pattern.is_empty() => "empty-str",
+                Some(Atom::Sequence { atoms }) if atoms.is_empty() => "empty-sequence",
+                Some(Atom::Alternative { atoms }) if atoms.is_empty() => "empty-alternative",
+                Some(Atom::Str { .. }) | Some(Atom::Re { .. }) => "terminal",
+                Some(Atom::Sequence { .. }) => "sequence",
+                Some(Atom::Alternative { .. }) => "alternative",
+                Some(Atom::Repetition { .. }) => "repetition",
+                Some(Atom::Named { .. }) => "named",
+                Some(Atom::Entity { .. }) => "entity",
+                Some(Atom::Lookahead { positive, .. }) => {
+                    if *positive {
+                        "lookahead"
+                    } else {
+                        "neg-lookahead"
+                    }
+                }
+                Some(Atom::Lookbehind { .. }) => "lookbehind",
+                Some(Atom::Cut) => "cut",
+                Some(Atom::Ignore { .. }) => "ignore",
+                Some(Atom::Trivia { .. }) => "trivia",
+                Some(Atom::TriviaCapture { .. }) => "trivia-capture",
+                Some(Atom::Constant { .. }) => "constant",
+                Some(Atom::Capture { .. }) => "capture",
+                Some(Atom::Scope { .. }) => "scope",
+                Some(Atom::Dynamic { .. }) => "dynamic",
+                Some(Atom::Custom { .. }) => "custom",
+                Some(Atom::CustomRef { .. }) => "custom-ref",
+                Some(Atom::StateSet { .. }) => "state-set",
+                Some(Atom::StateMatch { .. }) => "state-match",
+                Some(Atom::StateSwitch { .. }) => "state-switch",
+                _ => "unknown",
+            }
+        }
+        // The atom kinds the lowering has no arm for, anywhere in the
+        // rule's closure (every child edge walked — a wrapper the
+        // lowering refuses hides its own children from it).
+        fn unsupported_kinds(
+            grammar: &Grammar,
+            idx: usize,
+            seen: &mut std::collections::HashSet<usize>,
+            out: &mut std::collections::BTreeSet<&'static str>,
+        ) {
+            if !seen.insert(idx) {
+                return;
+            }
+            let children: Vec<usize> = match grammar.get_atom(idx) {
+                Some(Atom::Sequence { atoms }) | Some(Atom::Alternative { atoms }) => atoms.clone(),
+                Some(Atom::Repetition { atom, .. })
+                | Some(Atom::Named { atom, .. })
+                | Some(Atom::Entity { atom })
+                | Some(Atom::Lookahead { atom, .. })
+                | Some(Atom::Ignore { atom })
+                | Some(Atom::Trivia { atom })
+                | Some(Atom::TriviaCapture { atom, .. })
+                | Some(Atom::Capture { atom, .. })
+                | Some(Atom::Scope { atom }) => vec![*atom],
+                Some(Atom::StateSet { expr, .. }) => expr.iter().copied().collect(),
+                _ => Vec::new(),
+            };
+            for child in children {
+                unsupported_kinds(grammar, child, seen, out);
+            }
+            let supported = match grammar.get_atom(idx) {
+                Some(Atom::Str { .. })
+                | Some(Atom::Re { .. })
+                | Some(Atom::Named { .. })
+                | Some(Atom::Entity { .. }) => true,
+                Some(Atom::Sequence { atoms }) | Some(Atom::Alternative { atoms }) => {
+                    !atoms.is_empty()
+                }
+                Some(Atom::Repetition { .. }) => true,
+                _ => false,
+            };
+            if !supported {
+                out.insert(atom_kind(grammar, idx));
+            }
+        }
+        fn load_dir(dir: &Path, set: &str, out: &mut Vec<(String, Grammar)>) {
+            let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+                .expect("artifact dir")
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+                .collect();
+            paths.sort();
+            for path in paths {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("?")
+                    .to_string();
+                let Ok(artifact) = crate::PargArtifact::from_path(&path) else {
+                    continue;
+                };
+                let entries = artifact.entry_names();
+                let mut loaded = 0;
+                for entry in entries {
+                    if let Ok(grammar) = artifact.grammar(entry) {
+                        out.push((format!("{set}/{stem}:{entry}"), grammar));
+                        loaded += 1;
+                    }
+                }
+                if loaded == 0 {
+                    eprintln!("CENSUS skip {set}/{stem}: no loadable entry");
+                }
+            }
+        }
+        fn load_file(path: &Path, set: &str, out: &mut Vec<(String, Grammar)>) {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("?")
+                .to_string();
+            let Ok(artifact) = crate::PargArtifact::from_path(path) else {
+                panic!("{} does not load", path.display());
+            };
+            for entry in artifact.entry_names() {
+                out.push((
+                    format!("{set}/{stem}:{entry}"),
+                    artifact.grammar(entry).expect("entry grammar"),
+                ));
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let mut grammars: Vec<(String, Grammar)> = Vec::new();
+        let mut sets: Vec<(&str, usize)> = Vec::new();
+        let conformance = root.join("corpus").join("conformance");
+        assert!(
+            conformance.is_dir(),
+            "the conformance corpus ships with the workspace"
+        );
+        let before = grammars.len();
+        load_dir(&conformance, "conformance", &mut grammars);
+        sets.push(("conformance", grammars.len() - before));
+        let before = grammars.len();
+        load_file(
+            &root
+                .join("benchmarks")
+                .join("sota")
+                .join("json-artifact.json"),
+            "json",
+            &mut grammars,
+        );
+        sets.push(("json", grammars.len() - before));
+        let fleet = match std::env::var("PARG_ARTIFACT_DIR") {
+            Ok(dir) => Some(PathBuf::from(dir)),
+            Err(_) => Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .map(|a| a.join("pubid").join("pubid-grammar").join("artifacts"))
+                .find(|c| c.is_dir()),
+        };
+        if let Some(dir) = &fleet {
+            let before = grammars.len();
+            load_dir(dir, "fleet", &mut grammars);
+            sets.push(("fleet", grammars.len() - before));
+        } else {
+            eprintln!("CENSUS skip fleet: no PARG_ARTIFACT_DIR and no sibling pubid-grammar");
+        }
+
+        let diag = std::env::var("PARG_SURVEY_DIAG").as_deref() == Ok("1");
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Lane {
+            String,
+            NegScan,
+            Lr,
+            ResolvedOnly,
+            Classic,
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Level {
+            Strict,
+            Shift,
+            Resolved,
+            Refused,
+        }
+        let mut sites = 0usize;
+        let mut grammars_seen = 0usize;
+        let mut lanes: std::collections::BTreeMap<&'static str, usize> = Default::default();
+        let mut levels: std::collections::BTreeMap<&'static str, usize> = Default::default();
+        let mut classes: std::collections::BTreeMap<String, usize> = Default::default();
+        // The per-set routing: (sites, lowered under the default construction).
+        let mut per_set: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
+        let mut in_repo_lowered = 0usize;
+        for (label, grammar) in &grammars {
+            grammars_seen += 1;
+            let compiler = Compiler::new(grammar.clone());
+            for atom in &grammar.atoms {
+                let Atom::Named { name, atom: body } = atom else {
+                    continue;
+                };
+                sites += 1;
+                // compile_named's lane precedence: the string kernel,
+                // then the neg-scan idiom, then the LR table.
+                let string_shaped = crate::portable::string_shape::detect(grammar, *body).is_some();
+                let neg_scan = !string_shaped && compiler.rule_body_is_quoted_string_idiom(*body);
+                let (lane, level) = if string_shaped {
+                    (Lane::String, None)
+                } else if neg_scan {
+                    (Lane::NegScan, None)
+                } else if lr_table::build_lr_table_strict(grammar, *body).is_ok() {
+                    (Lane::Lr, Some(Level::Strict))
+                } else if lr_table::build_lr_table_shift_preference(grammar, *body).is_ok() {
+                    (Lane::Lr, Some(Level::Shift))
+                } else if lr_table::build_lr_table(grammar, *body).is_ok() {
+                    (Lane::ResolvedOnly, Some(Level::Resolved))
+                } else {
+                    (Lane::Classic, Some(Level::Refused))
+                };
+                let set = label.split('/').next().unwrap_or("?");
+                let slot = per_set.entry(set).or_insert((0, 0));
+                slot.0 += 1;
+                let lowered = lane == Lane::Lr;
+                if lowered {
+                    slot.1 += 1;
+                    if set != "fleet" {
+                        in_repo_lowered += 1;
+                    }
+                }
+                *lanes
+                    .entry(match lane {
+                        Lane::String => "string-shape lane (the kernel owns it)",
+                        Lane::NegScan => "neg-scan lane (the ScanUntil owns it)",
+                        Lane::Lr => "LR lane (LrRun)",
+                        Lane::ResolvedOnly => "resolved-only (P3(b)/P3(c): documented-refused)",
+                        Lane::Classic => "classic (refused)",
+                    })
+                    .or_insert(0) += 1;
+                if let Some(level) = level {
+                    *levels
+                        .entry(match level {
+                            Level::Strict => "lowers under Strict",
+                            Level::Shift => "lowers under ShiftPreferenceOnly (the default)",
+                            Level::Resolved => "builds under Resolved only",
+                            Level::Refused => "refused at every strictness",
+                        })
+                        .or_insert(0) += 1;
+                }
+                if lane != Lane::Classic {
+                    continue;
+                }
+                let err = lr_table::build_lr_table_shift_preference(grammar, *body)
+                    .expect_err("a classic site refuses the default construction");
+                let site = lr_table::lowering_refusal_site(grammar, *body);
+                let mut kinds = std::collections::BTreeSet::new();
+                unsupported_kinds(
+                    grammar,
+                    *body,
+                    &mut std::collections::HashSet::new(),
+                    &mut kinds,
+                );
+                let kinds = kinds.into_iter().collect::<Vec<_>>().join("+");
+                let with_kinds = |base: String| {
+                    if kinds.is_empty() {
+                        base
+                    } else {
+                        format!("{base} [closure also carries: {kinds}]")
+                    }
+                };
+                let class = match err.0.as_str() {
+                    "atom" => format!("unsupported atoms: {kinds}"),
+                    "class" => with_kinds("undecodable regex class".to_string()),
+                    "unroll" => with_kinds("bounded repetition past the unroll cap".to_string()),
+                    "depth" => with_kinds("nesting past the depth cap".to_string()),
+                    "lowering-incomplete" => with_kinds("lowering-incomplete".to_string()),
+                    "resolved conflict" => {
+                        with_kinds("reduce/reduce conflict (the P3(c) class)".to_string())
+                    }
+                    _ => with_kinds(
+                        "shift/shift conflict (ordered choice at a shared lead byte)".to_string(),
+                    ),
+                };
+                *classes.entry(class.clone()).or_insert(0) += 1;
+                if diag {
+                    eprintln!(
+                        "CENSUS refused {label}:{name} body={} {:?} site={:?} {}",
+                        body,
+                        err,
+                        site.map(|(_, idx)| idx),
+                        class
+                    );
+                }
+            }
+        }
+        for (set, count) in &sets {
+            eprintln!("CENSUS set {set}: {count} grammars");
+        }
+        for (set, (total, lowered)) in &per_set {
+            eprintln!("CENSUS set {set}: {lowered}/{total} rule sites on the LR lane");
+        }
+        eprintln!("LR routing census: {grammars_seen} grammars, {sites} rule sites, {in_repo_lowered} in-repo sites on the LR lane");
+        for (lane, count) in &lanes {
+            eprintln!("  {count:5}  {lane}");
+        }
+        for (level, count) in &levels {
+            eprintln!("  {count:5}  {level}");
+        }
+        let mut top: Vec<_> = classes.into_iter().collect();
+        top.sort_by_key(|(class, count)| (std::cmp::Reverse(*count), class.clone()));
+        for (class, count) in &top {
+            eprintln!("  {count:5}  {class}");
+        }
+        assert!(sites > 0, "the census saw no rule sites");
+        // The pin: the in-repo sites the DEFAULT construction lowers
+        // (rose 53 -> 56 with HIR fixed-sequence regex + empty-Str lowering).
+        assert!(
+            in_repo_lowered >= 56,
+            "the LR lane regressed in-repo: {in_repo_lowered}"
+        );
+    }
+
     #[test]
     fn test_compile_string() {
         let grammar = make_simple_grammar();

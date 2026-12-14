@@ -229,6 +229,23 @@ struct Lowering {
     names: Vec<String>,
     /// The pending rhs symbol lists per in-progress rule (recursion).
     _pending: std::collections::HashSet<usize>,
+    /// The first refusal (the refusing atom, the reason) — the census
+    /// reads the site off the lowering itself, never a mirror walk.
+    #[cfg(test)]
+    refusal: Option<(usize, &'static str)>,
+}
+
+/// The lowering's refusal for the census: the error and the first
+/// refusing atom. `None` = the rule graph lowers cleanly.
+#[cfg(test)]
+pub(crate) fn lowering_refusal_site(
+    grammar: &Grammar,
+    entry: usize,
+) -> Option<(LrBuildError, usize)> {
+    let mut lower = Lowering::default();
+    let err = lower.lower_rule(grammar, entry, 0).err()?;
+    let (idx, _) = lower.refusal?;
+    Some((err, idx))
 }
 
 /// The LEAD-byte bitset of a codepoint range set: the exact set of
@@ -290,41 +307,56 @@ fn class_symbol(ranges: &[(u32, u32)]) -> Symbol {
     }
 }
 
-/// The ASCII case-fold literal: `(?i:text)` (the %i"..." compile
-/// form, regexp-escaped) lowers to one fold-pair class per position
-/// — json's true/false/null faces. Anything beyond plain escaped
-/// ASCII refuses (the classic keeps the rule).
+/// Fixed-sequence regex lowering via `regex_syntax`: decodes literals,
+/// case-folded literals (`(?i:café)`, `(?i:true)`), and concatenations
+/// of literals and Unicode character classes into exact LR symbols
+/// matching the `regex` crate's HIR semantics.
 fn fold_literal_symbols(pattern: &str) -> Option<Vec<Symbol>> {
-    let rest = pattern.strip_prefix("(?i:")?;
-    let text = rest.strip_suffix(')')?;
-    if text.is_empty() || !text.is_ascii() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        let c = if c == '\\' {
-            // The escape form: \X where X is a punctuation char —
-            // the escaped literal itself.
-            let e = chars.next()?;
-            if e.is_alphanumeric() {
-                return None;
+    use regex_syntax::hir::{Class, Hir, HirKind};
+
+    fn push_hir(hir: &Hir, out: &mut Vec<Symbol>) -> Option<()> {
+        match hir.kind() {
+            HirKind::Literal(lit) => {
+                if lit.0.is_empty() || lit.0.contains(&0) {
+                    return None;
+                }
+                out.extend(lit.0.iter().map(|&b| Symbol::Byte(b)));
+                Some(())
             }
-            e
-        } else {
-            c
-        };
-        if !c.is_ascii() {
-            return None;
+            HirKind::Class(Class::Unicode(class)) => {
+                let mut ranges = Vec::new();
+                for item in class.iter() {
+                    let (lo, hi) = (item.start() as u32, item.end() as u32);
+                    if lo == 0 {
+                        return None;
+                    }
+                    ranges.push((lo, hi));
+                }
+                if ranges.is_empty() {
+                    return None;
+                }
+                out.push(class_symbol(&ranges));
+                Some(())
+            }
+            HirKind::Capture(cap) => push_hir(&cap.sub, out),
+            HirKind::Concat(items) => {
+                if items.is_empty() {
+                    return None;
+                }
+                for item in items {
+                    push_hir(item, out)?;
+                }
+                Some(())
+            }
+            _ => None,
         }
-        let lower = c.to_ascii_lowercase();
-        let upper = c.to_ascii_uppercase();
-        let (lo, hi) = if lower == upper {
-            (u32::from(lower), u32::from(lower))
-        } else {
-            (u32::from(lower), u32::from(upper))
-        };
-        out.push(class_symbol(&[(lo, hi)]));
+    }
+
+    let hir = regex_syntax::parse(pattern).ok()?;
+    let mut out = Vec::new();
+    push_hir(&hir, &mut out)?;
+    if out.is_empty() {
+        return None;
     }
     Some(out)
 }
@@ -336,6 +368,21 @@ impl Lowering {
         nt
     }
 
+    /// The refusal at atom `idx`: the reason rides the error, the site
+    /// rides the lowering (the first refusal is the root cause — the
+    /// errors propagate unchanged).
+    fn refuse(
+        &mut self,
+        #[cfg_attr(not(test), allow(unused_variables))] idx: usize,
+        reason: &'static str,
+    ) -> LrBuildError {
+        #[cfg(test)]
+        if self.refusal.is_none() {
+            self.refusal = Some((idx, reason));
+        }
+        LrBuildError(reason.into())
+    }
+
     /// Lower the rule `atom_idx` to a nonterminal id (deduped).
     fn lower_rule(
         &mut self,
@@ -344,7 +391,7 @@ impl Lowering {
         depth: u8,
     ) -> Result<u32, LrBuildError> {
         if depth > 64 {
-            return Err(LrBuildError("depth".into()));
+            return Err(self.refuse(atom_idx, "depth"));
         }
         if let Some(&nt) = self.rule_nt.get(&atom_idx) {
             return Ok(nt);
@@ -367,7 +414,7 @@ impl Lowering {
         depth: u8,
     ) -> Result<Vec<(Vec<Symbol>, ProductionKind)>, LrBuildError> {
         if depth > 64 {
-            return Err(LrBuildError("depth".into()));
+            return Err(self.refuse(idx, "depth"));
         }
         match grammar.get_atom(idx) {
             Some(Atom::Named { atom, name, .. }) => {
@@ -411,10 +458,10 @@ impl Lowering {
                 // X → body X | εtail. min copies unroll; max=None
                 // recurses; tag Maybe = the optional form.
                 if tag != &RepetitionTag::Repetition && tag != &RepetitionTag::Maybe {
-                    return Err(LrBuildError("tag".into()));
+                    return Err(self.refuse(idx, "tag"));
                 }
                 if max.is_some_and(|m| m.saturating_sub(*min) > 8) {
-                    return Err(LrBuildError("unroll".into()));
+                    return Err(self.refuse(idx, "unroll"));
                 }
                 // The class-run law (the classic's merged Span run): a
                 // `*`/`+`-form repetition over a SINGLE terminal body
@@ -573,7 +620,10 @@ impl Lowering {
         idx: usize,
     ) -> Result<Vec<(Vec<Symbol>, ProductionKind)>, LrBuildError> {
         match grammar.get_atom(idx) {
-            Some(Atom::Str { pattern }) if !pattern.is_empty() => {
+            Some(Atom::Str { pattern }) => {
+                if pattern.as_bytes().contains(&0) {
+                    return Err(self.refuse(idx, "atom"));
+                }
                 let rhs = pattern
                     .as_bytes()
                     .iter()
@@ -585,14 +635,15 @@ impl Lowering {
                 if let Some(syms) = fold_literal_symbols(pattern) {
                     return Ok(vec![(syms, ProductionKind::Span)]);
                 }
-                let ranges = CharRanges::from_pattern(pattern)
-                    .ok_or_else(|| LrBuildError("class".into()))?;
+                let Some(ranges) = CharRanges::from_pattern(pattern) else {
+                    return Err(self.refuse(idx, "class"));
+                };
                 Ok(vec![(
                     vec![class_symbol(&ranges.codepoint_ranges())],
                     ProductionKind::Span,
                 )])
             }
-            _ => Err(LrBuildError("atom".into())),
+            _ => Err(self.refuse(idx, "atom")),
         }
     }
 
@@ -620,8 +671,9 @@ impl Lowering {
                 if let Some(syms) = fold_literal_symbols(pattern) {
                     return Ok(syms);
                 }
-                let ranges = CharRanges::from_pattern(pattern)
-                    .ok_or_else(|| LrBuildError("class".into()))?;
+                let Some(ranges) = CharRanges::from_pattern(pattern) else {
+                    return Err(self.refuse(idx, "class"));
+                };
                 Ok(vec![class_symbol(&ranges.codepoint_ranges())])
             }
             Some(Atom::Named { .. }) | Some(Atom::Entity { .. }) => {
@@ -1666,5 +1718,102 @@ mod tests {
             built.is_err(),
             "a refused lowering must refuse, not build: {built:?}"
         );
+    }
+
+    #[test]
+    fn fold_literal_symbols_decodes_ascii_and_unicode_case_fold() {
+        use crate::portable::arena::AstArena;
+        use crate::portable::PortableParser;
+
+        for (pattern, ok_inputs, bad_inputs) in [
+            (
+                "(?i:true)",
+                &["true", "TRUE", "True"][..],
+                &["trux", "tr", "xtrue"][..],
+            ),
+            (
+                "(?i:café)",
+                &["café", "CAFÉ", "Café"][..],
+                &["cafe", "ca", "xcafé"][..],
+            ),
+        ] {
+            let mut grammar = Grammar::new();
+            let atom = grammar.add_atom(Atom::Re {
+                pattern: pattern.to_string(),
+            });
+            grammar.root = atom;
+            let table = build_lr_table_strict(&grammar, grammar.root)
+                .unwrap_or_else(|e| panic!("{pattern} must lower: {e:?}"));
+            let mut arena = AstArena::for_input(1024);
+            for &input in ok_inputs {
+                let (val, end) = lr_run(&table, input.as_bytes())
+                    .unwrap_or_else(|e| panic!("{pattern} must accept {input:?}: {e:?}"));
+                assert_eq!(end, input.len(), "{pattern} on {input:?}");
+                assert_eq!(
+                    val,
+                    LrValue::Span {
+                        start: 0,
+                        end: input.len()
+                    }
+                );
+                assert!(PortableParser::new(&grammar, input, &mut arena)
+                    .parse()
+                    .is_ok());
+            }
+            for &input in bad_inputs {
+                assert!(
+                    lr_run(&table, input.as_bytes()).is_err(),
+                    "{pattern} must reject {input:?}"
+                );
+                assert!(PortableParser::new(&grammar, input, &mut arena)
+                    .parse()
+                    .is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn empty_str_lowers_and_matches_the_walker() {
+        use crate::portable::arena::AstArena;
+        use crate::portable::PortableParser;
+
+        let mut grammar = Grammar::new();
+        let a = grammar.add_atom(Atom::Str {
+            pattern: "a".to_string(),
+        });
+        let empty = grammar.add_atom(Atom::Str {
+            pattern: String::new(),
+        });
+        let mark = grammar.add_atom(Atom::Named {
+            name: "present".to_string(),
+            atom: empty,
+        });
+        let b = grammar.add_atom(Atom::Str {
+            pattern: "b".to_string(),
+        });
+        let root = grammar.add_atom(Atom::Sequence {
+            atoms: vec![a, mark, b],
+        });
+        grammar.root = root;
+
+        let table =
+            build_lr_table_strict(&grammar, grammar.root).expect("empty Str sequence lowers");
+        let (val, end) = lr_run(&table, b"ab").expect("lr accepts ab");
+        assert_eq!(end, 2);
+        assert_eq!(
+            val,
+            LrValue::Seq(vec![
+                LrValue::Span { start: 0, end: 1 },
+                LrValue::Named {
+                    name: "present".to_string(),
+                    inner: Box::new(LrValue::Span { start: 1, end: 1 }),
+                },
+                LrValue::Span { start: 1, end: 2 },
+            ])
+        );
+        let mut arena = AstArena::for_input(1024);
+        assert!(PortableParser::new(&grammar, "ab", &mut arena)
+            .parse()
+            .is_ok());
     }
 }
