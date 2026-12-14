@@ -191,6 +191,110 @@ impl LegacyCacheEntry {
 /// selected before parsing, so every frame crossing a boundary (Parslet
 /// application frames, memo entries, dynamic fragments) carries the
 /// parser's own variant.
+/// Exact EOF-observation and early-live watermark for constrained-decoding
+/// prefix-trie probes (`constrain::SessionOracle`). Kept `None` on normal
+/// parses so steady-state parsing pays nothing beyond a single null check.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProbeState {
+    pub boundary: usize,
+    pub touched_eof: bool,
+    pub early_live: bool,
+    pub string_eof_quote: Option<u32>,
+    pub non_string_eof: bool,
+    pub collect_frontier: bool,
+    pub frontier_ascii: [u64; 2],
+    pub frontier_all: bool,
+}
+
+impl ProbeState {
+    pub(crate) fn new(boundary: usize, collect_frontier: bool) -> Self {
+        Self {
+            boundary,
+            collect_frontier,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_eof_all(&mut self) {
+        self.touched_eof = true;
+        self.non_string_eof = true;
+        self.frontier_all = true;
+    }
+
+    #[inline]
+    pub(crate) fn mark_eof_byte(&mut self, b: u8) {
+        self.touched_eof = true;
+        self.non_string_eof = true;
+        if self.collect_frontier {
+            if b < 128 {
+                self.frontier_ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
+            } else {
+                self.frontier_all = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_eof_char_pattern(&mut self, cp: CharacterPattern) {
+        self.touched_eof = true;
+        self.non_string_eof = true;
+        if self.collect_frontier {
+            for b in 0u8..128 {
+                if cp.matches(b) {
+                    self.frontier_ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+            }
+            if matches!(
+                cp,
+                CharacterPattern::Any
+                    | CharacterPattern::NonDigit
+                    | CharacterPattern::NonSpace
+                    | CharacterPattern::NonWord
+            ) {
+                self.frontier_all = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_eof_ranges(&mut self, class: &super::char_class::CharRanges) {
+        self.touched_eof = true;
+        self.non_string_eof = true;
+        if self.collect_frontier {
+            let bmp = class.ascii_bitmap();
+            for (b, &on) in bmp.iter().enumerate() {
+                if on {
+                    self.frontier_ascii[b >> 6] |= 1u64 << (b & 63);
+                }
+            }
+            if class.has_non_ascii() {
+                self.frontier_all = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_eof_string_interior(&mut self, quote: u32) {
+        self.touched_eof = true;
+        self.frontier_all = true;
+        match self.string_eof_quote {
+            None => self.string_eof_quote = Some(quote),
+            Some(q) if q == quote => {}
+            Some(_) => self.non_string_eof = true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn string_only_eof_quote(&self) -> Option<u32> {
+        if self.touched_eof && !self.non_string_eof {
+            self.string_eof_quote
+        } else {
+            None
+        }
+    }
+}
+
 enum FailureFrame {
     Legacy(LegacyFailure),
     /// The pending payload is boxed so the frame keeps the legacy
@@ -258,6 +362,7 @@ pub struct PortableParser<'a> {
     /// the recovery pass sets it; normal parses pay nothing.
     track_max_end: bool,
     max_end_pos: usize,
+    probe: Option<Box<ProbeState>>,
     /// Partial-tree recovery (TODO.sota/1 R1.5): the deepest repetition
     /// prefix matched before a failure, stashed ONLY while
     /// `collect_partial` is on (recovery passes). `(end_pos, items,
@@ -800,6 +905,7 @@ impl<'a> PortableParser<'a> {
             deepest_failure_pos: 0,
             track_max_end: false,
             max_end_pos: 0,
+            probe: None,
             collect_partial: false,
             partial_stash: None,
             ranked_failures: Default::default(),
@@ -915,6 +1021,7 @@ impl<'a> PortableParser<'a> {
             deepest_failure_pos: 0,
             track_max_end: false,
             max_end_pos: 0,
+            probe: None,
             collect_partial: false,
             partial_stash: None,
             ranked_failures: Default::default(),
@@ -1431,6 +1538,9 @@ impl<'a> PortableParser<'a> {
         match outcome {
             Ok(result) => {
                 if result.end_pos == self.input.len() {
+                    if let Some(p) = &mut self.probe {
+                        p.mark_eof_all();
+                    }
                     log_debug!("Parse successful");
                     Ok(result.value)
                 } else {
@@ -1487,7 +1597,7 @@ impl<'a> PortableParser<'a> {
     /// bookkeeping that the single-pass engine charged every parse.
     fn root_outcome(&mut self, pos: usize, consume_all: bool) -> Result<AtomResult, ParseError> {
         let outcome = self.try_atom_impl(self.grammar.root, pos, consume_all);
-        if outcome.is_err() && self.defer_labels {
+        if outcome.is_err() && self.defer_labels && self.probe.is_none() {
             // The label pass is for ORDINARY failures: a runtime abort
             // (timeout, recursion/memory limit, invalid grammar) is not
             // retried — a second derivation would double the abort's
@@ -1649,6 +1759,9 @@ impl<'a> PortableParser<'a> {
         let parent_failure =
             (self.compatibility == ParserCompatibility::Parslet).then(|| self.take_failure());
         let r = 'atom_body: {
+            if self.probe.as_ref().is_some_and(|p| p.early_live) {
+                break 'atom_body Err(ParseError::Failed { position: pos });
+            }
             if let Some(counts) = &mut self.dispatch_counts {
                 counts[atom_id] += 1;
             }
@@ -1897,7 +2010,7 @@ impl<'a> PortableParser<'a> {
                     // replay would carry the attached comments while the
                     // pending channel refills on retry, attaching the same
                     // unit twice (mark_cache_unsafe parity).
-                    if !self.trivia_drained {
+                    if !self.trivia_drained && !self.probe.as_ref().is_some_and(|p| p.early_live) {
                         // Cache successful result with inlined node data
                         let mut entry = CacheEntry::from_node(
                             pos as u32,
@@ -1929,13 +2042,15 @@ impl<'a> PortableParser<'a> {
                     ) {
                         break 'atom_body Err(e);
                     }
-                    // CRITICAL: Cache failures too!
-                    // Without this, failed alternatives are re-parsed exponentially
-                    // This is the key to packrat parser performance
-                    let mut entry = CacheEntry::failure(pos as u32, atom_id as u16);
-                    entry.set_consume_all(consume_all);
-                    perf_count!(self.cache_insert_fail);
-                    self.cache.insert(entry);
+                    if !self.probe.as_ref().is_some_and(|p| p.early_live) {
+                        // CRITICAL: Cache failures too!
+                        // Without this, failed alternatives are re-parsed exponentially
+                        // This is the key to packrat parser performance
+                        let mut entry = CacheEntry::failure(pos as u32, atom_id as u16);
+                        entry.set_consume_all(consume_all);
+                        perf_count!(self.cache_insert_fail);
+                        self.cache.insert(entry);
+                    }
                     Err(e)
                 }
             }
@@ -1954,6 +2069,17 @@ impl<'a> PortableParser<'a> {
             if let Ok(result) = &r {
                 if result.end_pos > self.max_end_pos {
                     self.max_end_pos = result.end_pos;
+                }
+                if let Some(p) = &mut self.probe {
+                    if consume_all && result.end_pos == self.input.len() {
+                        p.mark_eof_all();
+                    }
+                    if result.end_pos > p.boundary
+                        && !p.touched_eof
+                        && self.dbg_depth + 128 < self.governor.max_recursion_depth() as u64
+                    {
+                        p.early_live = true;
+                    }
                 }
             }
         }
@@ -2635,6 +2761,16 @@ impl<'a> PortableParser<'a> {
         }
     }
 
+    pub(crate) fn set_probe_state(&mut self, state: ProbeState) {
+        self.track_max_end = true;
+        self.defer_labels = false;
+        self.probe = Some(Box::new(state));
+    }
+
+    pub(crate) fn take_probe_state(&mut self) -> Option<ProbeState> {
+        self.probe.take().map(|b| *b)
+    }
+
     /// The furthest position any successful atom match ended (valid
     /// only while `track_max_end` was enabled for the parse).
     #[inline]
@@ -2672,6 +2808,9 @@ impl<'a> PortableParser<'a> {
     /// the full bookkeeping (the legacy replay and the diagnostics
     /// tests drive them).
     fn note_terminal_failure(&mut self, pos: usize, label: &str) {
+        if self.probe.is_some() {
+            return;
+        }
         if self.defer_labels {
             perf_count!(self.note_failure);
             if self.failure_reporter == FailureReporter::Deepest && self.trivia_depth == 0 {
@@ -2818,6 +2957,9 @@ impl<'a> PortableParser<'a> {
 
     /// `'pattern'` failure label for a literal, built in a reusable buffer.
     fn note_str_failure(&mut self, pos: usize, pattern: &str) {
+        if self.probe.is_some() {
+            return;
+        }
         let mut label = std::mem::take(&mut self.label_buf);
         label.clear();
         label.push('\'');
@@ -2834,6 +2976,12 @@ impl<'a> PortableParser<'a> {
         let end = pos + pattern_len;
 
         if end > self.input.len() {
+            if let Some(p) = &mut self.probe {
+                let avail = self.input.len().saturating_sub(pos);
+                if self.input_bytes[pos..self.input.len()] == pattern_bytes[..avail] {
+                    p.mark_eof_byte(pattern_bytes[avail]);
+                }
+            }
             // The attempt wanted the whole pattern span: it reads to the
             // input's end (clamped by the marks array).
             self.mark_failed_read(pos, self.input.len());
@@ -2861,6 +3009,19 @@ impl<'a> PortableParser<'a> {
     #[inline]
     fn parse_re(&mut self, pattern: &str, pos: usize) -> Result<AtomResult, ParseError> {
         if pos >= self.input.len() {
+            if let Some(p) = &mut self.probe {
+                if !self.reference {
+                    if let Some(cp) = CharacterPattern::from_pattern(pattern) {
+                        p.mark_eof_char_pattern(cp);
+                    } else if let Some(class) = regex_cache::get_or_decode_class(pattern) {
+                        p.mark_eof_ranges(&class);
+                    } else {
+                        p.mark_eof_all();
+                    }
+                } else {
+                    p.mark_eof_all();
+                }
+            }
             self.note_terminal_failure(pos, pattern);
             return Err(ParseError::Failed { position: pos });
         }
@@ -2914,6 +3075,9 @@ impl<'a> PortableParser<'a> {
 
         // General case: anchored at `pos` (an unanchored search scans to
         // the end of the input whenever the pattern does not match here).
+        if let Some(p) = &mut self.probe {
+            p.mark_eof_all();
+        }
         if regex_cache::get_or_compile(pattern).is_none() {
             return Err(ParseError::Internal {
                 message: format!("Invalid regex: {}", pattern),
@@ -3362,6 +3526,23 @@ impl<'a> PortableParser<'a> {
             (end_pos - pos, end_pos)
         };
 
+        if end_pos == self.input.len() && max.is_none_or(|m| count < m) {
+            if let Some(p) = &mut self.probe {
+                p.touched_eof = true;
+                p.non_string_eof = true;
+                if p.collect_frontier {
+                    for b in 0u8..128 {
+                        if predicate(b) {
+                            p.frontier_ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
+                        }
+                    }
+                    if (128u8..=255).any(predicate) {
+                        p.frontier_all = true;
+                    }
+                }
+            }
+        }
+
         if count < min {
             return Err(ParseError::Failed { position: pos });
         }
@@ -3518,21 +3699,34 @@ impl<'a> PortableParser<'a> {
         let mut items: Vec<AstNode> = Vec::new();
         let mut cur = pos;
         let mut count = 0usize;
+        let mut neg_touched_eof = false;
         loop {
             if let Some(mx) = max {
                 if count >= mx {
                     break;
                 }
             }
-            if cur >= input_len
-                || delims
-                    .iter()
-                    .any(|d| self.input[cur..].starts_with(d.as_str()))
-            {
+            if cur >= input_len {
+                neg_touched_eof = true;
+                break;
+            }
+            if delims.iter().any(|d| {
+                let db = d.as_bytes();
+                let rem = input_len - cur;
+                if db.len() > rem && bytes[cur..] == db[..rem] {
+                    neg_touched_eof = true;
+                }
+                self.input[cur..].starts_with(d.as_str())
+            }) {
                 break;
             }
             let len = match term {
                 NegScanTerm::Lit(s) => {
+                    let sb = s.as_bytes();
+                    let rem = input_len - cur;
+                    if sb.len() > rem && bytes[cur..] == sb[..rem] {
+                        neg_touched_eof = true;
+                    }
                     if self.input[cur..].starts_with(s.as_str()) {
                         s.len()
                     } else {
@@ -3576,6 +3770,11 @@ impl<'a> PortableParser<'a> {
             }
             cur += len;
             count += 1;
+        }
+        if neg_touched_eof {
+            if let Some(p) = &mut self.probe {
+                p.mark_eof_all();
+            }
         }
         if count < min {
             return None;
@@ -3872,6 +4071,19 @@ impl<'a> PortableParser<'a> {
                 })
             }
             Err(break_pos) => {
+                if break_pos >= self.input.len() {
+                    if let Some(p) = &mut self.probe {
+                        if pos >= self.input.len() {
+                            if spec.quote < 128 {
+                                p.mark_eof_byte(spec.quote as u8);
+                            } else {
+                                p.mark_eof_all();
+                            }
+                        } else {
+                            p.mark_eof_string_interior(spec.quote);
+                        }
+                    }
+                }
                 self.pending_trivia = pending_snapshot;
                 let mut label = std::mem::take(&mut self.label_buf);
                 label.clear();
@@ -3986,6 +4198,9 @@ impl<'a> PortableParser<'a> {
         pos: usize,
         ascii_case_insensitive: bool,
     ) -> Result<AtomResult, ParseError> {
+        if let Some(p) = &mut self.probe {
+            p.mark_eof_all();
+        }
         let expected = self
             .capture_state
             .get(slot)
@@ -4048,6 +4263,9 @@ impl<'a> PortableParser<'a> {
 
     #[inline]
     fn parse_custom(&mut self, id: u64, pos: usize) -> Result<AtomResult, ParseError> {
+        if let Some(p) = &mut self.probe {
+            p.mark_eof_all();
+        }
         use super::custom;
         match custom::parse_custom_atom(id, self.input, pos) {
             Some(result) => {
@@ -4134,6 +4352,9 @@ impl<'a> PortableParser<'a> {
     /// Invokes a registered callback to determine which atom to parse.
     #[inline]
     fn parse_dynamic(&mut self, callback_id: u64, pos: usize) -> Result<AtomResult, ParseError> {
+        if let Some(p) = &mut self.probe {
+            p.mark_eof_all();
+        }
         use super::dynamic::{with_dynamic_callback, DynamicContext};
 
         // Fragment recursion guard: a grammar whose dispatch never

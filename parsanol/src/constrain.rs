@@ -327,12 +327,492 @@ impl<'a> MaskEmitter<'a> {
 /// — pool-backed entries point into a dropped candidate arena and
 /// would dangle; this is the snapshot tier's retention rule, minus
 /// the adoption (no tree crosses a candidate boundary here).
+/// Character-equivalence partitioning derived from a grammar's terminal atoms.
+/// Two characters in the same class are indistinguishable to every `Str`/`Re`
+/// matcher in the grammar, so a vocabulary prefix trie can collapse them into
+/// one representative edge without changing any mask bit.
+struct CharEquiv {
+    identity: bool,
+    exact_non_ascii: bool,
+    ascii_class: [u16; 128],
+    rep_ascii: Vec<char>,
+    class_ascii_mask: Vec<[u64; 2]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CharKey {
+    AsciiClass(u16),
+    NonAsciiLen(u8),
+    Exact(char),
+}
+
+impl CharEquiv {
+    fn from_grammar(grammar: &crate::portable::grammar::Grammar) -> Self {
+        use crate::portable::char_class::CharacterPattern;
+        use crate::portable::grammar::Atom;
+        use crate::portable::regex_cache;
+
+        let mut identity = false;
+        let mut exact_non_ascii = false;
+        let mut ascii_class = [0u16; 128];
+        let mut num_classes: u16 = 1;
+
+        let refine = |ascii_class: &mut [u16; 128], num_classes: &mut u16, pred: &[bool; 128]| {
+            let mut split_target = vec![u16::MAX; *num_classes as usize];
+            let mut has_false = vec![false; *num_classes as usize];
+            let mut has_true = vec![false; *num_classes as usize];
+            for b in 0..128 {
+                let c = ascii_class[b] as usize;
+                if pred[b] {
+                    has_true[c] = true;
+                } else {
+                    has_false[c] = true;
+                }
+            }
+            for b in 0..128 {
+                let c = ascii_class[b] as usize;
+                if pred[b] && has_false[c] && has_true[c] {
+                    let next = if split_target[c] == u16::MAX {
+                        let id = *num_classes;
+                        *num_classes += 1;
+                        split_target[c] = id;
+                        id
+                    } else {
+                        split_target[c]
+                    };
+                    ascii_class[b] = next;
+                }
+            }
+        };
+
+        let refine_hir = |pattern: &str,
+                          ascii_class: &mut [u16; 128],
+                          num_classes: &mut u16,
+                          exact_non_ascii: &mut bool|
+         -> bool {
+            use regex_syntax::hir::{Class, Hir, HirKind};
+            fn walk(hir: &Hir, preds: &mut Vec<[bool; 128]>, exact_non_ascii: &mut bool) -> bool {
+                match hir.kind() {
+                    HirKind::Literal(lit) => {
+                        let Ok(s) = std::str::from_utf8(&lit.0) else {
+                            return false;
+                        };
+                        for ch in s.chars() {
+                            if ch.is_ascii() {
+                                let mut p = [false; 128];
+                                p[ch as usize] = true;
+                                preds.push(p);
+                            } else {
+                                *exact_non_ascii = true;
+                            }
+                        }
+                        true
+                    }
+                    HirKind::Class(Class::Unicode(class)) => {
+                        let mut p = [false; 128];
+                        let mut non_ascii_ranges = Vec::new();
+                        for r in class.iter() {
+                            let (lo, hi) = (r.start() as u32, r.end() as u32);
+                            if lo <= 0x7F {
+                                for b in lo..=hi.min(0x7F) {
+                                    p[b as usize] = true;
+                                }
+                            }
+                            if hi > 0x7F {
+                                non_ascii_ranges.push((lo.max(0x80), hi));
+                            }
+                        }
+                        if !non_ascii_ranges.is_empty()
+                            && !(non_ascii_ranges.len() == 1
+                                && non_ascii_ranges[0] == (0x80, char::MAX as u32))
+                        {
+                            *exact_non_ascii = true;
+                        }
+                        preds.push(p);
+                        true
+                    }
+                    HirKind::Capture(cap) => walk(&cap.sub, preds, exact_non_ascii),
+                    HirKind::Concat(items) => items.iter().all(|i| walk(i, preds, exact_non_ascii)),
+                    _ => false,
+                }
+            }
+            let Ok(hir) = regex_syntax::parse(pattern) else {
+                return false;
+            };
+            let mut preds = Vec::new();
+            if !walk(&hir, &mut preds, exact_non_ascii) {
+                return false;
+            }
+            for p in &preds {
+                refine(ascii_class, num_classes, p);
+            }
+            true
+        };
+
+        for atom in &grammar.atoms {
+            match atom {
+                Atom::Str { pattern } => {
+                    for ch in pattern.chars() {
+                        if ch.is_ascii() {
+                            let mut p = [false; 128];
+                            p[ch as usize] = true;
+                            refine(&mut ascii_class, &mut num_classes, &p);
+                        } else {
+                            exact_non_ascii = true;
+                        }
+                    }
+                }
+                Atom::Re { pattern } => {
+                    if let Some(cp) = CharacterPattern::from_pattern(pattern) {
+                        let mut p = [false; 128];
+                        for (b, slot) in p.iter_mut().enumerate() {
+                            *slot = cp.matches(b as u8);
+                        }
+                        refine(&mut ascii_class, &mut num_classes, &p);
+                    } else if let Some(class) = regex_cache::get_or_decode_class(pattern) {
+                        refine(&mut ascii_class, &mut num_classes, class.ascii_bitmap());
+                        if !class.non_ascii_uniform() {
+                            exact_non_ascii = true;
+                        }
+                    } else if !refine_hir(
+                        pattern,
+                        &mut ascii_class,
+                        &mut num_classes,
+                        &mut exact_non_ascii,
+                    ) {
+                        identity = true;
+                        break;
+                    }
+                }
+                Atom::Custom { .. }
+                | Atom::Dynamic { .. }
+                | Atom::StateMatch { .. }
+                | Atom::StateSwitch { .. }
+                | Atom::Lookbehind { .. } => {
+                    identity = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let mut rep_ascii = vec!['\0'; num_classes as usize];
+        let mut seen = vec![false; num_classes as usize];
+        let mut class_ascii_mask = vec![[0u64; 2]; num_classes as usize];
+        if !identity {
+            for b in 0u8..128 {
+                let c = ascii_class[b as usize] as usize;
+                if !seen[c] {
+                    seen[c] = true;
+                    rep_ascii[c] = b as char;
+                }
+                class_ascii_mask[c][(b >> 6) as usize] |= 1u64 << (b & 63);
+            }
+        }
+        Self {
+            identity,
+            exact_non_ascii,
+            ascii_class,
+            rep_ascii,
+            class_ascii_mask,
+        }
+    }
+
+    #[inline]
+    fn key_and_rep(&self, ch: char) -> (CharKey, char, [u64; 2], bool) {
+        if self.identity {
+            if ch.is_ascii() {
+                let b = ch as u8;
+                let mut m = [0u64; 2];
+                m[(b >> 6) as usize] = 1u64 << (b & 63);
+                return (CharKey::Exact(ch), ch, m, false);
+            }
+            return (CharKey::Exact(ch), ch, [0, 0], true);
+        }
+        if ch.is_ascii() {
+            let c = self.ascii_class[ch as usize];
+            return (
+                CharKey::AsciiClass(c),
+                self.rep_ascii[c as usize],
+                self.class_ascii_mask[c as usize],
+                false,
+            );
+        }
+        if !self.exact_non_ascii {
+            let len = ch.len_utf8() as u8;
+            let rep = match len {
+                2 => '\u{00E9}',
+                3 => '\u{2603}',
+                _ => '\u{1F600}',
+            };
+            return (CharKey::NonAsciiLen(len), rep, [0, 0], true);
+        }
+        (CharKey::Exact(ch), ch, [0, 0], true)
+    }
+}
+
+struct TrieNode {
+    rep: char,
+    edge_ascii: [u64; 2],
+    edge_non_ascii: bool,
+    exact_start: u32,
+    exact_end: u32,
+    sub_start: u32,
+    sub_end: u32,
+    child_start: u32,
+    child_end: u32,
+    sub_ascii: [u64; 2],
+    sub_has_non_ascii: bool,
+    precomp_mask: Option<Vec<u32>>,
+}
+
+impl TrieNode {
+    #[inline]
+    fn subtree_contains_cp(&self, cp: u32) -> bool {
+        if cp < 128 {
+            (self.sub_ascii[(cp >> 6) as usize] & (1u64 << (cp & 63))) != 0
+        } else {
+            self.sub_has_non_ascii
+        }
+    }
+
+    #[inline]
+    fn edge_or_subtree_contains_cp(&self, cp: u32) -> bool {
+        if cp < 128 {
+            let word = (cp >> 6) as usize;
+            let bit = 1u64 << (cp & 63);
+            ((self.edge_ascii[word] | self.sub_ascii[word]) & bit) != 0
+        } else {
+            self.edge_non_ascii || self.sub_has_non_ascii
+        }
+    }
+}
+
+struct QuotientTrie {
+    nodes: Vec<TrieNode>,
+    children: Vec<u32>,
+    token_ids: Vec<u64>,
+    vocab_size: usize,
+    word_count: usize,
+}
+
+impl QuotientTrie {
+    fn build(vocab: &[Token], equiv: &CharEquiv) -> Self {
+        struct BuildNode {
+            rep: char,
+            edge_ascii: [u64; 2],
+            edge_non_ascii: bool,
+            exact: Vec<u64>,
+            edges: std::collections::HashMap<CharKey, usize>,
+            child_list: Vec<usize>,
+            sub_ascii: [u64; 2],
+            sub_has_non_ascii: bool,
+        }
+
+        let vocab_size = vocab
+            .iter()
+            .map(|t| t.id as usize)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let word_count = vocab_size.div_ceil(32);
+
+        let mut bnodes = vec![BuildNode {
+            rep: '\0',
+            edge_ascii: [0, 0],
+            edge_non_ascii: false,
+            exact: Vec::new(),
+            edges: std::collections::HashMap::new(),
+            child_list: Vec::new(),
+            sub_ascii: [0, 0],
+            sub_has_non_ascii: false,
+        }];
+
+        for tok in vocab {
+            let mut cur = 0usize;
+            for ch in tok.text.chars() {
+                let (key, rep, edge_ascii, edge_non_ascii) = equiv.key_and_rep(ch);
+                if ch.is_ascii() {
+                    let b = ch as u8;
+                    bnodes[cur].sub_ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
+                } else {
+                    bnodes[cur].sub_has_non_ascii = true;
+                }
+                let next = if let Some(&idx) = bnodes[cur].edges.get(&key) {
+                    idx
+                } else {
+                    let idx = bnodes.len();
+                    bnodes.push(BuildNode {
+                        rep,
+                        edge_ascii,
+                        edge_non_ascii,
+                        exact: Vec::new(),
+                        edges: std::collections::HashMap::new(),
+                        child_list: Vec::new(),
+                        sub_ascii: [0, 0],
+                        sub_has_non_ascii: false,
+                    });
+                    bnodes[cur].edges.insert(key, idx);
+                    bnodes[cur].child_list.push(idx);
+                    idx
+                };
+                cur = next;
+            }
+            bnodes[cur].exact.push(tok.id);
+        }
+
+        // Propagate descendant char bitsets bottom-up (bnodes are in creation
+        // order, so parents always have strictly smaller indices than children).
+        for idx in (1..bnodes.len()).rev() {
+            let sa = bnodes[idx].sub_ascii;
+            let sna = bnodes[idx].sub_has_non_ascii;
+            for &c in &bnodes[idx].child_list.clone() {
+                bnodes[idx].sub_ascii[0] |= bnodes[c].sub_ascii[0];
+                bnodes[idx].sub_ascii[1] |= bnodes[c].sub_ascii[1];
+                bnodes[idx].sub_has_non_ascii |= bnodes[c].sub_has_non_ascii;
+            }
+            let _ = (sa, sna);
+        }
+        for &c in &bnodes[0].child_list.clone() {
+            bnodes[0].sub_ascii[0] |= bnodes[c].sub_ascii[0];
+            bnodes[0].sub_ascii[1] |= bnodes[c].sub_ascii[1];
+            bnodes[0].sub_has_non_ascii |= bnodes[c].sub_has_non_ascii;
+        }
+
+        // Flatten in DFS order so every subtree's token IDs form a contiguous slice.
+        let mut nodes: Vec<TrieNode> = Vec::with_capacity(bnodes.len());
+        let mut children: Vec<u32> = Vec::with_capacity(bnodes.len());
+        let mut token_ids: Vec<u64> = Vec::with_capacity(vocab.len());
+
+        fn flatten(
+            bidx: usize,
+            bnodes: &[BuildNode],
+            word_count: usize,
+            nodes: &mut Vec<TrieNode>,
+            children: &mut Vec<u32>,
+            token_ids: &mut Vec<u64>,
+        ) -> u32 {
+            let my_id = nodes.len() as u32;
+            let bn = &bnodes[bidx];
+            let sub_start = token_ids.len() as u32;
+            let exact_start = sub_start;
+            token_ids.extend_from_slice(&bn.exact);
+            let exact_end = token_ids.len() as u32;
+
+            nodes.push(TrieNode {
+                rep: bn.rep,
+                edge_ascii: bn.edge_ascii,
+                edge_non_ascii: bn.edge_non_ascii,
+                exact_start,
+                exact_end,
+                sub_start,
+                sub_end: exact_end,
+                child_start: 0,
+                child_end: 0,
+                sub_ascii: bn.sub_ascii,
+                sub_has_non_ascii: bn.sub_has_non_ascii,
+                precomp_mask: None,
+            });
+
+            let mut flat_kids = Vec::with_capacity(bn.child_list.len());
+            for &c in &bn.child_list {
+                flat_kids.push(flatten(c, bnodes, word_count, nodes, children, token_ids));
+            }
+            let sub_end = token_ids.len() as u32;
+            let child_start = children.len() as u32;
+            children.extend_from_slice(&flat_kids);
+            let child_end = children.len() as u32;
+
+            let sub_len = (sub_end - sub_start) as usize;
+            let precomp_mask = if sub_len >= 64 {
+                let mut mask = vec![0u32; word_count];
+                for &id in &token_ids[sub_start as usize..sub_end as usize] {
+                    let i = id as usize;
+                    mask[i / 32] |= 1u32 << (i % 32);
+                }
+                Some(mask)
+            } else {
+                None
+            };
+
+            let node = &mut nodes[my_id as usize];
+            node.sub_end = sub_end;
+            node.child_start = child_start;
+            node.child_end = child_end;
+            node.precomp_mask = precomp_mask;
+            my_id
+        }
+
+        flatten(
+            0,
+            &bnodes,
+            word_count,
+            &mut nodes,
+            &mut children,
+            &mut token_ids,
+        );
+
+        Self {
+            nodes,
+            children,
+            token_ids,
+            vocab_size,
+            word_count,
+        }
+    }
+
+    #[inline]
+    fn mark_exact(&self, node_idx: usize, words: &mut [u32]) {
+        let node = &self.nodes[node_idx];
+        for &id in &self.token_ids[node.exact_start as usize..node.exact_end as usize] {
+            let i = id as usize;
+            words[i / 32] |= 1u32 << (i % 32);
+        }
+    }
+
+    #[inline]
+    fn mark_subtree(&self, node_idx: usize, words: &mut [u32]) {
+        let node = &self.nodes[node_idx];
+        if let Some(pre) = &node.precomp_mask {
+            for (dst, &src) in words.iter_mut().zip(pre.iter()) {
+                *dst |= src;
+            }
+        } else {
+            for &id in &self.token_ids[node.sub_start as usize..node.sub_end as usize] {
+                let i = id as usize;
+                words[i / 32] |= 1u32 << (i % 32);
+            }
+        }
+    }
+}
+
+enum ProbeOutcome {
+    AllLive,
+    AllDead,
+    Continue {
+        exact_live: bool,
+        string_eof_quote: Option<u32>,
+    },
+}
+
+enum RootFilter {
+    All,
+    Ascii([u64; 2]),
+    MustContain(u32),
+}
+
+/// Stateful constrained-decoding mask oracle (rs#743): decodes the artifact
+/// entry and indexes the vocabulary once at open time, then evaluates each
+/// `mask_for(prefix)` step over a grammar-equivalence quotient trie with
+/// exact EOF/early-live pruning and incremental prefix-cache reuse.
 pub struct SessionOracle {
     artifact: PargArtifact,
     entry: String,
-    vocab: Vec<Token>,
     decoded: std::sync::Arc<crate::parg::DecodedEntry>,
+    trie: QuotientTrie,
     cache: crate::portable::cache::DenseCache,
+    arena: crate::portable::arena::AstArena,
+    string_span_rules: crate::portable::parser::StringShapeMemo,
     last_text: String,
     scratch: String,
 }
@@ -347,12 +827,16 @@ impl SessionOracle {
         vocab: Vec<Token>,
     ) -> Result<Self, crate::PargError> {
         let decoded = artifact.decoded_entry(entry)?;
+        let equiv = CharEquiv::from_grammar(&decoded.grammar);
+        let trie = QuotientTrie::build(&vocab, &equiv);
         Ok(Self {
             artifact,
             entry: entry.to_string(),
-            vocab,
             decoded,
+            trie,
             cache: crate::portable::cache::DenseCache::new(4096),
+            arena: crate::portable::arena::AstArena::for_input(4096),
+            string_span_rules: crate::portable::parser::StringShapeMemo::default(),
             last_text: String::new(),
             scratch: String::new(),
         })
@@ -365,19 +849,12 @@ impl SessionOracle {
     /// counts when max_end crosses the boundary, an abort (depth/
     /// resource) refuses as the recovery envelope path does.
     pub fn extends(&mut self, prefix: &str, candidate: &str) -> bool {
-        // The scratch buffer: one allocation lives across the whole
-        // session — at a 32k vocabulary a fresh format! string per
-        // candidate was half the per-step budget.
         self.scratch.clear();
         self.scratch.push_str(prefix);
         self.scratch.push_str(candidate);
         let text = self.scratch.as_str();
         let boundary = prefix.len();
 
-        // Entries survive only where every text since their creation
-        // agrees with this one: the common prefix of this prefix and
-        // the previous parse's text. Candidate suffixes (a different
-        // candidate's bytes at the same positions) die here.
         let lcp = self
             .last_text
             .as_bytes()
@@ -389,30 +866,31 @@ impl SessionOracle {
         let root_atom = self.decoded.grammar.root as u16;
         self.cache.prune_before(lcp, root_atom, true);
 
-        let mut arena = crate::portable::arena::AstArena::for_input(text.len().max(4096));
+        self.arena.reset();
         let mut parser =
             crate::portable::parser::PortableParser::new_with_cache_in_place_and_analysis(
                 &self.decoded.grammar,
                 text,
-                &mut arena,
+                &mut self.arena,
                 std::mem::take(&mut self.cache),
                 &self.decoded.analysis,
             );
+        parser.share_string_span_rules(self.string_span_rules.clone());
         if parser
             .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
             .is_err()
         {
             self.cache = parser.into_cache();
-            self.last_text = text.to_string();
+            self.last_text.clear();
+            self.last_text.push_str(text);
             return false;
         }
         parser.set_track_max_end(true);
         let result = parser.parse();
         let max_end = parser.max_end_pos();
         self.cache = parser.into_cache();
-        self.last_text = text.to_string();
-        // Pool-backed entries point into the dropped candidate arena —
-        // only arena-free survivors cross parses.
+        self.last_text.clear();
+        self.last_text.push_str(text);
         self.cache.retain_snapshot_adopt(
             |entry| {
                 entry.success
@@ -431,25 +909,218 @@ impl SessionOracle {
         }
     }
 
+    fn probe_current_scratch(
+        &mut self,
+        boundary: usize,
+        base_mark: (usize, u64, usize),
+    ) -> ProbeOutcome {
+        let root_atom = self.decoded.grammar.root as u16;
+        self.arena.reset();
+        let mut parser =
+            crate::portable::parser::PortableParser::new_with_cache_in_place_and_analysis(
+                &self.decoded.grammar,
+                self.scratch.as_str(),
+                &mut self.arena,
+                std::mem::take(&mut self.cache),
+                &self.decoded.analysis,
+            );
+        parser.share_string_span_rules(self.string_span_rules.clone());
+        if parser
+            .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
+            .is_err()
+        {
+            self.cache = parser.into_cache();
+            if !self.cache.rollback_tail(base_mark) {
+                self.cache.prune_before(boundary, root_atom, true);
+            }
+            return ProbeOutcome::AllDead;
+        }
+        parser.set_probe_state(crate::portable::parser::ProbeState::new(boundary, false));
+        let result = parser.parse();
+        let max_end = parser.max_end_pos();
+        let probe = parser.take_probe_state().expect("probe state installed");
+        self.cache = parser.into_cache();
+        if !self.cache.rollback_tail(base_mark) {
+            self.cache.prune_before(boundary, root_atom, true);
+        }
+
+        if probe.early_live {
+            return ProbeOutcome::AllLive;
+        }
+        let exact_live = match result {
+            Ok(_) => true,
+            Err(error) if error.is_abort() => false,
+            Err(_) => max_end > boundary,
+        };
+        if !exact_live && !probe.touched_eof {
+            return ProbeOutcome::AllDead;
+        }
+        ProbeOutcome::Continue {
+            exact_live,
+            string_eof_quote: probe.string_only_eof_quote(),
+        }
+    }
+
+    fn walk_trie_node(
+        &mut self,
+        node_idx: usize,
+        boundary: usize,
+        base_mark: (usize, u64, usize),
+        words: &mut [u32],
+    ) {
+        let rep = self.trie.nodes[node_idx].rep;
+        let saved_len = self.scratch.len();
+        self.scratch.push(rep);
+        match self.probe_current_scratch(boundary, base_mark) {
+            ProbeOutcome::AllLive => {
+                self.trie.mark_subtree(node_idx, words);
+            }
+            ProbeOutcome::AllDead => {}
+            ProbeOutcome::Continue {
+                exact_live,
+                string_eof_quote,
+            } => {
+                if exact_live {
+                    self.trie.mark_exact(node_idx, words);
+                }
+                let cs = self.trie.nodes[node_idx].child_start as usize;
+                let ce = self.trie.nodes[node_idx].child_end as usize;
+                if cs < ce {
+                    let prune_quote = string_eof_quote
+                        .is_some_and(|q| !self.trie.nodes[node_idx].subtree_contains_cp(q));
+                    if !prune_quote {
+                        for idx in cs..ce {
+                            let child = self.trie.children[idx] as usize;
+                            if let Some(q) = string_eof_quote {
+                                if !self.trie.nodes[child].edge_or_subtree_contains_cp(q) {
+                                    continue;
+                                }
+                            }
+                            self.walk_trie_node(child, boundary, base_mark, words);
+                        }
+                    }
+                }
+            }
+        }
+        self.scratch.truncate(saved_len);
+    }
+
     /// The per-step mask (the same wire semantics as
     /// `MaskEmitter::mask_for`: id-indexed bits over the largest id).
     pub fn mask_for(&mut self, prefix: &str) -> TokenBitmask {
-        let vocab_size = self
-            .vocab
+        let mut words = vec![0u32; self.trie.word_count];
+        let boundary = prefix.len();
+        let root_atom = self.decoded.grammar.root as u16;
+
+        // Reuse any cached prefix entries strictly below the common prefix
+        // with the previous step, then parse `prefix` once to populate the
+        // prefix cache and collect the active frontier at `boundary`.
+        let lcp = self
+            .last_text
+            .as_bytes()
             .iter()
-            .map(|t| t.id as usize)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-        let mut words = vec![0u32; vocab_size.div_ceil(32)];
-        let candidates: Vec<(u64, String)> =
-            self.vocab.iter().map(|t| (t.id, t.text.clone())).collect();
-        for (id, text) in candidates {
-            if self.extends(prefix, &text) {
-                words[(id as usize) / 32] |= 1 << ((id as usize) % 32);
+            .zip(prefix.as_bytes())
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(boundary)
+            .min(self.last_text.len());
+        self.cache.prune_before(lcp, root_atom, true);
+
+        self.arena.reset();
+        let mut parser =
+            crate::portable::parser::PortableParser::new_with_cache_in_place_and_analysis(
+                &self.decoded.grammar,
+                prefix,
+                &mut self.arena,
+                std::mem::take(&mut self.cache),
+                &self.decoded.analysis,
+            );
+        parser.share_string_span_rules(self.string_span_rules.clone());
+        let state_ok = parser
+            .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
+            .is_ok();
+        let (prefix_ok, prefix_aborted, prefix_probe) = if state_ok {
+            parser.set_probe_state(crate::portable::parser::ProbeState::new(boundary, true));
+            let res = parser.parse();
+            let probe = parser.take_probe_state().expect("probe state installed");
+            (
+                res.is_ok(),
+                res.as_ref()
+                    .is_err_and(crate::portable::ParseError::is_abort),
+                probe,
+            )
+        } else {
+            (
+                false,
+                true,
+                crate::portable::parser::ProbeState::new(boundary, false),
+            )
+        };
+        self.cache = parser.into_cache();
+        self.last_text.clear();
+        self.last_text.push_str(prefix);
+
+        if !state_ok {
+            return TokenBitmask {
+                words,
+                vocab_size: self.trie.vocab_size,
+            };
+        }
+
+        // Keep arena-free successes strictly below `boundary`: every
+        // candidate probe agrees with `prefix` there.
+        self.cache.retain_snapshot_adopt(
+            |entry| {
+                entry.success
+                    && (entry.end_pos as usize) < boundary
+                    && matches!(
+                        entry.to_node(),
+                        crate::portable::ast::AstNode::InputRef { .. }
+                            | crate::portable::ast::AstNode::Nil
+                    )
+            },
+            |node| node.clone(),
+        );
+        self.cache.prune_before(boundary, root_atom, true);
+        let base_mark = self.cache.rollback_mark();
+
+        if prefix_ok {
+            self.trie.mark_exact(0, &mut words);
+        }
+
+        let filter = if prefix_ok || prefix_aborted {
+            RootFilter::All
+        } else if let Some(q) = prefix_probe.string_only_eof_quote() {
+            RootFilter::MustContain(q)
+        } else if !prefix_probe.frontier_all {
+            RootFilter::Ascii(prefix_probe.frontier_ascii)
+        } else {
+            RootFilter::All
+        };
+
+        self.scratch.clear();
+        self.scratch.push_str(prefix);
+        let cs = self.trie.nodes[0].child_start as usize;
+        let ce = self.trie.nodes[0].child_end as usize;
+        for idx in cs..ce {
+            let child = self.trie.children[idx] as usize;
+            let active = match filter {
+                RootFilter::All => true,
+                RootFilter::MustContain(q) => self.trie.nodes[child].edge_or_subtree_contains_cp(q),
+                RootFilter::Ascii(mask) => {
+                    let n = &self.trie.nodes[child];
+                    ((n.edge_ascii[0] & mask[0]) | (n.edge_ascii[1] & mask[1])) != 0
+                }
+            };
+            if active {
+                self.walk_trie_node(child, boundary, base_mark, &mut words);
             }
         }
-        TokenBitmask { words, vocab_size }
+
+        TokenBitmask {
+            words,
+            vocab_size: self.trie.vocab_size,
+        }
     }
 
     /// The artifact this oracle owns (checksum-provenance access for
@@ -829,5 +1500,152 @@ mod tests {
             .filter_map(|id| vocab.iter().find(|t| t.id == *id).map(|t| t.text.clone()))
             .collect();
         assert_eq!(replay, text, "the picks concatenate to the output");
+    }
+
+    #[test]
+    fn the_quotient_trie_matches_stateless_wire_on_json_and_escapes() {
+        let artifact = artifact("json");
+        let entry = artifact.entry_names()[0].to_string();
+
+        let mut vocab: Vec<Token> = (0u32..256)
+            .map(|b| Token {
+                id: b as u64,
+                text: char::from_u32(b).unwrap().to_string(),
+            })
+            .collect();
+        let extras = [
+            "",
+            "\\",
+            "\\\"",
+            "\"\"",
+            "\"}\"",
+            "ey\"",
+            "ey\": 1",
+            "ab\"cd",
+            "\\u0041\"",
+            "\\u00",
+            "\\q\"",
+            "t",
+            "tr",
+            "tr#",
+            "true",
+            "truex",
+            "f",
+            "fa",
+            "fa#",
+            "false",
+            "n",
+            "nu",
+            "nu#",
+            "null",
+            "123",
+            "12.34e+5",
+            "zz000000",
+            "zz000001",
+            "zz000099",
+            "é\"",
+            "中\"",
+            "😀\"",
+            "true", // duplicate text with distinct id
+        ];
+        for (i, s) in extras.iter().enumerate() {
+            vocab.push(Token {
+                id: 300 + (i as u64) * 3, // sparse ids
+                text: (*s).to_string(),
+            });
+        }
+
+        let prefixes = [
+            "",
+            "{",
+            "{\"",
+            "{\"k",
+            "{\"k\\",
+            "{\"k\\\"",
+            "{\"k\\u00",
+            "{\"key\"",
+            "{\"key\":",
+            "{\"key\": ",
+            "{\"key\": t",
+            "{\"key\": tr",
+            "{\"key\": true",
+            "{\"key\": 1",
+            "{\"key\": [10, ",
+            "{\"key\": [true, null]}",
+            "{\"key\": \"hi\"}",
+            "x",
+            "{\"key\": ", // rewind to shorter prefix
+        ];
+
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+
+        for prefix in prefixes {
+            let want = stateless.mask_for(prefix);
+            let got = session.mask_for(prefix);
+            if got.to_wire() != want.to_wire() {
+                let mut diffs = Vec::new();
+                for tok in &vocab {
+                    let w = want.is_allowed(tok.id);
+                    let g = got.is_allowed(tok.id);
+                    if w != g {
+                        diffs.push((tok.id, tok.text.clone(), w, g));
+                    }
+                }
+                panic!(
+                    "wire diverged at prefix {prefix:?}: first diffs (id, text, want, got) = {:?}",
+                    &diffs[..diffs.len().min(12)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_quotient_trie_matches_stateless_on_lookahead_and_exact_root() {
+        let sources = [
+            (
+                "lookahead",
+                "grammar LA version \"1.0.0\" edition 2 {\n  main = \"a\" !\"b\" %x61-7a\n  entry main: main\n}\n",
+                vec!["", "a", "ab", "ac"],
+            ),
+            (
+                "exact_quote",
+                "grammar EQ version \"1.0.0\" edition 2 {\n  main = \"\\\"\"\n  entry main: main\n}\n",
+                vec!["", "\"", "\"x"],
+            ),
+        ];
+        let vocab: Vec<Token> = [
+            (0, ""),
+            (1, "a"),
+            (2, "b"),
+            (3, "c"),
+            (4, "bc"),
+            (5, "cb"),
+            (6, "\""),
+            (7, "\"x"),
+            (8, "x"),
+            (9, "zz000000"),
+        ]
+        .into_iter()
+        .map(|(id, text)| Token {
+            id,
+            text: text.to_string(),
+        })
+        .collect();
+
+        for (label, src, prefixes) in sources {
+            let env = crate::parg::frontend::envelope::compile_source(src).expect("compiles");
+            let wire = serde_json::to_string(&env).expect("serializes");
+            let art = PargArtifact::from_json(&wire).expect("loads");
+            let mut session =
+                SessionOracle::new(art.clone(), "main", vocab.clone()).expect("session opens");
+            let stateless = MaskEmitter::new(TokenOracle::new(&art, "main", vocab.clone()));
+            for prefix in prefixes {
+                let want = stateless.mask_for(prefix).to_wire();
+                let got = session.mask_for(prefix).to_wire();
+                assert_eq!(got, want, "{label} diverged at {prefix:?}");
+            }
+        }
     }
 }

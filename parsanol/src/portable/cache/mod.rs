@@ -832,6 +832,32 @@ impl DenseCache {
         true
     }
 
+    pub(crate) fn rollback_mark(&self) -> (usize, u64, usize) {
+        (self.entries.len(), self.drops, self.capacity)
+    }
+
+    pub(crate) fn rollback_tail(&mut self, mark: (usize, u64, usize)) -> bool {
+        let (mark_len, mark_drops, mark_cap) = mark;
+        if self.frame.is_some()
+            || self.drops != mark_drops
+            || self.capacity != mark_cap
+            || self.entries.len() < mark_len
+        {
+            return false;
+        }
+        while self.entries.len() > mark_len {
+            let last = self.entries.len() - 1;
+            let slot = self.slot_of_index_repaired(last);
+            self.entries.pop();
+            self.slots[slot] = -1;
+            self.repair_hole_until_natural(slot, &[slot]);
+        }
+        if self.tail_base > mark_len {
+            self.tail_base = mark_len;
+        }
+        true
+    }
+
     /// Get cache statistics
     #[inline]
     pub fn stats(&self) -> (u64, u64, f64) {

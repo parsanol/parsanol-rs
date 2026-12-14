@@ -575,6 +575,18 @@ impl CharRanges {
         self.ranges.is_empty().then_some(&self.ascii)
     }
 
+    pub(crate) fn ascii_bitmap(&self) -> &[bool; 128] {
+        &self.ascii
+    }
+
+    pub(crate) fn has_non_ascii(&self) -> bool {
+        !self.ranges.is_empty()
+    }
+
+    pub(crate) fn non_ascii_uniform(&self) -> bool {
+        self.ranges.is_empty() || self.full
+    }
+
     /// The exact codepoint membership as sorted disjoint inclusive
     /// ranges (ASCII bitmap merged in, non-ASCII ranges appended) —
     /// the ScanClass run's payload.
