@@ -22,6 +22,11 @@ jobs:
     timeout-minutes: 80
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The counter commit and its PR are authored by the parsanol-ci
+          # user (the CLA-covered identity); github.token's
+          # app/github-actions is not.
+          token: ${{ secrets.PARSANOL_CI_PAT_TOKEN }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -98,8 +103,8 @@ jobs:
             exit 0
           fi
           branch="fuzz-counter/$(date -u +%Y-%m-%d)"
-          git config user.name "parsanol-bot"
-          git config user.email "bot@parsanol.org"
+          git config user.name "Parsanol CI"
+          git config user.email "parsanol@ribose.com"
           git checkout -b "$branch"
           git add docs/fuzzing.md
           git commit -m "Fuzz counter: +1 hour, 0 crashes"
@@ -107,4 +112,4 @@ jobs:
           gh pr create --head "$branch" --title "Fuzz counter: +1 hour, 0 crashes" \
             --body "The scheduled heavy fuzz survived its budget (rs#466). The counter is honest: it resets on any crash."
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.PARSANOL_CI_PAT_TOKEN }}
