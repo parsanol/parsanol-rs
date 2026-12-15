@@ -82,6 +82,27 @@ fn collect_shape_offsets(
     extent
 }
 
+/// Collect the engine's additive `shape_spans` side-table extents
+/// (shape-wire v3 side-channel, rs#956): raw-derivation spans keyed
+/// by `kind`/`name` with byte offsets — containers include their
+/// delimiters, members their key and value extents, leaves the
+/// literals the v2 wire flattens away.
+fn collect_engine_spans(envelope: &serde_json::Value, out: &mut Vec<String>) {
+    if let Some(nodes) = envelope
+        .get("shape_spans")
+        .and_then(|table| table.get("nodes"))
+        .and_then(|nodes| nodes.as_array())
+    {
+        for node in nodes {
+            let start = node.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+            let end = node.get("end").and_then(|v| v.as_u64()).unwrap_or(start);
+            if end > start {
+                out.push(format!("{start}:{end}"));
+            }
+        }
+    }
+}
+
 fn recovery_mode(corpus_dir: &str) {
     // Per corrupted case: `<file> <covered> <len> <first_err>` — covered
     // is the byte count parsed into structure (total minus the consumed
@@ -102,7 +123,10 @@ fn recovery_mode(corpus_dir: &str) {
     for path in paths {
         let input = std::fs::read_to_string(&path).expect("doc");
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        match artifact.parse_shape_recovering("main", &input) {
+        // The additive span side-channel (rs#956): the same recovery
+        // envelope as the default call, plus the engine's
+        // `shape_spans` table. The default wire is untouched.
+        match artifact.parse_shape_recovering_with_spans("main", &input) {
             Err(_) => println!("{name} {} 0 false 0", input.len()),
             Ok(envelope) => {
                 if envelope["ok"].as_bool() == Some(true) {
@@ -114,6 +138,7 @@ fn recovery_mode(corpus_dir: &str) {
                     if let Some(shape) = envelope.get("shape") {
                         let _ = collect_shape_offsets(shape, &mut offsets);
                     }
+                    collect_engine_spans(&envelope, &mut offsets);
                     offsets.sort_unstable();
                     offsets.dedup();
                     println!(
@@ -153,6 +178,12 @@ fn recovery_mode(corpus_dir: &str) {
                 if let Some(captures) = envelope.get("captures") {
                     let _ = collect_shape_offsets(captures, &mut offsets);
                 }
+                // The recovered partial tree is a shape tree like the
+                // ok-row `shape`: apply the same bottom-up container
+                // extent rule (2026-11-30) to it.
+                if let Some(partial) = envelope.get("partial") {
+                    let _ = collect_shape_offsets(partial, &mut offsets);
+                }
                 // The recovered iteration spans ride "recovered_spans"
                 // (engine-side, offset-exact) as `start:end` pairs.
                 if let Some(spans) = envelope["recovered_spans"].as_array() {
@@ -162,6 +193,9 @@ fn recovery_mode(corpus_dir: &str) {
                         offsets.push(format!("{off}:{end}"));
                     }
                 }
+                // The engine's raw-derivation span side table (rs#956):
+                // recovered members' nested container/member/leaf spans.
+                collect_engine_spans(&envelope, &mut offsets);
                 offsets.sort_unstable();
                 offsets.dedup();
                 let joined: Vec<String> = offsets.iter().map(|o| o.to_string()).collect();

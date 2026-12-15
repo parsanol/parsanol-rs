@@ -162,6 +162,203 @@ fn resync_recovers_later_items_and_annotates_the_skip() {
 }
 
 #[test]
+fn span_side_table_is_additive_and_off_by_default() {
+    let artifact = kv_artifact();
+    let plain = artifact
+        .parse_shape_recovering("main", "a=1;b=2;")
+        .expect("default recovery call");
+    assert!(
+        plain.get("shape_spans").is_none(),
+        "the default recovery envelope stays v2: no side table"
+    );
+    let spanned = artifact
+        .parse_shape_recovering_with_spans("main", "a=1;b=2;")
+        .expect("span recovery call");
+    assert_eq!(spanned["ok"], Value::Bool(true));
+    assert_eq!(
+        spanned["shape"], plain["shape"],
+        "the v2 shape wire is unchanged"
+    );
+    let mut stripped = spanned.clone();
+    stripped
+        .as_object_mut()
+        .expect("envelope object")
+        .remove("shape_spans");
+    assert_eq!(stripped, plain, "shape_spans is the only added field");
+}
+
+#[test]
+fn span_side_table_exposes_containers_members_and_leaves() {
+    let artifact = kv_artifact();
+    let envelope = artifact
+        .parse_shape_recovering_with_spans("main", "a=1;b=2;")
+        .expect("span recovery call");
+    let nodes = envelope["shape_spans"]["nodes"]
+        .as_array()
+        .expect("span nodes");
+    let leaf_spans: Vec<(u64, u64)> = nodes
+        .iter()
+        .filter(|node| node["kind"].as_str() == Some("leaf"))
+        .map(|node| {
+            (
+                node["offset"].as_u64().unwrap(),
+                node["end"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    // Keys (`a`, `b`) and values (`1`, `2`) are leaves at their exact
+    // source offsets — and so are the delimiters the flattened v2
+    // wire drops (`=`, `;`).
+    for span in [(0, 1), (2, 3), (4, 5), (6, 7)] {
+        assert!(
+            leaf_spans.contains(&span),
+            "leaf {span:?} missing: {leaf_spans:?}"
+        );
+    }
+    for span in [(1, 2), (3, 4)] {
+        assert!(
+            leaf_spans.contains(&span),
+            "delimiter leaf {span:?} missing: {leaf_spans:?}"
+        );
+    }
+    // The `pairs` capture container extent covers the whole derivation
+    // (the v2 wire renders it as a bare array with no offset).
+    assert!(nodes.iter().any(|node| {
+        node["kind"].as_str() == Some("hash")
+            && node["name"].as_str() == Some("pairs")
+            && node["offset"] == 0
+            && node["end"] == 8
+    }));
+}
+
+#[test]
+fn span_side_table_container_extent_includes_braces() {
+    use parsanol::portable::parser_dsl::{self, seq, ParsletExt as _};
+    let object = seq([
+        parser_dsl::dynamic(parser_dsl::str("{")),
+        parser_dsl::dynamic(parser_dsl::re(r"[a-z]+").label("k")),
+        parser_dsl::dynamic(parser_dsl::str(":")),
+        parser_dsl::dynamic(parser_dsl::re(r"[0-9]+").label("v")),
+        parser_dsl::dynamic(parser_dsl::str("}")),
+    ]);
+    let grammar = GrammarBuilder::new().rule("document", object).build();
+    let envelope = serde_json::json!({
+        "shape": "parsanol-tree/v2",
+        "grammar": "brace",
+        "version": "1.0.0",
+        "source": "",
+        "entries": {
+            "main": {
+                "root": "document",
+                "grammar": serde_json::from_str::<Value>(&grammar.to_json().unwrap()).unwrap(),
+                "bindings": [],
+            }
+        },
+        "tests": [],
+    });
+    let mut map = envelope.as_object().unwrap().clone();
+    let checksum = checksum_hex(&Value::Object(map.clone())).unwrap();
+    map.insert("checksum".into(), Value::String(checksum));
+    let artifact = PargArtifact::from_json(&serde_json::to_string(&Value::Object(map)).unwrap())
+        .expect("envelope must verify");
+    let envelope = artifact
+        .parse_shape_recovering_with_spans("main", "{a:1}")
+        .expect("span recovery call");
+    let nodes = envelope["shape_spans"]["nodes"]
+        .as_array()
+        .expect("span nodes");
+    let spans: Vec<(u64, u64)> = nodes
+        .iter()
+        .map(|node| {
+            (
+                node["offset"].as_u64().unwrap(),
+                node["end"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    // The brace leaves exist and the enclosing container extent
+    // covers `{...}` exactly — the member KEY (`a`), the delimiter
+    // (`:`), the value (`1`) and both braces.
+    assert!(
+        spans.contains(&(0, 1)),
+        "opening brace leaf missing: {spans:?}"
+    );
+    assert!(
+        spans.contains(&(4, 5)),
+        "closing brace leaf missing: {spans:?}"
+    );
+    assert!(
+        spans.contains(&(0, 5)),
+        "container extent must include braces: {spans:?}"
+    );
+    assert!(
+        spans.contains(&(1, 2)),
+        "member key leaf missing: {spans:?}"
+    );
+    assert!(
+        spans.contains(&(3, 4)),
+        "member value leaf missing: {spans:?}"
+    );
+}
+
+#[test]
+fn recovery_side_table_carries_partial_derivation_spans() {
+    let artifact = kv_artifact();
+    let recovered = artifact
+        .parse_shape_recovering_with_spans("main", "a=1;b=2;c=3")
+        .expect("span recovery call");
+    assert_eq!(recovered["ok"], Value::Bool(false));
+    let nodes = recovered["shape_spans"]["nodes"]
+        .as_array()
+        .expect("span nodes");
+    let leaf_spans: Vec<(u64, u64)> = nodes
+        .iter()
+        .filter(|node| node["kind"].as_str() == Some("leaf"))
+        .map(|node| {
+            (
+                node["offset"].as_u64().unwrap(),
+                node["end"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    // Both recovered pairs' leaves are present at their exact offsets.
+    for span in [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 4),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 8),
+    ] {
+        assert!(
+            leaf_spans.contains(&span),
+            "leaf {span:?} missing: {leaf_spans:?}"
+        );
+    }
+    // Each recovered member's derivation extent spans its pair
+    // (`a=1;` 0..4 and `b=2;` 4..8).
+    let spans: Vec<(u64, u64)> = nodes
+        .iter()
+        .map(|node| {
+            (
+                node["offset"].as_u64().unwrap(),
+                node["end"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert!(
+        spans.contains(&(0, 4)),
+        "first recovered pair span missing: {spans:?}"
+    );
+    assert!(
+        spans.contains(&(4, 8)),
+        "second recovered pair span missing: {spans:?}"
+    );
+}
+
+#[test]
 fn declared_resync_yields_deterministic_author_owned_spans() {
     // R2 declared form: the baked `resync` pattern owns the skip spans.
     // The pattern consumes the junk run INCLUDING its ";" delimiter, so
