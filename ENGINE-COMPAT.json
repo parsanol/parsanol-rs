@@ -1,10 +1,10 @@
 {
- "engine_commit": "5e1cafe195683d92ae113282b4964ec04eb8eabb",
- "crates": "1.8.6",
- "wasm": "1.8.60",
- "npm": "1.8.60",
- "rubygems": "1.8.6.0",
- "pypi": "1.8.6.0",
- "released_at": "2026-12-13T21:51:44Z",
- "_comment": "The 1.8.6 train: parsanol-rs#933 (the reusable thread-local 64 MiB parser worker -- raw dispatch 68 -> ~9 us p50, ~10x, benefiting every C ABI parse; fork guard + Windows loader-lock-safe TLS teardown; artifact-handle parsanol_parg_artifact_parse_with_compatibility / _parse_recovering doors) and parsanol-rs#934 (#798 tranche c -- the leaf table shifts and repairs by binary search: doc3 repair walks 735-935 -> 29-34 us (~27x), doc3 step p95 ~4x lower, identity_failures 0 on every interleaved A/B arm). Python rides the new doors into parse_with_compatibility / parse_recovering (packed compatibility parse ~303 us). No loader changes, so the runtime revision is 0 everywhere (npm folds: 1.8.6 -> 1.8.60). Previous: The 1.8.5 train: the normative ABNF/EBNF text export (parsanol-rs#902) through the C ABI (parsanol_parg_export_text), wasm (exportText), and the Ruby Magnus extension (_parg_export_text) -- the #902 leg's cross-runtime exposure completing the lockstep law. The runtime wrappers ride the same train (ruby#622, py#126, ts#148, lit up by the 1.8.5 vendor rides). No loader changes, so the runtime revisi"
+ "engine_commit": "fdb3bed41c75c960264c563fce08e271dea49bf7",
+ "crates": "1.8.8",
+ "wasm": "1.8.80",
+ "npm": "1.8.80",
+ "rubygems": "1.8.8.0",
+ "pypi": "1.8.8.0",
+ "released_at": "2026-12-15T03:31:14Z",
+ "_comment": "The 1.8.8 train: parsanol-rs#946 (the candidate-prefix quotient trie for SessionOracle::mask_for -- one shared parse surface with grammar-character-class quotient edges, exact-EOF ProbeState observation, early-live subtree prunes, DenseCache::rollback_mark/rollback_tail undo; the mask wire byte-identical to the stateless oracle on a 289-token differential x 19 prefixes; the 128k-vocab mask 6000-8600 -> ~2040 us/token, 2.9-4.2x, receipt benchmarks/sota/results/2026-12-14-candidate-trie-mask.md; the 32k lane honestly a wash on a loaded host -- the remaining cost is the per-probe derivation, and the suffix-only resume stays unbuilt). Also riding the window since the 1.8.7 row (whose manifest ride never landed; this row supersedes it): #943 the fast-path band (doc0 incremental p50 17.5 -> 12.3 us, below tree-sitter's 12.5-14.3 band), #945 Program 1 complete (HIR fixed-sequence regexes + empty-Str lowering, zero unexplained census residue over 2559 sites), #950 the bench receipt, #951 the #798 measured-out closure. Ruby rides 1.8.8.0 carrying the #942 fix (the 1.8.7.1 revision: PARG.export_text triggers the lazy native load; parsanol-ruby#626/#627). The 1.8.7 row for the record: engine_commit b22e19c, crates/wasm/npm 1.8.7/1.8.70/1.8.70, rubygems 1.8.7.1, pypi 1.8.7.0, released 2026-12-14T08:07:48Z."
 }
