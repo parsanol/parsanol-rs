@@ -24,6 +24,7 @@ Usage:
   python3 competitor_matrix.py recovery-antlr <corrupted-dir> <manifest> [<parsanol-recovery-rows>]
   python3 competitor_matrix.py incremental <trace.json> <doc.json>
   python3 competitor_matrix.py load
+  python3 competitor_matrix.py load-packed [legs]
 """
 import json
 import resource
@@ -281,6 +282,136 @@ def load():
         print(f"| {engine} | {ns / 1000:.0f} us | {rss / 1024:.1f} |")
 
 
+# --- the packed load leg (rs#957) ------------------------------------------
+
+LOAD_PACKED_SNIPPET = {
+    # The same timed region as LOAD_SNIPPET (import + canonical load +
+    # entry_names), with process CPU time alongside the wall clock: on a
+    # loaded host the wall clock is scheduling noise, the CPU time is the
+    # load (the 2026-12-04 load-diet protocol).
+    "parsanol-packed": (
+        "import time, resource, sys;"
+        "w0=time.perf_counter_ns();"
+        "c0=time.process_time_ns();"
+        "import parsanol;"
+        "a=parsanol.PargArtifact.from_path(sys.argv[1]);"
+        "list(a.entry_names());"
+        "w=time.perf_counter_ns()-w0;"
+        "c=time.process_time_ns()-c0;"
+        "assert a.is_packed;"
+        "print(w, c, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss//1024)"
+    ),
+    "parsanol-json": (
+        "import time, resource, sys;"
+        "w0=time.perf_counter_ns();"
+        "c0=time.process_time_ns();"
+        "import parsanol;"
+        "a=parsanol.PargArtifact(open(sys.argv[1]).read());"
+        "list(a.entry_names());"
+        "w=time.perf_counter_ns()-w0;"
+        "c=time.process_time_ns()-c0;"
+        "print(w, c, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss//1024)"
+    ),
+    "lark": (
+        "import time, resource, sys;"
+        "sys.path.insert(0, 'benchmarks/sota');"
+        "from competitor_matrix import _lark_parser;"
+        "w0=time.perf_counter_ns();"
+        "c0=time.process_time_ns();"
+        "_lark_parser();"
+        "w=time.perf_counter_ns()-w0;"
+        "c=time.process_time_ns()-c0;"
+        "print(w, c, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss//1024)"
+    ),
+    "antlr": (
+        "import time, resource, sys;"
+        "sys.path.insert(0, 'benchmarks/sota/runners/antlr');"
+        "w0=time.perf_counter_ns();"
+        "c0=time.process_time_ns();"
+        "import antlr4;"
+        "from JSONLexer import JSONLexer;"
+        "from JSONParser import JSONParser;"
+        "w=time.perf_counter_ns()-w0;"
+        "c=time.process_time_ns()-c0;"
+        "print(w, c, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss//1024)"
+    ),
+}
+
+PACKED_ROWS = ["parsanol-packed", "parsanol-json", "lark", "antlr", "tree-sitter"]
+
+
+def _ensure_pargc(artifact: Path) -> Path:
+    """Pack `<artifact>` to its `.pargc` sibling when missing or stale."""
+    pargc = artifact.with_suffix(".pargc")
+    if pargc.is_file() and pargc.stat().st_mtime >= artifact.stat().st_mtime:
+        if pargc.read_bytes()[:8] == b"PARGBIN1":
+            return pargc
+    from parsanol import PargArtifact
+
+    pargc.write_bytes(PargArtifact.pack(artifact.read_text(encoding="utf-8")))
+    return pargc
+
+
+def _run_load_row(engine: str, artifact: str):
+    if engine == "tree-sitter":
+        ts_snippet = (
+            "const w0=process.hrtime.bigint();"
+            "const c0=process.cpuUsage();"
+            "require('tree-sitter');require('tree-sitter-json');"
+            "const w1=process.hrtime.bigint();"
+            "const c1=process.cpuUsage(c0);"
+            "console.log(Number(w1-w0), (c1.user+c1.system)*1000,"
+            " process.memoryUsage().rss);"
+        )
+        out = subprocess.run(
+            ["node", "-e", ts_snippet],
+            capture_output=True, text=True, cwd=str(HERE),
+        )
+        if out.returncode != 0 or not out.stdout.strip():
+            return None
+        wall, cpu, rss = out.stdout.split()
+        return int(wall), int(cpu), int(rss) // 1024
+    out = subprocess.run(
+        [sys.executable, "-c", LOAD_PACKED_SNIPPET[engine], artifact],
+        capture_output=True, text=True,
+    )
+    if out.returncode != 0:
+        print(f"{engine}: FAILED {out.stderr[-120:]}", file=sys.stderr)
+        return None
+    wall, cpu, rss = out.stdout.split()
+    return int(wall), int(cpu), int(rss)
+
+
+def load_packed(legs: int = 3):
+    artifact = HERE / "json-artifact.json"
+    _ensure_pargc(artifact)
+    legs = max(1, min(int(legs), 3))
+    samples = {engine: [] for engine in PACKED_ROWS}
+    for leg in range(legs):
+        order = PACKED_ROWS[leg:] + PACKED_ROWS[:leg]
+        for engine in order:
+            v = _run_load_row(engine, str(artifact))
+            if v is not None:
+                samples[engine].append(v)
+    print(f"legs: {legs} (rotated; min over legs for load, median for peak RSS)")
+    print("| engine | grammar/artifact load (CPU, min [range]) | load (wall, min) | peak RSS MB |")
+    print("|---|---|---|---|")
+    for engine in PACKED_ROWS:
+        vals = samples[engine]
+        if not vals:
+            print(f"| {engine} | FAILED | — | — |")
+            continue
+        cpus = sorted(v[1] for v in vals)
+        cpu = cpus[0]
+        wall = min(v[0] for v in vals)
+        rsss = sorted(v[2] for v in vals)
+        rss = rsss[len(rsss) // 2]
+        print(
+            f"| {engine} | {cpu / 1e6:.1f} ms [{cpus[0] / 1e6:.1f}-{cpus[-1] / 1e6:.1f}] "
+            f"| {wall / 1e6:.1f} ms | {rss / 1024:.1f} |"
+        )
+
+
 def main():
     cmd = sys.argv[1]
     if cmd == "recovery-antlr":
@@ -289,6 +420,8 @@ def main():
         incremental(sys.argv[2], sys.argv[3], sys.argv[4])
     elif cmd == "load":
         load()
+    elif cmd == "load-packed":
+        load_packed(int(sys.argv[2]) if len(sys.argv) > 2 else 3)
     else:
         print(__doc__)
         sys.exit(2)
