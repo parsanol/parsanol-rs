@@ -113,7 +113,7 @@ impl PieceShift {
 /// of the prefix maximum -- exact for every `(lo, hi)` (including a
 /// deletion's degenerate `start == end` kill, and spans whose endpoints
 /// run out of order), with no coalescing that could alter the predicate.
-fn prefix_max_intervals(list: &mut Vec<(u32, u32)>) {
+fn prefix_max_intervals(list: &mut [(u32, u32)]) {
     list.sort_unstable_by_key(|&(s, _)| s);
     let mut max_end = 0u32;
     for item in list.iter_mut() {
