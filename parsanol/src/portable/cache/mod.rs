@@ -263,6 +263,62 @@ pub(crate) fn frame_diag() -> bool {
     *ON.get_or_init(|| std::env::var("PARG_FRAME_DIAG").is_ok())
 }
 
+/// A frame compaction in progress, advanced in bounded entry slices
+/// across fast-path steps. The frame's edits are complete when it
+/// starts; `entries` is rewritten in place (write <= read) and
+/// truncated at the end. No cache-wide operation may run while one is
+/// pending (`begin_edit`, `insert`, the retention and the explicit
+/// compactors finish it first).
+#[derive(Clone)]
+struct FrameCompaction {
+    frame: EditFrame,
+    dense: Vec<i32>,
+    idx_frame: Vec<(u32, u32)>,
+    idx_cur: Vec<(u32, u32)>,
+    idx_s: usize,
+    first_fresh: usize,
+    lo_cur: u32,
+    lo_frame: u32,
+    monotone: bool,
+    entries_len: usize,
+    read: usize,
+    write: usize,
+    s: usize,
+    dead_below_tail: usize,
+    spent_ns: u64,
+}
+
+impl FrameCompaction {
+    fn new(mut frame: EditFrame, mut dense: Vec<i32>, entries_len: usize) -> Self {
+        frame.fill_dense_to_cur(&mut dense);
+        let first_fresh = frame.first_fresh();
+        let (lo_cur, lo_frame) = frame.lowest_kill_starts();
+        let monotone = frame.before_monotone();
+        let mut idx_frame = Vec::new();
+        let mut idx_cur = Vec::new();
+        if monotone {
+            frame.merge_kill_intervals(0, &mut idx_frame, &mut idx_cur);
+        }
+        Self {
+            frame,
+            dense,
+            idx_frame,
+            idx_cur,
+            idx_s: 0,
+            first_fresh,
+            lo_cur,
+            lo_frame,
+            monotone,
+            entries_len,
+            read: 0,
+            write: 0,
+            s: 0,
+            dead_below_tail: 0,
+            spent_ns: 0,
+        }
+    }
+}
+
 /// Dense packrat cache with linear probing
 #[derive(Clone)]
 pub struct DenseCache {
@@ -314,6 +370,14 @@ pub struct DenseCache {
     /// re-keys the table to current coordinates and closes it.
     frame: Option<EditFrame>,
 
+    /// A frame compaction being advanced in slices (see
+    /// [`Self::advance_frame_compaction`]).
+    compaction: Option<FrameCompaction>,
+
+    /// The dense translation buffer reused across frame compactions
+    /// (moved into the compaction state while a sliced one runs).
+    dense_buf: Vec<i32>,
+
     /// Diagnostic: the last frame compaction's wall cost.
     last_frame_compact_ns: u64,
 
@@ -358,6 +422,8 @@ impl DenseCache {
             tail_base: 0,
             trace_misses: false,
             frame: None,
+            compaction: None,
+            dense_buf: Vec::new(),
             last_frame_compact_ns: 0,
             frame_hit: CacheEntry::default(),
         }
@@ -463,6 +529,7 @@ impl DenseCache {
     /// maintenance loops O(window) for the rest of the session.
     /// TODO.perf/9 round 2 (rs#464).
     pub fn shrink_to_entries(&mut self) {
+        self.finish_frame_compaction();
         let survivors = self.entries.len();
         // A 4x margin, not 2x: the per-edit rebuild probes every entry
         // to its home, and at a 50% load those chains are twice as long
@@ -502,6 +569,10 @@ impl DenseCache {
         generation: u32,
         consume_all: bool,
     ) -> Option<&CacheEntry> {
+        debug_assert!(
+            self.compaction.is_none(),
+            "a memo lookup during an unfinished frame compaction"
+        );
         if self.frame.is_some() {
             return self.get_framed(pos, atom_id, generation, consume_all);
         }
@@ -642,6 +713,9 @@ impl DenseCache {
     /// instead of recycling in a loop.
     #[inline]
     pub fn insert(&mut self, mut entry: CacheEntry) {
+        if self.compaction.is_some() {
+            self.finish_frame_compaction();
+        }
         if self.frame.is_some() {
             if self.entries.len() >= self.max_entries {
                 // The recycle below reorders the entries vec; the
@@ -752,6 +826,8 @@ impl DenseCache {
         self.hits = 0;
         self.misses = 0;
         self.frame = None;
+        self.compaction = None;
+        self.dense_buf = Vec::new();
     }
 
     /// Mark the parse-tail boundary: everything inserted after this
@@ -806,6 +882,7 @@ impl DenseCache {
     /// swapped entry's slot, repair the vacated slot. O(cluster). The
     /// tail boundary shifts down when the removed index precedes it.
     pub fn remove_entry_key(&mut self, pos: u32, atom_id: u16, consume_all: bool) -> bool {
+        self.finish_frame_compaction();
         let Some(slot) = self.slot_of(pos, atom_id, consume_all) else {
             return false;
         };
@@ -839,6 +916,7 @@ impl DenseCache {
     pub(crate) fn rollback_tail(&mut self, mark: (usize, u64, usize)) -> bool {
         let (mark_len, mark_drops, mark_cap) = mark;
         if self.frame.is_some()
+            || self.compaction.is_some()
             || self.drops != mark_drops
             || self.capacity != mark_cap
             || self.entries.len() < mark_len
@@ -955,6 +1033,12 @@ impl DenseCache {
         self.slots.len() * std::mem::size_of::<i32>()
             + self.entries.capacity() * std::mem::size_of::<CacheEntry>()
             + self.frame.as_ref().map_or(0, EditFrame::memory_usage)
+            + self.dense_buf.capacity() * std::mem::size_of::<i32>()
+            + self.compaction.as_ref().map_or(0, |c| {
+                c.frame.memory_usage()
+                    + c.dense.capacity() * std::mem::size_of::<i32>()
+                    + (c.idx_frame.capacity() + c.idx_cur.capacity()) * 8
+            })
     }
 
     /// Get the capacity (number of slots)
@@ -1022,6 +1106,7 @@ impl DenseCache {
     where
         F: FnMut(&CacheEntry) -> bool,
     {
+        self.finish_frame_compaction();
         // First, filter entries
         self.entries.retain(|e| predicate(e));
 
@@ -1052,6 +1137,7 @@ impl DenseCache {
         root_atom: u16,
         input_len_changed: bool,
     ) {
+        self.finish_frame_compaction();
         let mut write = 0usize;
         for read in 0..self.entries.len() {
             let mut entry = self.entries[read];
@@ -1081,6 +1167,7 @@ impl DenseCache {
     /// offset. Keys do not move, so the rebuild runs only when the
     /// pass actually dropped something. Seals the parse tail.
     pub fn prune_before(&mut self, cutoff: usize, root_atom: u16, input_len_changed: bool) {
+        self.finish_frame_compaction();
         let before = self.entries.len();
         self.entries.retain(|entry| {
             let below = (entry.end_pos as usize) < cutoff;
@@ -1104,6 +1191,9 @@ impl DenseCache {
     /// at its budget — the eager pass runs per so many edits, not per
     /// keystroke. Seals the parse tail.
     pub fn begin_edit(&mut self, edit: FrameEdit, root_atom: u16) {
+        // A sliced compaction must close before the edit registers (its
+        // frame coordinates are the table's new base).
+        self.finish_frame_compaction();
         let FrameEdit {
             cutoff,
             end_old,
@@ -1157,26 +1247,48 @@ impl DenseCache {
     /// The eager re-key: drop the frame's dead, translate every
     /// survivor to current coordinates, rebuild the slots, close the
     /// frame. The cost of the per-keystroke prune, paid per frame.
+    /// Finishes a sliced compaction in progress first.
     pub fn compact_frame(&mut self) {
+        self.finish_frame_compaction();
         let Some(frame) = self.frame.take() else {
             return;
         };
-        let __t = std::time::Instant::now();
-        self.last_frame_compact_ns = 0;
-        // Entries younger than every kill translate without a kill pass;
-        // the bulk translation reads a dense delta table. Entries are
-        // visited in index order, so the suffix of kills that apply to
-        // an entry only ever grows; an entry clear of every kill's
-        // lowest start skips both views.
-        let first_fresh = frame.first_fresh();
-        let dense = frame.dense_to_cur();
+        let dense = std::mem::take(&mut self.dense_buf);
+        self.slots.fill(-1);
+        let entries_len = self.entries.len();
+        self.compaction = Some(FrameCompaction::new(frame, dense, entries_len));
+        self.finish_frame_compaction();
+    }
+
+    /// Advance a frame compaction in bounded ENTRY slices: the fast
+    /// path defers the memo's edits, so a frame can reach its edit
+    /// budget with fast-path steps still ahead of the next consulting
+    /// step. The first call starts the compaction when the frame is at
+    /// budget (a no-op before that); each call processes at most
+    /// `budget` entries and returns whether the compaction is complete.
+    ///
+    /// A compaction in progress is strict internal state: no lookup or
+    /// retention may run while one is pending -- `begin_edit`, `insert`
+    /// and the explicit compactors finish it in full (the drain of the
+    /// deferred edit log calls `begin_edit` before any memo consult).
+    pub(crate) fn advance_frame_compaction(&mut self, budget: usize) -> bool {
+        if self.compaction.is_none() {
+            if !self.frame_at_budget() {
+                return false;
+            }
+            let frame = self.frame.take().expect("the frame at budget");
+            let dense = std::mem::take(&mut self.dense_buf);
+            let entries_len = self.entries.len();
+            self.slots.fill(-1);
+            self.compaction = Some(FrameCompaction::new(frame, dense, entries_len));
+        }
+        let mut st = self.compaction.take().expect("compaction in progress");
+        let t = std::time::Instant::now();
+        let end = st.read.saturating_add(budget).min(st.entries_len);
+        let dense = &st.dense;
         let to_cur = |q: u32| (q as i64 + dense[q as usize] as i64).max(0) as u32;
-        let (lo_cur, lo_frame) = frame.lowest_kill_starts();
-        let monotone = frame.before_monotone();
-        let mut s = 0usize;
-        let mut write = 0usize;
-        let mut dead_below_tail = 0usize;
-        for read in 0..self.entries.len() {
+        while st.read < end {
+            let read = st.read;
             let entry = self.entries[read];
             let mut cur = entry;
             cur.pos = to_cur(entry.pos);
@@ -1184,37 +1296,83 @@ impl DenseCache {
             if cur.node_tag == NodeTag::InputRef {
                 cur.node_data_a = to_cur(entry.node_data_a);
             }
-            let dead = if read >= first_fresh {
+            let dead = if read >= st.first_fresh {
                 false
-            } else if frame.root_killed(read, entry.pos, entry.atom_id) {
+            } else if st.frame.root_killed(read, entry.pos, entry.atom_id) {
                 true
-            } else if monotone {
-                while s < frame.kills_len() && frame.kill_before(s) <= read {
-                    s += 1;
+            } else if st.monotone {
+                let kills = st.frame.kills_len();
+                while st.s < kills && st.frame.kill_before(st.s) <= read {
+                    st.s += 1;
                 }
-                !(cur.end_pos < lo_cur && entry.pos < lo_frame)
-                    && frame.killed_in(frame.kills_len() - s, entry.pos, cur.pos, cur.end_pos)
+                if st.s != st.idx_s {
+                    let from = st.s;
+                    st.frame
+                        .merge_kill_intervals(from, &mut st.idx_frame, &mut st.idx_cur);
+                    st.idx_s = from;
+                }
+                !(cur.end_pos < st.lo_cur && entry.pos < st.lo_frame)
+                    && (EditFrame::point_in_merged(&st.idx_frame, entry.pos)
+                        || EditFrame::span_meets_merged(&st.idx_cur, cur.pos, cur.end_pos))
             } else {
-                frame.killed_scan_entry(read, entry.pos, cur.pos, cur.end_pos, entry.atom_id)
+                st.frame
+                    .killed_scan_entry(read, entry.pos, cur.pos, cur.end_pos, entry.atom_id)
             };
             if dead {
                 if read < self.tail_base {
-                    dead_below_tail += 1;
+                    st.dead_below_tail += 1;
                 }
-                continue;
+            } else {
+                self.entries[st.write] = cur;
+                let mut slot = Self::entry_home(&cur, self.capacity);
+                while self.slots[slot] >= 0 {
+                    slot = (slot + 1) & (self.capacity - 1);
+                }
+                self.slots[slot] = st.write as i32;
+                st.write += 1;
             }
-            self.entries[write] = cur;
-            write += 1;
+            st.read += 1;
         }
-        self.entries.truncate(write);
-        // The seal follows the parse's own inserts down with the dead
-        // dropped beneath them (a mid-parse compaction at the entry
-        // cap), or the tail retention would skip the first of them.
-        self.tail_base = self.tail_base.saturating_sub(dead_below_tail).min(write);
-        let __loop_ns = __t.elapsed().as_nanos();
-        self.rebuild_slots();
-        self.last_frame_compact_ns = __t.elapsed().as_nanos() as u64;
-        let _ = __loop_ns;
+        st.spent_ns += t.elapsed().as_nanos() as u64;
+        let done = st.read >= st.entries_len;
+        if done {
+            self.entries.truncate(st.write);
+            // The seal follows the parse's own inserts down with the
+            // dead dropped beneath them (a mid-parse compaction at the
+            // entry cap), or the tail retention would skip the first of
+            // them.
+            self.tail_base = self
+                .tail_base
+                .saturating_sub(st.dead_below_tail)
+                .min(st.write);
+            self.last_frame_compact_ns = st.spent_ns;
+            self.dense_buf = st.dense;
+        } else {
+            self.compaction = Some(st);
+        }
+        done
+    }
+
+    /// Finish any in-progress frame compaction in full (the whole
+    /// remaining pass; what a consulting step or a memo-wide edit
+    /// requires).
+    pub(crate) fn finish_frame_compaction(&mut self) {
+        if self.compaction.is_some() {
+            self.advance_frame_compaction(usize::MAX);
+        }
+    }
+
+    /// Whether the frame is at its edit/entry budget (its compaction is
+    /// due on the next edit, or can be scheduled now).
+    pub(crate) fn frame_at_budget(&self) -> bool {
+        self.frame
+            .as_ref()
+            .is_some_and(|frame| frame.at_budget(self.entries.len()))
+    }
+
+    /// Whether a sliced frame compaction is in progress.
+    pub(crate) fn frame_compaction_active(&self) -> bool {
+        self.compaction.is_some()
     }
 
     /// The frame's edit count (0 when the table is in current
@@ -1223,10 +1381,10 @@ impl DenseCache {
         self.frame.as_ref().map_or(0, EditFrame::edits)
     }
 
-    /// The last frame compaction's wall cost (ns) — the timeline's
-    /// amortized column.
-    pub(crate) fn last_frame_compact_ns(&self) -> u64 {
-        self.last_frame_compact_ns
+    /// The last frame compaction's wall cost (ns), taken (reset to 0) —
+    /// the timeline's amortized column.
+    pub(crate) fn take_last_frame_compact_ns(&mut self) -> u64 {
+        std::mem::take(&mut self.last_frame_compact_ns)
     }
 
     /// Retain only entries matching `keep`, converting the kept
@@ -1264,6 +1422,7 @@ impl DenseCache {
         F: FnMut(&CacheEntry) -> bool,
         A: FnMut(&AstNode) -> AstNode,
     {
+        self.finish_frame_compaction();
         // The retention only examines the parse tail. Every entry
         // BELOW the tail was vetted before the parse (`below ||
         // shiftable` in the shift prune, `end < cutoff` in the plain
@@ -2445,5 +2604,122 @@ mod frame_differential {
                 );
             }
         }
+    }
+
+    /// A frame compaction sliced across steps (the fast path's
+    /// scheduling) leaves the same table as the whole compaction, in
+    /// both its entries and its slot-table lookups; the slice boundary
+    /// is strict: the memo-wide entry points (`begin_edit`, `insert`,
+    /// the retention) finish it first, and before the budget a slice is
+    /// a no-op.
+    #[test]
+    fn the_sliced_compaction_equals_the_whole_compaction() {
+        use super::frame::FRAME_EDITS;
+        let atoms = 5u16;
+        let mut rng = Lcg(0x515C);
+        let mut cache = seeded(600, atoms, &mut rng);
+        let mut len = 600u32;
+        // Reach the frame's edit budget: non-touching replacements at
+        // fixed spacing (the budget check runs before the registration
+        // that fills the last slot, so the 32nd edit does not compact).
+        for i in 0..FRAME_EDITS as u32 {
+            let cutoff = 10 + i * 15;
+            let end_old = cutoff + 2;
+            let delta = 1i64;
+            cache.begin_edit(
+                FrameEdit {
+                    cutoff,
+                    end_old,
+                    delta,
+                    input_len: (len as i64 + delta) as usize,
+                    input_len_changed: false,
+                    kill_to_end: false,
+                },
+                0,
+            );
+            len = (len as i64 + delta) as u32;
+        }
+        assert_eq!(cache.frame_edits(), FRAME_EDITS);
+        assert!(cache.frame.is_some());
+        assert!(cache.compaction.is_none());
+
+        // Before the budget, a slice does nothing.
+        let mut early = seeded(200, atoms, &mut Lcg(9));
+        early.begin_edit(
+            FrameEdit {
+                cutoff: 20,
+                end_old: 21,
+                delta: 1,
+                input_len: 201,
+                input_len_changed: true,
+                kill_to_end: false,
+            },
+            0,
+        );
+        assert!(!early.advance_frame_compaction(64));
+        assert!(early.compaction.is_none());
+        assert_eq!(early.frame_edits(), 1);
+
+        // The whole compaction is the reference.
+        let mut whole = cache.clone();
+        whole.compact_frame();
+        assert_eq!(whole.frame_edits(), 0);
+        assert!(whole.compaction.is_none());
+
+        // The same table, advanced in uneven slices.
+        let mut sliced = cache.clone();
+        assert!(!sliced.advance_frame_compaction(17), "a partial slice");
+        assert!(sliced.compaction.is_some(), "the first slice starts it");
+        for budget in [1usize, 7, 33, 128] {
+            if sliced.compaction.is_none() {
+                break;
+            }
+            sliced.advance_frame_compaction(budget);
+        }
+        sliced.finish_frame_compaction();
+        assert!(sliced.compaction.is_none());
+        assert_eq!(sliced.frame_edits(), 0);
+        assert_eq!(sliced.entries, whole.entries, "the rows and their keys");
+        assert_eq!(sliced.len(), whole.len());
+        assert_eq!(sliced.tail_base, whole.tail_base);
+        agree(&mut whole, &mut sliced, len, atoms, 0, (0, 0, 0));
+
+        // An insert interrupts a slice: it finishes the compaction first,
+        // and the table matches a whole compaction followed by the insert.
+        let mut interrupted = cache.clone();
+        assert!(!interrupted.advance_frame_compaction(5), "partial slice");
+        assert!(interrupted.compaction.is_some());
+        interrupted.insert(leaf(3, 9, 1));
+        assert!(interrupted.compaction.is_none());
+        let mut expected = whole.clone();
+        expected.insert(leaf(3, 9, 1));
+        assert_eq!(interrupted.entries, expected.entries);
+
+        // A begin_edit mid-slice closes the compaction then registers on
+        // the fresh base, matching whole-compaction-then-edit.
+        let mut interrupted = cache.clone();
+        assert!(!interrupted.advance_frame_compaction(5));
+        let edit = FrameEdit {
+            cutoff: 40,
+            end_old: 40,
+            delta: 1,
+            input_len: len as usize + 1,
+            input_len_changed: true,
+            kill_to_end: false,
+        };
+        interrupted.begin_edit(edit, 0);
+        let mut expected = cache.clone();
+        expected.compact_frame();
+        expected.begin_edit(edit, 0);
+        assert_eq!(interrupted.frame_edits(), expected.frame_edits());
+        assert_eq!(interrupted.entries, expected.entries);
+        agree(
+            &mut expected,
+            &mut interrupted,
+            len + 1,
+            atoms,
+            1,
+            (40, 40, 1),
+        );
     }
 }

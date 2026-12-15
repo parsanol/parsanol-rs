@@ -2122,6 +2122,63 @@ impl<'a> IncrementalParser<'a> {
         }
     }
 
+    /// The fast path's share of the memo frame's maintenance, on the
+    /// fast-path step itself:
+    ///
+    /// 1. A sliced frame compaction in progress advances by one bounded
+    ///    slice (a quarter of the entries by default, >= 2k; the
+    ///    `PARG_FRAME_SLICE_DIV` lever changes the divisor).
+    /// 2. When the frame's queued edits (registered + still deferred)
+    ///    reach the drain watermark, up to two deferred edits are
+    ///    registered into the frame in exact edit order per fast-path
+    ///    step, so the frame's budget is reached on a fast-path step and
+    ///    never inside the next consulting step's drain. Below the
+    ///    watermark the log stays deferred (the fast path's own win).
+    /// 3. If the frame is at budget (the last registration filled it),
+    ///    its compaction starts and takes the first slice here.
+    ///
+    /// The deferred log's order is preserved (one front pop per edit);
+    /// any step that consults the memo still drains the remainder first
+    /// (`register_deferred_frame_edits` -> `begin_edit`, which finishes
+    /// an in-progress compaction before the first lookup).
+    fn advance_frame_compaction_on_fastpath(&mut self) {
+        fn slice_div() -> usize {
+            static DIV: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *DIV.get_or_init(|| {
+                std::env::var("PARG_FRAME_SLICE_DIV")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&d| d >= 1)
+                    .unwrap_or(4)
+            })
+        }
+        const FRAME_DRAIN_RATE: usize = 2;
+        const FRAME_DRAIN_WATERMARK: usize = 24;
+        let slice = |n: usize| (n / slice_div()).max(2048);
+        self.cache.advance_frame_compaction(slice(self.cache.len()));
+        if self.cache.frame_compaction_active() {
+            return;
+        }
+        let queued = self.cache.frame_edits() + self.deferred_frame_edits.len();
+        if queued < FRAME_DRAIN_WATERMARK {
+            return;
+        }
+        let root_atom = self.grammar.root as u16;
+        let mut moved = 0usize;
+        while moved < FRAME_DRAIN_RATE
+            && !self.deferred_frame_edits.is_empty()
+            && !self.cache.frame_at_budget()
+        {
+            let edit = self.deferred_frame_edits.remove(0);
+            self.cache.begin_edit(edit, root_atom);
+            moved += 1;
+        }
+        if self.cache.frame_at_budget() {
+            let slice = (self.cache.len() / slice_div()).max(2048);
+            self.cache.advance_frame_compaction(slice);
+        }
+    }
+
     /// The no-shift edit's invalidation: every entry ending at or after
     /// the edit dies (the suffix included), the root at 0 too when the
     /// input length changed. On the frame this is a kill without a
@@ -3246,8 +3303,9 @@ impl<'a> IncrementalParser<'a> {
         }
 
         __prune_us = __prune_t.elapsed().as_micros();
-        if self.cache.last_frame_compact_ns() > 0 {
-            __frame_compact_us += self.cache.last_frame_compact_ns() as u128 / 1000;
+        let __compact_ns = self.cache.take_last_frame_compact_ns();
+        if __compact_ns > 0 {
+            __frame_compact_us += __compact_ns as u128 / 1000;
         }
         let __compact_t = std::time::Instant::now();
         // Pool reclamation (the lazy-span-shift's bounded follow-up):
@@ -3303,6 +3361,10 @@ impl<'a> IncrementalParser<'a> {
                     self.pool_live_estimate as u64
                 };
                 if dead >= budget || pa + ph > 16 * self.pool_live_estimate {
+                    // The arena compaction reads and remaps the memo's
+                    // entries: a sliced frame compaction must not be
+                    // half-written here.
+                    self.cache.finish_frame_compaction();
                     let mut roots = self.cache.live_container_roots();
                     let have_root = self.last_root.is_some();
                     if have_root {
@@ -3423,6 +3485,7 @@ impl<'a> IncrementalParser<'a> {
                             __t.elapsed().as_micros()
                         );
                     }
+                    self.advance_frame_compaction_on_fastpath();
                     return (Ok(root), before, self.cache.len());
                 }
             }
