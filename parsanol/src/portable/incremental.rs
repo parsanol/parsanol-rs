@@ -3450,6 +3450,8 @@ impl<'a> IncrementalParser<'a> {
         let mut __tails_us = 0u128;
         let mut __retain_us = 0u128;
         let mut __shrink_us = 0u128;
+        let mut __repair_us = 0u128;
+        let mut __repair_kind = 0u32;
         let mut __new_us = 0u128;
         let mut __split_us = 0u128;
         let mut __walk_us = 0u128;
@@ -5437,10 +5439,13 @@ impl<'a> IncrementalParser<'a> {
             // (compaction remapped the slots, the deep surgery, nothing
             // re-recorded) still takes the whole-tree re-seed.
             if self.token_fastpath {
+                let __rp = std::time::Instant::now();
                 let repaired = match splice_repair.as_ref() {
                     Some(r) if table_exact_at_start => self.repair_leaf_table_region(r),
                     _ => false,
                 };
+                __repair_us = __rp.elapsed().as_micros();
+                __repair_kind = if repaired { 1 } else { 2 };
                 if !repaired {
                     self.reseed_leaf_table(ast);
                 }
@@ -5457,11 +5462,11 @@ impl<'a> IncrementalParser<'a> {
                 __invalidate_us + __probe_us + __patch_assembly + __retain_us + __shrink_us;
             let __assembly = __total_us.saturating_sub(__named);
             eprintln!(
-                "STEP-TIMELINE total {}us invalidate {}us (guard {} cutoff {} prune {} compact {} shift {} fcompact {}) probe {}us (pre {} nav {} new {} split {} walk {} (steps {:.1} cont {:.1} cand {:.1}) cand {} deep {} token {} bridge {} tails {} v1 {} runs {} bounds {}) patch+assembly {}us retain {}us unnamed {}us | cache cap {} len {} frame {} | items {} runs n {} items {}",
+                "STEP-TIMELINE total {}us invalidate {}us (guard {} cutoff {} prune {} compact {} shift {} fcompact {}) probe {}us (pre {} nav {} new {} split {} walk {} (steps {:.1} cont {:.1} cand {:.1}) cand {} deep {} token {} bridge {} tails {} v1 {} runs {} bounds {}) patch+assembly {}us retain {}us shrink {}us table-exit {}us({}) unnamed {}us | cache cap {} len {} frame {} | items {} runs n {} items {}",
                 __total_us, __invalidate_us,
                 __guard_us, __cutoff_us, __prune_us, __compact_us, __shift_us, __frame_compact_us,
                 __probe_us, __pre_us, __nav_us, __new_us, __split_us, __walk_us, __wl_steps_ns as f64 / 1000.0, __wl_cont_ns as f64 / 1000.0, __wl_cand_ns as f64 / 1000.0, __cand_us, __deep_us, __token_us, __bridge_us, __tails_us, __v1_suffix_us, __runs_us, __bounds_us,
-                __patch_assembly, __retain_us, __assembly,
+                __patch_assembly, __retain_us, __shrink_us, __repair_us, __repair_kind, __assembly,
                 self.cache.geometry().0,
                 self.cache.len(),
                 self.cache.frame_edits(),
