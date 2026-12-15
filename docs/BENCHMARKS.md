@@ -8,17 +8,20 @@ current tables.
 
 **The claim, with receipts.** parsanol parses the JSON corpus **1.6×
 faster than tree-sitter** ([the 1.8.6 head-to-head](../benchmarks/sota/results/2026-12-14-json-186.md)),
-recovers corrupted JSON with **higher suffix coverage (97.3% vs 95.6%)
-and 3.6× tighter diagnostics** ([recovery and edges](../benchmarks/sota/results/2026-12-03-recovery-and-edges.md)),
+recovers corrupted JSON with **higher suffix coverage (97.3% vs 95.6%),
+higher structure recall (97.5% vs 97.2%) and 3.6× tighter diagnostics**
+([recovery and edges](../benchmarks/sota/results/2026-12-03-recovery-and-edges.md),
+[the recall-span re-score](../benchmarks/sota/results/2026-12-15-recall-spans.md)),
 and edits documents at **tree-sitter's keystroke band** ([the fast-path
 band](../benchmarks/sota/results/2026-12-14-deferred-frame-band.md))
 — with a typed AST, not a flat CST, in five runtimes. The disclosed
-losses, with the same prominence: structure recall trails by 5.7pp
-(the shape-wire contract), the constrained-decoding mask is still
-**~ms per token vs xgrammar's µs** ([the trie
-receipt](../benchmarks/sota/results/2026-12-14-candidate-trie-mask.md)),
-and the 32k decoding lane is a wash. Every row below cites its dated
-receipt.
+losses, with the same prominence: the constrained-decoding mask is
+still **tens of µs per token vs llguidance's ~7 µs and xgrammar's ~1 µs**
+(39 µs at 32k, 79 µs at 128k — [the probe-frontier
+receipt](../benchmarks/sota/results/2026-12-15-constrain-resume.md)),
+and the load lane trails tree-sitter's verification-free `require`
+([the load-lane receipt](../benchmarks/sota/results/2026-12-15-load-lane-pargc.md)).
+Every row below cites its dated receipt.
 
 ## Methodology
 
@@ -163,6 +166,22 @@ loaded host (~1,580–2,240 µs) — the remaining cost is the per-probe
 derivation, and the suffix-only resume stays the named unbuilt lever
 ([the trie receipt](../benchmarks/sota/results/2026-12-14-candidate-trie-mask.md),
 [the head-to-head](../benchmarks/sota/results/2026-11-28-constrained-headtohead.md)).
+
+The 2026-12-15 probe-frontier round (the 1.8.9 train) cut the mask walk
+from ~ms to tens of µs: a fixed-length regex HIR analysis decides the
+case-folded literals (`(?i:true/false/null)`) exactly — per-position
+ASCII sets, a non-ASCII fold member falling back to the real regex — and
+records the exact EOF byte set instead of `mark_eof_all`, so the prefix
+probe's frontier is exact (root-active children collapse from all 171
+to ~24 at value start; an in-string probe restricts to the quote); an
+empty/all-false ascii-atom policy no longer clears the session cache on
+every fresh parser construction. Interleaved A/B on the official
+`constrained_decode_bench.py`: **32k 39.12 µs/token** (was ~1,580–2,240),
+**128k 78.88 µs/token** — the ≤75 µs box met at 32k, around it at 128k —
+and **still 5.3× behind llguidance (7.38 µs) at 32k and 3.8× at 128k**
+(xgrammar 1.17/1.54 µs). The mask wire stays byte-identical to the
+stateless oracle. Receipt:
+[the probe-frontier receipt](../benchmarks/sota/results/2026-12-15-constrain-resume.md).
 
 ## Artifact load — the packed carrier (2026-12-15)
 
