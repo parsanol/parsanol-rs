@@ -70,20 +70,22 @@ the climb's history: [the pooled-writes receipt](../benchmarks/sota/results/2026
 | metric | parsanol 1.5.39 | tree-sitter 0.25 |
 |---|---|---|
 | suffix recovery (mean) | **97.3%** | 95.6% |
-| structure recall (48 node-samples) | 91.5% | 97.2% |
+| structure recall (48 node-samples) | **97.5%** | 97.2% |
 | diagnostic distance (reported-error cases, lower is better) | **±14,202 B** | ±51,208 B |
 | diagnostic vs ANTLR (42 paired cases) | **±13,608 B** | ±16,231 B (ANTLR) |
 | diagnostic on truncation | **±1 byte** | root-ERROR at 0 |
 
-parsanol wins suffix recovery and diagnostic precision on the honest
-2026-11-30 protocol (clean parses score `—`, not `|0 − site|`): its
-deepest-failure position tracks the corruption cause; ts's ERROR
-regions start far from it, and parsanol's first error sits at or
-inside ANTLR's distance on every paired case. tree-sitter keeps the
-structure-recall edge (97.2% vs 91.5%): ts hole-punches an ERROR node
-where the clean tree had a subtree, parsanol skips the junk span —
-the last 5.7pp is owner-gated on the shape-wire contract
-(member-level spans). The windowed-TED edge parsanol held at the
+parsanol wins suffix recovery, diagnostic precision and structure
+recall on the honest 2026-11-30 protocol (clean parses score `—`, not
+`|0 − site|`): its deepest-failure position tracks the corruption
+cause; ts's ERROR regions start far from it, and parsanol's first
+error sits at or inside ANTLR's distance on every paired case. The
+shape-wire contract (member-level spans) closed the 2026-11-30 gap at
+the 2026-12-15 re-score: the additive opt-in `shape_spans` side table
+carries the raw-derivation extents (container delimiters, member/key/
+value spans, literal leaves) while the default v2 wire stays
+byte-identical — 97.5% vs tree-sitter's 97.2% (91.5% baseline; engine
+side table alone 96.9%). The windowed-TED edge parsanol held at the
 2026-11-18 protocol was the scorer artifact named above; the
 recall/quality columns here supersede it.
 
@@ -92,7 +94,12 @@ Peak RSS on the load leg (CPython 3.10.5, the published wheel):
 the criterion met (the premium over the bare-interpreter baseline is
 +2.0–2.8 MB, none of it the engine).
 
-Receipts: [recovery and edges at the frame build](../benchmarks/sota/results/2026-12-03-recovery-and-edges.md)
+The structure-recall row is the 1.8.8 (2026-12-15) span re-score; the
+other cells are the 1.5.39 / 2026-12-03 measurements (suffix and
+diagnostics unchanged across the span work).
+
+Receipts: [recall spans (2026-12-15)](../benchmarks/sota/results/2026-12-15-recall-spans.md),
+[recovery and edges at the frame build](../benchmarks/sota/results/2026-12-03-recovery-and-edges.md)
 (supersedes [the recovery-shape receipt](../benchmarks/sota/results/2026-11-18-recovery-ted-shape.md)).
 
 ## Keystroke-scale incremental editing (200-keystroke traces)
