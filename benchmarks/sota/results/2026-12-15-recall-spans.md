@@ -220,8 +220,12 @@ reproduces the published baseline numbers exactly (91.5% / 97.3% /
 - `limited-cargo test -p parsanol --test parg_recovery --test
   conformance --test parg_artifact --test parg_compatibility --test
   recovery_spine_layer2 --test recovery_metrics --test
-  parg_recovery_undeclared`: PASS (see commit log / CI).
-- `limited-cargo test -p parsanol --lib`: PASS (729+).
+  parg_recovery_undeclared`: PASS (parg_recovery 11/11 including the
+  four new side-table specs; conformance all cases; artifact 13/13;
+  compatibility 9/9; recovery spine 4/4; metrics 1/1; undeclared 3/3).
+- `limited-cargo test -p parsanol --lib`: PASS (729 passed; 0 failed).
+- `limited-cargo test -p parsanol --test parg_corpus`: PASS (the frozen
+  corpus differential; every_corpus_case_replays_identically).
 - `limited-cargo clippy --workspace --all-targets -- -D warnings`: PASS.
 - `cargo fmt --all -- --check`: PASS.
 - `typos`: PASS.
