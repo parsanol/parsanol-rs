@@ -1648,4 +1648,85 @@ mod tests {
             }
         }
     }
+
+    /// Differential pin (rs#955): the fixed-regex probe observations must
+    /// keep the wire byte-identical to the stateless oracle — mid-literal
+    /// prefixes (case-folded true/false/null), value-start EOF, string
+    /// interiors, and longer tokens that complete a literal or a string.
+    #[test]
+    fn the_quotient_trie_matches_stateless_on_fixed_regex_frontiers() {
+        let artifact = artifact("json");
+        let entry = artifact.entry_names()[0].to_string();
+        let texts = [
+            "", "{", "}", "[", "]", "\"", ":", ",", " ", "\\", "k", "e", "y", "v", "a", "l", "u",
+            "1", "0", "-", ".", "t", "r", "f", "s", "n", "true", "false", "null", "TRUE", "tRuE",
+            "FALSE", "NuLl", "tru", "fals", "nul", "ru", "rue", "alse", "ull", "ey\"", "key\"",
+            "\"hi\"", "zz000000", "zz000001", "aaa", "abc", "x", "true\"", "false\"",
+        ];
+        let vocab: Vec<Token> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Token {
+                id: 1 + i as u64,
+                text: (*text).to_string(),
+            })
+            .collect();
+        let prefixes = [
+            "",
+            "{",
+            "{\"",
+            "{\"k",
+            "{\"ke",
+            "{\"key",
+            "{\"key\"",
+            "{\"key\":",
+            "{\"key\": ",
+            "{\"key\": t",
+            "{\"key\": tr",
+            "{\"key\": tru",
+            "{\"key\": true",
+            "{\"key\": TRUE",
+            "{\"key\": f",
+            "{\"key\": fa",
+            "{\"key\": fal",
+            "{\"key\": fals",
+            "{\"key\": n",
+            "{\"key\": nu",
+            "{\"key\": nul",
+            "{\"key\": [",
+            "{\"key\": [t",
+            "{\"key\": [tr",
+            "{\"key\": \"h",
+            "{\"key\": \"hi",
+            "{\"key\": 1",
+            "{\"key\": ",
+            "{\"key\": tru", // rewind / divergence
+        ];
+
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+        for prefix in prefixes {
+            let want = stateless.mask_for(prefix).to_wire();
+            let got = session.mask_for(prefix).to_wire();
+            if got != want {
+                let bit = |wire: &[u8], id: u64| -> bool {
+                    wire.get(id as usize / 8)
+                        .is_some_and(|b| b & (1 << (id as usize % 8)) != 0)
+                };
+                let mut diffs = Vec::new();
+                for tok in &vocab {
+                    let w = bit(&want, tok.id);
+                    let g = bit(&got, tok.id);
+                    if w != g {
+                        diffs.push((tok.id, tok.text.clone(), w, g));
+                    }
+                }
+                panic!(
+                    "wire diverged on fixed-regex frontier at prefix {prefix:?}: {:?}",
+                    &diffs[..diffs.len().min(12)]
+                );
+            }
+        }
+    }
 }
