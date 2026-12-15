@@ -1,9 +1,9 @@
 # Benchmark receipts
 
-- commit: `77a4374efab1c1e4773849c9c327b84eb0910837`
+- commit: `f67a1295d3b0270e219c3376396b632cc2208f65`
 - rustc: `rustc 1.100.1 (20ddd0171 2026-11-25)`
-- machine: `GitHub Actions 1000098001`
-- date: 2026-12-08
+- machine: `GitHub Actions 1000103381`
+- date: 2026-12-15
 - method: criterion, bounded CI run (sample-size 10, 1s warm-up, 3s measure); the reported number is the criterion estimate in ns/iter
 
 ## libraries — parsanol native vs the parslet-compatibility path
@@ -14,33 +14,33 @@ transformation over identical grammars and inputs.
 
 | benchmark | ns/iter |
 |---|---:|
-| json/parsanol/tiny | 3606 |
-| json/parsanol/small | 4005 |
-| json/parsanol-parslet/small | 3928 |
-| expression/parsanol/tiny | 839 |
-| expression/parsanol/medium | 1028 |
-| expression/parsanol/large | 1136 |
-| express/parsanol/tiny | 1838 |
-| express/parsanol/small | 2236 |
-| throughput/parsanol_json | 3946 |
+| json/parsanol/tiny | 2588 |
+| json/parsanol/small | 3039 |
+| json/parsanol-parslet/small | 2994 |
+| expression/parsanol/tiny | 709 |
+| expression/parsanol/medium | 828 |
+| expression/parsanol/large | 895 |
+| express/parsanol/tiny | 1583 |
+| express/parsanol/small | 1813 |
+| throughput/parsanol_json | 2980 |
 
 ## comparison — summary groups (serialize vs direct paths)
 
 | benchmark | ns/iter |
 |---|---:|
-| json/A_serialize_null | 1276 |
-| json/B_direct_null | 1274 |
-| json/A_serialize_42 | 1398 |
-| json/B_direct_42 | 1360 |
-| calculator/A_serialize_simple | 3751 |
-| calculator/B_direct_simple | 3692 |
-| calculator/A_serialize_add | 4888 |
-| calculator/B_direct_add | 4931 |
-| calculator/A_serialize_complex | 5683 |
-| calculator/B_direct_complex | 5550 |
-| csv/A_serialize_small | 1201 |
-| csv/B_direct_small | 1109 |
-| csv/A_serialize_large | 1787 |
-| csv/B_direct_large | 1627 |
-| summary/A_total_serialize | 15355 |
-| summary/B_total_direct | 15019 |
+| json/A_serialize_null | 932 |
+| json/B_direct_null | 1004 |
+| json/A_serialize_42 | 1112 |
+| json/B_direct_42 | 1050 |
+| calculator/A_serialize_simple | 2787 |
+| calculator/B_direct_simple | 2776 |
+| calculator/A_serialize_add | 3616 |
+| calculator/B_direct_add | 3619 |
+| calculator/A_serialize_complex | 4094 |
+| calculator/B_direct_complex | 4145 |
+| csv/A_serialize_small | 908 |
+| csv/B_direct_small | 865 |
+| csv/A_serialize_large | 1281 |
+| csv/B_direct_large | 1159 |
+| summary/A_total_serialize | 11340 |
+| summary/B_total_direct | 11105 |
