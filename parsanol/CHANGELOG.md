@@ -109,6 +109,10 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Additive shape_spans side table + recovery recall 97.5% (rs#956) ([#967](https://github.com/parsanol/parsanol-rs/pull/967))
+- Memo-side diet — sliced frame compaction on fast-path steps + repair shift pass ([#958](https://github.com/parsanol/parsanol-rs/pull/958)) ([#968](https://github.com/parsanol/parsanol-rs/pull/968))
+- Exact fixed-regex probe frontier + warm session cache (the ≤75 µs mask box) ([#966](https://github.com/parsanol/parsanol-rs/pull/966))
+- #798 closes as measured-out — the L3 identity layer's target evaporated ([#951](https://github.com/parsanol/parsanol-rs/pull/951))
 - The candidate-prefix quotient trie for SessionOracle::mask_for ([#946](https://github.com/parsanol/parsanol-rs/pull/946))
 - HIR fixed-sequence regexes + empty Str lowering; complete Program 1 census ([#945](https://github.com/parsanol/parsanol-rs/pull/945))
 - The fast-path band — deferred frame edits, scratch reuse, single-pass leaf shift ([#798](https://github.com/parsanol/parsanol-rs/pull/798)) ([#943](https://github.com/parsanol/parsanol-rs/pull/943))
