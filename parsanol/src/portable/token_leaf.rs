@@ -265,7 +265,8 @@ impl LeafTable {
         pieces[0] = (0, 0);
         for &(cutoff, delta) in &pending {
             let mut nn = 0usize;
-            for i in 0..np {
+            let mut i = 0usize;
+            while i < np {
                 let (lo, s) = pieces[i];
                 let hi = if i + 1 < np {
                     pieces[i + 1].0 as i64
@@ -281,6 +282,7 @@ impl LeafTable {
                     push_piece(&mut next, &mut nn, lo, s);
                     push_piece(&mut next, &mut nn, t as u32, s + delta);
                 }
+                i += 1;
             }
             pieces[..nn].copy_from_slice(&next[..nn]);
             np = nn;
@@ -298,24 +300,28 @@ impl LeafTable {
             // against the first row of the next can invert.
             let mut ordered = true;
             let mut pts = [0usize; MAX_PIECES + 1];
-            for i in 1..np {
+            let mut i = 1usize;
+            while i < np {
                 pts[i] = self.rows.partition_point(|row| row.offset < pieces[i].0);
+                i += 1;
             }
             pts[np] = self.rows.len();
             let mut prev_piece: Option<usize> = None;
-            for i in 0..np {
-                if pts[i] >= pts[i + 1] {
-                    continue;
-                }
-                if let Some(j) = prev_piece {
-                    let left = (self.rows[pts[i] - 1].offset as i64 + pieces[j].1).max(0) as u32;
-                    let right = (self.rows[pts[i]].offset as i64 + pieces[i].1).max(0) as u32;
-                    if left > right {
-                        ordered = false;
-                        break;
+            let mut i = 0usize;
+            while i < np {
+                if pts[i] < pts[i + 1] {
+                    if let Some(j) = prev_piece {
+                        let left =
+                            (self.rows[pts[i] - 1].offset as i64 + pieces[j].1).max(0) as u32;
+                        let right = (self.rows[pts[i]].offset as i64 + pieces[i].1).max(0) as u32;
+                        if left > right {
+                            ordered = false;
+                            break;
+                        }
                     }
+                    prev_piece = Some(i);
                 }
-                prev_piece = Some(i);
+                i += 1;
             }
             let start = pts[start_piece];
             let clamp = pieces[..np].iter().any(|&(lo, s)| lo as i64 + s < 0);

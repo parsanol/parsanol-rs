@@ -105,20 +105,20 @@ impl PieceShift {
         }
         d
     }
+}
 
-    /// The breakpoints `(pos, absolute value)` in position order.
-    fn points(&self) -> Vec<(u32, i32)> {
-        let mut out = Vec::new();
-        for b in 0..self.base.len() {
-            let start = (b as u32) * BUCKET;
-            out.push((start, self.base[b]));
-            let mut prev = self.base[b];
-            for &(s, add) in &self.splits[self.off[b] as usize..self.off[b + 1] as usize] {
-                prev += add;
-                out.push((s, prev));
-            }
-        }
-        out
+/// Sort the intervals by start and replace each end with the running
+/// maximum end over that prefix. A query then answers `exists: start <=
+/// hi && end > lo` with one binary search over the starts and one read
+/// of the prefix maximum -- exact for every `(lo, hi)` (including a
+/// deletion's degenerate `start == end` kill, and spans whose endpoints
+/// run out of order), with no coalescing that could alter the predicate.
+fn prefix_max_intervals(list: &mut Vec<(u32, u32)>) {
+    list.sort_unstable_by_key(|&(s, _)| s);
+    let mut max_end = 0u32;
+    for item in list.iter_mut() {
+        max_end = max_end.max(item.1);
+        item.1 = max_end;
     }
 }
 
@@ -144,7 +144,7 @@ impl EditRec {
 }
 
 /// The edits since the frame opened.
-pub(super) const FRAME_EDITS: usize = 32;
+pub(crate) const FRAME_EDITS: usize = 32;
 
 /// The edit a registration describes: the old input's span
 /// `[cutoff, end_old)` (current coordinates) is replaced by one
@@ -510,13 +510,6 @@ impl EditFrame {
         self.before_monotone
     }
 
-    /// The two views over suffix region `r` for an entry with frame
-    /// start `pos` and current span `[pos_cur, end_cur)`.
-    #[inline]
-    pub(super) fn killed_in(&self, r: usize, pos: u32, pos_cur: u32, end_cur: u32) -> bool {
-        self.suffix_kills(r, pos, pos_cur, end_cur)
-    }
-
     /// The entry bound of the latest edit: entries at index >= it are
     /// younger than every kill and alive by construction.
     pub(super) fn first_fresh(&self) -> usize {
@@ -622,24 +615,97 @@ impl EditFrame {
     /// A dense current-coordinate delta table over the frame axis, for
     /// the compaction's bulk translation: one load per position instead
     /// of a piecewise lookup. Positions past the table translate by
-    /// `to_cur`.
-    pub(super) fn dense_to_cur(&self) -> Vec<i32> {
+    /// `to_cur`. Fills the caller's buffer by runs of equal delta: the
+    /// per-compaction allocation of the whole axis was one cold block
+    /// per compaction, and the per-position scalar fill a second pass
+    /// over it.
+    pub(super) fn fill_dense_to_cur(&mut self, dense: &mut Vec<i32>) {
         let n = self.high_water.saturating_add(2) as usize;
-        let mut dense = vec![0i32; n];
-        let mut cur = 0i32;
-        let mut pi = 0usize;
-        // The frame axis's breakpoints, ascending.
-        let mut points = self.to_cur.points();
-        points.sort_by_key(|p| p.0);
-        for (q, d) in dense.iter_mut().enumerate() {
-            let q = q as u32;
-            while pi < points.len() && points[pi].0 <= q {
-                cur = points[pi].1;
-                pi += 1;
+        dense.resize(n, 0);
+        self.points.clear();
+        let mut b = 0usize;
+        while b < self.to_cur.base.len() {
+            let start = (b as u32) * BUCKET;
+            self.points.push((start, self.to_cur.base[b]));
+            let mut prev = self.to_cur.base[b];
+            for &(s, add) in
+                &self.to_cur.splits[self.to_cur.off[b] as usize..self.to_cur.off[b + 1] as usize]
+            {
+                prev += add;
+                self.points.push((s, prev));
             }
-            *d = cur;
+            b += 1;
         }
-        dense
+        self.points.sort_by_key(|p| p.0);
+        let mut at = 0usize;
+        let mut cur = 0i32;
+        for &(pos, val) in &self.points {
+            let p = (pos as usize).min(n);
+            if p > at {
+                dense[at..p].fill(cur);
+                at = p;
+            }
+            cur = val;
+        }
+        if at < n {
+            dense[at..].fill(cur);
+        }
+    }
+
+    /// The kills' intervals from `from` on, in frame coordinates
+    /// `[c_f, e_f)` and current coordinates `[c_cur, e_cur)` (the
+    /// `kill_to_end` kills run to the axis's end), as start-sorted
+    /// prefix-max-end lists: one query per entry in the compaction's
+    /// bulk pass instead of the per-kill scan (31 kills x 48k entries
+    /// was the compaction's 2 ms spike).
+    pub(super) fn merge_kill_intervals(
+        &self,
+        from: usize,
+        frame: &mut Vec<(u32, u32)>,
+        cur: &mut Vec<(u32, u32)>,
+    ) {
+        frame.clear();
+        cur.clear();
+        for k in &self.kills[from..] {
+            if k.c_f < k.e_f {
+                frame.push((k.c_f, k.e_f));
+            }
+            // A deletion's current extent is a POINT (`c_cur == e_cur`):
+            // its predicate `c_cur <= entry.end && entry.start < e_cur`
+            // still kills the entries straddling the deleted byte, so a
+            // degenerate interval is kept (the query below preserves
+            // that predicate for it).
+            let end = if k.to_end { u32::MAX } else { k.e_cur };
+            if k.c_cur <= end {
+                cur.push((k.c_cur, end));
+            }
+        }
+        prefix_max_intervals(frame);
+        prefix_max_intervals(cur);
+    }
+
+    /// Whether a point falls inside one of the kill intervals:
+    /// `exists: start <= p && end > p`.
+    #[inline]
+    pub(super) fn point_in_merged(list: &[(u32, u32)], p: u32) -> bool {
+        if list.is_empty() {
+            return false;
+        }
+        let i = list.partition_point(|&(s, _)| s <= p);
+        i > 0 && list[i - 1].1 > p
+    }
+
+    /// Whether the closed span `[lo, hi]` meets one of the kill
+    /// intervals: `exists: start <= hi && end > lo` (the current-
+    /// coordinate kill test: the kill starts at or before the entry's
+    /// end and ends past its start).
+    #[inline]
+    pub(super) fn span_meets_merged(list: &[(u32, u32)], lo: u32, hi: u32) -> bool {
+        if list.is_empty() {
+            return false;
+        }
+        let i = list.partition_point(|&(s, _)| s <= hi);
+        i > 0 && list[i - 1].1 > lo
     }
 
     pub(super) fn edits(&self) -> usize {
@@ -695,6 +761,39 @@ mod tests {
             input_len: len,
             input_len_changed: ilc,
             kill_to_end: to_end,
+        }
+    }
+
+    /// The compaction's merged-interval query answers exactly what the
+    /// per-kill predicate does, for every suffix and every (stored,
+    /// current) span -- including a deletion's degenerate current
+    /// interval (the straddlers it kills) and a no-shift kill to the
+    /// axis's end.
+    #[test]
+    fn the_merged_kill_intervals_match_the_per_kill_predicate() {
+        let mut f = EditFrame::new(50, 0);
+        assert!(f.register(frame_edit(10, 12, -2, 48, true, false), 0, 0));
+        assert!(f.register(frame_edit(20, 20, 3, 51, false, false), 5, 0));
+        assert!(f.register(frame_edit(30, 33, 0, 51, false, false), 9, 0));
+        assert!(f.register(frame_edit(5, 5, 0, 51, false, true), 12, 0));
+        let hi = f.high_water();
+        for s in 0..=f.kills_len() {
+            let mut fr = Vec::new();
+            let mut cu = Vec::new();
+            f.merge_kill_intervals(s, &mut fr, &mut cu);
+            for pos in 0..=hi {
+                let pos_cur = f.to_cur(pos);
+                for end in pos..=hi {
+                    let end_cur = f.to_cur(end);
+                    let old = f.suffix_kills(f.kills_len() - s, pos, pos_cur, end_cur);
+                    let new = EditFrame::point_in_merged(&fr, pos)
+                        || EditFrame::span_meets_merged(&cu, pos_cur, end_cur);
+                    assert_eq!(
+                        old, new,
+                        "s={s} pos={pos} end={end} cur={pos_cur}..{end_cur} fr={fr:?} cu={cu:?}"
+                    );
+                }
+            }
         }
     }
 
