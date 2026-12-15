@@ -75,6 +75,44 @@ impl Default for LeafTable {
 const PENDING_MAX: usize = 4;
 /// A stretch of rows, `[lo, hi)`, and how far it moves.
 type Stretch = (usize, usize, usize);
+/// The most pieces a composed batch of [`PENDING_MAX`] shifts can split
+/// the stored-offset axis into (each shift splits every piece once).
+const MAX_PIECES: usize = 1 << PENDING_MAX;
+
+#[inline]
+fn push_piece(buf: &mut [(u32, i64); MAX_PIECES], n: &mut usize, start: u32, shift: i64) {
+    if *n > 0 && buf[*n - 1].1 == shift {
+        return;
+    }
+    debug_assert!(*n < MAX_PIECES);
+    buf[*n] = (start, shift);
+    *n += 1;
+}
+
+/// The first index at or after `from` whose offset is greater than
+/// `offset` (what `rows.partition_point(|r| r.offset <= offset)` gives).
+/// Galloped from `from` so a cluster of adds near one region costs a few
+/// probes instead of one full-table binary search each.
+#[inline]
+fn partition_le_from(rows: &[LeafRow], from: usize, offset: u32) -> usize {
+    let n = rows.len();
+    if from >= n || rows[from].offset > offset {
+        return from;
+    }
+    let mut lo = from;
+    let mut step = 1usize;
+    loop {
+        let hi = lo.saturating_add(step);
+        if hi >= n {
+            return lo + 1 + rows[lo + 1..].partition_point(|r| r.offset <= offset);
+        }
+        if rows[hi].offset > offset {
+            return lo + 1 + rows[lo + 1..hi].partition_point(|r| r.offset <= offset);
+        }
+        lo = hi;
+        step = step.saturating_mul(2).max(1);
+    }
+}
 
 impl LeafTable {
     /// Seed from a parse.
@@ -200,110 +238,125 @@ impl LeafTable {
 
     /// Apply the pending shifts to the rows.
     ///
-    /// A batch of insertions composes: every one of its shifts moves a
-    /// suffix up, so the map is MONOTONE and the preimage of each shift's
-    /// "at or past the cutoff" is a suffix of the STORED offsets -- the
-    /// batch becomes one ascending breakpoint list, and the pass is a
-    /// merge (the rows and the breakpoints advance together) instead of
-    /// one suffix walk per shift. Nothing can dip below zero, so the
-    /// batch's single clamp is a no-op and the composition is the
-    /// per-shift one exactly.
+    /// The batch composes into a PIECEWISE TRANSLATION over the stored
+    /// offset axis: inside a piece the current offset is `stored + s`,
+    /// and a shift `(cutoff, delta)` moves every current offset at or
+    /// past the cutoff, which inside that piece is the stored range at or
+    /// past `cutoff - s`. Each shift splits the pieces there (at most
+    /// `2^PENDING_MAX`), so the rows walk in ONE forward pass with a
+    /// piece cursor -- no per-row shift loop, and every stretch of rows
+    /// that moves together moves by one add. (The old form ran one suffix
+    /// walk per shift and a separate pass when a deletion met a row
+    /// inside its deleted byte, then dropped the sorted claim -- forcing
+    /// a whole-table re-proof scan even when the order stood.)
     ///
-    /// A batch with a deletion keeps the per-shift suffix walk: that map
-    /// is not monotone (the rows inside the deleted bytes move below the
-    /// row before them), and the first shift that could take a row below
-    /// zero composes with the rest instead, every row comparing (the scan
-    /// clamps once, after all the shifts).
+    /// The shifts apply in order with one clamp after all of them, the
+    /// same value `key` gives, and the pass proves the order itself: the
+    /// rows stored before the first moving stretch are untouched, and the
+    /// suffix is checked against its predecessor as it is rewritten.
     fn materialize(&mut self) {
         let pending = std::mem::take(&mut self.pending);
         if pending.is_empty() {
             return;
         }
-        let mut sorted = self.sorted();
-        if sorted && pending.iter().all(|&(_, d)| d >= 0) {
-            // The batch as breakpoints on the stored axis: per region
-            // `[lower, b)` the shifted offset is `o + shift so far`, so
-            // a shift's own breakpoint is the first region holding
-            // `max(lower, cutoff - shift)`.
-            let mut points = [(0u32, 0i64); PENDING_MAX];
-            let mut n = 0usize;
-            for &(cutoff, delta) in &pending {
-                let target = cutoff as i64;
-                let mut shift = 0i64;
-                let mut lower = 0i64;
-                let mut at = n;
-                let mut point = 0u32;
-                for (i, &(b, d)) in points[..n].iter().enumerate() {
-                    let candidate = (target - shift).max(lower);
-                    if candidate < b as i64 {
-                        at = i;
-                        point = candidate as u32;
+        let mut pieces = [(0u32, 0i64); MAX_PIECES];
+        let mut next = [(0u32, 0i64); MAX_PIECES];
+        let mut np = 1usize;
+        pieces[0] = (0, 0);
+        for &(cutoff, delta) in &pending {
+            let mut nn = 0usize;
+            for i in 0..np {
+                let (lo, s) = pieces[i];
+                let hi = if i + 1 < np {
+                    pieces[i + 1].0 as i64
+                } else {
+                    u32::MAX as i64 + 1
+                };
+                let t = cutoff as i64 - s;
+                if t <= lo as i64 {
+                    push_piece(&mut next, &mut nn, lo, s + delta);
+                } else if t >= hi {
+                    push_piece(&mut next, &mut nn, lo, s);
+                } else {
+                    push_piece(&mut next, &mut nn, lo, s);
+                    push_piece(&mut next, &mut nn, t as u32, s + delta);
+                }
+            }
+            pieces[..nn].copy_from_slice(&next[..nn]);
+            np = nn;
+        }
+        // The first piece that moves anything: rows stored below it keep
+        // their offset (every piece before it has shift 0).
+        let Some(start_piece) = (0..np).find(|&i| pieces[i].1 != 0) else {
+            // The batch composes to the identity: no row moves.
+            return;
+        };
+        if self.sorted {
+            // The order can only invert where two consecutive NONEMPTY
+            // pieces meet: inside a piece the map is strictly increasing
+            // and the rows are sorted, so only the last row of one piece
+            // against the first row of the next can invert.
+            let mut ordered = true;
+            let mut pts = [0usize; MAX_PIECES + 1];
+            for i in 1..np {
+                pts[i] = self.rows.partition_point(|row| row.offset < pieces[i].0);
+            }
+            pts[np] = self.rows.len();
+            let mut prev_piece: Option<usize> = None;
+            for i in 0..np {
+                if pts[i] >= pts[i + 1] {
+                    continue;
+                }
+                if let Some(j) = prev_piece {
+                    let left = (self.rows[pts[i] - 1].offset as i64 + pieces[j].1).max(0) as u32;
+                    let right = (self.rows[pts[i]].offset as i64 + pieces[i].1).max(0) as u32;
+                    if left > right {
+                        ordered = false;
                         break;
                     }
-                    shift += d;
-                    lower = b as i64;
                 }
-                if at == n {
-                    point = (target - shift).max(lower).max(0) as u32;
-                }
-                points.copy_within(at..n, at + 1);
-                points[at] = (point, delta);
-                n += 1;
+                prev_piece = Some(i);
             }
-            let mut at = 0usize;
-            let mut shift = 0i64;
-            for row in &mut self.rows {
-                while at < n && points[at].0 <= row.offset {
-                    shift += points[at].1;
-                    at += 1;
+            let start = pts[start_piece];
+            let clamp = pieces[..np].iter().any(|&(lo, s)| lo as i64 + s < 0);
+            let mut shift = pieces[0].1;
+            let mut next = 1usize;
+            if clamp {
+                for row in &mut self.rows[start..] {
+                    while next < np && pieces[next].0 <= row.offset {
+                        shift = pieces[next].1;
+                        next += 1;
+                    }
+                    let o = row.offset as i64 + shift;
+                    row.offset = if o < 0 { 0 } else { o as u32 };
                 }
-                row.offset = (row.offset as i64 + shift) as u32;
+            } else {
+                for row in &mut self.rows[start..] {
+                    while next < np && pieces[next].0 <= row.offset {
+                        shift = pieces[next].1;
+                        next += 1;
+                    }
+                    row.offset = (row.offset as i64 + shift) as u32;
+                }
             }
-            // A monotone map keeps the rows' order: the claim stands.
+            self.sorted = ordered;
             return;
         }
-        let mut k = 0usize;
-        while let Some(&(cutoff, delta)) = pending.get(k) {
-            let start = if sorted {
-                self.rows.partition_point(|row| row.offset < cutoff)
-            } else {
-                0
-            };
-            // The suffix's first row is its least: a shift taking it
-            // below zero composes with the rest, row by row.
-            let below_zero = self
-                .rows
-                .get(start)
-                .is_some_and(|row| (row.offset as i64 + delta) < 0);
-            if !sorted || below_zero {
-                for row in &mut self.rows {
-                    let mut offset = row.offset as i64;
-                    for &(c, d) in &pending[k..] {
-                        if offset >= c as i64 {
-                            offset += d;
-                        }
-                    }
-                    row.offset = offset.max(0) as u32;
-                }
-                // No claim survives a composed pass: the next edit
-                // re-proves the order with one scan.
-                sorted = false;
-                break;
+        // The order claim was already dropped: rows are not sorted, so
+        // each row finds its piece by binary search (at most 16 pieces)
+        // and the pass re-proves the order exactly.
+        let mut prev = 0u32;
+        let mut ordered = true;
+        for (i, row) in self.rows.iter_mut().enumerate() {
+            let pi = pieces[..np].partition_point(|&(s, _)| s <= row.offset) - 1;
+            let offset = (row.offset as i64 + pieces[pi].1).max(0) as u32;
+            if i > 0 {
+                ordered &= prev <= offset;
             }
-            // A deletion moves a row that starts inside the deleted
-            // bytes below the cutoff, past the row before it.
-            let deleted_end = (cutoff as i64 - delta) as u64;
-            if delta < 0
-                && self.rows[start..].partition_point(|row| (row.offset as u64) < deleted_end) > 0
-            {
-                sorted = false;
-            }
-            for row in &mut self.rows[start..] {
-                row.offset = (row.offset as i64 + delta) as u32;
-            }
-            k += 1;
+            prev = offset;
+            row.offset = offset;
         }
-        self.sorted = sorted;
+        self.sorted = ordered;
     }
 
     /// Force the pending shifts into the stored coordinates (the
@@ -425,8 +478,10 @@ impl LeafTable {
         let mut lands: Vec<usize> = Vec::with_capacity(add.len());
         let mut places: Vec<usize> = Vec::with_capacity(add.len());
         let (mut dead_le, mut r) = (0usize, 0usize);
+        let mut cursor = 0usize;
         for (t, row) in add.iter().enumerate() {
-            let land = self.rows.partition_point(|live| live.offset <= row.offset);
+            let land = partition_le_from(&self.rows, cursor, row.offset);
+            cursor = land;
             while r < ranges.len() && ranges[r].1 <= land {
                 dead_le += ranges[r].1 - ranges[r].0;
                 r += 1;
@@ -453,6 +508,7 @@ impl LeafTable {
         // other direction is never adjacent (dead cells sit between).
         let (mut up, mut down): (Vec<Stretch>, Vec<Stretch>) = (Vec::new(), Vec::new());
         let (mut dead_below, mut r) = (0usize, 0usize);
+        let mut add_below = 0usize;
         for w in bounds.windows(2) {
             let (lo, hi) = (w[0], w[1]);
             while r < ranges.len() && ranges[r].1 <= lo {
@@ -462,7 +518,13 @@ impl LeafTable {
             if ranges.get(r).is_some_and(|&(a, b)| a <= lo && hi <= b) {
                 continue;
             }
-            let adds_below = add.partition_point(|row| row.offset < self.rows[lo].offset);
+            // `bounds` ascend, so the rows' offset at `lo` ascends too:
+            // the add cursor only moves forward.
+            let limit = self.rows[lo].offset;
+            while add_below < add.len() && add[add_below].offset < limit {
+                add_below += 1;
+            }
+            let adds_below = add_below;
             match adds_below.cmp(&dead_below) {
                 std::cmp::Ordering::Greater => up.push((lo, hi, adds_below - dead_below)),
                 std::cmp::Ordering::Less => down.push((lo, hi, dead_below - adds_below)),
@@ -987,6 +1049,38 @@ mod tests {
             vec![11, 16]
         );
         assert!(table.sorted, "the scan re-proves the order it kept");
+    }
+
+    #[test]
+    fn a_one_byte_deletion_keeps_the_sorted_claim_when_no_row_inverts() {
+        // A row starting at the deleted byte moves down by one, level
+        // with the row before it: the order stands, so the claim stays
+        // (the old conservative check dropped it and paid a pointless
+        // whole-table re-proof scan).
+        let mut table = table_of(vec![row(10, 1, 1), row(12, 1, 2), row(20, 1, 3)]);
+        table.shift(12, -1);
+        assert!(table.rows_in_spans(&[(0, 0)]).is_empty());
+        assert!(table.sorted, "the order stands");
+        assert_eq!(
+            table.rows.iter().map(|r| r.offset).collect::<Vec<_>>(),
+            vec![10, 11, 19]
+        );
+    }
+
+    #[test]
+    fn a_mixed_batch_composes_in_one_piecewise_pass() {
+        // An insertion and a deletion in one batch compose per row, in
+        // the shift order, with the cutoff of each measured in the
+        // coordinates the earlier shift produced.
+        let mut table = table_of(vec![row(0, 1, 1), row(5, 1, 2), row(10, 1, 3)]);
+        table.shift(10, 3);
+        table.shift(5, -1);
+        assert!(table.rows_in_spans(&[(0, 0)]).is_empty());
+        assert_eq!(
+            table.rows.iter().map(|r| r.offset).collect::<Vec<_>>(),
+            vec![0, 4, 12]
+        );
+        assert!(table.sorted);
     }
 
     #[test]
