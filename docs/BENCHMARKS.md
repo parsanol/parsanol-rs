@@ -6,6 +6,20 @@ corpora, traces, corrupted cases, and dated receipts live in
 [`benchmarks/sota/`](../benchmarks/sota/); this page publishes the
 current tables.
 
+**The claim, with receipts.** parsanol parses the JSON corpus **1.6×
+faster than tree-sitter** ([the 1.8.6 head-to-head](../benchmarks/sota/results/2026-12-14-json-186.md)),
+recovers corrupted JSON with **higher suffix coverage (97.3% vs 95.6%)
+and 3.6× tighter diagnostics** ([recovery and edges](../benchmarks/sota/results/2026-12-03-recovery-and-edges.md)),
+and edits documents at **tree-sitter's keystroke band** ([the fast-path
+band](../benchmarks/sota/results/2026-12-14-deferred-frame-band.md))
+— with a typed AST, not a flat CST, in five runtimes. The disclosed
+losses, with the same prominence: structure recall trails by 5.7pp
+(the shape-wire contract), the constrained-decoding mask is still
+**~ms per token vs xgrammar's µs** ([the trie
+receipt](../benchmarks/sota/results/2026-12-14-candidate-trie-mask.md)),
+and the 32k decoding lane is a wash. Every row below cites its dated
+receipt.
+
 ## Methodology
 
 - **Shared corpus.** Every engine parses byte-identical documents
@@ -97,20 +111,30 @@ binary search. Quiet-host receipts:
 | doc3 incumbent steps after the binary-search table (1.8.6) | repair walks 29–34 µs (was 735–935) | — | 0 |
 
 The dominant step on both traces is now at tree-sitter's band: doc0
-inside/below the ~12 µs criterion, doc3 at parity. Per-trace sums
-(every step, fast path on): doc0 **1.3–1.4×** and doc3 **1.1–1.2×**
-over the switch-off build. Tree identity held at **0 failures across
-every trace and every receipted build** (byte-identical to a
-from-scratch parse on all 200 keystrokes, all four documents). The
-whole-step doc0 band receipt (p50 vs the quiet criterion) rides with
-the open L3 work; the fast-path coverage on these traces is 184/200
-(doc0) and 170/200 (doc3) — the refusals are boundary deletions, which
-need the item-level splice the incumbent steps already perform.
+inside/below the ~12 µs criterion, doc3 at parity. The 1.8.7 fast-path
+band (deferred frame edits, frame scratch reuse, single-pass monotone
+leaf shift) took the whole-trace step p50 to **12.3 µs on doc0** (cpu
+12.0, every interleaved leg at/below ts's 12.5–14.3 band) and **84.8 µs
+on doc3** (at ts's 84.4 median) — 4 rotated legs, identity 0 across
+1,600 edits ([the band receipt](../benchmarks/sota/results/2026-12-14-deferred-frame-band.md)).
+Per-trace sums (every step, fast path on): doc0 **1.3–1.4×** and doc3
+**1.1–1.2×** over the switch-off build. Tree identity held at **0
+failures across every trace and every receipted build** (byte-identical
+to a from-scratch parse on all 200 keystrokes, all four documents). The
+fast-path coverage on these traces is 184/200 (doc0) and 170/200
+(doc3) — the refusals are boundary deletions, which need the item-level
+splice the incumbent steps already perform. The arena-identity arc
+(#798) closed as measured-out ([the receipt](../benchmarks/sota/results/2026-12-14-l3-identity.md)):
+doc3's incumbent deep step reads 330–360 µs p50 today (2.5–2.7× down
+from the ~906–1155 µs when it was priced), and the O(1)-span primitive
+measured a wash against the cache-hot descents it replaces.
 
-Receipts: [the token-width fast path](../benchmarks/sota/results/2026-12-08-token-width-fast-path.md),
-[the lazy edit frame](../benchmarks/sota/results/2026-12-03-lazy-frame.md).
+Receipts: [the fast-path band](../benchmarks/sota/results/2026-12-14-deferred-frame-band.md),
+[the token-width fast path](../benchmarks/sota/results/2026-12-08-token-width-fast-path.md),
+[the lazy edit frame](../benchmarks/sota/results/2026-12-03-lazy-frame.md),
+[the L3 measured-out closure](../benchmarks/sota/results/2026-12-14-l3-identity.md).
 
-## Constrained decoding (llguidance-compatible masks, 2026-11-19)
+## Constrained decoding (llguidance-compatible masks)
 
 Grammar-valid token masks from the checksummed artifact: validity
 **200/200 (100%)** on both grammars (isbn + json); the end-to-end
@@ -118,6 +142,20 @@ constrained loop costs 5.8% of a 10 ms/token model forward pass on
 isbn. The dead-end rollout (a closed brace with no live continuation)
 recovers through the colon branch — FSM mask compilers cannot.
 Receipt: [the mask receipt](../benchmarks/sota/results/2026-11-19-constrain-mask-receipt.md).
+
+The 2026-11-28 head-to-head (28-step json trajectory, 32k/128k vocab)
+placed the stateful `SessionOracle` at ~1.27 ms/token against xgrammar
+1.0–1.25 µs and llguidance 7.5 µs — the mask pipeline is the one axis
+where parsanol still trails per token, and it stays published as a
+loss. The 1.8.8 quotient trie (grammar-character-class edges, exact-EOF
+`ProbeState` pruning, early-live subtree prunes, rolled-back probe
+cache) took the **128k-vocab wall from ~6,000–8,600 → ~2,040 µs/token
+(2.9–4.2×)** with the mask wire byte-identical to the stateless oracle
+(289-token differential × 19 prefixes); the 32k lane is a wash on a
+loaded host (~1,580–2,240 µs) — the remaining cost is the per-probe
+derivation, and the suffix-only resume stays the named unbuilt lever
+([the trie receipt](../benchmarks/sota/results/2026-12-14-candidate-trie-mask.md),
+[the head-to-head](../benchmarks/sota/results/2026-11-28-constrained-headtohead.md)).
 
 ## Reproducing
 
