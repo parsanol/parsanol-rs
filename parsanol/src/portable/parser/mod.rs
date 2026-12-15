@@ -285,6 +285,24 @@ impl ProbeState {
         }
     }
 
+    /// Record an exact EOF byte-set observation (rs#955): the ASCII bytes
+    /// that could continue a partially matched fixed-shape regex. When the
+    /// next position also admits non-ASCII characters (a case-folded class)
+    /// the frontier stays conservative (`frontier_all`) alongside the exact
+    /// ASCII bits.
+    #[inline]
+    pub(crate) fn mark_eof_set(&mut self, set: [u64; 2], may_non_ascii: bool) {
+        self.touched_eof = true;
+        self.non_string_eof = true;
+        if self.collect_frontier {
+            self.frontier_ascii[0] |= set[0];
+            self.frontier_ascii[1] |= set[1];
+            if may_non_ascii {
+                self.frontier_all = true;
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn string_only_eof_quote(&self) -> Option<u32> {
         if self.touched_eof && !self.non_string_eof {
@@ -1218,6 +1236,18 @@ impl<'a> PortableParser<'a> {
     /// Other StateMatch atoms retain exact byte comparison. Changing this policy
     /// resets memoized values, diagnostics and captures, just like compatibility.
     pub fn set_ascii_state_match_atoms(&mut self, indexes: &[usize]) -> Result<(), ParseError> {
+        // An empty (all-false) policy is the construction default: treat the
+        // empty vec and an all-false vec as the same policy so installing the
+        // default on a fresh parser does not wipe a caller-retained cache
+        // (rs#955: the session oracle hands every probe a warm cache).
+        if indexes.is_empty() {
+            if !self.ascii_state_match_atoms.iter().any(|&m| m) {
+                return Ok(());
+            }
+            self.ascii_state_match_atoms.clear();
+            self.reset_policy_state(self.compatibility);
+            return Ok(());
+        }
         let mut modes = vec![false; self.grammar.atom_count()];
         for &index in indexes {
             if !matches!(self.grammar.get_atom(index), Some(Atom::StateMatch { .. })) {
@@ -3008,6 +3038,48 @@ impl<'a> PortableParser<'a> {
 
     #[inline]
     fn parse_re(&mut self, pattern: &str, pos: usize) -> Result<AtomResult, ParseError> {
+        // rs#955: a fixed-length pattern has a per-position character
+        // predicate, so a probe can decide the outcome without the regex
+        // engine and observe the exact EOF continuation set instead of the
+        // conservative all-bytes mark. Non-probe parses never take this path.
+        if self.probe.is_some() && !self.reference {
+            'probe_fixed: {
+                if let Some(fixed) = crate::portable::probe_regex::fixed_for(pattern) {
+                    let remaining = self.input.len().saturating_sub(pos);
+                    if remaining == 0 {
+                        if let Some((ascii, non_ascii)) = fixed.start_set() {
+                            if let Some(p) = &mut self.probe {
+                                p.mark_eof_set(ascii, non_ascii);
+                            }
+                        }
+                        self.note_terminal_failure(pos, pattern);
+                        return Err(ParseError::Failed { position: pos });
+                    }
+                    match fixed.classify(self.input_bytes, pos, remaining) {
+                        crate::portable::probe_regex::FixedMatch::Match => {
+                            return Ok(AtomResult {
+                                value: self.arena.input_ref(pos, fixed.len()),
+                                end_pos: pos + fixed.len(),
+                                capture_state: None,
+                            });
+                        }
+                        crate::portable::probe_regex::FixedMatch::Partial { ascii, non_ascii } => {
+                            if let Some(p) = &mut self.probe {
+                                p.mark_eof_set(ascii, non_ascii);
+                            }
+                        }
+                        crate::portable::probe_regex::FixedMatch::Mismatch => {}
+                        crate::portable::probe_regex::FixedMatch::Unknown => {
+                            // A non-ASCII input byte: run the real regex below.
+                            break 'probe_fixed;
+                        }
+                    }
+                    self.mark_failed_read(pos, self.input.len());
+                    self.note_terminal_failure(pos, pattern);
+                    return Err(ParseError::Failed { position: pos });
+                }
+            }
+        }
         if pos >= self.input.len() {
             if let Some(p) = &mut self.probe {
                 if !self.reference {

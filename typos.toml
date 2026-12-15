@@ -45,3 +45,8 @@ clippy = "clippy"
 rustfmt = "rustfmt"
 wasm = "wasm"
 ffi = "ffi"
+
+# Test token literals (rs#955 fixed-regex probe frontier differentials)
+tru = "tru"
+fals = "fals"
+alse = "alse"
