@@ -67,7 +67,7 @@ the climb's history: [the pooled-writes receipt](../benchmarks/sota/results/2026
 
 ## Error recovery — corrupted JSON (61 rows, 2026-12-03 protocol)
 
-| metric | parsanol 1.5.39 | tree-sitter 0.25 |
+| metric | parsanol 1.5.39 / 1.8.9 | tree-sitter 0.25 |
 |---|---|---|
 | suffix recovery (mean) | **97.3%** | 95.6% |
 | structure recall (48 node-samples) | **97.5%** | 97.2% |
@@ -94,7 +94,7 @@ Peak RSS on the load leg (CPython 3.10.5, the published wheel):
 the criterion met (the premium over the bare-interpreter baseline is
 +2.0–2.8 MB, none of it the engine).
 
-The structure-recall row is the 1.8.8 (2026-12-15) span re-score; the
+The structure-recall row is the 1.8.9 (2026-12-15) span re-score; the
 other cells are the 1.5.39 / 2026-12-03 measurements (suffix and
 diagnostics unchanged across the span work).
 
