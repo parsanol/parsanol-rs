@@ -157,6 +157,30 @@ derivation, and the suffix-only resume stays the named unbuilt lever
 ([the trie receipt](../benchmarks/sota/results/2026-12-14-candidate-trie-mask.md),
 [the head-to-head](../benchmarks/sota/results/2026-11-28-constrained-headtohead.md)).
 
+## Artifact load — the packed carrier (2026-12-15)
+
+The load lane re-baked on the published 1.8.8.0 wheel with the packed
+`.pargc` carrier: one subprocess per engine, 3 rotated legs, process
+CPU the comparator (host load 530–700), peak RSS (`ru_maxrss`).
+
+| engine (on the 9 KB SOTA json artifact) | load CPU (min over legs) | peak RSS |
+|---|---|---|
+| tree-sitter 0.25 (`require`, no artifact, no checksum) | **4.6 ms** | 42.8 MB |
+| ANTLR 4.13.2 (runtime + lexer + parser) | 11.0 ms | 15.8 MB |
+| **parsanol 1.8.8.0 packed (`.pargc`)** | **12.3 ms** | 17.4 MB |
+| parsanol 1.8.8.0 JSON | 13.1 ms | 17.6 MB |
+| Lark 1.3.1 (grammar build) | 41.7 ms | 23.2 MB |
+
+parsanol sits at **ANTLR's parity** on load (CPU and RSS), 3.4× ahead
+of Lark, behind tree-sitter's verification-free `require`. The
+packed-vs-JSON A/B is **a wash on this 9 KB artifact** (import-dominated);
+the packed carrier's win is on real-size artifacts —
+[`docs/PACKED-ARTIFACTS.md`](../docs/PACKED-ARTIFACTS.md): the 364 KB
+`ieee` artifact loads at **4.44 → 0.32 ms CPU (−93%)**, load plus first
+use −31–37%. parsanol's load IS the checksum verification; no
+competitor performs one. Receipt:
+[the load-lane receipt](../benchmarks/sota/results/2026-12-15-load-lane-pargc.md).
+
 ## Reproducing
 
 See [`benchmarks/sota/README.md`](../benchmarks/sota/README.md) — one
