@@ -139,10 +139,21 @@ doc3's incumbent deep step reads 330–360 µs p50 today (2.5–2.7× down
 from the ~906–1155 µs when it was priced), and the O(1)-span primitive
 measured a wash against the cache-hot descents it replaces.
 
+The 1.8.9 memo-side diet (sliced frame compaction advanced on fast-path
+steps from a watermark + one piecewise leaf-table repair pass) removed
+the remaining spikes: in the interleaved process-CPU A/B (3 rotated
+legs/doc, identity 0 in all 12 runs) the doc3 incumbent step read p50
+**314 → 273 µs** (p95 3,443 → 742 µs; sum 24.05 → 10.40 ms, −57%), the
+doc0 incumbent p50 **114 → 95 µs** (p95 455 → 175 µs; sum −40%), the
+all-step sums doc3 38.49 → 30.53 ms and doc0 6.64 → 5.18 ms (both
+−21–22%), and the repair table ops median 79 → 59 µs
+([the memo-diet receipt](../benchmarks/sota/results/2026-12-15-memo-diet.md)).
+
 Receipts: [the fast-path band](../benchmarks/sota/results/2026-12-14-deferred-frame-band.md),
 [the token-width fast path](../benchmarks/sota/results/2026-12-08-token-width-fast-path.md),
 [the lazy edit frame](../benchmarks/sota/results/2026-12-03-lazy-frame.md),
-[the L3 measured-out closure](../benchmarks/sota/results/2026-12-14-l3-identity.md).
+[the L3 measured-out closure](../benchmarks/sota/results/2026-12-14-l3-identity.md),
+[the memo-diet receipt](../benchmarks/sota/results/2026-12-15-memo-diet.md).
 
 ## Constrained decoding (llguidance-compatible masks)
 
