@@ -103,6 +103,146 @@ pub(crate) fn ast_to_value(
     }
 }
 
+/// One span record of the additive `shape_spans` side table (the
+/// shape-wire v3 side-channel decision, rs#956). The v2 wire renders
+/// containers as plain JSON (`Array` -> bare array, `Hash` -> bare
+/// object): a container cannot carry its own extent, a Hash member
+/// key is the capture label rather than source text, and the parslet
+/// flattening drops punctuation leaves (delimiters, literals) and
+/// merges same-named captures (a member's key string and value string
+/// are both `"string"` — the collision the shape wire resolves by
+/// overwriting the key). Walking the RAW derivation (before the
+/// transform) and recording every node's source extent from its leaf
+/// bounds carries all of it through without touching the wire.
+struct RawSpanRecord {
+    offset: u32,
+    end: u32,
+    kind: &'static str,
+    name: Option<String>,
+    parent: Option<usize>,
+}
+
+/// Walk one raw derivation node, recording the extent of every node
+/// that has a source extent (a union of its `InputRef` leaves) and
+/// returning that extent for the parent's union. Container extents
+/// include the delimiter leaves the flattened wire discards; leaves
+/// include the punctuation and literals the flattening drops.
+fn collect_raw_spans(
+    node: &AstNode,
+    arena: &AstArena,
+    parent: Option<usize>,
+    nodes: &mut Vec<RawSpanRecord>,
+) -> Option<(u32, u32)> {
+    let index = nodes.len();
+    let (kind, name) = match node {
+        AstNode::InputRef { .. } => ("leaf", None),
+        AstNode::Array { .. } => ("array", None),
+        AstNode::Hash { pool_index, length } => (
+            "hash",
+            if *length == 1 {
+                Some(arena.hash_item(*pool_index as usize, 0).0.to_string())
+            } else {
+                None
+            },
+        ),
+        // Nil, Bool, Int, Float and StringRef have no source extent.
+        _ => {
+            return None;
+        }
+    };
+    nodes.push(RawSpanRecord {
+        offset: 0,
+        end: 0,
+        kind,
+        name,
+        parent,
+    });
+    let mut first: Option<u32> = None;
+    let mut last_end: Option<u32> = None;
+    let mut absorb = |extent: Option<(u32, u32)>| {
+        if let Some((start, end)) = extent {
+            if first.is_none_or(|cur| start < cur) {
+                first = Some(start);
+            }
+            if last_end.is_none_or(|cur| end > cur) {
+                last_end = Some(end);
+            }
+        }
+    };
+    match node {
+        AstNode::InputRef { offset, length } => {
+            absorb(Some((*offset, offset.saturating_add(*length))));
+        }
+        AstNode::Array { pool_index, length } => {
+            for item in arena.array_iter(*pool_index as usize, *length as usize) {
+                absorb(collect_raw_spans(item, arena, Some(index), nodes));
+            }
+        }
+        AstNode::Hash { pool_index, length } => {
+            for value in arena.hash_values(*pool_index as usize, *length as usize) {
+                absorb(collect_raw_spans(value, arena, Some(index), nodes));
+            }
+        }
+        _ => {}
+    }
+    match (first, last_end) {
+        (Some(start), Some(end)) => {
+            nodes[index].offset = start;
+            nodes[index].end = end;
+            Some((start, end))
+        }
+        _ => {
+            // A container whose children all lack extents leaves no
+            // record and no children behind (children are removed the
+            // same way before this pop), so the parent index space is
+            // untouched.
+            let _ = nodes.pop();
+            None
+        }
+    }
+}
+
+/// The `shape_spans` side-table value for one raw derivation root.
+fn raw_spans_value(root: &AstNode, arena: &AstArena) -> Value {
+    let mut nodes = Vec::new();
+    collect_raw_spans(root, arena, None, &mut nodes);
+    raw_spans_json(&nodes)
+}
+
+/// The `shape_spans` side-table value for recovered partial items
+/// (each item is a raw derivation root from the recovery probe).
+fn raw_spans_of_items(items: &[AstNode], arena: &AstArena) -> Value {
+    let mut nodes = Vec::new();
+    for item in items {
+        collect_raw_spans(item, arena, None, &mut nodes);
+    }
+    raw_spans_json(&nodes)
+}
+
+fn raw_spans_json(nodes: &[RawSpanRecord]) -> Value {
+    let records: Vec<Value> = nodes
+        .iter()
+        .map(|node| {
+            let mut record = serde_json::Map::new();
+            record.insert("offset".into(), Value::from(node.offset));
+            record.insert("end".into(), Value::from(node.end));
+            record.insert("kind".into(), Value::from(node.kind));
+            if let Some(name) = &node.name {
+                record.insert("name".into(), Value::from(name.clone()));
+            }
+            record.insert(
+                "parent".into(),
+                match node.parent {
+                    Some(index) => Value::from(index),
+                    None => Value::Null,
+                },
+            );
+            Value::Object(record)
+        })
+        .collect();
+    serde_json::json!({ "version": 1, "nodes": records })
+}
+
 /// Canonical test-value form (parsanol-ruby#216): one equality surface
 /// for capture and example expectations. Terminals reduce to their text
 /// (native slice wire objects to their `value` field), structure
@@ -212,6 +352,7 @@ fn recovery_shape(
     resyncs: Vec<Value>,
     recovered_spans: Vec<(u32, u32)>,
     recovered_upto: usize,
+    shape_spans: Option<Value>,
 ) -> Value {
     let _ = entry;
     let mut captures = serde_json::Map::new();
@@ -262,14 +403,18 @@ fn recovery_shape(
         .iter()
         .map(|(s, e)| serde_json::json!({ "offset": s, "end": e }))
         .collect::<Vec<_>>();
-    serde_json::json!({
+    let mut envelope = serde_json::json!({
         "ok": false, "captures": captures, "error": error,
         "consumed_upto": consumed_upto,
         "recovered_upto": recovered_upto,
         "partial": partial_value,
         "resyncs": resyncs,
         "recovered_spans": spans,
-    })
+    });
+    if let (Some(object), Some(shape_spans)) = (envelope.as_object_mut(), shape_spans) {
+        object.insert("shape_spans".to_string(), shape_spans);
+    }
+    envelope
 }
 
 impl PargArtifact {
@@ -342,6 +487,23 @@ impl PargArtifact {
         reporter: crate::portable::parser::FailureReporter,
         max_call_depth: Option<usize>,
     ) -> Result<Value, PargError> {
+        self.parse_shape_parts(entry, input, compatibility, reporter, max_call_depth, false)
+            .map(|(shape, _)| shape)
+    }
+
+    /// Shared shape parse: returns the v2 shape wire and, when
+    /// `with_spans` is on, the additive `shape_spans` side table from
+    /// the raw derivation. The shape value is byte-identical either
+    /// way.
+    fn parse_shape_parts(
+        &self,
+        entry: &str,
+        input: &str,
+        compatibility: crate::portable::parser::ParserCompatibility,
+        reporter: crate::portable::parser::FailureReporter,
+        max_call_depth: Option<usize>,
+        with_spans: bool,
+    ) -> Result<(Value, Option<Value>), PargError> {
         let decoded = self.decoded_entry(entry)?;
         // The shaped tree can dwarf the input (large grammars bind few
         // characters per node); size the arena for the tree, not the text.
@@ -389,8 +551,13 @@ impl PargArtifact {
                 None => PargError::ParseFailed(err.to_string()),
             }
         })?;
+        let spans = if with_spans {
+            Some(raw_spans_value(&raw, &arena))
+        } else {
+            None
+        };
         let shaped = to_parslet_compatible(&raw, &mut arena, input);
-        Ok(ast_to_value(&shaped, &arena, input))
+        Ok((ast_to_value(&shaped, &arena, input), spans))
     }
 
     /// Parse and bind in one step, mirroring `Artifact#parse_and_bind`.
@@ -408,10 +575,32 @@ impl PargArtifact {
     /// cost on success paths — the recovery envelope is built only
     /// from state the failed parse already left behind.
     pub fn parse_shape_recovering(&self, entry: &str, input: &str) -> Result<Value, PargError> {
-        with_parser_stack(|| self.parse_shape_recovering_inner(entry, input))
+        with_parser_stack(|| self.parse_shape_recovering_inner(entry, input, false))
             .map_err(PargError::ParseFailed)?
     }
-    fn parse_shape_recovering_inner(&self, entry: &str, input: &str) -> Result<Value, PargError> {
+
+    /// Opt-in additive span side-channel (rs#956): the same recovery
+    /// envelope as [`Self::parse_shape_recovering`], plus a
+    /// `shape_spans` side table carrying the raw derivation's node
+    /// extents (member key strings, member value extents, container
+    /// delimiter extents and the leaves the v2 wire flattens away).
+    /// The v2 wire itself — and every default surface — stays
+    /// byte-identical.
+    pub fn parse_shape_recovering_with_spans(
+        &self,
+        entry: &str,
+        input: &str,
+    ) -> Result<Value, PargError> {
+        with_parser_stack(|| self.parse_shape_recovering_inner(entry, input, true))
+            .map_err(PargError::ParseFailed)?
+    }
+
+    fn parse_shape_recovering_inner(
+        &self,
+        entry: &str,
+        input: &str,
+        with_spans: bool,
+    ) -> Result<Value, PargError> {
         let decoded = self.decoded_entry(entry)?;
         let grammar = &decoded.grammar;
         let ascii_matches = &decoded.ascii_matches;
@@ -422,8 +611,24 @@ impl PargArtifact {
             .map_err(|err| PargError::ParseFailed(err.to_string()))?;
         match parser.parse() {
             Ok(_) => {
-                let shape = self.parse_shape(entry, input)?;
-                Ok(serde_json::json!({ "ok": true, "shape": shape }))
+                if with_spans {
+                    let (shape, spans) = self.parse_shape_parts(
+                        entry,
+                        input,
+                        crate::portable::parser::ParserCompatibility::Strict,
+                        crate::portable::parser::FailureReporter::Default,
+                        None,
+                        true,
+                    )?;
+                    let mut envelope = serde_json::json!({ "ok": true, "shape": shape });
+                    if let (Some(object), Some(spans)) = (envelope.as_object_mut(), spans) {
+                        object.insert("shape_spans".to_string(), spans);
+                    }
+                    Ok(envelope)
+                } else {
+                    let shape = self.parse_shape(entry, input)?;
+                    Ok(serde_json::json!({ "ok": true, "shape": shape }))
+                }
             }
             Err(error) if error.is_abort() => Err(PargError::runtime_abort(
                 error,
@@ -963,6 +1168,14 @@ impl PargArtifact {
                     .map(|&(_, e)| e as usize)
                     .max()
                     .unwrap_or(0);
+                let shape_spans = if with_spans {
+                    Some(match &partial {
+                        Some((_, items, _)) => raw_spans_of_items(items, &render_arena),
+                        None => raw_spans_json(&[]),
+                    })
+                } else {
+                    None
+                };
                 Ok(recovery_shape(
                     entry,
                     &journal,
@@ -975,6 +1188,7 @@ impl PargArtifact {
                     resyncs,
                     recovered_spans,
                     recovered_upto,
+                    shape_spans,
                 ))
             }
         }
