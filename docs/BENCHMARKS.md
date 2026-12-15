@@ -6,6 +6,20 @@ corpora, traces, corrupted cases, and dated receipts live in
 [`benchmarks/sota/`](../benchmarks/sota/); this page publishes the
 current tables.
 
+**The claim, with receipts.** parsanol parses the JSON corpus **1.6×
+faster than tree-sitter** ([the 1.8.6 head-to-head](../benchmarks/sota/results/2026-12-14-json-186.md)),
+recovers corrupted JSON with **higher suffix coverage (97.3% vs 95.6%)
+and 3.6× tighter diagnostics** ([recovery and edges](../benchmarks/sota/results/2026-12-03-recovery-and-edges.md)),
+and edits documents at **tree-sitter's keystroke band** ([the fast-path
+band](../benchmarks/sota/results/2026-12-14-deferred-frame-band.md))
+— with a typed AST, not a flat CST, in five runtimes. The disclosed
+losses, with the same prominence: structure recall trails by 5.7pp
+(the shape-wire contract), the constrained-decoding mask is still
+**~ms per token vs xgrammar's µs** ([the trie
+receipt](../benchmarks/sota/results/2026-12-14-candidate-trie-mask.md)),
+and the 32k decoding lane is a wash. Every row below cites its dated
+receipt.
+
 ## Methodology
 
 - **Shared corpus.** Every engine parses byte-identical documents
