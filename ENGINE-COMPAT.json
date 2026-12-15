@@ -1,10 +1,10 @@
 {
- "engine_commit": "fdb3bed41c75c960264c563fce08e271dea49bf7",
- "crates": "1.8.8",
- "wasm": "1.8.80",
- "npm": "1.8.80",
- "rubygems": "1.8.8.0",
- "pypi": "1.8.8.0",
- "released_at": "2026-12-15T03:31:14Z",
- "_comment": "The 1.8.8 train: parsanol-rs#946 (the candidate-prefix quotient trie for SessionOracle::mask_for -- one shared parse surface with grammar-character-class quotient edges, exact-EOF ProbeState observation, early-live subtree prunes, DenseCache::rollback_mark/rollback_tail undo; the mask wire byte-identical to the stateless oracle on a 289-token differential x 19 prefixes; the 128k-vocab mask 6000-8600 -> ~2040 us/token, 2.9-4.2x, receipt benchmarks/sota/results/2026-12-14-candidate-trie-mask.md; the 32k lane honestly a wash on a loaded host -- the remaining cost is the per-probe derivation, and the suffix-only resume stays unbuilt). Also riding the window since the 1.8.7 row (whose manifest ride never landed; this row supersedes it): #943 the fast-path band (doc0 incremental p50 17.5 -> 12.3 us, below tree-sitter's 12.5-14.3 band), #945 Program 1 complete (HIR fixed-sequence regexes + empty-Str lowering, zero unexplained census residue over 2559 sites), #950 the bench receipt, #951 the #798 measured-out closure. Ruby rides 1.8.8.0 carrying the #942 fix (the 1.8.7.1 revision: PARG.export_text triggers the lazy native load; parsanol-ruby#626/#627). The 1.8.7 row for the record: engine_commit b22e19c, crates/wasm/npm 1.8.7/1.8.70/1.8.70, rubygems 1.8.7.1, pypi 1.8.7.0, released 2026-12-14T08:07:48Z."
+ "engine_commit": "d5f32aa725a3640e1a23e76493f4a45181b48602",
+ "crates": "1.8.9",
+ "wasm": "1.8.90",
+ "npm": "1.8.90",
+ "rubygems": "1.8.9.0",
+ "pypi": "1.8.9.0",
+ "released_at": "2026-12-15T15:04:39Z",
+ "_comment": "The 1.8.9 train: parsanol-rs#955 (exact fixed-regex probe frontier + warm session cache for SessionOracle::mask_for -- a fixed-length regex HIR analysis decides the case-folded literals and records the exact EOF byte set; the empty/all-false ascii-atom policy no longer clears the session cache on every fresh parser; 32k mask 39.12 us/token, 128k 78.88; the mask wire byte-identical to the stateless oracle; receipt benchmarks/sota/results/2026-12-15-constrain-resume.md), #956 (additive shape_spans side table parse_shape_recovering_with_spans -- recovery structure recall 97.5% vs tree-sitter 97.2%; default v2 wire byte-identical; receipt benchmarks/sota/results/2026-12-15-recall-spans.md), #958 (incremental memo-side diet -- sliced frame compaction on fast-path steps + one piecewise leaf-table repair pass; doc3 incumbent p50 314 -> 273 us; receipt benchmarks/sota/results/2026-12-15-memo-diet.md). Docs: #960 the public claim refresh. Rubygems 1.8.9.0 (ruby#629), PyPI 1.8.9.0 (py#133), npm 1.8.90 (ts#154), @parsanol/wasm 1.8.90, pubid-ts pin 1.8.90 (#296)."
 }
