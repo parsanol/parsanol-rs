@@ -12,6 +12,12 @@ Metrics (per corrupted case):
         proxy for resumed structure — named as such in receipts)
       * tree-sitter: bytes under non-ERROR nodes past the site
 
+The parsanol runner emits its span set from the engine's additive
+`shape_spans` side table (rs#956: raw-derivation extents — container
+extents include their delimiters, member/key/value spans and the
+literal leaves the v2 shape wire flattens away); the scoring rule
+below is unchanged.
+
 Usage: score_recovery.py <manifest.json> <parsanol-out> <ts-out>
 """
 import json
@@ -123,11 +129,26 @@ def main():
         def recall(recovered, truth):
             if not truth:
                 return 1.0
+            # Containment sweep (identical to the any() rule below):
+            # a truth span (gs, ge) is covered when some recovered span
+            # has rs <= gs + tol and re >= ge - tol. With dense recovery
+            # span sets (the engine side table) the quadratic form is
+            # O(|truth| x |recovered|); sorting recovered by start and
+            # carrying the furthest end over the prefix makes it one
+            # sweep.
+            ordered = sorted(recovered)
+            truth_sorted = sorted(truth)
+            index = 0
+            furthest_end = None
             hits = 0
-            for gs, ge in truth:
-                if any(
-                    rs <= gs + tol and re_ >= ge - tol for rs, re_ in recovered
-                ):
+            for gs, ge in truth_sorted:
+                limit = gs + tol
+                while index < len(ordered) and ordered[index][0] <= limit:
+                    end = ordered[index][1]
+                    if furthest_end is None or end > furthest_end:
+                        furthest_end = end
+                    index += 1
+                if furthest_end is not None and furthest_end >= ge - tol:
                     hits += 1
             return hits / len(truth)
 
