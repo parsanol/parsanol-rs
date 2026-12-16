@@ -76,8 +76,8 @@ impl ReadMarks {
         if start >= end {
             return;
         }
-        for i in start..end {
-            self.marks[i] = 1;
+        for mark in &mut self.marks[start..end] {
+            *mark = 1;
         }
         #[cfg(test)]
         self.log.push((start, end));
@@ -92,8 +92,8 @@ impl ReadMarks {
         if start >= end {
             return;
         }
-        for i in (start + 1)..end {
-            self.marks[i] = 1;
+        for mark in &mut self.marks[(start + 1)..end] {
+            *mark = 1;
         }
         let tag = body
             .checked_add(2)
@@ -175,8 +175,7 @@ impl ReadMarks {
         if read_before {
             let mut seen = 0u8;
             let mut ok = true;
-            for i in start..end {
-                let b = self.marks[i];
+            for &b in &self.marks[start..end] {
                 if b == 0 {
                     continue;
                 }
