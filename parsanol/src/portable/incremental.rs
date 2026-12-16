@@ -2780,7 +2780,7 @@ impl<'a> IncrementalParser<'a> {
             self.output_arena.leaf_offset(row.slot) == Some(row.offset)
         };
         let coherent_own = coherent(row);
-        let coherent_next = next.map(&coherent);
+        let coherent_next = next.map(coherent);
         if let (Some(sub), Some(__t)) = (sub.as_deref_mut(), __nex_t) {
             FpSub::add(&mut sub.nex, __t.elapsed());
         }
