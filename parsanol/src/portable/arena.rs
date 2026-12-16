@@ -1809,6 +1809,87 @@ impl AstArena {
         }
     }
 
+    /// The array block directly holding the leaf at `slot`:
+    /// `(block start, block len, position inside the block)`. None when
+    /// the arena is not container-tracked, the slot is not in the array
+    /// pool, or no recorded block covers it.
+    pub(crate) fn array_block_of_leaf(&self, slot: u32) -> Option<(u32, u32, u32)> {
+        if !self.containers_tracked || slot & Self::INDEX_HASH != 0 {
+            return None;
+        }
+        let last = (slot as usize).min(self.array_rec.len().checked_sub(1)?);
+        let pos = self.array_rec[..=last].iter().rposition(|&x| x != 0)?;
+        let rec = *self.array_records.get((self.array_rec[pos] as usize) - 1)?;
+        (rec.start <= slot && slot < rec.start + rec.len).then_some((
+            rec.start,
+            rec.len,
+            slot - rec.start,
+        ))
+    }
+
+    /// The array-pool slot holding the handle of the array block at
+    /// `block_start`: the block's handle occurs exactly once in an
+    /// unshared, container-tracked array block. None when the block's
+    /// parent is a hash block, the root, shared (forked), or the handle
+    /// is absent or ambiguous.
+    pub(crate) fn array_block_parent_slot(&self, block_start: u32) -> Option<u32> {
+        if !self.containers_tracked {
+            return None;
+        }
+        let ei = *self.rec_slots(false).get(block_start as usize)?;
+        if ei == 0 {
+            return None;
+        }
+        let rec = *self.array_records.get(ei as usize - 1)?;
+        if rec.start != block_start || rec.forked {
+            return None;
+        }
+        let parent = rec.parent;
+        if parent == NO_SLOT || parent & Self::INDEX_HASH != 0 {
+            return None;
+        }
+        let pi = *self.rec_slots(false).get(parent as usize)?;
+        if pi == 0 {
+            return None;
+        }
+        let prec = *self.array_records.get(pi as usize - 1)?;
+        if prec.start != parent || prec.forked {
+            return None;
+        }
+        let want = AstNode::Array {
+            pool_index: block_start,
+            length: rec.len,
+        };
+        let start = prec.start as usize;
+        let end = start.checked_add(prec.len as usize)?;
+        if end > self.array_pool.len() {
+            return None;
+        }
+        let mut found = None;
+        for (i, entry) in self.array_pool[start..end].iter().enumerate() {
+            if entry.value == want {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((start + i) as u32);
+            }
+        }
+        found
+    }
+
+    /// The nodes of an array block (bounds-checked): its tag, when tagged,
+    /// is the first entry.
+    pub(crate) fn array_block_nodes(&self, start: u32, len: u32) -> Option<Vec<AstNode>> {
+        let s = start as usize;
+        let e = s.checked_add(len as usize)?;
+        (e <= self.array_pool.len()).then(|| {
+            self.array_pool[s..e]
+                .iter()
+                .map(|e| e.value.clone())
+                .collect()
+        })
+    }
+
     /// The container's record for the specs: (parent slot, first and last
     /// leaf slot, epoch, forked).
     #[cfg(test)]

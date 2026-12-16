@@ -493,6 +493,11 @@ pub struct PortableParser<'a> {
     /// hands it in for each parse and takes it back after. Recording
     /// costs a few byte writes per failed terminal.
     pub(crate) read_marks: Option<ReadMarks>,
+    /// The active repetition-body iterations being derived: `(body
+    /// atom, iteration start position)`. A failed terminal whose read
+    /// begins at the iteration start records its mark as explained by
+    /// that body (the boundary splice's U check re-simulates the body).
+    pub(crate) rep_body_attempts: Vec<(usize, usize)>,
     pub(crate) leaf_trace: Vec<(u16, u32, u32)>,
     /// Per watched-body, per-item leaf slices (parallel to
     /// `spine_frames`): each iteration's success captures the leaves
@@ -966,6 +971,7 @@ impl<'a> PortableParser<'a> {
             spine_watch: None,
             leaf_watch: false,
             read_marks: None,
+            rep_body_attempts: Vec::new(),
             leaf_trace: Vec::new(),
             leaf_frames: Vec::new(),
             leaf_records: Vec::new(),
@@ -1082,6 +1088,7 @@ impl<'a> PortableParser<'a> {
             spine_watch: None,
             leaf_watch: false,
             read_marks: None,
+            rep_body_attempts: Vec::new(),
             leaf_trace: Vec::new(),
             leaf_frames: Vec::new(),
             leaf_records: Vec::new(),
@@ -1236,6 +1243,7 @@ impl<'a> PortableParser<'a> {
         self.leaf_records.clear();
         self.leaf_trace.clear();
         self.leaf_marks.clear();
+        self.rep_body_attempts.clear();
         self.spine_records.clear();
         self.pending_trivia.clear();
         self.trivia_depth = 0;
@@ -3009,8 +3017,12 @@ impl<'a> PortableParser<'a> {
     /// ever read stays contested for the fast path (obligation O5).
     #[inline]
     fn mark_failed_read(&mut self, start: usize, end: usize) {
+        let body = self.rep_body_attempts.last().copied();
         if let Some(marks) = &mut self.read_marks {
-            marks.record(start, end);
+            match body {
+                Some((atom, bpos)) if start == bpos => marks.record_body(start, end, atom),
+                _ => marks.record(start, end),
+            }
         }
     }
 
@@ -3354,6 +3366,26 @@ impl<'a> PortableParser<'a> {
         self.cache.geometry()
     }
 
+    /// Derive one repetition-body iteration, recording the active body
+    /// attempt so a failed terminal at the iteration's start attributes
+    /// its mark to this body (the read-marks provenance).
+    #[inline]
+    fn try_repetition_body(
+        &mut self,
+        atom_id: usize,
+        pos: usize,
+    ) -> Result<AtomResult, ParseError> {
+        let tracked = self.read_marks.is_some();
+        if tracked {
+            self.rep_body_attempts.push((atom_id, pos));
+        }
+        let result = self.try_atom_impl(atom_id, pos, false);
+        if tracked {
+            self.rep_body_attempts.pop();
+        }
+        result
+    }
+
     #[allow(clippy::too_many_arguments)] // mirrors the packed atom shape
     #[inline]
     fn parse_repetition(
@@ -3437,7 +3469,7 @@ impl<'a> PortableParser<'a> {
                     self.capture_state.pop_scope();
                     return Err(error);
                 }
-                match self.try_atom_impl(atom_id, current_pos, false) {
+                match self.try_repetition_body(atom_id, current_pos) {
                     Ok(result) => {
                         self.capture_state.commit_scope();
                         let progressed = result.end_pos != current_pos;
@@ -3488,7 +3520,7 @@ impl<'a> PortableParser<'a> {
                     self.capture_state.pop_scope();
                     return Err(error);
                 }
-                match self.try_atom_impl(atom_id, current_pos, false) {
+                match self.try_repetition_body(atom_id, current_pos) {
                     Ok(result) => {
                         self.capture_state.commit_scope();
                         // A body match that consumes nothing can never

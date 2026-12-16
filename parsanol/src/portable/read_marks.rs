@@ -33,10 +33,19 @@
 /// The failed-attempt read extents of one session, per input byte.
 #[derive(Debug, Default)]
 pub(crate) struct ReadMarks {
+    /// Per byte: 0 unmarked, 1 marked (unexplained), or `body + 2` when
+    /// every failed attempt that read the byte was a first-byte failure
+    /// inside a repetition-body iteration of `body` that started AT that
+    /// byte. The boundary splice's U check accepts a marked edited byte
+    /// when the repeated body it re-simulated is the only source.
     marks: Vec<u8>,
     /// Whether the last splice's replaced span carried a mark (a
     /// deletion leaves no span to inherit into, so the fact rides here).
     last_splice_read: bool,
+    /// The raw provenance tag of the last splice's replaced span: 0
+    /// unread, `body + 2` explained by one repetition body at that
+    /// span's start, [`UNEXPLAINED`] otherwise.
+    last_splice_origin: u16,
     /// The raw record tuples of the session, in order (test audit:
     /// the differential spec replays them through an independent
     /// set-transform and compares against the array).
@@ -44,11 +53,16 @@ pub(crate) struct ReadMarks {
     log: Vec<(usize, usize)>,
 }
 
+/// Origin marker for a mark not explained by a repetition-body attempt
+/// starting at that byte.
+pub(crate) const UNEXPLAINED: u16 = u16::MAX;
+
 impl ReadMarks {
     pub(crate) fn new(input_len: usize) -> Self {
         Self {
             marks: vec![0; input_len],
             last_splice_read: false,
+            last_splice_origin: 0,
             #[cfg(test)]
             log: Vec::new(),
         }
@@ -62,11 +76,67 @@ impl ReadMarks {
         if start >= end {
             return;
         }
-        for byte in &mut self.marks[start..end] {
-            *byte = 1;
+        for mark in &mut self.marks[start..end] {
+            *mark = 1;
         }
         #[cfg(test)]
         self.log.push((start, end));
+    }
+
+    /// Mark a failed attempt whose read began at the start of a
+    /// repetition-body iteration: its first byte is explained by
+    /// `body`, any byte past the start is not (the iteration started
+    /// before it).
+    pub(crate) fn record_body(&mut self, start: usize, end: usize, body: usize) {
+        let end = end.min(self.marks.len());
+        if start >= end {
+            return;
+        }
+        for mark in &mut self.marks[(start + 1)..end] {
+            *mark = 1;
+        }
+        let tag = body
+            .checked_add(2)
+            .filter(|&t| t <= u8::MAX as usize)
+            .map(|t| t as u8);
+        self.marks[start] = match (self.marks[start], tag) {
+            (0, Some(t)) => t,
+            (b, Some(t)) if b == t => b,
+            _ => 1,
+        };
+        #[cfg(test)]
+        self.log.push((start, end));
+    }
+
+    /// The decoded origin code at `pos`: 0 unmarked, `body + 1` when
+    /// explained, or [`UNEXPLAINED`].
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn origin_at(&self, pos: usize) -> u16 {
+        match self.marks.get(pos).copied().unwrap_or(0) {
+            0 => 0,
+            1 => UNEXPLAINED,
+            b => b as u16 - 1,
+        }
+    }
+
+    /// Whether the mark at `pos` was recorded only by failed attempts
+    /// of the repetition body `body` starting at that byte.
+    #[inline]
+    pub(crate) fn byte_explained_by(&self, pos: usize, body: usize) -> bool {
+        body.checked_add(2)
+            .filter(|&t| t <= u8::MAX as usize)
+            .is_some_and(|t| self.marks.get(pos).copied() == Some(t as u8))
+    }
+
+    /// Whether the last splice's deleted span was marked only by failed
+    /// attempts of the repetition body `body` starting at its first
+    /// byte.
+    #[inline]
+    pub(crate) fn last_splice_explained_by(&self, body: usize) -> bool {
+        body.checked_add(2)
+            .filter(|&t| t <= u8::MAX as usize)
+            .is_some_and(|t| self.last_splice_origin == t as u16)
     }
 
     /// Whether any mark lies strictly inside `(start, end)` — the
@@ -101,6 +171,27 @@ impl ReadMarks {
         let start = edit_start.min(end);
         let read_before = self.marks[start..end].iter().any(|&byte| byte != 0);
         self.last_splice_read = read_before;
+        let mut origin_tag = 0u16;
+        if read_before {
+            let mut seen = 0u8;
+            let mut ok = true;
+            for &b in &self.marks[start..end] {
+                if b == 0 {
+                    continue;
+                }
+                if b < 2 || (seen != 0 && seen != b) {
+                    ok = false;
+                    break;
+                }
+                seen = b;
+            }
+            origin_tag = if ok && seen >= 2 {
+                seen as u16
+            } else {
+                UNEXPLAINED
+            };
+        }
+        self.last_splice_origin = origin_tag;
         let fill = u8::from(read_before);
         // The replaced span becomes the NEW bytes' span: its length is
         // the old one plus the delta (a same-length replacement keeps
@@ -348,5 +439,38 @@ mod tests {
         // The audit log names the reset explicitly (the pre-reset
         // records stay: the log is the session's history).
         assert_eq!(marks.log_since(0).last(), Some(&(usize::MAX, usize::MAX)));
+    }
+    #[test]
+    fn a_repetition_body_mark_carries_its_provenance() {
+        let mut marks = ReadMarks::new(12);
+        marks.record_body(4, 5, 2);
+        assert!(marks.byte_explained_by(4, 2));
+        assert!(!marks.byte_explained_by(4, 1));
+        // An unexplained mark on the same byte taints it.
+        marks.record(4, 5);
+        assert_eq!(marks.origin_at(4), UNEXPLAINED);
+        assert!(!marks.byte_explained_by(4, 2));
+        // A deletion remembers the source of the deleted span's mark.
+        let mut marks = ReadMarks::new(12);
+        marks.record_body(4, 5, 2);
+        marks.splice(4, 5, -1);
+        assert!(marks.edit_read(4, 1, 0));
+        assert!(marks.last_splice_explained_by(2));
+        assert!(!marks.last_splice_explained_by(3));
+        // An unexplained deleted mark is not explained by any body.
+        let mut marks = ReadMarks::new(12);
+        marks.record(4, 5);
+        marks.splice(4, 5, -1);
+        assert!(!marks.last_splice_explained_by(2));
+        // An insertion shifts the old byte's provenance past the new span.
+        let mut marks = ReadMarks::new(12);
+        marks.record_body(4, 5, 2);
+        marks.splice(4, 4, 1);
+        assert!(marks.byte_explained_by(5, 2));
+        // A multi-byte failure inside a body explains only its start byte.
+        let mut marks = ReadMarks::new(12);
+        marks.record_body(4, 8, 2);
+        assert!(marks.byte_explained_by(4, 2));
+        assert!(!marks.byte_explained_by(5, 2));
     }
 }
