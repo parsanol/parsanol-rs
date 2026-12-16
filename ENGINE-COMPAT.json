@@ -1,10 +1,10 @@
 {
- "engine_commit": "d5f32aa725a3640e1a23e76493f4a45181b48602",
- "crates": "1.8.9",
- "wasm": "1.8.90",
- "npm": "1.8.90",
- "rubygems": "1.8.9.0",
- "pypi": "1.8.9.0",
- "released_at": "2026-12-15T15:04:39Z",
- "_comment": "The 1.8.9 train: parsanol-rs#955 (exact fixed-regex probe frontier + warm session cache for SessionOracle::mask_for -- a fixed-length regex HIR analysis decides the case-folded literals and records the exact EOF byte set; the empty/all-false ascii-atom policy no longer clears the session cache on every fresh parser; 32k mask 39.12 us/token, 128k 78.88; the mask wire byte-identical to the stateless oracle; receipt benchmarks/sota/results/2026-12-15-constrain-resume.md), #956 (additive shape_spans side table parse_shape_recovering_with_spans -- recovery structure recall 97.5% vs tree-sitter 97.2%; default v2 wire byte-identical; receipt benchmarks/sota/results/2026-12-15-recall-spans.md), #958 (incremental memo-side diet -- sliced frame compaction on fast-path steps + one piecewise leaf-table repair pass; doc3 incumbent p50 314 -> 273 us; receipt benchmarks/sota/results/2026-12-15-memo-diet.md). Docs: #960 the public claim refresh. Rubygems 1.8.9.0 (ruby#629), PyPI 1.8.9.0 (py#133), npm 1.8.90 (ts#154), @parsanol/wasm 1.8.90, pubid-ts pin 1.8.90 (#296)."
+ "engine_commit": "5adaaf1a5f28f1f3c0a8130d3888d14ecd5271da",
+ "crates": "1.8.10",
+ "wasm": "1.8.100",
+ "npm": "1.8.100",
+ "rubygems": "1.8.10.0",
+ "pypi": "1.8.10.0",
+ "released_at": "2026-12-16T18:11:34Z",
+ "_comment": "The 1.8.10 train: parsanol-rs#972 (constrained-decoding memoized partial resume -- SessionOracle keeps the arena alive across probes via checkpoint/rollback, retains pool-backed structural successes strictly below the boundary (retain_output_adopt/RETAINED_PERSISTENT), undoes probe tails with rollback_mark/rollback_tail, and never caches a success whose derivation observed EOF (ProbeState::eof_events + skip_eof_dependent); 32k mask 39.23 -> 24.25 us/token (1.62x), 128k 45.12 -> 26.94 (1.68x); wire byte-identical; receipt benchmarks/sota/results/2026-12-16-constrain-partial-resume.md), #973 (incremental boundary-edit fast path -- try_fastpath_boundary splices whole-leaf deletions and boundary leaf insertions after validating the repetition-body shape, read-marks provenance, and arena slot; 200/200 steps on doc0-doc3 take the fast path; former-incumbent p50 99 -> 25 us doc0, 291 -> 104 us doc3; receipt 2026-12-16-boundary-edit-fast-path.md). Also #974 the load-lane cut (parsanol-python#134, wheel 1.8.9.1: import parsanol 9.03 -> 2.01 ms, timed region 10.26 -> 2.94 ms; official harness on the 1.8.9.1 wheel: parsanol-packed 4.1 ms vs tree-sitter 6.2 ms, 0.055 ms verification kept; receipt 2026-12-16-load-lane-cut.md), docs #979 the 1.8.10 scoreboard. Rubygems 1.8.10.0 (ruby#630), PyPI 1.8.10.0 (py#135), npm 1.8.100 (ts#155), @parsanol/wasm 1.8.100, pubid-ts pin 1.8.100 (#299)."
 }
