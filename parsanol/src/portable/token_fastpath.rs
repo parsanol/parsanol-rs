@@ -24,6 +24,7 @@ use crate::portable::grammar::{Atom, Grammar};
 use crate::portable::read_marks::ReadMarks;
 use crate::portable::regex_cache;
 use crate::portable::string_shape;
+use crate::portable::token_cert::TokenCert;
 use crate::portable::token_leaf::LeafTable;
 
 /// The session's certified kernel atoms with their scan specs (computed
@@ -90,7 +91,9 @@ pub(crate) fn relex(
                 };
                 return char_pattern.matches(b).then(|| pos + char_len);
             }
-            regex_cache::get_or_decode_class(pattern)?.match_at(bytes, pos)
+            regex_cache::get_or_decode_class(pattern)?
+                .match_at(bytes, pos)
+                .map(|len| pos + len)
         }
         // The scan's Err is the failure extent: the kernel did not
         // close where the leaf must.
@@ -104,6 +107,197 @@ pub(crate) fn relex(
         }
         _ => None,
     }
+}
+
+/// One repetition body's match outcome for the boundary-insertion
+/// simulation: a single rigid leaf, a clean failure, or a shape the
+/// simulation cannot certify (refuse).
+enum BodyMatch {
+    Leaf(usize, usize),
+    Fail,
+    Unknown,
+}
+
+/// Whether `producer` is a rigid terminal reachable from `atom` through
+/// the wrapper shapes a single-leaf repetition body may use.
+fn body_contains_producer(
+    grammar: &Grammar,
+    cert: &TokenCert,
+    atom: usize,
+    producer: usize,
+    depth: usize,
+) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    if cert.slot(atom).is_rigid() {
+        return atom == producer;
+    }
+    match grammar.atoms.get(atom) {
+        Some(Atom::Entity { atom }) => {
+            body_contains_producer(grammar, cert, *atom, producer, depth + 1)
+        }
+        Some(Atom::Alternative { atoms }) => atoms
+            .iter()
+            .any(|&a| body_contains_producer(grammar, cert, a, producer, depth + 1)),
+        Some(Atom::Sequence { atoms }) => atoms
+            .iter()
+            .any(|&a| body_contains_producer(grammar, cert, a, producer, depth + 1)),
+        Some(Atom::Repetition { atom, .. }) => {
+            body_contains_producer(grammar, cert, *atom, producer, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Whether every leaf the body can produce at an iteration boundary is a
+/// single rigid leaf through wrappers the simulation understands (a
+/// repetition whose body is a Sequence or an unsupported atom is never
+/// spliced: its item shape is not one leaf).
+fn body_is_single_leaf(grammar: &Grammar, cert: &TokenCert, atom: usize, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    if cert.slot(atom).is_rigid() {
+        return true;
+    }
+    match grammar.atoms.get(atom) {
+        Some(Atom::Entity { atom }) => body_is_single_leaf(grammar, cert, *atom, depth + 1),
+        Some(Atom::Alternative { atoms }) => {
+            !atoms.is_empty()
+                && atoms
+                    .iter()
+                    .all(|&a| body_is_single_leaf(grammar, cert, a, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+/// Simulate one repetition body at `pos` on `input` over the admitted
+/// rigid classes and their ordered alternatives.
+fn simulate_body(
+    grammar: &Grammar,
+    cert: &TokenCert,
+    input: &str,
+    pos: usize,
+    atom: usize,
+    span_specs: &SpanSpecs,
+    depth: usize,
+) -> BodyMatch {
+    if depth > 64 {
+        return BodyMatch::Unknown;
+    }
+    if cert.slot(atom).is_rigid() {
+        return match relex(grammar, atom, input, pos, span_specs) {
+            Some(end) => BodyMatch::Leaf(atom, end),
+            None => BodyMatch::Fail,
+        };
+    }
+    match grammar.atoms.get(atom) {
+        Some(Atom::Entity { atom }) => {
+            simulate_body(grammar, cert, input, pos, *atom, span_specs, depth + 1)
+        }
+        Some(Atom::Alternative { atoms }) => {
+            for &a in atoms {
+                match simulate_body(grammar, cert, input, pos, a, span_specs, depth + 1) {
+                    BodyMatch::Fail => continue,
+                    other => return other,
+                }
+            }
+            BodyMatch::Fail
+        }
+        _ => BodyMatch::Unknown,
+    }
+}
+
+/// The producer atom for a boundary insertion: the inserted bytes at
+/// `pos` (in the NEW input) must be one certified rigid leaf admitted by
+/// every repetition context that could hold the sibling leaf whose
+/// innermost certified producer is `sibling_producer`. The repetition's
+/// item count grows from `new_count - 1` to `new_count`; bounds and the
+/// ordered body match must agree. None refuses (the incumbent decides).
+#[allow(clippy::too_many_arguments)] // the boundary splice's context
+pub(crate) fn boundary_insert_producer(
+    grammar: &Grammar,
+    cert: &TokenCert,
+    input: &str,
+    pos: usize,
+    new_len: usize,
+    new_count: usize,
+    sibling_producer: usize,
+    span_specs: &SpanSpecs,
+) -> Option<(usize, usize)> {
+    let mut chosen: Option<(usize, usize)> = None;
+    let mut found = false;
+    for atom in &grammar.atoms {
+        let Atom::Repetition {
+            atom: body,
+            min,
+            max,
+            ..
+        } = atom
+        else {
+            continue;
+        };
+        if !body_is_single_leaf(grammar, cert, *body, 0) {
+            continue;
+        }
+        if !body_contains_producer(grammar, cert, *body, sibling_producer, 0) {
+            continue;
+        }
+        found = true;
+        if new_count < *min || max.is_some_and(|m| new_count > m) {
+            return None;
+        }
+        match simulate_body(grammar, cert, input, pos, *body, span_specs, 0) {
+            BodyMatch::Leaf(producer, end) if end == pos + new_len => match chosen {
+                Some(prev) if prev != (producer, *body) => return None,
+                _ => chosen = Some((producer, *body)),
+            },
+            _ => return None,
+        }
+    }
+    if !found {
+        return None;
+    }
+    chosen
+}
+
+/// Whether a repetition context admits removing one of its direct leaf
+/// items: some repetition body reaches `producer`, every such body has
+/// the single-leaf shape, and every one admits `new_count` items.
+pub(crate) fn boundary_removal_ok(
+    grammar: &Grammar,
+    cert: &TokenCert,
+    producer: usize,
+    new_count: usize,
+) -> Option<usize> {
+    let mut body_atom: Option<usize> = None;
+    for atom in &grammar.atoms {
+        let Atom::Repetition {
+            atom: body,
+            min,
+            max,
+            ..
+        } = atom
+        else {
+            continue;
+        };
+        if !body_is_single_leaf(grammar, cert, *body, 0) {
+            continue;
+        }
+        if !body_contains_producer(grammar, cert, *body, producer, 0) {
+            continue;
+        }
+        if new_count < *min || max.is_some_and(|m| new_count > m) {
+            return None;
+        }
+        match body_atom {
+            Some(prev) if prev != *body => return None,
+            _ => body_atom = Some(*body),
+        }
+    }
+    body_atom
 }
 
 /// The predicate over the session state (everything but S and N).

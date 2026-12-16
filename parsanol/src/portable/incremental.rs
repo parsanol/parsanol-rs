@@ -2599,7 +2599,9 @@ impl<'a> IncrementalParser<'a> {
             return None;
         }
         let __lookup_t = sub.as_ref().map(|_| std::time::Instant::now());
-        let index = self.leaf_table.row_index_at(es as u32)?;
+        let Some(index) = self.leaf_table.row_index_at(es as u32) else {
+            return self.try_fastpath_boundary(input, es, ee, delta);
+        };
         // A kernel leaf the stash names by a different decomposition (the
         // trace: content + closing quote from a regular derivation, while
         // the tree holds the scan's one span) has no producer: it pairs
@@ -2635,6 +2637,23 @@ impl<'a> IncrementalParser<'a> {
             FpSub::add(&mut sub.lookup, __t.elapsed());
         }
         let __pred_t = sub.as_ref().map(|_| std::time::Instant::now());
+        let plan_opt = crate::portable::token_fastpath::plan(
+            &self.grammar,
+            true,
+            &self.leaf_table,
+            self.read_marks.as_ref(),
+            input,
+            edit,
+            &self.span_specs,
+        );
+        if let (Some(sub), Some(__t)) = (sub.as_deref_mut(), __pred_t) {
+            FpSub::add(&mut sub.pred, __t.elapsed());
+        }
+        if plan_opt.is_none() {
+            if let Some(root) = self.try_fastpath_boundary(input, es, ee, delta) {
+                return Some(root);
+            }
+        }
         if fastpath_diag() {
             if let Some(reason) = crate::portable::token_fastpath::refusal(
                 &self.grammar,
@@ -2750,18 +2769,7 @@ impl<'a> IncrementalParser<'a> {
                 eprintln!("FASTPATH-REFUSE es={es} delta={delta} {reason}{detail}");
             }
         }
-        let plan = crate::portable::token_fastpath::plan(
-            &self.grammar,
-            true,
-            &self.leaf_table,
-            self.read_marks.as_ref(),
-            input,
-            edit,
-            &self.span_specs,
-        )?;
-        if let (Some(sub), Some(__t)) = (sub.as_deref_mut(), __pred_t) {
-            FpSub::add(&mut sub.pred, __t.elapsed());
-        }
+        let plan = plan_opt?;
         let __nex_t = sub.as_ref().map(|_| std::time::Instant::now());
         // N: the edited row's slot and the next row's each hold a leaf
         // at the offset the table names (a stale slot after a
@@ -2804,6 +2812,299 @@ impl<'a> IncrementalParser<'a> {
             FpSub::add(&mut sub.bounds, __t.elapsed());
         }
         root
+    }
+
+    /// The boundary-edit fast path: a deletion of one whole certified
+    /// 1-byte leaf, or an insertion of one certified rigid leaf at a leaf
+    /// boundary, inside a `:repetition` array. The tree change is the
+    /// item-level splice: the repetition array is rebuilt without/with
+    /// the item and the containing array's slot is rewritten in place
+    /// (`set_array_slot` keeps every handle above). The leaf table
+    /// follows: the deleted row is tombstoned (O(1)); the surviving
+    /// items' rows are retargeted to their cloned slots; an inserted
+    /// leaf's row is inserted after one materialization. All validation
+    /// runs before the first write; `None` is a refusal and the
+    /// incumbent decides.
+    fn try_fastpath_boundary(
+        &mut self,
+        input: &str,
+        es: usize,
+        ee: usize,
+        delta: i64,
+    ) -> Option<AstNode> {
+        if delta == 0 || !self.output_arena.containers_tracked() {
+            return None;
+        }
+        if self.leaf_table.last_pending_shift() != Some((es as u32, delta)) {
+            return None;
+        }
+        if !self.leaf_table.ensure_ordered() {
+            return None;
+        }
+        let ol = ee.checked_sub(es)?;
+        if ol > 0 && delta == -(ol as i64) {
+            self.try_fastpath_boundary_remove(input, es, ol as u32, delta)
+        } else if ol == 0 && delta > 0 {
+            self.try_fastpath_boundary_insert(input, es, delta as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Boundary deletion: the edit's old span is the whole of one
+    /// certified 1-byte leaf at the start of a `:repetition` array item.
+    fn try_fastpath_boundary_remove(
+        &mut self,
+        input: &str,
+        es: usize,
+        ol: u32,
+        delta: i64,
+    ) -> Option<AstNode> {
+        if ol != 1 {
+            return None;
+        }
+        let (del_loc, del_row) = self
+            .leaf_table
+            .locate_starting_before_last_shift(es as u32)?;
+        if del_row.length != ol {
+            return None;
+        }
+        if del_row.producer == usize::MAX || !del_row.cert.is_rigid() {
+            return None;
+        }
+        if del_row.slot & crate::portable::arena::AstArena::INDEX_HASH != 0 {
+            return None;
+        }
+        let cur = match del_loc {
+            crate::portable::token_leaf::RowSlot::Rows(i) => self.leaf_table.row_at_index(i),
+            crate::portable::token_leaf::RowSlot::Fresh(fi) => {
+                self.leaf_table.fresh_row_current(fi)
+            }
+        };
+        let expect_off = ((es as i64) + delta).max(0) as u32;
+        if cur.offset != expect_off {
+            return None;
+        }
+        let (block_start, block_len, block_idx) =
+            self.output_arena.array_block_of_leaf(del_row.slot)?;
+        if block_idx == 0 || block_len < 2 || del_row.slot != block_start + block_idx {
+            return None;
+        }
+        let old_nodes = self
+            .output_arena
+            .array_block_nodes(block_start, block_len)?;
+        let tag_idx = match &old_nodes[0] {
+            AstNode::StringRef { pool_index }
+                if self.output_arena.get_string(*pool_index as usize) == ":repetition" =>
+            {
+                *pool_index
+            }
+            _ => return None,
+        };
+        let item_idx = (block_idx - 1) as usize;
+        let item_count = old_nodes.len() - 1;
+        if item_idx >= item_count {
+            return None;
+        }
+        match &old_nodes[1 + item_idx] {
+            AstNode::InputRef { offset, length } if *offset == expect_off && *length == ol => {}
+            _ => return None,
+        }
+        let body = crate::portable::token_fastpath::boundary_removal_ok(
+            &self.grammar,
+            &self.cert,
+            del_row.producer,
+            item_count - 1,
+        )?;
+        if let Some(marks) = self.read_marks.as_ref() {
+            if marks.edit_read(es, ol as usize, 0) && !marks.last_splice_explained_by(body) {
+                return None;
+            }
+        }
+        let parent_slot = self.output_arena.array_block_parent_slot(block_start)?;
+        // Validate the surviving leaf rows and plan their retargets.
+        let mut new_items: Vec<AstNode> = Vec::with_capacity(item_count - 1);
+        let mut retarget: Vec<(crate::portable::token_leaf::RowSlot, u32, usize)> = Vec::new();
+        for (j, node) in old_nodes[1..].iter().enumerate() {
+            if j == item_idx {
+                continue;
+            }
+            let new_index = new_items.len();
+            if let AstNode::InputRef { offset, length } = node {
+                let old_slot = block_start + 1 + j as u32;
+                let (loc, row) = self.leaf_table.locate_exact_with_slot(*offset, old_slot)?;
+                if row.length != *length {
+                    return None;
+                }
+                retarget.push((loc, old_slot, new_index));
+            }
+            new_items.push(node.clone());
+        }
+        // Commit: rebuild the repetition array, retarget the rows, retire
+        // the deleted row, rewrite the parent slot.
+        let (nstart, nlen) = self
+            .output_arena
+            .store_tagged_array_indexed(tag_idx, &new_items);
+        for (loc, old_slot, new_index) in retarget {
+            let new_slot = nstart + 1 + new_index as u32;
+            if !self.leaf_table.retarget_slot_loc(loc, old_slot, new_slot) {
+                debug_assert!(false, "validated retarget vanished");
+                return None;
+            }
+        }
+        match del_loc {
+            crate::portable::token_leaf::RowSlot::Rows(i) => self.leaf_table.tombstone_at(i),
+            crate::portable::token_leaf::RowSlot::Fresh(fi) => {
+                self.leaf_table.tombstone_fresh_at(fi)
+            }
+        }
+        self.output_arena.set_array_slot(
+            parent_slot as usize,
+            AstNode::Array {
+                pool_index: nstart,
+                length: nlen,
+            },
+        );
+        self.output_arena.set_input(input.to_owned());
+        self.shift_item_bounds(es, es + ol as usize, delta);
+        self.spliced_fastpath += 1;
+        self.dirty_tracker.clear();
+        self.last_root.clone()
+    }
+
+    /// Boundary insertion: the inserted bytes re-lex as one certified
+    /// rigid leaf immediately before a leaf that starts a `:repetition`
+    /// array item.
+    fn try_fastpath_boundary_insert(
+        &mut self,
+        input: &str,
+        es: usize,
+        ins_len: usize,
+    ) -> Option<AstNode> {
+        let (_, sib_before) = self
+            .leaf_table
+            .locate_starting_before_last_shift(es as u32)?;
+        if sib_before.length == 0
+            || sib_before.producer == usize::MAX
+            || !sib_before.cert.is_rigid()
+        {
+            return None;
+        }
+        if sib_before.slot & crate::portable::arena::AstArena::INDEX_HASH != 0 {
+            return None;
+        }
+        if (es as i64) + (ins_len as i64) > u32::MAX as i64 {
+            return None;
+        }
+        let expect_off = (es + ins_len) as u32;
+        let (_, cur) = self.leaf_table.exact_at_current_any(expect_off)?;
+        if cur.slot != sib_before.slot || cur.length != sib_before.length {
+            return None;
+        }
+        let (block_start, block_len, block_idx) =
+            self.output_arena.array_block_of_leaf(cur.slot)?;
+        if block_idx == 0 || block_len < 2 || cur.slot != block_start + block_idx {
+            return None;
+        }
+        let old_nodes = self
+            .output_arena
+            .array_block_nodes(block_start, block_len)?;
+        let tag_idx = match &old_nodes[0] {
+            AstNode::StringRef { pool_index }
+                if self.output_arena.get_string(*pool_index as usize) == ":repetition" =>
+            {
+                *pool_index
+            }
+            _ => return None,
+        };
+        let item_idx = (block_idx - 1) as usize;
+        let item_count = old_nodes.len() - 1;
+        if item_idx >= item_count {
+            return None;
+        }
+        match &old_nodes[1 + item_idx] {
+            AstNode::InputRef { offset, length }
+                if *offset == expect_off && *length == cur.length => {}
+            _ => return None,
+        }
+        let (producer, body) = crate::portable::token_fastpath::boundary_insert_producer(
+            &self.grammar,
+            &self.cert,
+            input,
+            es,
+            ins_len,
+            item_count + 1,
+            sib_before.producer,
+            &self.span_specs,
+        )?;
+        let cert = self.cert.slot(producer);
+        if !cert.is_rigid() {
+            return None;
+        }
+        if let Some(marks) = self.read_marks.as_ref() {
+            if marks.edit_read(es, 0, ins_len) && !marks.byte_explained_by(es + ins_len, body) {
+                return None;
+            }
+        }
+        if self.leaf_table.has_live_row_at_current(es as u32) {
+            return None;
+        }
+        let parent_slot = self.output_arena.array_block_parent_slot(block_start)?;
+        let mut new_items: Vec<AstNode> = Vec::with_capacity(item_count + 1);
+        let mut retarget: Vec<(crate::portable::token_leaf::RowSlot, u32, usize)> = Vec::new();
+        let mut new_leaf_index = None;
+        for (j, node) in old_nodes[1..].iter().enumerate() {
+            if j == item_idx {
+                new_items.push(AstNode::InputRef {
+                    offset: es as u32,
+                    length: ins_len as u32,
+                });
+                new_leaf_index = Some(new_items.len() - 1);
+            }
+            let new_index = new_items.len();
+            if let AstNode::InputRef { offset, length } = node {
+                let old_slot = block_start + 1 + j as u32;
+                let (loc, row) = self.leaf_table.locate_exact_with_slot(*offset, old_slot)?;
+                if row.length != *length {
+                    return None;
+                }
+                retarget.push((loc, old_slot, new_index));
+            }
+            new_items.push(node.clone());
+        }
+        let new_leaf_index = new_leaf_index?;
+        let (nstart, nlen) = self
+            .output_arena
+            .store_tagged_array_indexed(tag_idx, &new_items);
+        for (loc, old_slot, new_index) in retarget {
+            let new_slot = nstart + 1 + new_index as u32;
+            if !self.leaf_table.retarget_slot_loc(loc, old_slot, new_slot) {
+                debug_assert!(false, "validated retarget vanished");
+                return None;
+            }
+        }
+        let new_slot = nstart + 1 + new_leaf_index as u32;
+        self.leaf_table
+            .push_fresh_row(crate::portable::token_leaf::LeafRow {
+                offset: es as u32,
+                length: ins_len as u32,
+                slot: new_slot,
+                cert,
+                producer,
+                run: None,
+            });
+        self.output_arena.set_array_slot(
+            parent_slot as usize,
+            AstNode::Array {
+                pool_index: nstart,
+                length: nlen,
+            },
+        );
+        self.output_arena.set_input(input.to_owned());
+        self.shift_item_bounds(es, es, ins_len as i64);
+        self.spliced_fastpath += 1;
+        self.dirty_tracker.clear();
+        self.last_root.clone()
     }
 
     /// The fast path's bookkeeping: the items' bounds at or above an
@@ -6450,6 +6751,138 @@ mod edit_sequence_tests {
         );
     }
 
+    /// A JSON-shaped list: a substantial spine repetition whose item is
+    /// `"abc" ws*`, the whitespace repetition a tagged `:repetition`
+    /// array of one-codepoint class leaves (` ` and `\n`).
+    fn boundary_grammar() -> Grammar {
+        let mut g = Grammar::new();
+        let space = g.add_atom(Atom::Re {
+            pattern: "[ ]".to_string(),
+        });
+        let newline = g.add_atom(Atom::Re {
+            pattern: "[\\x0a]".to_string(),
+        });
+        let ws_body = g.add_atom(Atom::Alternative {
+            atoms: vec![space, newline],
+        });
+        let ws_rep = g.add_atom(Atom::Repetition {
+            atom: ws_body,
+            min: 0,
+            max: None,
+            tag: crate::portable::grammar::RepetitionTag::Repetition,
+        });
+        let lit = g.add_atom(Atom::Str {
+            pattern: "abc".to_string(),
+        });
+        let item = g.add_atom(Atom::Sequence {
+            atoms: vec![lit, ws_rep],
+        });
+        let root = g.add_atom(Atom::Repetition {
+            atom: item,
+            min: 0,
+            max: None,
+            tag: crate::portable::grammar::RepetitionTag::Repetition,
+        });
+        g.root = root;
+        g
+    }
+
+    #[test]
+    fn the_boundary_fast_path_splices_whole_leaf_deletions_and_insertions() {
+        let grammar = boundary_grammar();
+        let mut input = "abc \nabc".to_string();
+        let mut fast = IncrementalParser::owned(grammar.clone());
+        fast.set_token_fastpath(true);
+        fast.parse_retained(&input).expect("initial parse (fast)");
+        let mut slow = IncrementalParser::owned(grammar.clone());
+        slow.parse_retained(&input).expect("initial parse (slow)");
+        assert_eq!(logical_tree(&fast, &input), logical_tree(&slow, &input));
+
+        let script: Vec<(Edit, &str)> = vec![
+            (Edit::insert(4, 1), " "), // "abc  \nabc": space before the newline item
+            (Edit::delete(3, 1), ""),  // "abc \nabc": remove the first item
+            (Edit::delete(4, 1), ""),  // "abc abc": remove the last ws item
+            (Edit::insert(3, 1), " "), // "abc  abc": insert before the space item
+            (Edit::delete(3, 1), ""),  // "abc abc": remove the first space
+        ];
+        for (edit, text) in script {
+            let pos = edit.offset;
+            let old = edit.old_length;
+            let mut next = input.clone();
+            next.replace_range(pos..pos + old, text);
+            let before = fast.spliced_fastpath();
+            let rf = fast
+                .parse_with_edit_retained(&next, edit)
+                .expect("fast parse");
+            let rs = slow
+                .parse_with_edit_retained(&next, edit)
+                .expect("slow parse");
+            let _ = (rf, rs);
+            let reference = cold_tree(&grammar, &next).expect("cold parse");
+            assert_eq!(
+                logical_tree(&fast, &next),
+                reference,
+                "fast tree at {edit:?}"
+            );
+            assert_eq!(
+                logical_tree(&slow, &next),
+                reference,
+                "slow tree at {edit:?}"
+            );
+            assert_eq!(
+                fast.spliced_fastpath(),
+                before + 1,
+                "the boundary edit {edit:?} took the fast path"
+            );
+            input = next;
+        }
+        // The spliced tables still name the tree's leaves (slots included).
+        let mut leaves = Vec::new();
+        leaf_slots_of(fast.retained_arena(), &retained_root(&fast), &mut leaves);
+        let table_leaves: Vec<_> = fast
+            .leaf_table()
+            .effective_rows()
+            .iter()
+            .map(|row| (row.slot, row.offset, row.length))
+            .collect();
+        let mut sorted = leaves.clone();
+        sorted.sort_by_key(|&(slot, offset, _)| (offset, slot));
+        let mut table_sorted = table_leaves.clone();
+        table_sorted.sort_by_key(|&(slot, offset, _)| (offset, slot));
+        assert_eq!(
+            table_sorted, sorted,
+            "the boundary splices kept the table exact"
+        );
+    }
+
+    #[test]
+    fn a_boundary_deletion_can_empty_the_repetition_array() {
+        let grammar = boundary_grammar();
+        let input = "abc abc".to_string();
+        let mut fast = IncrementalParser::owned(grammar.clone());
+        fast.set_token_fastpath(true);
+        fast.parse_retained(&input).expect("initial parse");
+        let mut slow_inc = IncrementalParser::owned(grammar.clone());
+        slow_inc.set_token_fastpath(false);
+        slow_inc.parse_retained(&input).expect("initial parse");
+        let edit = Edit::delete(3, 1);
+        let next = "abcabc".to_string();
+        let before = fast.spliced_fastpath();
+        fast.parse_with_edit_retained(&next, edit)
+            .expect("fast parse");
+        slow_inc
+            .parse_with_edit_retained(&next, edit)
+            .expect("incumbent parse");
+        assert_eq!(
+            fast.spliced_fastpath(),
+            before + 1,
+            "the empty-array boundary deletion takes the fast path"
+        );
+        let reference = cold_tree(&grammar, &next).expect("cold parse");
+        assert_eq!(logical_tree(&fast, &next), reference);
+        assert_eq!(logical_tree(&slow_inc, &next), reference);
+    }
+
     /// The recording sites' extents, pinned end to end (the
     /// differential spec above pins the session math on top of them).
     #[test]
@@ -7381,8 +7814,10 @@ mod deep_splice_tests {
         let g = char_run_grammar();
         let text = char_run_doc();
         let mut token = IncrementalParser::owned(g.clone());
+        token.set_token_fastpath(false);
         let mut probe = IncrementalParser::owned(g.clone());
         probe.set_token_splice(false);
+        probe.set_token_fastpath(false);
         let mut input = text.clone();
         let _ = token.parse_retained(&input).expect("initial parse");
         let _ = probe.parse_retained(&input).expect("initial parse");
@@ -7783,8 +8218,10 @@ mod deep_splice_tests {
             ),
         ];
         let mut token = IncrementalParser::owned(g.clone());
+        token.set_token_fastpath(false);
         let mut probe = IncrementalParser::owned(g.clone());
         probe.set_token_splice(false);
+        probe.set_token_fastpath(false);
         let mut input = text.clone();
         let _ = token.parse_retained(&input).expect("initial parse");
         let _ = probe.parse_retained(&input).expect("initial parse");

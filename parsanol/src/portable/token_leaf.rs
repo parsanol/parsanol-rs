@@ -58,6 +58,43 @@ pub struct LeafTable {
     /// operation that could invert the order (a deletion's shift) drops
     /// the claim and the next edit re-proves it with one scan.
     sorted: bool,
+    /// Rows retired by a boundary splice (marked with [`TOMBSTONE_SLOT`],
+    /// skipped by every lookup and dropped by the next materialization).
+    tombstones: usize,
+    /// Rows inserted by a boundary splice since the last materialization:
+    /// `(row, pending index at insertion)`. The row's offset is in the
+    /// coordinates after `pending[..base]`; later pending shifts apply to
+    /// it. Kept tiny (a materialization runs every few shifts).
+    fresh: Vec<(LeafRow, usize)>,
+}
+
+/// Apply a slice of pending shifts to an offset (the same rule as
+/// [`LeafTable::key`]).
+#[inline]
+fn apply_shifts(pending: &[(u32, i64)], offset: u32) -> u32 {
+    let mut o = offset as i64;
+    for &(cutoff, delta) in pending {
+        if o >= cutoff as i64 {
+            o += delta;
+        }
+    }
+    o.max(0) as u32
+}
+
+/// Where a located leaf row lives: the materialized rows or the small
+/// fresh side list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowSlot {
+    Rows(usize),
+    Fresh(usize),
+}
+
+/// A retired row's slot marker: no live pool slot carries it.
+const TOMBSTONE_SLOT: u32 = u32::MAX;
+
+#[inline]
+fn is_tombstone(row: &LeafRow) -> bool {
+    row.slot == TOMBSTONE_SLOT
 }
 
 impl Default for LeafTable {
@@ -66,6 +103,8 @@ impl Default for LeafTable {
             rows: Vec::new(),
             pending: Vec::new(),
             sorted: true,
+            tombstones: 0,
+            fresh: Vec::new(),
         }
     }
 }
@@ -190,6 +229,8 @@ impl LeafTable {
             rows,
             pending: Vec::new(),
             sorted: true,
+            tombstones: 0,
+            fresh: Vec::new(),
         }
     }
 
@@ -255,15 +296,36 @@ impl LeafTable {
     /// rows stored before the first moving stretch are untouched, and the
     /// suffix is checked against its predecessor as it is rewritten.
     fn materialize(&mut self) {
-        let pending = std::mem::take(&mut self.pending);
-        if pending.is_empty() {
-            return;
+        if self.tombstones > 0 {
+            self.rows.retain(|row| !is_tombstone(row));
+            self.tombstones = 0;
         }
+        let pending = std::mem::take(&mut self.pending);
+        let fresh = std::mem::take(&mut self.fresh);
+        if !pending.is_empty() {
+            self.apply_pending(&pending);
+        }
+        if !fresh.is_empty() {
+            let fresh_rows: Vec<LeafRow> = fresh
+                .into_iter()
+                .filter(|(row, _)| !is_tombstone(row))
+                .map(|(mut row, base)| {
+                    row.offset = apply_shifts(&pending[base..], row.offset);
+                    row
+                })
+                .collect();
+            self.merge_rows(fresh_rows);
+        }
+    }
+
+    /// Apply a batch of pending shifts to the stored rows (the piecewise
+    /// translation over the stored-offset axis; see [`Self::materialize`]).
+    fn apply_pending(&mut self, pending: &[(u32, i64)]) {
         let mut pieces = [(0u32, 0i64); MAX_PIECES];
         let mut next = [(0u32, 0i64); MAX_PIECES];
         let mut np = 1usize;
         pieces[0] = (0, 0);
-        for &(cutoff, delta) in &pending {
+        for &(cutoff, delta) in pending {
             let mut nn = 0usize;
             let mut i = 0usize;
             while i < np {
@@ -363,6 +425,79 @@ impl LeafTable {
             row.offset = offset;
         }
         self.sorted = ordered;
+    }
+
+    /// Merge sorted fresh rows (current coordinates) into the sorted table.
+    fn merge_rows(&mut self, mut fresh: Vec<LeafRow>) {
+        if fresh.is_empty() {
+            return;
+        }
+        fresh.sort_unstable_by_key(|r| r.offset);
+        if !self.sorted {
+            self.rows.extend(fresh);
+            self.rows.sort_unstable_by_key(|r| r.offset);
+            self.sorted = true;
+            return;
+        }
+        let n = self.rows.len();
+        let k = fresh.len();
+        if n == 0 {
+            self.rows = fresh;
+            return;
+        }
+        self.rows.reserve(k);
+        let filler = self.rows[n - 1];
+        self.rows.resize_with(n + k, || filler);
+        let (mut i, mut j, mut d) = (n, k, n + k);
+        while j > 0 {
+            if i == 0 || fresh[j - 1].offset >= self.rows[i - 1].offset {
+                self.rows[d - 1] = fresh[j - 1];
+                j -= 1;
+            } else {
+                self.rows[d - 1] = self.rows[i - 1];
+                i -= 1;
+            }
+            d -= 1;
+        }
+    }
+
+    /// The fresh row at `i` in the current coordinates.
+    #[inline]
+    fn fresh_at(&self, i: usize) -> LeafRow {
+        let (row, base) = self.fresh[i];
+        let mut row = row;
+        row.offset = apply_shifts(&self.pending[base..], row.offset);
+        row
+    }
+
+    /// Whether a live row (including a fresh one) starts at `offset` in
+    /// the current coordinates.
+    pub(crate) fn has_live_row_at_current(&self, offset: u32) -> bool {
+        if (0..self.fresh.len()).any(|i| {
+            let r = self.fresh_at(i);
+            !is_tombstone(&r) && r.offset == offset
+        }) {
+            return true;
+        }
+        let index = self.rows.partition_point(|row| self.key(row) <= offset);
+        let mut i = index;
+        while i > 0 {
+            i -= 1;
+            let row = &self.rows[i];
+            if is_tombstone(row) {
+                continue;
+            }
+            return self.key(row) == offset;
+        }
+        false
+    }
+
+    /// Record a boundary-inserted row (validated by the caller to start
+    /// at `row.offset`, in the current coordinates): merged at the next
+    /// materialization.
+    pub(crate) fn push_fresh_row(&mut self, row: LeafRow) {
+        debug_assert!(!is_tombstone(&row));
+        self.fresh.push((row, self.pending.len()));
     }
 
     /// Force the pending shifts into the stored coordinates (the
@@ -610,7 +745,21 @@ impl LeafTable {
     /// The rows, sorted by offset, in the current coordinates (the
     /// pending shifts applied; tests and diagnostics).
     pub fn effective_rows(&self) -> Vec<LeafRow> {
-        self.rows.iter().map(|row| self.effective(row)).collect()
+        let mut out: Vec<LeafRow> = self
+            .rows
+            .iter()
+            .filter(|row| !is_tombstone(row))
+            .map(|row| self.effective(row))
+            .collect();
+        for i in 0..self.fresh.len() {
+            let row = self.fresh_at(i);
+            if is_tombstone(&row) {
+                continue;
+            }
+            let pos = out.partition_point(|r| r.offset <= row.offset);
+            out.insert(pos, row);
+        }
+        out
     }
 
     /// The row at `index` in the current coordinates.
@@ -622,14 +771,26 @@ impl LeafTable {
     /// leaf): the last row starting at or before it, when that row's
     /// span covers it.
     pub fn row_index_at(&self, offset: u32) -> Option<usize> {
-        // The last row whose (current) offset is at or before `offset`.
-        let index = self.rows.partition_point(|row| self.key(row) <= offset);
-        if index == 0 {
+        // A fresh root-leaf row has no index; a lookup landing on it
+        // declines (the boundary splice / incumbent handles it).
+        if (0..self.fresh.len()).any(|i| {
+            let r = self.fresh_at(i);
+            !is_tombstone(&r) && r.offset <= offset && offset < r.offset + r.length
+        }) {
             return None;
         }
-        let last = index - 1;
-        let row = &self.rows[last];
-        (offset < self.key(row) + row.length).then_some(last)
+        // The last row whose (current) offset is at or before `offset`.
+        let index = self.rows.partition_point(|row| self.key(row) <= offset);
+        let mut i = index;
+        while i > 0 {
+            i -= 1;
+            let row = &self.rows[i];
+            if is_tombstone(row) {
+                continue;
+            }
+            return (offset < self.key(row) + row.length).then_some(i);
+        }
+        None
     }
 
     /// The row CONTAINING `offset` in the table's stored coordinates
@@ -655,7 +816,9 @@ impl LeafTable {
     /// offset) in the table's stored coordinates.
     pub fn row_after(&self, index: usize) -> Option<&LeafRow> {
         let end = self.rows[index].offset + self.rows[index].length;
-        self.rows[index + 1..].iter().find(|row| row.offset >= end)
+        self.rows[index + 1..]
+            .iter()
+            .find(|row| !is_tombstone(row) && row.offset >= end)
     }
 
     /// The row after the one at `index` (the next boundary, sorted by
@@ -665,6 +828,7 @@ impl LeafTable {
         let end = self.key(&self.rows[index]) + self.rows[index].length;
         self.rows[index + 1..]
             .iter()
+            .filter(|row| !is_tombstone(row))
             .map(|row| self.effective(row))
             .find(|row| row.offset >= end)
     }
@@ -679,7 +843,288 @@ impl LeafTable {
     /// Whether every row carries a certified producer (the fast path's
     /// per-leaf gate; the grammar-wide gate is `TokenCert::fastpath_ok`).
     pub fn all_certified(&self) -> bool {
-        self.rows.iter().all(|row| row.cert.is_rigid())
+        self.rows
+            .iter()
+            .filter(|row| !is_tombstone(row))
+            .all(|row| row.cert.is_rigid())
+            && self.fresh.iter().all(|(row, _)| row.cert.is_rigid())
+    }
+
+    /// Whether the rows' order claim holds (re-proving it with one scan
+    /// when a deletion dropped it).
+    pub(crate) fn ensure_ordered(&mut self) -> bool {
+        self.sorted()
+    }
+
+    /// The last shift applied to the table, when any: the step's own
+    /// shift (a boundary splice reads the pre-shift coordinates here).
+    pub(crate) fn last_pending_shift(&self) -> Option<(u32, i64)> {
+        self.pending.last().copied()
+    }
+
+    /// Retire the row at `index` (a boundary splice's deleted leaf): the
+    /// row stays in place as a tombstone -- skipped by every lookup and
+    /// dropped by the next materialization -- so the removal is O(1).
+    pub(crate) fn tombstone_at(&mut self, index: usize) {
+        debug_assert!(!is_tombstone(&self.rows[index]));
+        self.rows[index].slot = TOMBSTONE_SLOT;
+        self.rows[index].length = 0;
+        self.rows[index].producer = usize::MAX;
+        self.tombstones += 1;
+    }
+
+    /// Point the row at `index` at a new pool slot after a rebuilt
+    /// container cloned its leaf: true when the row still holds
+    /// `old_slot` (the boundary splice's validated retarget).
+    pub(crate) fn retarget_slot_at(&mut self, index: usize, old_slot: u32, new_slot: u32) -> bool {
+        let row = &mut self.rows[index];
+        if is_tombstone(row) || row.slot != old_slot {
+            return false;
+        }
+        row.slot = new_slot;
+        true
+    }
+
+    /// Like [`Self::locate_starting_before_last_shift`], for
+    /// materialized rows only (the historical test/diagnostic surface).
+    #[cfg(test)]
+    pub(crate) fn row_starting_before_last_shift(&self, offset: u32) -> Option<(usize, LeafRow)> {
+        match self.locate_starting_before_last_shift(offset)? {
+            (RowSlot::Rows(i), row) => Some((i, row)),
+            (RowSlot::Fresh(_), _) => None,
+        }
+    }
+
+    /// The row starting at `offset` in the coordinates BEFORE the last
+    /// pending shift (the step's own shift), with its pre-shift effective
+    /// offset. Finds both materialized and fresh rows.
+    pub(crate) fn locate_starting_before_last_shift(
+        &self,
+        offset: u32,
+    ) -> Option<(RowSlot, LeafRow)> {
+        let n = self.pending.len();
+        if n == 0 {
+            return None;
+        }
+        for i in 0..self.fresh.len() {
+            let (row, base) = self.fresh[i];
+            if is_tombstone(&row) {
+                continue;
+            }
+            let k = apply_shifts(&self.pending[base..n.saturating_sub(1)], row.offset);
+            if k == offset {
+                let mut eff = row;
+                eff.offset = k;
+                return Some((RowSlot::Fresh(i), eff));
+            }
+        }
+        let key_before = |row: &LeafRow| -> u32 {
+            let mut o = row.offset as i64;
+            for &(cutoff, delta) in &self.pending[..n - 1] {
+                if o >= cutoff as i64 {
+                    o += delta;
+                }
+            }
+            o.max(0) as u32
+        };
+        let mut lo = 0usize;
+        let mut hi = self.rows.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if key_before(&self.rows[mid]) <= offset {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut i = lo;
+        while i > 0 {
+            i -= 1;
+            let row = &self.rows[i];
+            if is_tombstone(row) {
+                continue;
+            }
+            let k = key_before(row);
+            if k < offset {
+                break;
+            }
+            if k == offset {
+                let mut eff = *row;
+                eff.offset = k;
+                return Some((RowSlot::Rows(i), eff));
+            }
+        }
+        None
+    }
+
+    /// The current-coordinate row of a fresh-list entry.
+    pub(crate) fn fresh_row_current(&self, index: usize) -> LeafRow {
+        self.fresh_at(index)
+    }
+
+    /// Retire a fresh row in place (its slot/length clear; dropped by the
+    /// next materialization).
+    pub(crate) fn tombstone_fresh_at(&mut self, index: usize) {
+        debug_assert!(!is_tombstone(&self.fresh[index].0));
+        let row = &mut self.fresh[index].0;
+        row.slot = TOMBSTONE_SLOT;
+        row.length = 0;
+        row.producer = usize::MAX;
+        self.tombstones += 1;
+    }
+
+    /// The row starting at `offset` in the CURRENT coordinates whose
+    /// `slot` is `slot`, finding both materialized and fresh rows.
+    pub(crate) fn exact_at_current_any(&self, offset: u32) -> Option<(RowSlot, LeafRow)> {
+        for i in 0..self.fresh.len() {
+            let row = self.fresh_at(i);
+            if !is_tombstone(&row) && row.offset == offset {
+                return Some((RowSlot::Fresh(i), row));
+            }
+        }
+        let index = self.rows.partition_point(|row| self.key(row) <= offset);
+        let mut i = index;
+        while i > 0 {
+            i -= 1;
+            let row = &self.rows[i];
+            let k = self.key(row);
+            if k < offset {
+                break;
+            }
+            if k == offset && !is_tombstone(row) {
+                let mut eff = *row;
+                eff.offset = k;
+                return Some((RowSlot::Rows(i), eff));
+            }
+        }
+        None
+    }
+
+    /// The row starting at `offset` in the CURRENT coordinates whose
+    /// `slot` is `slot` (a deletion's shift can land a stale row on the
+    /// same offset as a live neighbour; the slot disambiguates).
+    #[cfg(test)]
+    pub(crate) fn row_exact_with_slot(&self, offset: u32, slot: u32) -> Option<(usize, LeafRow)> {
+        if (0..self.fresh.len()).any(|i| {
+            let r = self.fresh_at(i);
+            !is_tombstone(&r) && r.offset == offset
+        }) {
+            return None;
+        }
+        let index = self.rows.partition_point(|row| self.key(row) <= offset);
+        let mut i = index;
+        while i > 0 {
+            i -= 1;
+            let row = &self.rows[i];
+            let k = self.key(row);
+            if k < offset {
+                break;
+            }
+            if k == offset && !is_tombstone(row) && row.slot == slot {
+                let mut eff = *row;
+                eff.offset = k;
+                return Some((i, eff));
+            }
+        }
+        None
+    }
+
+    /// Like [`Self::row_exact_with_slot`], but also finds a fresh row
+    /// (the side list a boundary insertion appends to).
+    pub(crate) fn locate_exact_with_slot(
+        &self,
+        offset: u32,
+        slot: u32,
+    ) -> Option<(RowSlot, LeafRow)> {
+        for i in 0..self.fresh.len() {
+            let row = self.fresh_at(i);
+            if !is_tombstone(&row) && row.offset == offset {
+                return (row.slot == slot).then_some((RowSlot::Fresh(i), row));
+            }
+        }
+        let index = self.rows.partition_point(|row| self.key(row) <= offset);
+        let mut i = index;
+        while i > 0 {
+            i -= 1;
+            let row = &self.rows[i];
+            let k = self.key(row);
+            if k < offset {
+                break;
+            }
+            if k == offset && !is_tombstone(row) && row.slot == slot {
+                let mut eff = *row;
+                eff.offset = k;
+                return Some((RowSlot::Rows(i), eff));
+            }
+        }
+        None
+    }
+
+    /// Retarget a located row (materialized or fresh) to a rebuilt
+    /// container's cloned slot.
+    pub(crate) fn retarget_slot_loc(&mut self, loc: RowSlot, old_slot: u32, new_slot: u32) -> bool {
+        match loc {
+            RowSlot::Rows(i) => self.retarget_slot_at(i, old_slot, new_slot),
+            RowSlot::Fresh(i) => {
+                let row = &mut self.fresh[i].0;
+                if is_tombstone(row) || row.slot != old_slot {
+                    return false;
+                }
+                row.slot = new_slot;
+                true
+            }
+        }
+    }
+
+    /// The row starting exactly at `offset` in the CURRENT coordinates
+    /// (the pending shifts applied); tombstones skipped.
+    #[cfg(test)]
+    pub(crate) fn row_exact_at_current(&self, offset: u32) -> Option<(usize, LeafRow)> {
+        if (0..self.fresh.len()).any(|i| {
+            let r = self.fresh_at(i);
+            !is_tombstone(&r) && r.offset == offset
+        }) {
+            return None;
+        }
+        let index = self.rows.partition_point(|row| self.key(row) <= offset);
+        let mut i = index;
+        while i > 0 {
+            i -= 1;
+            let row = &self.rows[i];
+            let k = self.key(row);
+            if k < offset {
+                break;
+            }
+            if k == offset && !is_tombstone(row) {
+                let mut eff = *row;
+                eff.offset = k;
+                return Some((i, eff));
+            }
+        }
+        None
+    }
+
+    /// Insert one row in sorted order (materializing the pending shifts
+    /// first); false when the table is out of order or another row starts
+    /// at the same offset.
+    #[cfg(test)]
+    pub(crate) fn insert_row_sorted(&mut self, row: LeafRow) -> bool {
+        if is_tombstone(&row) {
+            return false;
+        }
+        self.materialize();
+        if !self.sorted() {
+            return false;
+        }
+        let pos = self.rows.partition_point(|r| r.offset < row.offset);
+        if pos > 0 && self.rows[pos - 1].offset == row.offset {
+            return false;
+        }
+        if self.rows.get(pos).is_some_and(|r| r.offset == row.offset) {
+            return false;
+        }
+        self.rows.insert(pos, row);
+        true
     }
 }
 
@@ -878,6 +1323,8 @@ mod tests {
             rows,
             pending: Vec::new(),
             sorted: true,
+            tombstones: 0,
+            fresh: Vec::new(),
         }
     }
 
@@ -1118,5 +1565,105 @@ mod tests {
             assert!(table.pending.is_empty());
             claims_only_a_real_order(&mut table, case);
         }
+    }
+    #[test]
+    fn a_tombstoned_row_is_skipped_and_purged_by_materialization() {
+        let mut table = LeafTable::seed(
+            [(1, 0, 3), (2, 3, 1), (3, 4, 3)],
+            &[(7, 0, 3), (8, 3, 4), (7, 4, 7)],
+            cert,
+        );
+        table.shift(3, -1);
+        let (i, row) = table
+            .row_starting_before_last_shift(3)
+            .expect("the deleted leaf starts before the shift");
+        assert_eq!((row.slot, row.offset), (2, 3));
+        table.tombstone_at(i);
+        assert_eq!(table.effective_rows().len(), 2);
+        assert!(table.row_index_at(3).is_some());
+        assert_eq!(
+            table.row_exact_at_current(3).map(|(_, r)| r.offset),
+            Some(3)
+        );
+        table.materialize_now();
+        assert_eq!(table.rows().len(), 2);
+    }
+
+    #[test]
+    fn slot_lookup_disambiguates_tied_offsets_after_a_deletion_shift() {
+        let mut table = LeafTable::seed([(1, 3, 1), (2, 4, 1)], &[(7, 3, 4), (8, 4, 5)], cert);
+        table.shift(4, -1);
+        assert_eq!(
+            table
+                .row_exact_with_slot(3, 1)
+                .map(|(_, r)| (r.slot, r.offset)),
+            Some((1, 3))
+        );
+        assert_eq!(
+            table
+                .row_exact_with_slot(3, 2)
+                .map(|(_, r)| (r.slot, r.offset)),
+            Some((2, 3))
+        );
+        assert!(table.row_exact_with_slot(3, 99).is_none());
+        assert!(table.retarget_slot_at(0, 1, 9));
+        assert_eq!(table.effective_rows()[0].slot, 9);
+        assert!(!table.retarget_slot_at(0, 1, 10));
+    }
+
+    #[test]
+    fn a_sorted_insert_keeps_the_order_and_materializes() {
+        let mut table = LeafTable::seed([(1, 0, 2), (2, 4, 2)], &[(7, 0, 2), (7, 4, 6)], cert);
+        table.shift(2, 2);
+        let row = LeafRow {
+            offset: 2,
+            length: 1,
+            slot: 3,
+            cert: SlotCert::Lit,
+            producer: 7,
+            run: None,
+        };
+        assert!(table.insert_row_sorted(row));
+        let offsets: Vec<u32> = table.effective_rows().iter().map(|r| r.offset).collect();
+        assert_eq!(offsets, vec![0, 2, 6]);
+        let dup = LeafRow {
+            offset: 2,
+            length: 1,
+            slot: 4,
+            cert: SlotCert::Lit,
+            producer: 7,
+            run: None,
+        };
+        assert!(!table.insert_row_sorted(dup));
+    }
+    #[test]
+    fn a_fresh_row_is_located_and_merged_by_materialization() {
+        let mut table = LeafTable::seed([(1, 0, 2), (2, 4, 2)], &[(7, 0, 2), (7, 4, 6)], cert);
+        table.shift(4, 1);
+        let row = LeafRow {
+            offset: 4,
+            length: 1,
+            slot: 3,
+            cert: SlotCert::Lit,
+            producer: 7,
+            run: None,
+        };
+        table.push_fresh_row(row);
+        assert!(table.has_live_row_at_current(4));
+        assert!(table.row_exact_at_current(4).is_none());
+        let (loc, got) = table.locate_exact_with_slot(4, 3).expect("fresh row");
+        assert_eq!(loc, RowSlot::Fresh(0));
+        assert_eq!(got.slot, 3);
+        assert!(table.retarget_slot_loc(loc, 3, 9));
+        let offsets: Vec<u32> = table.effective_rows().iter().map(|r| r.offset).collect();
+        assert_eq!(offsets, vec![0, 4, 5]);
+        table.shift(2, 1);
+        let offsets: Vec<u32> = table.effective_rows().iter().map(|r| r.offset).collect();
+        assert_eq!(offsets, vec![0, 5, 6]);
+        table.materialize_now();
+        let offsets: Vec<u32> = table.effective_rows().iter().map(|r| r.offset).collect();
+        assert_eq!(offsets, vec![0, 5, 6]);
+        assert_eq!(table.effective_rows()[1].slot, 9);
+        assert_eq!(table.rows().len(), 3);
     }
 }
