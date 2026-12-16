@@ -204,6 +204,15 @@ pub(crate) struct ProbeState {
     pub collect_frontier: bool,
     pub frontier_ascii: [u64; 2],
     pub frontier_all: bool,
+    /// Count of EOF observations recorded during this parse (rs#972).
+    /// A successful atom whose derivation window saw this change depends
+    /// on the input ENDING at the boundary, so its memo entry is not
+    /// valid for a longer probe input.
+    pub eof_events: u64,
+    /// When set (the memoized partial resume's prefix parse), a success
+    /// whose derivation observed EOF is not cached at all: it would be
+    /// stale the moment a candidate character is appended.
+    pub skip_eof_dependent: bool,
 }
 
 impl ProbeState {
@@ -217,6 +226,7 @@ impl ProbeState {
 
     #[inline]
     pub(crate) fn mark_eof_all(&mut self) {
+        self.eof_events = self.eof_events.wrapping_add(1);
         self.touched_eof = true;
         self.non_string_eof = true;
         self.frontier_all = true;
@@ -224,6 +234,7 @@ impl ProbeState {
 
     #[inline]
     pub(crate) fn mark_eof_byte(&mut self, b: u8) {
+        self.eof_events = self.eof_events.wrapping_add(1);
         self.touched_eof = true;
         self.non_string_eof = true;
         if self.collect_frontier {
@@ -237,6 +248,7 @@ impl ProbeState {
 
     #[inline]
     pub(crate) fn mark_eof_char_pattern(&mut self, cp: CharacterPattern) {
+        self.eof_events = self.eof_events.wrapping_add(1);
         self.touched_eof = true;
         self.non_string_eof = true;
         if self.collect_frontier {
@@ -259,6 +271,7 @@ impl ProbeState {
 
     #[inline]
     pub(crate) fn mark_eof_ranges(&mut self, class: &super::char_class::CharRanges) {
+        self.eof_events = self.eof_events.wrapping_add(1);
         self.touched_eof = true;
         self.non_string_eof = true;
         if self.collect_frontier {
@@ -276,6 +289,7 @@ impl ProbeState {
 
     #[inline]
     pub(crate) fn mark_eof_string_interior(&mut self, quote: u32) {
+        self.eof_events = self.eof_events.wrapping_add(1);
         self.touched_eof = true;
         self.frontier_all = true;
         match self.string_eof_quote {
@@ -292,6 +306,7 @@ impl ProbeState {
     /// ASCII bits.
     #[inline]
     pub(crate) fn mark_eof_set(&mut self, set: [u64; 2], may_non_ascii: bool) {
+        self.eof_events = self.eof_events.wrapping_add(1);
         self.touched_eof = true;
         self.non_string_eof = true;
         if self.collect_frontier {
@@ -1788,6 +1803,14 @@ impl<'a> PortableParser<'a> {
         // The strict reporter deliberately retains its global deepest policy.
         let parent_failure =
             (self.compatibility == ParserCompatibility::Parslet).then(|| self.take_failure());
+        // EOF-dependence window (rs#972): a success whose own derivation
+        // observed EOF is not memoized under `skip_eof_dependent` — a
+        // longer probe input would invalidate its result.
+        let probe_eof_start = self
+            .probe
+            .as_ref()
+            .filter(|p| p.skip_eof_dependent)
+            .map(|p| p.eof_events);
         let r = 'atom_body: {
             if self.probe.as_ref().is_some_and(|p| p.early_live) {
                 break 'atom_body Err(ParseError::Failed { position: pos });
@@ -2040,7 +2063,13 @@ impl<'a> PortableParser<'a> {
                     // replay would carry the attached comments while the
                     // pending channel refills on retry, attaching the same
                     // unit twice (mark_cache_unsafe parity).
-                    if !self.trivia_drained && !self.probe.as_ref().is_some_and(|p| p.early_live) {
+                    let eof_dependent = probe_eof_start.is_some_and(|start| {
+                        self.probe.as_ref().is_some_and(|p| p.eof_events != start)
+                    });
+                    if !self.trivia_drained
+                        && !self.probe.as_ref().is_some_and(|p| p.early_live)
+                        && !eof_dependent
+                    {
                         // Cache successful result with inlined node data
                         let mut entry = CacheEntry::from_node(
                             pos as u32,
@@ -3600,6 +3629,7 @@ impl<'a> PortableParser<'a> {
 
         if end_pos == self.input.len() && max.is_none_or(|m| count < m) {
             if let Some(p) = &mut self.probe {
+                p.eof_events = p.eof_events.wrapping_add(1);
                 p.touched_eof = true;
                 p.non_string_eof = true;
                 if p.collect_frontier {

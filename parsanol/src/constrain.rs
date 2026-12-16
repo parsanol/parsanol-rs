@@ -422,8 +422,8 @@ impl CharEquiv {
                                 non_ascii_ranges.push((lo.max(0x80), hi));
                             }
                         }
-                        if !non_ascii_ranges.is_empty()
-                            && !(non_ascii_ranges.len() == 1
+                        if !(non_ascii_ranges.is_empty()
+                            || non_ascii_ranges.len() == 1
                                 && non_ascii_ranges[0] == (0x80, char::MAX as u32))
                         {
                             *exact_non_ascii = true;
@@ -815,6 +815,16 @@ pub struct SessionOracle {
     string_span_rules: crate::portable::parser::StringShapeMemo,
     last_text: String,
     scratch: String,
+    /// The memoized partial resume (rs#972): keep the arena alive across
+    /// probes (checkpoint/rollback instead of reset) and retain
+    /// pool-backed structural successes below the boundary so a probe
+    /// replays the prefix skeleton from the memo and derives only the
+    /// frontier atoms. Disabled when the grammar carries a lookahead
+    /// atom: a zero-width forward check can inspect bytes past the
+    /// entry's end, so a success ending below the boundary is not
+    /// necessarily invariant under appending a candidate character; the
+    /// conservative arena-free (InputRef/Nil) retention is kept there.
+    resume_structural: bool,
 }
 
 impl SessionOracle {
@@ -829,6 +839,11 @@ impl SessionOracle {
         let decoded = artifact.decoded_entry(entry)?;
         let equiv = CharEquiv::from_grammar(&decoded.grammar);
         let trie = QuotientTrie::build(&vocab, &equiv);
+        let resume_structural = !decoded
+            .grammar
+            .atoms
+            .iter()
+            .any(|atom| matches!(atom, crate::portable::grammar::Atom::Lookahead { .. }));
         Ok(Self {
             artifact,
             entry: entry.to_string(),
@@ -839,7 +854,71 @@ impl SessionOracle {
             string_span_rules: crate::portable::parser::StringShapeMemo::default(),
             last_text: String::new(),
             scratch: String::new(),
+            resume_structural,
         })
+    }
+
+    /// The memoized partial resume's retention: keep every live success
+    /// strictly below `boundary` — terminals AND pool-backed structural
+    /// entries (the arena stays alive, so their indices remain valid) —
+    /// and mark them all arena-persistent so the per-probe arena
+    /// rollback's generation bump cannot invalidate them.
+    ///
+    /// "Live" strips the generation word's flag bits (the consume-all
+    /// key flag and the persistence bits): a successful entry left
+    /// behind by an internal rollback of the parse (the empty-cache
+    /// path) has a mismatched generation and is dropped here, not
+    /// revived.
+    fn retain_prefix_successes(&mut self, boundary: usize, root_atom: u16) {
+        let arena_gen = self.arena.generation();
+        self.cache.retain_output_adopt(
+            |entry| {
+                let flags = crate::portable::cache::CONSUME_ALL_BIT
+                    | crate::portable::cache::RETAINED_PERSISTENT_BIT
+                    | crate::portable::cache::SNAPSHOT_BIT;
+                entry.success
+                    && (entry.end_pos as usize) < boundary
+                    && !(entry.pos == 0 && entry.atom_id == root_atom)
+                    && (entry.is_arena_persistent()
+                        // Arena-free values (a matched input span, nil)
+                        // never reference a pool slot: they survive an
+                        // internal rollback's generation bump.
+                        || matches!(
+                            entry.to_node(),
+                            crate::portable::ast::AstNode::InputRef { .. }
+                                | crate::portable::ast::AstNode::Nil
+                        )
+                        // Pool-backed entries stay only while their pool
+                        // slots are live: a success left behind by an
+                        // internal rollback of the parse (the empty-cache
+                        // path) has a mismatched generation and is dropped
+                        // here, not revived.
+                        || (entry.generation & !flags) == arena_gen)
+            },
+            |node| node.clone(),
+        );
+        self.cache.prune_before(boundary, root_atom, true);
+        for entry in self.cache.entries_mut() {
+            entry.generation |= crate::portable::cache::RETAINED_PERSISTENT_BIT;
+        }
+    }
+
+    /// Undo one probe's memo tail: entries inserted during the probe go;
+    /// a canonical rollback failure (the cache recycled or resized)
+    /// falls back to keeping only the arena-persistent prefix set.
+    fn rollback_probe_tail(
+        &mut self,
+        base_mark: (usize, u64, usize),
+        boundary: usize,
+        root_atom: u16,
+    ) {
+        if !self.cache.rollback_tail(base_mark) {
+            if self.resume_structural {
+                self.cache.retain(|entry| entry.is_arena_persistent());
+            } else {
+                self.cache.prune_before(boundary, root_atom, true);
+            }
+        }
     }
 
     /// Whether `candidate` extends `prefix` without dead-ending the
@@ -866,7 +945,9 @@ impl SessionOracle {
         let root_atom = self.decoded.grammar.root as u16;
         self.cache.prune_before(lcp, root_atom, true);
 
-        self.arena.reset();
+        if !self.resume_structural {
+            self.arena.reset();
+        }
         let mut parser =
             crate::portable::parser::PortableParser::new_with_cache_in_place_and_analysis(
                 &self.decoded.grammar,
@@ -886,22 +967,29 @@ impl SessionOracle {
             return false;
         }
         parser.set_track_max_end(true);
+        let mut probe_state = crate::portable::parser::ProbeState::new(usize::MAX, false);
+        probe_state.skip_eof_dependent = true;
+        parser.set_probe_state(probe_state);
         let result = parser.parse();
         let max_end = parser.max_end_pos();
         self.cache = parser.into_cache();
         self.last_text.clear();
         self.last_text.push_str(text);
-        self.cache.retain_snapshot_adopt(
-            |entry| {
-                entry.success
-                    && matches!(
-                        entry.to_node(),
-                        crate::portable::ast::AstNode::InputRef { .. }
-                            | crate::portable::ast::AstNode::Nil
-                    )
-            },
-            |node| node.clone(),
-        );
+        if self.resume_structural {
+            self.retain_prefix_successes(boundary, root_atom);
+        } else {
+            self.cache.retain_snapshot_adopt(
+                |entry| {
+                    entry.success
+                        && matches!(
+                            entry.to_node(),
+                            crate::portable::ast::AstNode::InputRef { .. }
+                                | crate::portable::ast::AstNode::Nil
+                        )
+                },
+                |node| node.clone(),
+            );
+        }
         match result {
             Ok(_) => true,
             Err(error) if error.is_abort() => false,
@@ -913,9 +1001,12 @@ impl SessionOracle {
         &mut self,
         boundary: usize,
         base_mark: (usize, u64, usize),
+        arena_cp: crate::portable::arena::ArenaCheckpoint,
     ) -> ProbeOutcome {
         let root_atom = self.decoded.grammar.root as u16;
-        self.arena.reset();
+        if !self.resume_structural {
+            self.arena.reset();
+        }
         let mut parser =
             crate::portable::parser::PortableParser::new_with_cache_in_place_and_analysis(
                 &self.decoded.grammar,
@@ -930,8 +1021,9 @@ impl SessionOracle {
             .is_err()
         {
             self.cache = parser.into_cache();
-            if !self.cache.rollback_tail(base_mark) {
-                self.cache.prune_before(boundary, root_atom, true);
+            self.rollback_probe_tail(base_mark, boundary, root_atom);
+            if self.resume_structural {
+                self.arena.rollback(arena_cp);
             }
             return ProbeOutcome::AllDead;
         }
@@ -940,8 +1032,9 @@ impl SessionOracle {
         let max_end = parser.max_end_pos();
         let probe = parser.take_probe_state().expect("probe state installed");
         self.cache = parser.into_cache();
-        if !self.cache.rollback_tail(base_mark) {
-            self.cache.prune_before(boundary, root_atom, true);
+        self.rollback_probe_tail(base_mark, boundary, root_atom);
+        if self.resume_structural {
+            self.arena.rollback(arena_cp);
         }
 
         if probe.early_live {
@@ -966,12 +1059,13 @@ impl SessionOracle {
         node_idx: usize,
         boundary: usize,
         base_mark: (usize, u64, usize),
+        arena_cp: crate::portable::arena::ArenaCheckpoint,
         words: &mut [u32],
     ) {
         let rep = self.trie.nodes[node_idx].rep;
         let saved_len = self.scratch.len();
         self.scratch.push(rep);
-        match self.probe_current_scratch(boundary, base_mark) {
+        match self.probe_current_scratch(boundary, base_mark, arena_cp) {
             ProbeOutcome::AllLive => {
                 self.trie.mark_subtree(node_idx, words);
             }
@@ -996,7 +1090,7 @@ impl SessionOracle {
                                     continue;
                                 }
                             }
-                            self.walk_trie_node(child, boundary, base_mark, words);
+                            self.walk_trie_node(child, boundary, base_mark, arena_cp, words);
                         }
                     }
                 }
@@ -1026,7 +1120,9 @@ impl SessionOracle {
             .min(self.last_text.len());
         self.cache.prune_before(lcp, root_atom, true);
 
-        self.arena.reset();
+        if !self.resume_structural {
+            self.arena.reset();
+        }
         let mut parser =
             crate::portable::parser::PortableParser::new_with_cache_in_place_and_analysis(
                 &self.decoded.grammar,
@@ -1040,7 +1136,12 @@ impl SessionOracle {
             .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
             .is_ok();
         let (prefix_ok, prefix_aborted, prefix_probe) = if state_ok {
-            parser.set_probe_state(crate::portable::parser::ProbeState::new(boundary, true));
+            let mut probe_state = crate::portable::parser::ProbeState::new(boundary, true);
+            // The memoized partial resume keeps the prefix's successes
+            // below the boundary; a success whose derivation observed
+            // EOF is stale for a longer probe input, so it is not cached.
+            probe_state.skip_eof_dependent = self.resume_structural;
+            parser.set_probe_state(probe_state);
             let res = parser.parse();
             let probe = parser.take_probe_state().expect("probe state installed");
             (
@@ -1067,22 +1168,30 @@ impl SessionOracle {
             };
         }
 
-        // Keep arena-free successes strictly below `boundary`: every
-        // candidate probe agrees with `prefix` there.
-        self.cache.retain_snapshot_adopt(
-            |entry| {
-                entry.success
-                    && (entry.end_pos as usize) < boundary
-                    && matches!(
-                        entry.to_node(),
-                        crate::portable::ast::AstNode::InputRef { .. }
-                            | crate::portable::ast::AstNode::Nil
-                    )
-            },
-            |node| node.clone(),
-        );
-        self.cache.prune_before(boundary, root_atom, true);
+        // Keep live successes strictly below `boundary`: every
+        // candidate probe agrees with `prefix` there. In the memoized
+        // partial resume the arena stays alive, so pool-backed
+        // structural entries are retained too (marked arena-persistent)
+        // and a probe replays the prefix skeleton from the memo.
+        if self.resume_structural {
+            self.retain_prefix_successes(boundary, root_atom);
+        } else {
+            self.cache.retain_snapshot_adopt(
+                |entry| {
+                    entry.success
+                        && (entry.end_pos as usize) < boundary
+                        && matches!(
+                            entry.to_node(),
+                            crate::portable::ast::AstNode::InputRef { .. }
+                                | crate::portable::ast::AstNode::Nil
+                        )
+                },
+                |node| node.clone(),
+            );
+            self.cache.prune_before(boundary, root_atom, true);
+        }
         let base_mark = self.cache.rollback_mark();
+        let arena_cp = self.arena.checkpoint();
 
         if prefix_ok {
             self.trie.mark_exact(0, &mut words);
@@ -1113,7 +1222,7 @@ impl SessionOracle {
                 }
             };
             if active {
-                self.walk_trie_node(child, boundary, base_mark, &mut words);
+                self.walk_trie_node(child, boundary, base_mark, arena_cp, &mut words);
             }
         }
 
@@ -1728,5 +1837,86 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Differential + retention pin (rs#972): the memoized partial resume
+    /// keeps the arena alive across probes and retains pool-backed
+    /// structural successes strictly below the boundary, so a probe
+    /// replays the prefix skeleton from the memo. The json document's
+    /// byte trajectory — commas, strings, nesting, the shapes where a
+    /// greedy repetition that probed EOF at the boundary must NOT be
+    /// retained — stays byte-identical to the stateless oracle at every
+    /// step. A lookahead grammar takes the conservative legacy retention.
+    #[test]
+    fn the_partial_resume_retains_structural_entries_and_matches_stateless() {
+        let artifact = artifact("json");
+        let entry = artifact.entry_names()[0].to_string();
+        let texts = [
+            "", "{", "}", "[", "]", "\"", ":", ",", " ", "\\", "k", "e", "y", "v", "a", "l", "u",
+            "1", "0", "-", ".", "t", "r", "f", "s", "n", "true", "false", "null", "2", "3", "key",
+            "\"key\"", "value", "zz000000",
+        ];
+        let vocab: Vec<Token> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Token {
+                id: 1 + i as u64,
+                text: (*text).to_string(),
+            })
+            .collect();
+        let doc = "{\"key\": 1, \"value\": [10, 20, 30], \"alpha\": {\"id\": 7, \"deep\": [true, null]}, \"beta\": \"text\"}";
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        assert!(
+            session.resume_structural,
+            "the json grammar takes the structural resume"
+        );
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+        let mut prefix = String::new();
+        for (step, ch) in doc.chars().take(30).enumerate() {
+            let want = stateless.mask_for(&prefix).to_wire();
+            let got = session.mask_for(&prefix).to_wire();
+            assert_eq!(
+                got, want,
+                "resume wire diverged at step {step} prefix {prefix:?}"
+            );
+            prefix.push(ch);
+        }
+        let structural = session
+            .cache
+            .entries()
+            .filter(|e| {
+                e.success
+                    && e.is_retained_persistent()
+                    && matches!(
+                        e.node_tag,
+                        crate::portable::cache::NodeTag::Array
+                            | crate::portable::cache::NodeTag::Hash
+                    )
+            })
+            .count();
+        assert!(
+            structural > 0,
+            "pool-backed structural entries are retained below the boundary"
+        );
+
+        // A lookahead grammar keeps the conservative arena-free retention.
+        let src = "grammar LA version \"1.0.0\" edition 2 {\n  main = \"a\" !\"b\" %x61-7a\n  entry main: main\n}\n";
+        let env = crate::parg::frontend::envelope::compile_source(src).expect("compiles");
+        let wire = serde_json::to_string(&env).expect("serializes");
+        let art = PargArtifact::from_json(&wire).expect("loads");
+        let la_vocab: Vec<Token> = [(0, ""), (1, "a"), (2, "b"), (3, "ac")]
+            .into_iter()
+            .map(|(id, text)| Token {
+                id,
+                text: text.to_string(),
+            })
+            .collect();
+        let la_session =
+            SessionOracle::new(art, "main", la_vocab).expect("lookahead session opens");
+        assert!(
+            !la_session.resume_structural,
+            "a lookahead grammar keeps the conservative retention"
+        );
     }
 }
