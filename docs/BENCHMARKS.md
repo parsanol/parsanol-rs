@@ -13,14 +13,15 @@ higher structure recall (97.5% vs 97.2%) and 3.6× tighter diagnostics**
 ([recovery and edges](../benchmarks/sota/results/2026-12-03-recovery-and-edges.md),
 [the recall-span re-score](../benchmarks/sota/results/2026-12-15-recall-spans.md)),
 and edits documents at **tree-sitter's keystroke band** ([the fast-path
-band](../benchmarks/sota/results/2026-12-14-deferred-frame-band.md))
+band](../benchmarks/sota/results/2026-12-14-deferred-frame-band.md)),
+and loads its artifact in **4.1 ms CPU — below tree-sitter's
+verification-free `require` (6.2 ms, same host) while still verifying
+the checksum** ([the load-lane cut](../benchmarks/sota/results/2026-12-16-load-lane-cut.md))
 — with a typed AST, not a flat CST, in five runtimes. The disclosed
 losses, with the same prominence: the constrained-decoding mask is
 still **tens of µs per token vs llguidance's ~7 µs and xgrammar's ~1 µs**
-(39 µs at 32k, 79 µs at 128k — [the probe-frontier
-receipt](../benchmarks/sota/results/2026-12-15-constrain-resume.md)),
-and the load lane trails tree-sitter's verification-free `require`
-([the load-lane receipt](../benchmarks/sota/results/2026-12-15-load-lane-pargc.md)).
+(24 µs at 32k, 27 µs at 128k — [the partial-resume
+receipt](../benchmarks/sota/results/2026-12-16-constrain-partial-resume.md)).
 Every row below cites its dated receipt.
 
 ## Methodology
@@ -149,6 +150,17 @@ all-step sums doc3 38.49 → 30.53 ms and doc0 6.64 → 5.18 ms (both
 −21–22%), and the repair table ops median 79 → 59 µs
 ([the memo-diet receipt](../benchmarks/sota/results/2026-12-15-memo-diet.md)).
 
+The 2026-12-16 boundary-edit fast path (the 1.8.10 train) extends the
+token-width fast path to the boundary edits it refused: a whole-leaf
+deletion or a boundary leaf insertion becomes one item-level splice
+(`try_fastpath_boundary`) after validating the repetition-body shape, the
+read-marks provenance, and the arena slot; deleted rows tombstone in
+place and fresh rows append to a side list. **200/200 steps on doc0–doc3
+take the fast path** (identity 0 in all 12 interleaved runs): the
+former-incumbent steps read p50 **99 → 25 µs** (doc0) and **291 → 104 µs**
+(doc3); all-step sums −8.2% (doc0) and −11.3% (doc3). Receipt:
+[the boundary-edit fast-path receipt](../benchmarks/sota/results/2026-12-16-boundary-edit-fast-path.md).
+
 Receipts: [the fast-path band](../benchmarks/sota/results/2026-12-14-deferred-frame-band.md),
 [the token-width fast path](../benchmarks/sota/results/2026-12-08-token-width-fast-path.md),
 [the lazy edit frame](../benchmarks/sota/results/2026-12-03-lazy-frame.md),
@@ -194,6 +206,19 @@ and **still 5.3× behind llguidance (7.38 µs) at 32k and 3.8× at 128k**
 stateless oracle. Receipt:
 [the probe-frontier receipt](../benchmarks/sota/results/2026-12-15-constrain-resume.md).
 
+The 2026-12-16 memoized partial resume (the 1.8.10 train) built the
+arena-alive probe: `SessionOracle` checkpoints the arena after retention
+instead of resetting it, retains pool-backed structural successes
+strictly below the boundary (`retain_output_adopt`,
+`RETAINED_PERSISTENT`), and undoes probe tails with
+`rollback_mark`/`rollback_tail`; a success whose derivation observed EOF
+is never cached (`ProbeState::eof_events` + `skip_eof_dependent`). The
+mask wire is byte-identical to the stateless oracle. Interleaved A/B:
+**32k 39.23 → 24.25 µs/token (1.62×)**, **128k 45.12 → 26.94 µs/token
+(1.68×)** — still ~3.3× behind llguidance at 32k and ~1.3× at 128k
+(xgrammar 1.17/1.54 µs). Receipt:
+[the partial-resume receipt](../benchmarks/sota/results/2026-12-16-constrain-partial-resume.md).
+
 ## Artifact load — the packed carrier (2026-12-15)
 
 The load lane re-baked on the published 1.8.8.0 wheel with the packed
@@ -217,6 +242,19 @@ the packed carrier's win is on real-size artifacts —
 use −31–37%. parsanol's load IS the checksum verification; no
 competitor performs one. Receipt:
 [the load-lane receipt](../benchmarks/sota/results/2026-12-15-load-lane-pargc.md).
+
+The 2026-12-16 load-lane cut (`parsanol-python#134`, the **1.8.9.1**
+wheel) took `import parsanol` from 9.03 to 2.01 ms — stdlib imports
+(`pathlib`, `typing`, `json`→`re`, `threading`) were 91% of the load —
+and the timed region from 10.26 → **2.94 ms CPU** (min; median 10.86 →
+3.29; RSS 16.9 → 14.4 MB) on the clean-venv A/B. The official harness on
+the published 1.8.9.1 wheel reads: **parsanol-packed 4.1 ms** [4.1–4.7],
+parsanol-json 4.5, antlr 15.4, lark 52.0, **tree-sitter 6.2** [6.2–12.5]
+(this host; absolute values differ from the 2026-12-15 receipt's host,
+but parsanol-packed is now **below tree-sitter's verification-free
+`require`** while still verifying the checksum — the sha256 gate is
+0.055 ms and untouched). Receipt:
+[the load-lane cut](../benchmarks/sota/results/2026-12-16-load-lane-cut.md).
 
 ## Reproducing
 
