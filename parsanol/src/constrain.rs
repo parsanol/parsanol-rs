@@ -150,9 +150,19 @@ impl TokenBitmask {
 
     /// The little-endian word bytes (the wire form).
     pub fn to_wire(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.words.len() * 4);
-        for w in &self.words {
-            out.extend_from_slice(&w.to_le_bytes());
+        // One spare byte: the C ABI appends the C-string NUL without
+        // reallocating the exact-sized mask buffer (rs#982). The chunked
+        // stack staging copy avoids a per-word `extend_from_slice` and a
+        // whole-buffer zero fill.
+        let bytes = self.words.len() * 4;
+        let mut out = Vec::with_capacity(bytes + 1);
+        let mut buf = [0u8; 256];
+        for chunk in self.words.chunks(64) {
+            let n = chunk.len() * 4;
+            for (dst, w) in buf[..n].chunks_exact_mut(4).zip(chunk) {
+                dst.copy_from_slice(&w.to_le_bytes());
+            }
+            out.extend_from_slice(&buf[..n]);
         }
         out
     }
@@ -810,7 +820,11 @@ pub struct SessionOracle {
     entry: String,
     decoded: std::sync::Arc<crate::parg::DecodedEntry>,
     trie: QuotientTrie,
-    cache: crate::portable::cache::DenseCache,
+    /// The session memo, held behind an `Option` so a parser construction
+    /// hands it out with `Option::take` (no allocation): `mem::take`
+    /// would call `DenseCache::default()` = `new(4096)` — a 16 KiB slot
+    /// fill plus a ~100 KiB entries allocation per probe (rs#982).
+    cache: Option<crate::portable::cache::DenseCache>,
     arena: crate::portable::arena::AstArena,
     string_span_rules: crate::portable::parser::StringShapeMemo,
     last_text: String,
@@ -825,6 +839,12 @@ pub struct SessionOracle {
     /// necessarily invariant under appending a candidate character; the
     /// conservative arena-free (InputRef/Nil) retention is kept there.
     resume_structural: bool,
+    /// The completion-certificate gate (rs#982): with no lookaround,
+    /// state, capture, custom or trivia atom a parse's next-byte outcome
+    /// depends only on what the terminals saw at the input end, so the
+    /// prefix parse's completion observations can certify a leaf probe
+    /// without re-deriving the boundary-spanning spine.
+    leaf_certificate: bool,
 }
 
 impl SessionOracle {
@@ -844,18 +864,45 @@ impl SessionOracle {
             .atoms
             .iter()
             .any(|atom| matches!(atom, crate::portable::grammar::Atom::Lookahead { .. }));
+        let leaf_certificate = resume_structural
+            && decoded.grammar.atoms.iter().all(|atom| {
+                matches!(
+                    atom,
+                    crate::portable::grammar::Atom::Str { .. }
+                        | crate::portable::grammar::Atom::Re { .. }
+                        | crate::portable::grammar::Atom::Sequence { .. }
+                        | crate::portable::grammar::Atom::Alternative { .. }
+                        | crate::portable::grammar::Atom::Repetition { .. }
+                        | crate::portable::grammar::Atom::Named { .. }
+                        | crate::portable::grammar::Atom::Entity { .. }
+                        | crate::portable::grammar::Atom::Cut
+                        | crate::portable::grammar::Atom::Ignore { .. }
+                        | crate::portable::grammar::Atom::Constant { .. }
+                )
+            });
         Ok(Self {
             artifact,
             entry: entry.to_string(),
             decoded,
             trie,
-            cache: crate::portable::cache::DenseCache::new(4096),
+            cache: Some(crate::portable::cache::DenseCache::new(4096)),
             arena: crate::portable::arena::AstArena::for_input(4096),
             string_span_rules: crate::portable::parser::StringShapeMemo::default(),
             last_text: String::new(),
             scratch: String::new(),
             resume_structural,
+            leaf_certificate,
         })
+    }
+
+    #[inline]
+    fn cache_ref(&self) -> &crate::portable::cache::DenseCache {
+        self.cache.as_ref().expect("session cache present")
+    }
+
+    #[inline]
+    fn cache_mut(&mut self) -> &mut crate::portable::cache::DenseCache {
+        self.cache.as_mut().expect("session cache present")
     }
 
     /// The memoized partial resume's retention: keep every live success
@@ -871,7 +918,8 @@ impl SessionOracle {
     /// revived.
     fn retain_prefix_successes(&mut self, boundary: usize, root_atom: u16) {
         let arena_gen = self.arena.generation();
-        self.cache.retain_output_adopt(
+        let cache = self.cache_mut();
+        cache.retain_output_adopt(
             |entry| {
                 let flags = crate::portable::cache::CONSUME_ALL_BIT
                     | crate::portable::cache::RETAINED_PERSISTENT_BIT
@@ -897,8 +945,7 @@ impl SessionOracle {
             },
             |node| node.clone(),
         );
-        self.cache.prune_before(boundary, root_atom, true);
-        for entry in self.cache.entries_mut() {
+        for entry in cache.entries_mut() {
             entry.generation |= crate::portable::cache::RETAINED_PERSISTENT_BIT;
         }
     }
@@ -912,11 +959,13 @@ impl SessionOracle {
         boundary: usize,
         root_atom: u16,
     ) {
-        if !self.cache.rollback_tail(base_mark) {
-            if self.resume_structural {
-                self.cache.retain(|entry| entry.is_arena_persistent());
+        let resume_structural = self.resume_structural;
+        let cache = self.cache_mut();
+        if !cache.rollback_tail(base_mark) {
+            if resume_structural {
+                cache.retain(|entry| entry.is_arena_persistent());
             } else {
-                self.cache.prune_before(boundary, root_atom, true);
+                cache.prune_before(boundary, root_atom, true);
             }
         }
     }
@@ -943,7 +992,10 @@ impl SessionOracle {
             .count();
         let lcp = lcp.min(boundary).min(self.last_text.len());
         let root_atom = self.decoded.grammar.root as u16;
-        self.cache.prune_before(lcp, root_atom, true);
+        self.cache
+            .as_mut()
+            .expect("session cache present")
+            .prune_before(lcp, root_atom, true);
 
         if !self.resume_structural {
             self.arena.reset();
@@ -953,15 +1005,16 @@ impl SessionOracle {
                 &self.decoded.grammar,
                 text,
                 &mut self.arena,
-                std::mem::take(&mut self.cache),
+                self.cache.take().expect("session cache present"),
                 &self.decoded.analysis,
             );
         parser.share_string_span_rules(self.string_span_rules.clone());
+        parser.disable_arena_rollback();
         if parser
             .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
             .is_err()
         {
-            self.cache = parser.into_cache();
+            self.cache = Some(parser.into_cache());
             self.last_text.clear();
             self.last_text.push_str(text);
             return false;
@@ -972,13 +1025,13 @@ impl SessionOracle {
         parser.set_probe_state(probe_state);
         let result = parser.parse();
         let max_end = parser.max_end_pos();
-        self.cache = parser.into_cache();
+        self.cache = Some(parser.into_cache());
         self.last_text.clear();
         self.last_text.push_str(text);
         if self.resume_structural {
             self.retain_prefix_successes(boundary, root_atom);
         } else {
-            self.cache.retain_snapshot_adopt(
+            self.cache_mut().retain_snapshot_adopt(
                 |entry| {
                     entry.success
                         && matches!(
@@ -1012,15 +1065,16 @@ impl SessionOracle {
                 &self.decoded.grammar,
                 self.scratch.as_str(),
                 &mut self.arena,
-                std::mem::take(&mut self.cache),
+                self.cache.take().expect("session cache present"),
                 &self.decoded.analysis,
             );
         parser.share_string_span_rules(self.string_span_rules.clone());
+        parser.disable_arena_rollback();
         if parser
             .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
             .is_err()
         {
-            self.cache = parser.into_cache();
+            self.cache = Some(parser.into_cache());
             self.rollback_probe_tail(base_mark, boundary, root_atom);
             if self.resume_structural {
                 self.arena.rollback(arena_cp);
@@ -1031,7 +1085,7 @@ impl SessionOracle {
         let result = parser.parse();
         let max_end = parser.max_end_pos();
         let probe = parser.take_probe_state().expect("probe state installed");
-        self.cache = parser.into_cache();
+        self.cache = Some(parser.into_cache());
         self.rollback_probe_tail(base_mark, boundary, root_atom);
         if self.resume_structural {
             self.arena.rollback(arena_cp);
@@ -1061,9 +1115,30 @@ impl SessionOracle {
         base_mark: (usize, u64, usize),
         arena_cp: crate::portable::arena::ArenaCheckpoint,
         words: &mut [u32],
+        cert: Option<[u64; 2]>,
     ) {
         let rep = self.trie.nodes[node_idx].rep;
         let saved_len = self.scratch.len();
+        // The completion certificate (rs#982): at the root's children the
+        // probe input is `prefix + rep` (one byte appended at the end).
+        // For a leaf node with an ASCII representative the only mask bit
+        // the probe decides is exact_live; the prefix parse's observed
+        // single-byte completion set decides it exactly, so the probe
+        // parse (a full re-derivation of the boundary-spanning spine) is
+        // skipped. A non-certified grammar, a non-ASCII representative
+        // and a deeper node fall through to the probe.
+        if let Some(ascii) = cert {
+            if saved_len == boundary && rep.is_ascii() {
+                let node = &self.trie.nodes[node_idx];
+                if node.child_start == node.child_end {
+                    let b = rep as u8;
+                    if ascii[(b >> 6) as usize] & (1u64 << (b & 63)) != 0 {
+                        self.trie.mark_exact(node_idx, words);
+                    }
+                    return;
+                }
+            }
+        }
         self.scratch.push(rep);
         match self.probe_current_scratch(boundary, base_mark, arena_cp) {
             ProbeOutcome::AllLive => {
@@ -1090,7 +1165,7 @@ impl SessionOracle {
                                     continue;
                                 }
                             }
-                            self.walk_trie_node(child, boundary, base_mark, arena_cp, words);
+                            self.walk_trie_node(child, boundary, base_mark, arena_cp, words, cert);
                         }
                     }
                 }
@@ -1118,7 +1193,7 @@ impl SessionOracle {
             .count()
             .min(boundary)
             .min(self.last_text.len());
-        self.cache.prune_before(lcp, root_atom, true);
+        self.cache_mut().prune_before(lcp, root_atom, true);
 
         if !self.resume_structural {
             self.arena.reset();
@@ -1128,10 +1203,11 @@ impl SessionOracle {
                 &self.decoded.grammar,
                 prefix,
                 &mut self.arena,
-                std::mem::take(&mut self.cache),
+                self.cache.take().expect("session cache present"),
                 &self.decoded.analysis,
             );
         parser.share_string_span_rules(self.string_span_rules.clone());
+        parser.disable_arena_rollback();
         let state_ok = parser
             .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
             .is_ok();
@@ -1157,7 +1233,7 @@ impl SessionOracle {
                 crate::portable::parser::ProbeState::new(boundary, false),
             )
         };
-        self.cache = parser.into_cache();
+        self.cache = Some(parser.into_cache());
         self.last_text.clear();
         self.last_text.push_str(prefix);
 
@@ -1176,7 +1252,8 @@ impl SessionOracle {
         if self.resume_structural {
             self.retain_prefix_successes(boundary, root_atom);
         } else {
-            self.cache.retain_snapshot_adopt(
+            let cache = self.cache_mut();
+            cache.retain_snapshot_adopt(
                 |entry| {
                     entry.success
                         && (entry.end_pos as usize) < boundary
@@ -1188,9 +1265,9 @@ impl SessionOracle {
                 },
                 |node| node.clone(),
             );
-            self.cache.prune_before(boundary, root_atom, true);
+            cache.prune_before(boundary, root_atom, true);
         }
-        let base_mark = self.cache.rollback_mark();
+        let base_mark = self.cache_ref().rollback_mark();
         let arena_cp = self.arena.checkpoint();
 
         if prefix_ok {
@@ -1205,6 +1282,19 @@ impl SessionOracle {
             RootFilter::Ascii(prefix_probe.frontier_ascii)
         } else {
             RootFilter::All
+        };
+
+        // The completion certificate (rs#982): the prefix parse's
+        // observed single-byte completion set decides every leaf probe
+        // at the root's children without a probe parse.
+        let cert = if self.leaf_certificate
+            && !prefix_ok
+            && !prefix_aborted
+            && !prefix_probe.complete_unknown
+        {
+            Some(prefix_probe.complete_ascii)
+        } else {
+            None
         };
 
         self.scratch.clear();
@@ -1222,7 +1312,7 @@ impl SessionOracle {
                 }
             };
             if active {
-                self.walk_trie_node(child, boundary, base_mark, arena_cp, &mut words);
+                self.walk_trie_node(child, boundary, base_mark, arena_cp, &mut words, cert);
             }
         }
 
@@ -1883,7 +1973,7 @@ mod tests {
             prefix.push(ch);
         }
         let structural = session
-            .cache
+            .cache_ref()
             .entries()
             .filter(|e| {
                 e.success
@@ -1918,5 +2008,39 @@ mod tests {
             !la_session.resume_structural,
             "a lookahead grammar keeps the conservative retention"
         );
+    }
+
+    /// Differential pin (rs#982): the completion-certificate leaf shortcut
+    /// replaces a leaf probe with the prefix parse's single-byte
+    /// completion set. It must agree with the stateless oracle on an
+    /// ordered-choice grammar where a later longer alternative's
+    /// completion byte is shadowed by an earlier shorter success (PEG
+    /// ordered choice does not revisit it), and across a rewind prefix.
+    #[test]
+    fn the_completion_certificate_matches_stateless_on_ordered_choice() {
+        let src = "grammar CC version \"1.0.0\" edition 2 {\n  main = (\"a\" / \"ab\") \"z\"\n  entry main: main\n}\n";
+        let env = crate::parg::frontend::envelope::compile_source(src).expect("compiles");
+        let wire = serde_json::to_string(&env).expect("serializes");
+        let art = PargArtifact::from_json(&wire).expect("loads");
+        let vocab: Vec<Token> = ["", "a", "b", "z", "ab", "az", "abz"]
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Token {
+                id: i as u64 + 1,
+                text: (*text).to_string(),
+            })
+            .collect();
+        let mut session = SessionOracle::new(art.clone(), "main", vocab.clone()).expect("opens");
+        assert!(session.resume_structural);
+        assert!(
+            session.leaf_certificate,
+            "the pure-combinator grammar takes the certificate path"
+        );
+        let stateless = MaskEmitter::new(TokenOracle::new(&art, "main", vocab.clone()));
+        for prefix in ["", "a", "ab", "a", "az", "abz", "ab", ""] {
+            let want = stateless.mask_for(prefix).to_wire();
+            let got = session.mask_for(prefix).to_wire();
+            assert_eq!(got, want, "certificate wire diverged at prefix {prefix:?}");
+        }
     }
 }
