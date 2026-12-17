@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- StateSwitch arm atom ids + state copy/eq atoms (#1001, #1002) ([#1003](https://github.com/parsanol/parsanol-rs/pull/1003))
+- PARG state stack + counter atoms ([#994](https://github.com/parsanol/parsanol-rs/pull/994)) ([#999](https://github.com/parsanol/parsanol-rs/pull/999))
 - Return the matched slice as the StateMatch value
 - Definitive-failure retention + probe-table diet ([#988](https://github.com/parsanol/parsanol-rs/pull/988)) ([#989](https://github.com/parsanol/parsanol-rs/pull/989))
 - Completion-certificate leaf probes close the mask gap ([#982](https://github.com/parsanol/parsanol-rs/pull/982)) ([#983](https://github.com/parsanol/parsanol-rs/pull/983))
