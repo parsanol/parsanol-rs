@@ -104,6 +104,17 @@ fn analyze(pattern: &str) -> Option<FixedRegex> {
     Some(FixedRegex { positions })
 }
 
+/// A per-atom table of the fixed-regex analyses (rs#988): built once by
+/// the session oracle and shared with every parse it constructs, so a
+/// probe parse classifies a terminal without a pattern-string lookup.
+pub(crate) type FixedTable = Vec<Option<Arc<FixedRegex>>>;
+
+/// Analyze a pattern without the thread-local string cache (rs#988): the
+/// caller keeps the result in a per-atom table indexed by atom id.
+pub(crate) fn analyze_fixed(pattern: &str) -> Option<Arc<FixedRegex>> {
+    analyze(pattern).map(Arc::new)
+}
+
 fn push_byte(set: &mut [u64; 2], b: u8) {
     set[(b >> 6) as usize] |= 1u64 << (b & 63);
 }

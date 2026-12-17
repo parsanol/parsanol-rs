@@ -492,8 +492,17 @@ fn c_set_error(msg: &str) {
     // C strings expose only the prefix before an embedded NUL. Each caller
     // thread owns its buffer; parsing workers return errors to that caller.
     let end = msg.find('\0').unwrap_or(msg.len());
-    C_LAST_ERROR
-        .with(|slot| *slot.borrow_mut() = CString::new(&msg[..end]).expect("NUL prefix removed"));
+    let prefix = &msg[..end];
+    C_LAST_ERROR.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        // The common success path clears an already-empty slot: skip the
+        // tiny CString allocation a per-step mask call would otherwise
+        // pay (rs#988).
+        if prefix.is_empty() && slot.as_bytes().is_empty() {
+            return;
+        }
+        *slot = CString::new(prefix).expect("NUL prefix removed");
+    });
 }
 
 /// Register a grammar JSON and get a handle (0 on failure).
@@ -2007,7 +2016,7 @@ pub unsafe extern "C" fn parsanol_mask_step(
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let mut buffer = oracle.mask_for(prefix).to_wire();
+    let mut buffer = oracle.mask_for_wire(prefix);
     *out_len = buffer.len();
     buffer.push(0); // the NUL terminator the shared free fn expects
     *out_mask = CString::from_vec_unchecked(buffer).into_raw();

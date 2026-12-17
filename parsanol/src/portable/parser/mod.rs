@@ -213,6 +213,11 @@ pub(crate) struct ProbeState {
     /// whose derivation observed EOF is not cached at all: it would be
     /// stale the moment a candidate character is appended.
     pub skip_eof_dependent: bool,
+    /// When set (rs#988, pure-combinator grammars only), a FAILURE whose
+    /// derivation observed EOF is not retained across steps, while a
+    /// failure that never consulted the input end is: a failure decided
+    /// by the bytes before the end stays a failure on any extension.
+    pub retain_definitive_failures: bool,
     /// Completion certificate (rs#982): the ASCII bytes whose single-byte
     /// append at the input end makes some terminal succeed past the
     /// boundary (end > boundary), so the probe outcome for that byte has
@@ -637,6 +642,12 @@ pub struct PortableParser<'a> {
     /// carrying the rule's name.
     named_atoms: std::sync::Arc<std::collections::HashMap<String, usize>>,
 
+    /// Per-atom fixed-regex probe analyses (rs#988), shared from the
+    /// session oracle: a probe parse classifies a regex terminal by the
+    /// atom's entry with no pattern-string hash lookup. `None` on parsers
+    /// without the table (they fall back to the thread-local cache).
+    probe_fixed: Option<std::sync::Arc<crate::portable::probe_regex::FixedTable>>,
+
     /// Stable arena backing snapshot-marked cache entries (incremental
     /// reparsing, TODO.perf/4). Hits on snapshot entries adopt their
     /// node data into the live arena.
@@ -1033,6 +1044,7 @@ impl<'a> PortableParser<'a> {
             state_write_dependent: analysis.state_write_dependent.clone(),
             capture_write_dependent: analysis.capture_write_dependent.clone(),
             named_atoms: analysis.named_atoms.clone(),
+            probe_fixed: None,
             snapshot_arena,
             snapshots_in_live,
             dispatch_counts: None,
@@ -1150,6 +1162,7 @@ impl<'a> PortableParser<'a> {
             state_write_dependent: analysis.state_write_dependent.clone(),
             capture_write_dependent: analysis.capture_write_dependent.clone(),
             named_atoms: analysis.named_atoms.clone(),
+            probe_fixed: None,
             snapshot_arena: None,
             snapshots_in_live: false,
             dispatch_counts: None,
@@ -2167,6 +2180,21 @@ impl<'a> PortableParser<'a> {
                         // This is the key to packrat parser performance
                         let mut entry = CacheEntry::failure(pos as u32, atom_id as u16);
                         entry.set_consume_all(consume_all);
+                        // The definitive-failure retention (rs#988): a failure
+                        // whose derivation never consulted the input end is
+                        // decided by the bytes before it, so it stays a
+                        // failure under any extension. Marking it
+                        // retained-persistent lets the session's retention
+                        // keep it (and skips the arena generation check: a
+                        // failure entry holds no arena data).
+                        if !e.is_abort()
+                            && self.probe.as_ref().is_some_and(|p| {
+                                p.retain_definitive_failures
+                                    && probe_eof_start == Some(p.eof_events)
+                            })
+                        {
+                            entry.generation |= crate::portable::cache::RETAINED_PERSISTENT_BIT;
+                        }
                         perf_count!(self.cache_insert_fail);
                         self.cache.insert(entry);
                     }
@@ -2610,7 +2638,7 @@ impl<'a> PortableParser<'a> {
         match self.grammar.get_atom(atom_id) {
             Some(atom) => match atom {
                 Atom::Str { pattern } => self.parse_str(pattern, pos),
-                Atom::Re { pattern } => self.parse_re(pattern, pos),
+                Atom::Re { pattern } => self.parse_re(atom_id, pattern, pos),
                 Atom::Sequence { atoms } => self.parse_sequence(atoms, pos, consume_all),
                 Atom::Alternative { atoms } => self.parse_alternative(atoms, pos, consume_all),
                 Atom::Repetition {
@@ -2886,6 +2914,15 @@ impl<'a> PortableParser<'a> {
         self.probe = Some(Box::new(state));
     }
 
+    /// Install the per-atom fixed-regex probe table (rs#988).
+    #[inline]
+    pub(crate) fn share_probe_fixed(
+        &mut self,
+        table: std::sync::Arc<crate::portable::probe_regex::FixedTable>,
+    ) {
+        self.probe_fixed = Some(table);
+    }
+
     /// Session/probe parsers keep their callers' retained memo entries
     /// across an incomplete parse: a failed-branch arena rollback bumps
     /// the arena generation, which invalidates the pool-backed successes
@@ -3146,14 +3183,31 @@ impl<'a> PortableParser<'a> {
     }
 
     #[inline]
-    fn parse_re(&mut self, pattern: &str, pos: usize) -> Result<AtomResult, ParseError> {
+    fn parse_re(
+        &mut self,
+        atom_id: usize,
+        pattern: &str,
+        pos: usize,
+    ) -> Result<AtomResult, ParseError> {
         // rs#955: a fixed-length pattern has a per-position character
         // predicate, so a probe can decide the outcome without the regex
         // engine and observe the exact EOF continuation set instead of the
         // conservative all-bytes mark. Non-probe parses never take this path.
+        // rs#988: the session hands every parser its per-atom analysis
+        // table, so the lookup is an index, not a thread-local
+        // pattern-string hash probe (the fallback keeps the parses that
+        // have no table).
         if self.probe.is_some() && !self.reference {
             'probe_fixed: {
-                if let Some(fixed) = crate::portable::probe_regex::fixed_for(pattern) {
+                let fallback;
+                let fixed = match &self.probe_fixed {
+                    Some(table) => table.get(atom_id).and_then(|entry| entry.as_deref()),
+                    None => {
+                        fallback = crate::portable::probe_regex::fixed_for(pattern);
+                        fallback.as_deref()
+                    }
+                };
+                if let Some(fixed) = fixed {
                     let remaining = self.input.len().saturating_sub(pos);
                     if remaining == 0 {
                         if let Some((ascii, non_ascii)) = fixed.start_set() {
