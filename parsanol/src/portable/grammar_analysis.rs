@@ -398,6 +398,8 @@ impl<'a> GrammarAnalyzer<'a> {
             | Atom::StateInc { .. }
             | Atom::StateDec { .. }
             | Atom::StateCount { .. }
+            | Atom::StateCopy { .. }
+            | Atom::StateEq { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
             | Atom::CustomRef { .. } => None,
@@ -475,6 +477,8 @@ impl<'a> GrammarAnalyzer<'a> {
             | Atom::StatePeek { .. }
             | Atom::StateShift { .. }
             | Atom::StateCount { .. }
+            | Atom::StateCopy { .. }
+            | Atom::StateEq { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
             | Atom::CustomRef { .. } => false, // Ruby-tier state atoms are not nullable
@@ -536,9 +540,24 @@ impl<'a> GrammarAnalyzer<'a> {
             | Atom::StateInc { .. }
             | Atom::StateDec { .. }
             | Atom::StateCount { .. }
+            | Atom::StateCopy { .. }
+            | Atom::StateEq { .. }
             | Atom::StateMatch { .. }
-            | Atom::StateSwitch { .. }
             | Atom::CustomRef { .. } => {}
+            // #1001: switch arm targets are referenced through the
+            // StateSwitch atom's id maps.
+            Atom::StateSwitch {
+                arm_targets,
+                default_target,
+                ..
+            } => {
+                for &child in arm_targets.values() {
+                    self.collect_reachable(child, reachable);
+                }
+                if let Some(child) = default_target {
+                    self.collect_reachable(*child, reachable);
+                }
+            }
             Atom::Sequence { atoms } | Atom::Alternative { atoms } => {
                 for &child in atoms {
                     self.collect_reachable(child, reachable);

@@ -88,6 +88,8 @@ impl TokenCert {
                 Atom::StateInc { .. } => (SlotCert::Unsafe, Some("StateInc")),
                 Atom::StateDec { .. } => (SlotCert::Unsafe, Some("StateDec")),
                 Atom::StateCount { .. } => (SlotCert::Unsafe, Some("StateCount")),
+                Atom::StateCopy { .. } => (SlotCert::Unsafe, Some("StateCopy")),
+                Atom::StateEq { .. } => (SlotCert::Unsafe, Some("StateEq")),
                 Atom::StateMatch { .. } => (SlotCert::Unsafe, Some("StateMatch")),
                 Atom::StateSwitch { .. } => (SlotCert::Unsafe, Some("StateSwitch")),
                 Atom::Lookahead { .. } => (SlotCert::Unsafe, Some("Lookahead")),
@@ -317,6 +319,8 @@ mod tests {
                     slot: "s".to_string(),
                     arms: Default::default(),
                     default: None,
+                    arm_targets: Default::default(),
+                    default_target: None,
                 },
             ),
             (

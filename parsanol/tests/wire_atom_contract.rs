@@ -136,9 +136,66 @@ fn dynamic_atom_wire_tags_are_pinned() {
             .into_iter()
             .collect(),
         default: None,
+        arm_targets: Default::default(),
+        default_target: None,
     };
     let wire = serde_json::to_value(&sw).unwrap();
     assert_eq!(wire["StateSwitch"]["slot"], json!("fence"));
+    assert_eq!(wire["StateSwitch"]["arm_targets"], json!({}));
+    assert_eq!(wire["StateSwitch"]["default_target"], json!(null));
+    // #1001: resolved target atom ids ride the wire.
+    let sw_targets = Atom::StateSwitch {
+        slot: "fence".into(),
+        arms: [
+            ("1".to_string(), "rule_a".to_string()),
+            ("_".to_string(), "rule_b".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+        default: Some("rule_b".into()),
+        arm_targets: [("rule_a".to_string(), 7usize)].into_iter().collect(),
+        default_target: Some(9),
+    };
+    assert_eq!(
+        serde_json::to_value(&sw_targets).unwrap(),
+        json!({"StateSwitch": {
+            "slot": "fence",
+            "arms": {"1": "rule_a", "_": "rule_b"},
+            "default": "rule_b",
+            "arm_targets": {"rule_a": 7},
+            "default_target": 9
+        }})
+    );
+    // Old artifacts (fields absent) still deserialize: the parser falls
+    // back to the Named-atom name index.
+    let old: Atom = serde_json::from_value(json!(
+        {"StateSwitch": {"slot": "fence", "arms": {"1": "rule_a"}, "default": null}}
+    ))
+    .unwrap();
+    assert_eq!(old, sw);
+    // #1002: slot copy and text-equality predicate.
+    let copy = Atom::StateCopy {
+        src: "a".into(),
+        dst: "b".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(&copy).unwrap(),
+        json!({"StateCopy": {"src": "a", "dst": "b"}})
+    );
+    let eq = Atom::StateEq {
+        slot: "s".into(),
+        value: "x".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(&eq).unwrap(),
+        json!({"StateEq": {"slot": "s", "value": "x"}})
+    );
+    let (copy_back, eq_back): (Atom, Atom) = (
+        serde_json::from_value(json!({"StateCopy": {"src": "a", "dst": "b"}})).unwrap(),
+        serde_json::from_value(json!({"StateEq": {"slot": "s", "value": "x"}})).unwrap(),
+    );
+    assert_eq!(copy_back, copy);
+    assert_eq!(eq_back, eq);
     let cr = Atom::CustomRef { name: "c".into() };
     assert_eq!(
         serde_json::to_value(&cr).unwrap(),

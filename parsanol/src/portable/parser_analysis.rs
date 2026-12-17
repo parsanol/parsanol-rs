@@ -107,6 +107,8 @@ impl ParserAnalysis {
                         | Atom::StateInc { .. }
                         | Atom::StateDec { .. }
                         | Atom::StateCount { .. }
+                        | Atom::StateCopy { .. }
+                        | Atom::StateEq { .. }
                 )
             },
             |_| false,
@@ -125,6 +127,7 @@ impl ParserAnalysis {
                         | Atom::StateShift { .. }
                         | Atom::StateInc { .. }
                         | Atom::StateDec { .. }
+                        | Atom::StateCopy { .. }
                 )
             },
             |_| false,
@@ -154,7 +157,9 @@ impl ParserAnalysis {
         // Rule-name → Named-atom index for StateSwitch dispatch: the wire
         // inlines rule bodies, so a rule name resolves to the Named atom
         // that carries it (first occurrence wins — inlined copies are
-        // equivalent).
+        // equivalent). #1001: newer artifacts also carry the resolved
+        // target atom ids on the StateSwitch itself; this map stays as
+        // the fallback for artifacts that predate those fields.
         let mut named_atoms = HashMap::new();
         for (i, atom) in grammar.atoms.iter().enumerate() {
             if let Atom::Named { name, .. } = atom {

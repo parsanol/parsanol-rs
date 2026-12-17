@@ -240,6 +240,8 @@ fn thompson(
         | Atom::StateInc { .. }
         | Atom::StateDec { .. }
         | Atom::StateCount { .. }
+        | Atom::StateCopy { .. }
+        | Atom::StateEq { .. }
         | Atom::StateMatch { .. }
         | Atom::StateSwitch { .. } => None,
     };

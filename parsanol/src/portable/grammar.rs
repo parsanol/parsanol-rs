@@ -359,6 +359,27 @@ pub enum Atom {
         value: i64,
     },
 
+    /// PARG runtime-state slot copy (#1002): copies the source slot's
+    /// value verbatim into the destination slot, consuming nothing. A
+    /// missing source fails the atom without mutating the destination
+    /// (a destination holding another kind is simply replaced).
+    StateCopy {
+        /// The source state slot name
+        src: String,
+        /// The destination state slot name
+        dst: String,
+    },
+
+    /// PARG runtime-state text equality (#1002): zero-width assertion
+    /// that the scalar text slot equals `value`. A missing slot or a
+    /// slot of another kind (stack/counter) fails without mutating.
+    StateEq {
+        /// The state slot name
+        slot: String,
+        /// The expected text value
+        value: String,
+    },
+
     /// PARG runtime-state comparison: matches the slot's current value
     /// verbatim at the position (the block-delimiter close).
     StateMatch {
@@ -374,6 +395,16 @@ pub enum Atom {
         arms: std::collections::BTreeMap<String, String>,
         /// Default rule name
         default: Option<String>,
+        /// Rule name -> resolved target atom index (#1001): the wire
+        /// carries the target ids so an arm reaches any rule, including
+        /// capture-bearing rules that are never Named-wrapped. Absent on
+        /// artifacts predating the field; the parser then falls back to
+        /// the `named_atoms` lookup.
+        #[serde(default)]
+        arm_targets: std::collections::BTreeMap<String, usize>,
+        /// Default rule's resolved target atom index (#1001).
+        #[serde(default)]
+        default_target: Option<usize>,
     },
 
     /// PARG custom-atom binding (a Ruby class in the artifact's customs
@@ -539,6 +570,8 @@ impl Grammar {
                 | Atom::StateInc { .. }
                 | Atom::StateDec { .. }
                 | Atom::StateCount { .. }
+                | Atom::StateCopy { .. }
+                | Atom::StateEq { .. }
                 | Atom::StateMatch { .. }
                 | Atom::StateSwitch { .. }
                 | Atom::CustomRef { .. } => "ruby-state",
@@ -572,6 +605,8 @@ impl Grammar {
                         | Atom::StateInc { .. }
                         | Atom::StateDec { .. }
                         | Atom::StateCount { .. }
+                        | Atom::StateCopy { .. }
+                        | Atom::StateEq { .. }
                         | Atom::StateMatch { .. }
                         | Atom::StateSwitch { .. }
                         | Atom::CustomRef { .. }
@@ -932,6 +967,17 @@ impl Grammar {
                 Atom::StateSet { expr, .. } | Atom::StatePush { expr, .. } => {
                     expr.iter().copied().collect()
                 }
+                // #1001: switch arm targets are referenced only through
+                // the StateSwitch atom's id maps.
+                Atom::StateSwitch {
+                    arm_targets,
+                    default_target,
+                    ..
+                } => arm_targets
+                    .values()
+                    .copied()
+                    .chain(default_target.iter().copied())
+                    .collect(),
                 _ => vec![],
             };
             for child in children {
@@ -995,6 +1041,18 @@ impl Grammar {
                 }
                 Atom::StateSet { expr: Some(e), .. } | Atom::StatePush { expr: Some(e), .. } => {
                     *e = remap[*e];
+                }
+                Atom::StateSwitch {
+                    arm_targets,
+                    default_target,
+                    ..
+                } => {
+                    for idx in arm_targets.values_mut() {
+                        *idx = remap[*idx];
+                    }
+                    if let Some(idx) = default_target {
+                        *idx = remap[*idx];
+                    }
                 }
                 _ => {}
             }
@@ -1234,6 +1292,8 @@ impl Grammar {
                 Atom::StateInc { .. } => visitor.visit_ruby_state("inc"),
                 Atom::StateDec { .. } => visitor.visit_ruby_state("dec"),
                 Atom::StateCount { .. } => visitor.visit_ruby_state("count"),
+                Atom::StateCopy { .. } => visitor.visit_ruby_state("copy"),
+                Atom::StateEq { .. } => visitor.visit_ruby_state("eq"),
                 Atom::StateMatch { .. } => visitor.visit_ruby_state("match"),
                 Atom::StateSwitch { .. } => visitor.visit_ruby_state("switch"),
                 Atom::CustomRef { .. } => visitor.visit_ruby_state("custom"),

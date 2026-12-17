@@ -805,7 +805,8 @@ fn atom_recursion_facts(grammar: &Grammar) -> (bool, bool) {
             | Atom::StatePop { .. }
             | Atom::StatePeek { .. }
             | Atom::StateShift { .. }
-            | Atom::StateCount { .. } => deferrable = false,
+            | Atom::StateCount { .. }
+            | Atom::StateEq { .. } => deferrable = false,
             _ => {}
         }
     }
@@ -2846,6 +2847,8 @@ impl<'a> PortableParser<'a> {
                 Atom::StateInc { slot } => self.parse_state_counter(slot, 1, pos),
                 Atom::StateDec { slot } => self.parse_state_counter(slot, -1, pos),
                 Atom::StateCount { slot, value } => self.parse_state_count(slot, *value, pos),
+                Atom::StateCopy { src, dst } => self.parse_state_copy(src, dst, pos),
+                Atom::StateEq { slot, value } => self.parse_state_eq(slot, value, pos),
                 Atom::StateMatch { slot } => self.parse_state_match(
                     slot,
                     pos,
@@ -2858,7 +2861,17 @@ impl<'a> PortableParser<'a> {
                     slot,
                     arms,
                     default,
-                } => self.parse_state_switch(slot, arms, default, pos, consume_all),
+                    arm_targets,
+                    default_target,
+                } => self.parse_state_switch(
+                    slot,
+                    arms,
+                    default,
+                    arm_targets,
+                    default_target,
+                    pos,
+                    consume_all,
+                ),
                 Atom::CustomRef { .. } => Err(ParseError::InvalidGrammar {
                     reason: "PARG custom atoms are Ruby-tier: this artifact \
                              carries a `dynamic` flag and parses on a \
@@ -4694,6 +4707,59 @@ impl<'a> PortableParser<'a> {
         }
     }
 
+    /// PARG runtime-state slot copy (#1002): copies the source slot's
+    /// value verbatim into the destination slot, zero-width. A missing
+    /// source fails the atom without mutating the destination.
+    #[inline]
+    fn parse_state_copy(
+        &mut self,
+        src: &str,
+        dst: &str,
+        pos: usize,
+    ) -> Result<AtomResult, ParseError> {
+        let Some(value) = self.capture_state.get(src) else {
+            self.note_failure(pos, format!("copy({src})"));
+            return Err(ParseError::Failed { position: pos });
+        };
+        self.capture_state.store(dst, value);
+        Ok(AtomResult {
+            value: AstNode::Nil,
+            end_pos: pos,
+            capture_state: None,
+        })
+    }
+
+    /// PARG runtime-state text equality (#1002): zero-width assertion
+    /// that the scalar text slot equals `value`. A missing slot or a
+    /// slot of another kind fails without mutating state.
+    #[inline]
+    fn parse_state_eq(
+        &mut self,
+        slot: &str,
+        value: &str,
+        pos: usize,
+    ) -> Result<AtomResult, ParseError> {
+        if let Some(p) = &mut self.probe {
+            p.mark_eof_all();
+        }
+        let current = self.capture_state.get(slot);
+        let text = current
+            .as_ref()
+            .and_then(|v| v.state_text(self.input))
+            .map(|text| text.into_owned());
+        match text {
+            Some(actual) if actual == value => Ok(AtomResult {
+                value: AstNode::Nil,
+                end_pos: pos,
+                capture_state: None,
+            }),
+            _ => {
+                self.note_failure(pos, format!("eq({slot})={value:?}"));
+                Err(ParseError::Failed { position: pos })
+            }
+        }
+    }
+
     /// PARG runtime-state comparison: matches the slot's current value
     /// verbatim at the position (the block-delimiter close).
     #[inline]
@@ -4743,11 +4809,14 @@ impl<'a> PortableParser<'a> {
     /// named by the slot's current value. A nil resolution fails the
     /// atom — native dynamic-callback parity.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn parse_state_switch(
         &mut self,
         slot: &str,
         arms: &std::collections::BTreeMap<String, String>,
         default: &Option<String>,
+        arm_targets: &std::collections::BTreeMap<String, usize>,
+        default_target: &Option<usize>,
         pos: usize,
         consume_all: bool,
     ) -> Result<AtomResult, ParseError> {
@@ -4756,16 +4825,25 @@ impl<'a> PortableParser<'a> {
             .get(slot)
             .and_then(|v| v.state_text(self.input))
             .map(|text| text.into_owned());
-        let rule = current
-            .as_deref()
-            .and_then(|c| arms.get(c))
-            .or(default.as_ref());
-        let Some(rule_name) = rule else {
+        let selected = current.as_deref().and_then(|c| arms.get(c));
+        let rule_name = match selected {
+            Some(rule) => Some(rule),
+            None => default.as_ref(),
+        };
+        let Some(rule_name) = rule_name else {
             self.note_failure(pos, format!("switch({slot})"));
             return Err(ParseError::Failed { position: pos });
         };
-        match self.named_atoms.get(rule_name.as_str()) {
-            Some(&atom_id) => self.try_atom_impl(atom_id, pos, consume_all),
+        // #1001: prefer the resolved target atom id the wire carries
+        // (works for capture-bearing targets that are never Named);
+        // older artifacts carry no target ids and fall back to the
+        // Named-atom name index.
+        let target = match selected {
+            Some(_) => arm_targets.get(rule_name).copied(),
+            None => default_target.or_else(|| arm_targets.get(rule_name).copied()),
+        };
+        match target.or_else(|| self.named_atoms.get(rule_name.as_str()).copied()) {
+            Some(atom_id) => self.try_atom_impl(atom_id, pos, consume_all),
             None => Err(ParseError::InvalidGrammar {
                 reason: format!("StateSwitch references unknown rule {rule_name:?}"),
             }),
