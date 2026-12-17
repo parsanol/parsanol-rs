@@ -230,6 +230,8 @@ impl<'a> GrammarVisualizer<'a> {
             Atom::StateInc { slot } => format!("state_inc({slot})"),
             Atom::StateDec { slot } => format!("state_dec({slot})"),
             Atom::StateCount { slot, value } => format!("state_count({slot}={value})"),
+            Atom::StateCopy { src, dst } => format!("state_copy({src}->{dst})"),
+            Atom::StateEq { slot, value } => format!("state_eq({slot}={value:?})"),
             Atom::StateMatch { slot } => format!("state_match({slot})"),
             Atom::StateSwitch { slot, .. } => format!("state_switch({slot})"),
             Atom::CustomRef { name } => format!("custom_ref({name})"),

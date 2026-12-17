@@ -401,15 +401,30 @@ fn remap_atom(atom: &Atom, offset: usize) -> Atom {
             slot: slot.clone(),
             value: *value,
         },
+        Atom::StateCopy { src, dst } => Atom::StateCopy {
+            src: src.clone(),
+            dst: dst.clone(),
+        },
+        Atom::StateEq { slot, value } => Atom::StateEq {
+            slot: slot.clone(),
+            value: value.clone(),
+        },
         Atom::StateMatch { slot } => Atom::StateMatch { slot: slot.clone() },
         Atom::StateSwitch {
             slot,
             arms,
             default,
+            arm_targets,
+            default_target,
         } => Atom::StateSwitch {
             slot: slot.clone(),
             arms: arms.clone(),
             default: default.clone(),
+            arm_targets: arm_targets
+                .iter()
+                .map(|(name, idx)| (name.clone(), idx + offset))
+                .collect(),
+            default_target: default_target.map(|idx| idx + offset),
         },
         Atom::CustomRef { name } => Atom::CustomRef { name: name.clone() },
         Atom::Custom { id } => Atom::Custom { id: *id },

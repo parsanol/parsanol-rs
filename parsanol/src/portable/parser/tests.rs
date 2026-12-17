@@ -1376,6 +1376,8 @@ mod state_tests {
             .into_iter()
             .collect(),
             default: None,
+            arm_targets: Default::default(),
+            default_target: None,
         });
         let root = g.add_atom(Atom::Sequence {
             atoms: vec![set, switch],
@@ -1397,6 +1399,8 @@ mod state_tests {
             slot: "mode".to_string(),
             arms: [("d1".to_string(), "d1".to_string())].into_iter().collect(),
             default: Some("d2".to_string()),
+            arm_targets: Default::default(),
+            default_target: None,
         });
         let root_default = g.add_atom(Atom::Sequence {
             atoms: vec![set_default_route, switch_default],
@@ -1703,6 +1707,274 @@ mod state_tests {
         let mut arena = AstArena::new();
         let mut p = PortableParser::new(&g, "", &mut arena);
         assert!(p.parse().is_err());
+    }
+
+    // #1002: StateCopy copies a slot value wholesale, zero-width; the
+    // save/restore pattern for nested delimiters.
+    #[test]
+    fn state_copy_saves_and_restores_a_slot() {
+        let mut g = Grammar::new();
+        let set_a = g.add_atom(Atom::StateSet {
+            slot: "delim".to_string(),
+            value: Some("a".to_string()),
+            expr: None,
+        });
+        let save = g.add_atom(Atom::StateCopy {
+            src: "delim".to_string(),
+            dst: "saved".to_string(),
+        });
+        let set_b = g.add_atom(Atom::StateSet {
+            slot: "delim".to_string(),
+            value: Some("b".to_string()),
+            expr: None,
+        });
+        let restore = g.add_atom(Atom::StateCopy {
+            src: "saved".to_string(),
+            dst: "delim".to_string(),
+        });
+        let close = g.add_atom(Atom::StateMatch {
+            slot: "delim".to_string(),
+        });
+        let root = g.add_atom(Atom::Sequence {
+            atoms: vec![set_a, save, set_b, restore, close],
+        });
+        g.root = root;
+
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "a", &mut arena);
+        assert!(p.parse().is_ok(), "restored delim is the saved 'a'");
+
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "b", &mut arena);
+        assert!(p.parse().is_err(), "the overwritten 'b' must not match");
+    }
+
+    // #1002: copy from an unset source fails without mutating state.
+    #[test]
+    fn state_copy_of_unset_source_fails() {
+        let mut g = Grammar::new();
+        let keep = g.add_atom(Atom::StateSet {
+            slot: "dst".to_string(),
+            value: Some("keep".to_string()),
+            expr: None,
+        });
+        let copy = g.add_atom(Atom::StateCopy {
+            src: "missing".to_string(),
+            dst: "dst".to_string(),
+        });
+        let root = g.add_atom(Atom::Sequence {
+            atoms: vec![keep, copy],
+        });
+        g.root = root;
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "", &mut arena);
+        assert!(p.parse().is_err());
+    }
+
+    // #1002: copy works for stack/counter values too (any slot kind).
+    #[test]
+    fn state_copy_carries_stack_and_counter_values() {
+        let mut g = Grammar::new();
+        let inc = g.add_atom(Atom::StateInc {
+            slot: "c".to_string(),
+        });
+        let inc2 = g.add_atom(Atom::StateInc {
+            slot: "c".to_string(),
+        });
+        let copy = g.add_atom(Atom::StateCopy {
+            src: "c".to_string(),
+            dst: "c2".to_string(),
+        });
+        let count = g.add_atom(Atom::StateCount {
+            slot: "c2".to_string(),
+            value: 2,
+        });
+        let root = g.add_atom(Atom::Sequence {
+            atoms: vec![inc, inc2, copy, count],
+        });
+        g.root = root;
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "", &mut arena);
+        assert!(p.parse().is_ok());
+    }
+
+    // #1002: StateEq is a zero-width text-equality predicate: succeeds
+    // without consuming when equal, fails on mismatch, an unset slot or
+    // a non-text slot (stack/counter).
+    #[test]
+    fn state_eq_predicate_is_zero_width_and_kind_strict() {
+        let mut g = Grammar::new();
+        let set = g.add_atom(Atom::StateSet {
+            slot: "s".to_string(),
+            value: Some("x".to_string()),
+            expr: None,
+        });
+        let eq = g.add_atom(Atom::StateEq {
+            slot: "s".to_string(),
+            value: "x".to_string(),
+        });
+        let tail = g.add_atom(Atom::Str {
+            pattern: "y".to_string(),
+        });
+        let root = g.add_atom(Atom::Sequence {
+            atoms: vec![set, eq, tail],
+        });
+        g.root = root;
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "y", &mut arena);
+        assert!(p.parse().is_ok(), "eq consumed nothing before 'y'");
+
+        // Mismatching literal fails.
+        let mut g2 = Grammar::new();
+        let set = g2.add_atom(Atom::StateSet {
+            slot: "s".to_string(),
+            value: Some("x".to_string()),
+            expr: None,
+        });
+        let eq = g2.add_atom(Atom::StateEq {
+            slot: "s".to_string(),
+            value: "z".to_string(),
+        });
+        let root = g2.add_atom(Atom::Sequence {
+            atoms: vec![set, eq],
+        });
+        g2.root = root;
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g2, "", &mut arena);
+        assert!(p.parse().is_err());
+
+        // Unset slot fails.
+        let mut g3 = Grammar::new();
+        let eq = g3.add_atom(Atom::StateEq {
+            slot: "missing".to_string(),
+            value: "x".to_string(),
+        });
+        g3.root = eq;
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g3, "", &mut arena);
+        assert!(p.parse().is_err());
+
+        // Non-text slots (stack and counter) fail the predicate.
+        for stack in [false, true] {
+            let mut g4 = Grammar::new();
+            let write = if stack {
+                g4.add_atom(Atom::StatePush {
+                    slot: "q".to_string(),
+                    value: Some("x".to_string()),
+                    expr: None,
+                })
+            } else {
+                g4.add_atom(Atom::StateInc {
+                    slot: "q".to_string(),
+                })
+            };
+            let eq = g4.add_atom(Atom::StateEq {
+                slot: "q".to_string(),
+                value: "x".to_string(),
+            });
+            let root = g4.add_atom(Atom::Sequence {
+                atoms: vec![write, eq],
+            });
+            g4.root = root;
+            let mut arena = AstArena::new();
+            let mut p = PortableParser::new(&g4, "", &mut arena);
+            assert!(p.parse().is_err(), "eq on a non-text slot fails");
+        }
+    }
+
+    // #1001: a switch arm reaches a capture-bearing target through the
+    // wire arm_targets id (such a rule is never Named-wrapped), and the
+    // target survives compaction's index remap.
+    #[test]
+    fn state_switch_arm_target_reaches_capture_bearing_rule() {
+        let mut g = Grammar::new();
+        // A dead atom forces compaction to remap every index.
+        let _dead = g.add_atom(Atom::Str {
+            pattern: "DEAD".to_string(),
+        });
+        let inner = g.add_atom(Atom::Str {
+            pattern: "a".to_string(),
+        });
+        let capture = g.add_atom(Atom::Capture {
+            name: "tok_a".to_string(),
+            atom: inner,
+        });
+        let set = g.add_atom(Atom::StateSet {
+            slot: "mode".to_string(),
+            value: Some("x".to_string()),
+            expr: None,
+        });
+        let switch = g.add_atom(Atom::StateSwitch {
+            slot: "mode".to_string(),
+            arms: [("x".to_string(), "a".to_string())].into_iter().collect(),
+            default: None,
+            arm_targets: [("a".to_string(), capture)].into_iter().collect(),
+            default_target: None,
+        });
+        let root = g.add_atom(Atom::Sequence {
+            atoms: vec![set, switch],
+        });
+        g.root = root;
+
+        g.optimize();
+
+        // After compaction the capture target is still reachable and the
+        // switch's arm_targets entry points at the remapped index.
+        let switch = g
+            .atoms
+            .iter()
+            .find_map(|a| match a {
+                Atom::StateSwitch {
+                    arm_targets,
+                    default_target,
+                    ..
+                } => Some((arm_targets.clone(), *default_target)),
+                _ => None,
+            })
+            .expect("switch survives compaction");
+        assert_eq!(switch.0.len(), 1);
+        let target = switch.0["a"];
+        assert!(
+            matches!(&g.atoms[target], Atom::Capture { name, .. } if name == "tok_a"),
+            "arm_targets must be remapped to the capture atom"
+        );
+        assert!(switch.1.is_none());
+
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "a", &mut arena);
+        assert!(p.parse().is_ok(), "capture-bearing switch arm resolves");
+    }
+
+    // #1001: the default target id routes too.
+    #[test]
+    fn state_switch_default_target_reaches_capture_bearing_rule() {
+        let mut g = Grammar::new();
+        let inner = g.add_atom(Atom::Str {
+            pattern: "b".to_string(),
+        });
+        let capture = g.add_atom(Atom::Capture {
+            name: "tok_b".to_string(),
+            atom: inner,
+        });
+        let set = g.add_atom(Atom::StateSet {
+            slot: "mode".to_string(),
+            value: Some("other".to_string()),
+            expr: None,
+        });
+        let switch = g.add_atom(Atom::StateSwitch {
+            slot: "mode".to_string(),
+            arms: [("x".to_string(), "a".to_string())].into_iter().collect(),
+            default: Some("b".to_string()),
+            arm_targets: Default::default(),
+            default_target: Some(capture),
+        });
+        let root = g.add_atom(Atom::Sequence {
+            atoms: vec![set, switch],
+        });
+        g.root = root;
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "b", &mut arena);
+        assert!(p.parse().is_ok());
     }
 }
 

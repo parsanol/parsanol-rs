@@ -414,6 +414,8 @@ impl Compiler {
             | Atom::StateInc { .. }
             | Atom::StateDec { .. }
             | Atom::StateCount { .. }
+            | Atom::StateCopy { .. }
+            | Atom::StateEq { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. } => Err("a stateful atom"),
         };
@@ -897,6 +899,8 @@ impl Compiler {
             | Atom::StateInc { .. }
             | Atom::StateDec { .. }
             | Atom::StateCount { .. }
+            | Atom::StateCopy { .. }
+            | Atom::StateEq { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
             | Atom::CustomRef { .. } => Err(CompileError::UnsupportedFeature {
@@ -1059,6 +1063,8 @@ impl Compiler {
             | Atom::StateInc { .. }
             | Atom::StateDec { .. }
             | Atom::StateCount { .. }
+            | Atom::StateCopy { .. }
+            | Atom::StateEq { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
             | Atom::CustomRef { .. } => None,
@@ -3585,6 +3591,8 @@ mod tests {
                 Some(Atom::StateInc { .. }) => "state-inc",
                 Some(Atom::StateDec { .. }) => "state-dec",
                 Some(Atom::StateCount { .. }) => "state-count",
+                Some(Atom::StateCopy { .. }) => "state-copy",
+                Some(Atom::StateEq { .. }) => "state-eq",
                 Some(Atom::StateMatch { .. }) => "state-match",
                 Some(Atom::StateSwitch { .. }) => "state-switch",
                 _ => "unknown",
@@ -3616,6 +3624,15 @@ mod tests {
                 Some(Atom::StateSet { expr, .. }) | Some(Atom::StatePush { expr, .. }) => {
                     expr.iter().copied().collect()
                 }
+                Some(Atom::StateSwitch {
+                    arm_targets,
+                    default_target,
+                    ..
+                }) => arm_targets
+                    .values()
+                    .copied()
+                    .chain(default_target.iter().copied())
+                    .collect(),
                 _ => Vec::new(),
             };
             for child in children {
