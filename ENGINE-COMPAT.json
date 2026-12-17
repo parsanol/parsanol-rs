@@ -1,10 +1,10 @@
 {
- "engine_commit": "40aceb47b67bc84c7a9ea1069926e139093d6f23",
- "crates": "1.8.13",
- "wasm": "1.8.130",
- "npm": "1.8.130",
- "rubygems": "1.8.13.0",
- "pypi": "1.8.13.0",
- "released_at": "2026-12-17T10:45:42Z",
- "_comment": "The 1.8.13 train: parsanol-rs#995 (StateMatch returns the matched input slice instead of Nil, so state-delimited captures keep their full span -- the Lua long-bracket class, #993; the mask wire unaffected). Docs: the 1.8.12 scoreboard #991. Rubygems 1.8.13.0 (ruby#634), PyPI 1.8.13.0 (py#138), npm 1.8.130 (ts#158), @parsanol/wasm 1.8.130, pubid-ts pin 1.8.130 (#305)."
+ "engine_commit": "c21b00cfe3a1336b0200ff833ea7614faac11311",
+ "crates": "1.8.14",
+ "wasm": "1.8.140",
+ "npm": "1.8.140",
+ "rubygems": "1.8.14.1",
+ "pypi": "1.8.14.0",
+ "released_at": "2026-12-17T16:11:44Z",
+ "_comment": "The 1.8.14 train: parsanol-rs#994 (PARG state stack/queue and counter atoms: StatePush/Pop/Peek/Shift, StateInc/Dec/Count; the Crystal heredoc queue and Tcl brace counter shapes), #1001 (StateSwitch arm targets: the compiler/serializer emit the resolved target atom ids on the wire StateSwitch so capture-bearing arm rules resolve in the Rust artifact runtime; named_atoms fallback kept for old artifacts), #1002 (StateCopy `copy src -> dst` and StateEq `eq slot = \"literal\"` zero-width atoms). Rubygems 1.8.14.1 (ruby#637 ride 1.8.14.0 + ruby#638 revision 1 carrying the #1001/#1002 ruby atoms), PyPI 1.8.14.0 (py#139), npm 1.8.140 (ts#159), @parsanol/wasm 1.8.140, pubid-ts pin 1.8.140 (#306)."
 }
