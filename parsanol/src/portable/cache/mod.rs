@@ -1180,6 +1180,15 @@ impl DenseCache {
         self.tail_base = self.entries.len();
     }
 
+    /// Seal the parse tail without a prune pass (rs#988): the caller
+    /// knows every cached entry is already below the cutoff, so the
+    /// only work is the tail-boundary reset.
+    #[inline]
+    pub fn seal_tail(&mut self) {
+        self.finish_frame_compaction();
+        self.tail_base = self.entries.len();
+    }
+
     /// Register an edit on the lazy frame instead of re-keying the
     /// table (the eager forms are `shift_and_prune` and
     /// `prune_before`). The old input's span `[cutoff, edit_end_old)`
@@ -1400,7 +1409,7 @@ impl DenseCache {
         F: FnMut(&CacheEntry) -> bool,
         A: FnMut(&AstNode) -> AstNode,
     {
-        self.retain_adopt_marked(keep, adopt, true);
+        self.retain_adopt_marked(keep, adopt, true, false);
     }
 
     /// The retained family's retention: same keep/adopt pass as
@@ -1414,11 +1423,31 @@ impl DenseCache {
         F: FnMut(&CacheEntry) -> bool,
         A: FnMut(&AstNode) -> AstNode,
     {
-        self.retain_adopt_marked(keep, adopt, false);
+        self.retain_adopt_marked(keep, adopt, false, false);
     }
 
-    fn retain_adopt_marked<F, A>(&mut self, mut keep: F, mut adopt: A, snapshot: bool)
+    /// [`Self::retain_output_adopt`] that also marks EVERY survivor
+    /// retained-persistent, not only the adopted pool-backed ones
+    /// (rs#988): the session oracle's arena-free survivors (matched
+    /// input spans, nil, retained definitive failures) are exempt from
+    /// the arena generation check exactly like the snapshot family's,
+    /// so the caller no longer walks the whole table after the keep
+    /// pass.
+    pub fn retain_output_adopt_persistent<F, A>(&mut self, keep: F, adopt: A)
     where
+        F: FnMut(&CacheEntry) -> bool,
+        A: FnMut(&AstNode) -> AstNode,
+    {
+        self.retain_adopt_marked(keep, adopt, false, true);
+    }
+
+    fn retain_adopt_marked<F, A>(
+        &mut self,
+        mut keep: F,
+        mut adopt: A,
+        snapshot: bool,
+        mark_all_persistent: bool,
+    ) where
         F: FnMut(&CacheEntry) -> bool,
         A: FnMut(&AstNode) -> AstNode,
     {
@@ -1489,6 +1518,9 @@ impl DenseCache {
                         entry.make_retained_persistent(a, b);
                     }
                 }
+            }
+            if mark_all_persistent && !snapshot {
+                entry.generation |= RETAINED_PERSISTENT_BIT;
             }
             if dropped > 0 {
                 // The compaction moves indices, so this entry's slot

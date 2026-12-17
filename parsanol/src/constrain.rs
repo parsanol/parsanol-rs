@@ -11,6 +11,35 @@
 use crate::PargArtifact;
 use serde_json::Value;
 
+/// The little-endian wire bytes of a packed mask word slice (rs#988).
+/// On a little-endian target a `u32` slice's bytes ARE the wire's LE word
+/// bytes, so the encode is one copy; other targets stage per-word.
+fn encode_wire(words: &[u32]) -> Vec<u8> {
+    let bytes = words.len() * 4;
+    let mut out = Vec::with_capacity(bytes + 1);
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `words` is a live slice of `bytes` bytes; the pointer
+        // cast only reinterprets each u32 as its native (wire-order) LE
+        // byte encoding, and `out` has room for all of them.
+        out.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), bytes)
+        });
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut buf = [0u8; 256];
+        for chunk in words.chunks(64) {
+            let n = chunk.len() * 4;
+            for (dst, w) in buf[..n].chunks_exact_mut(4).zip(chunk) {
+                dst.copy_from_slice(&w.to_le_bytes());
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+    }
+    out
+}
+
 /// One tokenizer entry: the token id and its decoded text.
 #[derive(Debug, Clone)]
 pub struct Token {
@@ -151,20 +180,9 @@ impl TokenBitmask {
     /// The little-endian word bytes (the wire form).
     pub fn to_wire(&self) -> Vec<u8> {
         // One spare byte: the C ABI appends the C-string NUL without
-        // reallocating the exact-sized mask buffer (rs#982). The chunked
-        // stack staging copy avoids a per-word `extend_from_slice` and a
-        // whole-buffer zero fill.
-        let bytes = self.words.len() * 4;
-        let mut out = Vec::with_capacity(bytes + 1);
-        let mut buf = [0u8; 256];
-        for chunk in self.words.chunks(64) {
-            let n = chunk.len() * 4;
-            for (dst, w) in buf[..n].chunks_exact_mut(4).zip(chunk) {
-                dst.copy_from_slice(&w.to_le_bytes());
-            }
-            out.extend_from_slice(&buf[..n]);
-        }
-        out
+        // reallocating the exact-sized mask buffer (rs#982). The bulk
+        // little-endian copy replaces the per-word staging pass (rs#988).
+        encode_wire(&self.words)
     }
 }
 
@@ -845,6 +863,20 @@ pub struct SessionOracle {
     /// prefix parse's completion observations can certify a leaf probe
     /// without re-deriving the boundary-spanning spine.
     leaf_certificate: bool,
+    /// The per-atom fixed-regex probe table (rs#988), built once at open
+    /// time: a probe parse classifies a regex terminal by atom index
+    /// instead of a thread-local pattern-string hash lookup per dispatch.
+    probe_fixed: std::sync::Arc<crate::portable::probe_regex::FixedTable>,
+    /// The last retention boundary (rs#988): every cached entry's
+    /// derivation depends only on bytes strictly below this offset, so a
+    /// step whose LCP reaches it needs no prune pass, and a step whose
+    /// LCP falls short drops the retained definitive failures (their
+    /// dependency frontier is the old boundary).
+    retained_below: usize,
+    /// Reusable mask-word scratch for the wire path (rs#988): the
+    /// per-step words are zero-filled and computed in place, and the wire
+    /// bytes are copied out once.
+    mask_scratch: Vec<u32>,
 }
 
 impl SessionOracle {
@@ -880,11 +912,25 @@ impl SessionOracle {
                         | crate::portable::grammar::Atom::Constant { .. }
                 )
             });
+        let probe_fixed = std::sync::Arc::new(
+            decoded
+                .grammar
+                .atoms
+                .iter()
+                .map(|atom| match atom {
+                    crate::portable::grammar::Atom::Re { pattern } => {
+                        crate::portable::probe_regex::analyze_fixed(pattern)
+                    }
+                    _ => None,
+                })
+                .collect(),
+        );
         Ok(Self {
             artifact,
             entry: entry.to_string(),
             decoded,
             trie,
+            probe_fixed,
             cache: Some(crate::portable::cache::DenseCache::new(4096)),
             arena: crate::portable::arena::AstArena::for_input(4096),
             string_span_rules: crate::portable::parser::StringShapeMemo::default(),
@@ -892,6 +938,8 @@ impl SessionOracle {
             scratch: String::new(),
             resume_structural,
             leaf_certificate,
+            retained_below: 0,
+            mask_scratch: Vec::new(),
         })
     }
 
@@ -919,35 +967,42 @@ impl SessionOracle {
     fn retain_prefix_successes(&mut self, boundary: usize, root_atom: u16) {
         let arena_gen = self.arena.generation();
         let cache = self.cache_mut();
-        cache.retain_output_adopt(
+        cache.retain_output_adopt_persistent(
             |entry| {
                 let flags = crate::portable::cache::CONSUME_ALL_BIT
                     | crate::portable::cache::RETAINED_PERSISTENT_BIT
                     | crate::portable::cache::SNAPSHOT_BIT;
-                entry.success
-                    && (entry.end_pos as usize) < boundary
-                    && !(entry.pos == 0 && entry.atom_id == root_atom)
-                    && (entry.is_arena_persistent()
-                        // Arena-free values (a matched input span, nil)
-                        // never reference a pool slot: they survive an
-                        // internal rollback's generation bump.
-                        || matches!(
-                            entry.to_node(),
-                            crate::portable::ast::AstNode::InputRef { .. }
-                                | crate::portable::ast::AstNode::Nil
-                        )
-                        // Pool-backed entries stay only while their pool
-                        // slots are live: a success left behind by an
-                        // internal rollback of the parse (the empty-cache
-                        // path) has a mismatched generation and is dropped
-                        // here, not revived.
-                        || (entry.generation & !flags) == arena_gen)
+                if (entry.end_pos as usize) >= boundary
+                    || (entry.pos == 0 && entry.atom_id == root_atom)
+                {
+                    return false;
+                }
+                if !entry.success {
+                    // The definitive-failure retention (rs#988): only
+                    // failures marked at insertion (their derivation
+                    // observed no EOF, so the outcome depends only on
+                    // bytes below the boundary) survive a step.
+                    return entry.is_retained_persistent();
+                }
+                entry.is_arena_persistent()
+                    // Arena-free values (a matched input span, nil)
+                    // never reference a pool slot: they survive an
+                    // internal rollback's generation bump.
+                    || matches!(
+                        entry.to_node(),
+                        crate::portable::ast::AstNode::InputRef { .. }
+                            | crate::portable::ast::AstNode::Nil
+                    )
+                    // Pool-backed entries stay only while their pool
+                    // slots are live: a success left behind by an
+                    // internal rollback of the parse (the empty-cache
+                    // path) has a mismatched generation and is dropped
+                    // here, not revived.
+                    || (entry.generation & !flags) == arena_gen
             },
             |node| node.clone(),
         );
-        for entry in cache.entries_mut() {
-            entry.generation |= crate::portable::cache::RETAINED_PERSISTENT_BIT;
-        }
+        self.retained_below = boundary;
     }
 
     /// Undo one probe's memo tail: entries inserted during the probe go;
@@ -992,10 +1047,19 @@ impl SessionOracle {
             .count();
         let lcp = lcp.min(boundary).min(self.last_text.len());
         let root_atom = self.decoded.grammar.root as u16;
+        if self.resume_structural && lcp < self.retained_below {
+            // A divergent prefix: the retained definitive failures'
+            // dependency frontier is the old boundary (rs#988).
+            self.cache
+                .as_mut()
+                .expect("session cache present")
+                .retain(|entry| entry.success);
+        }
         self.cache
             .as_mut()
             .expect("session cache present")
             .prune_before(lcp, root_atom, true);
+        self.retained_below = lcp;
 
         if !self.resume_structural {
             self.arena.reset();
@@ -1009,6 +1073,7 @@ impl SessionOracle {
                 &self.decoded.analysis,
             );
         parser.share_string_span_rules(self.string_span_rules.clone());
+        parser.share_probe_fixed(self.probe_fixed.clone());
         parser.disable_arena_rollback();
         if parser
             .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
@@ -1069,6 +1134,7 @@ impl SessionOracle {
                 &self.decoded.analysis,
             );
         parser.share_string_span_rules(self.string_span_rules.clone());
+        parser.share_probe_fixed(self.probe_fixed.clone());
         parser.disable_arena_rollback();
         if parser
             .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
@@ -1178,22 +1244,66 @@ impl SessionOracle {
     /// `MaskEmitter::mask_for`: id-indexed bits over the largest id).
     pub fn mask_for(&mut self, prefix: &str) -> TokenBitmask {
         let mut words = vec![0u32; self.trie.word_count];
+        self.fill_mask_words(prefix, &mut words);
+        TokenBitmask {
+            words,
+            vocab_size: self.trie.vocab_size,
+        }
+    }
+
+    /// The per-step mask in wire form (rs#988): the mask words are
+    /// computed in the session's reusable scratch and the little-endian
+    /// bytes are written once into the returned buffer (one spare byte
+    /// for the C ABI's NUL).
+    pub(crate) fn mask_for_wire(&mut self, prefix: &str) -> Vec<u8> {
+        let mut words = std::mem::take(&mut self.mask_scratch);
+        words.clear();
+        words.resize(self.trie.word_count, 0);
+        self.fill_mask_words(prefix, &mut words);
+        let out = encode_wire(&words);
+        self.mask_scratch = words;
+        out
+    }
+
+    /// Fill `words` (zeroed to `self.trie.word_count` by the caller) with
+    /// the per-step mask at `prefix` (the same wire semantics as
+    /// `MaskEmitter::mask_for`: id-indexed bits over the largest id).
+    fn fill_mask_words(&mut self, prefix: &str, words: &mut [u32]) {
         let boundary = prefix.len();
         let root_atom = self.decoded.grammar.root as u16;
 
         // Reuse any cached prefix entries strictly below the common prefix
         // with the previous step, then parse `prefix` once to populate the
         // prefix cache and collect the active frontier at `boundary`.
-        let lcp = self
-            .last_text
-            .as_bytes()
-            .iter()
-            .zip(prefix.as_bytes())
-            .take_while(|(a, b)| a == b)
-            .count()
-            .min(boundary)
-            .min(self.last_text.len());
-        self.cache_mut().prune_before(lcp, root_atom, true);
+        let lcp = if boundary >= self.last_text.len()
+            && prefix.as_bytes().starts_with(self.last_text.as_bytes())
+        {
+            self.last_text.len()
+        } else {
+            self.last_text
+                .as_bytes()
+                .iter()
+                .zip(prefix.as_bytes())
+                .take_while(|(a, b)| a == b)
+                .count()
+                .min(boundary)
+                .min(self.last_text.len())
+        };
+        if lcp >= self.retained_below {
+            // Every cached entry ends below `retained_below` and no
+            // root-at-start entry survives retention: the prune would
+            // drop nothing, so only the tail boundary resets.
+            self.cache_mut().seal_tail();
+        } else {
+            // A divergent/rewound prefix: a retained definitive
+            // failure's dependency frontier is the old boundary, so
+            // none can be trusted below a smaller LCP.
+            if self.resume_structural {
+                self.cache_mut().retain(|entry| entry.success);
+            }
+            self.cache_mut().prune_before(lcp, root_atom, true);
+            self.retained_below = lcp;
+        }
 
         if !self.resume_structural {
             self.arena.reset();
@@ -1207,6 +1317,7 @@ impl SessionOracle {
                 &self.decoded.analysis,
             );
         parser.share_string_span_rules(self.string_span_rules.clone());
+        parser.share_probe_fixed(self.probe_fixed.clone());
         parser.disable_arena_rollback();
         let state_ok = parser
             .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
@@ -1217,6 +1328,10 @@ impl SessionOracle {
             // below the boundary; a success whose derivation observed
             // EOF is stale for a longer probe input, so it is not cached.
             probe_state.skip_eof_dependent = self.resume_structural;
+            // The definitive-failure retention (rs#988): a pure-combinator
+            // grammar keeps a failure whose derivation never consulted
+            // the input end — the bytes before the end decide it.
+            probe_state.retain_definitive_failures = self.leaf_certificate;
             parser.set_probe_state(probe_state);
             let res = parser.parse();
             let probe = parser.take_probe_state().expect("probe state installed");
@@ -1238,10 +1353,7 @@ impl SessionOracle {
         self.last_text.push_str(prefix);
 
         if !state_ok {
-            return TokenBitmask {
-                words,
-                vocab_size: self.trie.vocab_size,
-            };
+            return;
         }
 
         // Keep live successes strictly below `boundary`: every
@@ -1266,12 +1378,13 @@ impl SessionOracle {
                 |node| node.clone(),
             );
             cache.prune_before(boundary, root_atom, true);
+            self.retained_below = boundary;
         }
         let base_mark = self.cache_ref().rollback_mark();
         let arena_cp = self.arena.checkpoint();
 
         if prefix_ok {
-            self.trie.mark_exact(0, &mut words);
+            self.trie.mark_exact(0, words);
         }
 
         let filter = if prefix_ok || prefix_aborted {
@@ -1312,13 +1425,8 @@ impl SessionOracle {
                 }
             };
             if active {
-                self.walk_trie_node(child, boundary, base_mark, arena_cp, &mut words, cert);
+                self.walk_trie_node(child, boundary, base_mark, arena_cp, words, cert);
             }
-        }
-
-        TokenBitmask {
-            words,
-            vocab_size: self.trie.vocab_size,
         }
     }
 
@@ -2042,5 +2150,97 @@ mod tests {
             let got = session.mask_for(prefix).to_wire();
             assert_eq!(got, want, "certificate wire diverged at prefix {prefix:?}");
         }
+    }
+
+    /// Differential + retention pin (rs#988): a definitive failure — a
+    /// cached failure whose derivation never consulted the input end — is
+    /// retained across steps (its outcome depends only on the bytes below
+    /// the boundary), so the incrementally re-derived spine hits cached
+    /// failures instead of re-deriving them. The wire stays byte-identical
+    /// to the stateless oracle across the json byte trajectory and across
+    /// rewind prefixes that diverge mid-document (where the retained
+    /// failures' dependency frontier is invalidated and they are dropped).
+    #[test]
+    fn the_definitive_failure_retention_matches_stateless() {
+        let artifact = artifact("json");
+        let entry = artifact.entry_names()[0].to_string();
+        let texts = [
+            "", "{", "}", "[", "]", "\"", ":", ",", " ", "\\", "k", "e", "y", "v", "a", "l", "u",
+            "1", "0", "-", ".", "t", "r", "f", "s", "n", "true", "false", "null", "2", "3", "key",
+            "\"key\"", "value", "zz000000",
+        ];
+        let vocab: Vec<Token> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Token {
+                id: 1 + i as u64,
+                text: (*text).to_string(),
+            })
+            .collect();
+        let doc = "{\"key\": 1, \"value\": [10, 20, 30], \"alpha\": {\"id\": 7, \"deep\": [true, null]}, \"beta\": \"text\"}";
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        assert!(session.leaf_certificate);
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+        let mut prefix = String::new();
+        for (step, ch) in doc.chars().take(30).enumerate() {
+            let want = stateless.mask_for(&prefix).to_wire();
+            let got = session.mask_for(&prefix).to_wire();
+            assert_eq!(
+                got, want,
+                "definitive-failure wire diverged at step {step} prefix {prefix:?}"
+            );
+            prefix.push(ch);
+        }
+        let definitive = session
+            .cache_ref()
+            .entries()
+            .filter(|e| !e.success && e.is_retained_persistent())
+            .count();
+        assert!(
+            definitive > 0,
+            "definitive failures are retained below the boundary"
+        );
+        // A rewind that diverges mid-document: the retained failures'
+        // dependency frontier is the old boundary, so they are dropped
+        // and the wire still agrees with the stateless oracle.
+        for rewind in [
+            "{\"key\": 1, \"s",
+            "{\"key\": 1, \"s\"",
+            "{\"key\": 1, \"s\": ",
+            "{\"key\": 2",
+            "",
+            "{",
+        ] {
+            let want = stateless.mask_for(rewind).to_wire();
+            let got = session.mask_for(rewind).to_wire();
+            assert_eq!(
+                got, want,
+                "definitive-failure wire diverged after rewind {rewind:?}"
+            );
+        }
+        // ... and a control: a lookahead grammar never retains failures
+        // (its retention keeps successes only).
+        let src = "grammar DF version \"1.0.0\" edition 2 {\n  main = \"a\" !\"b\" %x61-7a\n  entry main: main\n}\n";
+        let env = crate::parg::frontend::envelope::compile_source(src).expect("compiles");
+        let wire = serde_json::to_string(&env).expect("serializes");
+        let art = PargArtifact::from_json(&wire).expect("loads");
+        let la_vocab: Vec<Token> = [(0, ""), (1, "a"), (2, "b"), (3, "ac")]
+            .into_iter()
+            .map(|(id, text)| Token {
+                id,
+                text: text.to_string(),
+            })
+            .collect();
+        let mut la_session =
+            SessionOracle::new(art, "main", la_vocab).expect("lookahead session opens");
+        let _ = la_session.mask_for("a");
+        assert!(
+            !la_session
+                .cache_ref()
+                .entries()
+                .any(|e| !e.success && e.is_retained_persistent()),
+            "a lookahead grammar retains no failures"
+        );
     }
 }
