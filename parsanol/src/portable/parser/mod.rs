@@ -213,6 +213,16 @@ pub(crate) struct ProbeState {
     /// whose derivation observed EOF is not cached at all: it would be
     /// stale the moment a candidate character is appended.
     pub skip_eof_dependent: bool,
+    /// Completion certificate (rs#982): the ASCII bytes whose single-byte
+    /// append at the input end makes some terminal succeed past the
+    /// boundary (end > boundary), so the probe outcome for that byte has
+    /// exact_live. Populated only by the prefix parse (`collect_frontier`).
+    pub complete_ascii: [u64; 2],
+    /// Some EOF-terminating observation is not captured by
+    /// `complete_ascii` (general regex, unclosed string interior, a
+    /// consume-all success, a state/custom/dynamic atom): no probe may be
+    /// certified from this parse's observations.
+    pub complete_unknown: bool,
 }
 
 impl ProbeState {
@@ -230,6 +240,7 @@ impl ProbeState {
         self.touched_eof = true;
         self.non_string_eof = true;
         self.frontier_all = true;
+        self.complete_unknown = true;
     }
 
     #[inline]
@@ -296,6 +307,28 @@ impl ProbeState {
             None => self.string_eof_quote = Some(quote),
             Some(q) if q == quote => {}
             Some(_) => self.non_string_eof = true,
+        }
+    }
+
+    /// Record an ASCII byte set whose append at the input end makes some
+    /// terminal succeed past the boundary (rs#982 completion certificate).
+    #[inline]
+    pub(crate) fn mark_complete_ascii(&mut self, set: [u64; 2]) {
+        if self.collect_frontier {
+            self.complete_ascii[0] |= set[0];
+            self.complete_ascii[1] |= set[1];
+        }
+    }
+
+    /// Record one byte that completes a terminal at the input end.
+    #[inline]
+    pub(crate) fn mark_complete_byte(&mut self, b: u8) {
+        if self.collect_frontier {
+            if b < 128 {
+                self.complete_ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
+            } else {
+                self.complete_unknown = true;
+            }
         }
     }
 
@@ -1780,6 +1813,25 @@ impl<'a> PortableParser<'a> {
         pos: usize,
         consume_all: bool,
     ) -> Result<AtomResult, ParseError> {
+        // Probe parses (constrain.rs) read outcome/end-position semantics
+        // only: an Entity wrapper is a transparent alias with no semantics
+        // of its own, so the probe path resolves the alias chain up front
+        // — the wrapper's memo traffic and dispatch vanish from the
+        // boundary-spanning spine (rs#982). Normal parses keep the
+        // wrapper's memo entry unchanged. The bound keeps a malformed
+        // cyclic Entity chain terminating in the ordinary depth guard.
+        let atom_id = if self.probe.is_some() {
+            let mut id = atom_id;
+            for _ in 0..self.grammar.atoms.len() {
+                match self.grammar.get_atom(id) {
+                    Some(Atom::Entity { atom }) => id = *atom,
+                    _ => break,
+                }
+            }
+            id
+        } else {
+            atom_id
+        };
         if self.dbg_depth == 0 {
             self.call_depth_limit_hit = false;
         }
@@ -2834,6 +2886,18 @@ impl<'a> PortableParser<'a> {
         self.probe = Some(Box::new(state));
     }
 
+    /// Session/probe parsers keep their callers' retained memo entries
+    /// across an incomplete parse: a failed-branch arena rollback bumps
+    /// the arena generation, which invalidates the pool-backed successes
+    /// the retention keeps (rs#982). With this set, failed alternatives
+    /// leave their arena cells for the caller's checkpoint rollback
+    /// instead (the cache protects against stale pool indices).
+    #[inline]
+    pub(crate) fn disable_arena_rollback(&mut self) {
+        self.rollback_on_failure = false;
+        self.strict_rollback_on_failure = false;
+    }
+
     pub(crate) fn take_probe_state(&mut self) -> Option<ProbeState> {
         self.probe.take().map(|b| *b)
     }
@@ -3051,6 +3115,10 @@ impl<'a> PortableParser<'a> {
                 let avail = self.input.len().saturating_sub(pos);
                 if self.input_bytes[pos..self.input.len()] == pattern_bytes[..avail] {
                     p.mark_eof_byte(pattern_bytes[avail]);
+                    // The next byte completes the literal iff one remains.
+                    if avail + 1 == pattern_len {
+                        p.mark_complete_byte(pattern_bytes[avail]);
+                    }
                 }
             }
             // The attempt wanted the whole pattern span: it reads to the
@@ -3091,6 +3159,9 @@ impl<'a> PortableParser<'a> {
                         if let Some((ascii, non_ascii)) = fixed.start_set() {
                             if let Some(p) = &mut self.probe {
                                 p.mark_eof_set(ascii, non_ascii);
+                                if fixed.len() == 1 {
+                                    p.mark_complete_ascii(ascii);
+                                }
                             }
                         }
                         self.note_terminal_failure(pos, pattern);
@@ -3107,6 +3178,9 @@ impl<'a> PortableParser<'a> {
                         crate::portable::probe_regex::FixedMatch::Partial { ascii, non_ascii } => {
                             if let Some(p) = &mut self.probe {
                                 p.mark_eof_set(ascii, non_ascii);
+                                if remaining + 1 == fixed.len() {
+                                    p.mark_complete_ascii(ascii);
+                                }
                             }
                         }
                         crate::portable::probe_regex::FixedMatch::Mismatch => {}
@@ -3126,8 +3200,22 @@ impl<'a> PortableParser<'a> {
                 if !self.reference {
                     if let Some(cp) = CharacterPattern::from_pattern(pattern) {
                         p.mark_eof_char_pattern(cp);
+                        let mut set = [0u64; 2];
+                        for b in 0u8..128 {
+                            if cp.matches(b) {
+                                set[(b >> 6) as usize] |= 1u64 << (b & 63);
+                            }
+                        }
+                        p.mark_complete_ascii(set);
                     } else if let Some(class) = regex_cache::get_or_decode_class(pattern) {
                         p.mark_eof_ranges(&class);
+                        let mut set = [0u64; 2];
+                        for (b, &on) in class.ascii_bitmap().iter().enumerate() {
+                            if on {
+                                set[b >> 6] |= 1u64 << (b & 63);
+                            }
+                        }
+                        p.mark_complete_ascii(set);
                     } else {
                         p.mark_eof_all();
                     }
@@ -3665,13 +3753,20 @@ impl<'a> PortableParser<'a> {
                 p.touched_eof = true;
                 p.non_string_eof = true;
                 if p.collect_frontier {
+                    let mut set = [0u64; 2];
                     for b in 0u8..128 {
                         if predicate(b) {
                             p.frontier_ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
+                            set[(b >> 6) as usize] |= 1u64 << (b & 63);
                         }
                     }
                     if (128u8..=255).any(predicate) {
                         p.frontier_all = true;
+                    }
+                    // A matching byte extends the run past the boundary,
+                    // reaching the minimum count when one byte remains.
+                    if count + 1 >= min {
+                        p.mark_complete_ascii(set);
                     }
                 }
             }
@@ -4206,6 +4301,20 @@ impl<'a> PortableParser<'a> {
             }
             Err(break_pos) => {
                 if break_pos >= self.input.len() {
+                    // Single-byte completion certificate (rs#982): does
+                    // appending the quote at the input end close this
+                    // string? Decided by rescanning the suffix plus the
+                    // quote (an escape state at the break — trailing
+                    // backslash, mid `\uXXXX` — makes the answer no).
+                    let complete_quote = self.probe.as_ref().is_some_and(|p| p.collect_frontier)
+                        && spec.quote < 0x80
+                        && pos <= self.input.len()
+                        && {
+                            let mut tmp = Vec::with_capacity(self.input.len() - pos + 1);
+                            tmp.extend_from_slice(&self.input_bytes[pos..]);
+                            tmp.push(spec.quote as u8);
+                            spec.scan(&tmp, 0).is_ok()
+                        };
                     if let Some(p) = &mut self.probe {
                         if pos >= self.input.len() {
                             if spec.quote < 128 {
@@ -4215,6 +4324,9 @@ impl<'a> PortableParser<'a> {
                             }
                         } else {
                             p.mark_eof_string_interior(spec.quote);
+                            if complete_quote {
+                                p.mark_complete_byte(spec.quote as u8);
+                            }
                         }
                     }
                 }
