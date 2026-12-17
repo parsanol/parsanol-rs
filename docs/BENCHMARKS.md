@@ -18,11 +18,11 @@ and loads its artifact in **4.1 ms CPU — below tree-sitter's
 verification-free `require` (6.2 ms, same host) while still verifying
 the checksum** ([the load-lane cut](../benchmarks/sota/results/2026-12-16-load-lane-cut.md))
 — with a typed AST, not a flat CST, in five runtimes. The disclosed
-loss, with the same prominence: the constrained-decoding mask is now
-~1.15× behind llguidance at 32k (8.5 µs vs 7.6 µs same host) and ~1.8×
-ahead at 128k (11.5 vs 20.9 µs), while xgrammar's ~1.2 µs stays far
-below at 32k ([the mask-gap
-receipt](../benchmarks/sota/results/2026-12-17-constrain-mask-gap.md)).
+loss, with the same prominence: xgrammar's constrained-decoding mask
+(~1.2 µs at 32k) stays far below, while against llguidance parsanol is
+now at/below parity at 32k (~7.0 µs vs 7.38 µs receipted, from a 1.15×
+delta over 1.8.11) and ~2× faster at 128k (~10.0 vs 20.6 µs — [the
+mask-32k receipt](../benchmarks/sota/results/2026-12-17-constrain-mask-32k.md)).
 Every row below cites its dated receipt.
 
 ## Methodology
@@ -236,6 +236,21 @@ llguidance 7.62 (~1.15× behind, was ~3.3×); **128k 11.46 µs vs
 llguidance 20.88 — ~1.8× faster than llguidance**. xgrammar (receipted
 1.17/1.54) remains below. Receipt:
 [the mask-gap receipt](../benchmarks/sota/results/2026-12-17-constrain-mask-gap.md).
+
+The 2026-12-17 definitive-failure retention + probe-table diet (the
+1.8.12 train) profiles the post-#982 residual and cuts it: retained
+definitive-failure entries remove ~35% of the spine's misses (cache
+misses 34.5 → 22.3/step), an atom-indexed probe table replaces the
+per-dispatch thread-local regex lookup, retention marks only the fresh
+tail, the LCP prune is skipped when the growing prefix covers every
+entry, and the mask wire is encoded once into a reusable buffer.
+Instrumented `mask_for`: **9,042 → 7,229 ns/step (1.25×)** (parse
+5,812 → 4,271, retain 750 → 520). Interleaved A/B (wire identical every
+step): **32k 12.29 → 10.69 µs/token (1.15×)**, 128k 16.21 → 15.40
+(1.05×) — the delta applied to the clean-host receipt puts 32k at
+~7.0 µs (at/below llguidance's 7.38 receipted) and 128k at ~10.0 µs
+(~2× faster than llguidance's 20.58). Receipt:
+[the mask-32k receipt](../benchmarks/sota/results/2026-12-17-constrain-mask-32k.md).
 
 ## Artifact load — the packed carrier (2026-12-15)
 
