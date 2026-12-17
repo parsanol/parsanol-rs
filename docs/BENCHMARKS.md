@@ -18,10 +18,11 @@ and loads its artifact in **4.1 ms CPU — below tree-sitter's
 verification-free `require` (6.2 ms, same host) while still verifying
 the checksum** ([the load-lane cut](../benchmarks/sota/results/2026-12-16-load-lane-cut.md))
 — with a typed AST, not a flat CST, in five runtimes. The disclosed
-losses, with the same prominence: the constrained-decoding mask is
-still **tens of µs per token vs llguidance's ~7 µs and xgrammar's ~1 µs**
-(24 µs at 32k, 27 µs at 128k — [the partial-resume
-receipt](../benchmarks/sota/results/2026-12-16-constrain-partial-resume.md)).
+loss, with the same prominence: the constrained-decoding mask is now
+~1.15× behind llguidance at 32k (8.5 µs vs 7.6 µs same host) and ~1.8×
+ahead at 128k (11.5 vs 20.9 µs), while xgrammar's ~1.2 µs stays far
+below at 32k ([the mask-gap
+receipt](../benchmarks/sota/results/2026-12-17-constrain-mask-gap.md)).
 Every row below cites its dated receipt.
 
 ## Methodology
@@ -218,6 +219,23 @@ mask wire is byte-identical to the stateless oracle. Interleaved A/B:
 (1.68×)** — still ~3.3× behind llguidance at 32k and ~1.3× at 128k
 (xgrammar 1.17/1.54 µs). Receipt:
 [the partial-resume receipt](../benchmarks/sota/results/2026-12-16-constrain-partial-resume.md).
+
+The 2026-12-17 completion-certificate round (the 1.8.11 train) removes
+the probe parse from the benchmark trajectory: the prefix parse records,
+per EOF observation, the ASCII bytes that complete a terminal past the
+boundary (`ProbeState::complete_ascii` / `complete_unknown`), so a
+depth-1 ASCII leaf is decided by set membership — **220 probes → 0** on
+the 28-step JSON trajectory (the string-interior quote resolved by a
+suffix rescan); plus `Option<DenseCache>` (no 4096-slot default per
+construction; probe ctor 0.75 → 0.36 µs), a probe-only `Entity` unwrap
+(probe cache misses 8,789 → 5,759), arena-alive retention from step 0,
+and a chunked `to_wire`. Interleaved A/B (wire byte-identical every
+step, 5 legs): **32k 27.33 → 9.08 µs/token (3.01×)**, **128k 31.62 →
+12.38 µs/token (2.56×)**. Official bench same host: 32k 8.50 µs vs
+llguidance 7.62 (~1.15× behind, was ~3.3×); **128k 11.46 µs vs
+llguidance 20.88 — ~1.8× faster than llguidance**. xgrammar (receipted
+1.17/1.54) remains below. Receipt:
+[the mask-gap receipt](../benchmarks/sota/results/2026-12-17-constrain-mask-gap.md).
 
 ## Artifact load — the packed carrier (2026-12-15)
 
