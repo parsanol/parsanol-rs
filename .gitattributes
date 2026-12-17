@@ -10,3 +10,6 @@ corpus/**/*.parg -text
 
 # The constrain fixtures (rs#530): checksummed artifacts, byte-exact.
 parsanol/tests/constrain_fixtures/*.json -text
+
+# The Ruby-compiled state-stack artifact (rs#994): checksummed, byte-exact.
+parsanol/tests/fixtures/pg/state_heredoc.json -text
