@@ -1,10 +1,10 @@
 {
- "engine_commit": "fc8e70fdabd4d7bf52581361d1e2552cf7c457b9",
- "crates": "1.8.11",
- "wasm": "1.8.110",
- "npm": "1.8.110",
- "rubygems": "1.8.11.0",
- "pypi": "1.8.11.0",
- "released_at": "2026-12-17T01:59:35Z",
- "_comment": "The 1.8.11 train: parsanol-rs#982 (completion-certificate leaf probes close the constrained-decoding mask gap -- the prefix parse records per-EOF-observation completion sets (ProbeState::complete_ascii/complete_unknown), a depth-1 ASCII leaf is decided by set membership without a probe parse (220 probes -> 0 on the 28-step JSON trajectory); Option<DenseCache>, probe-only Entity unwrap, arena-alive retention from step 0, chunked to_wire; 32k 27.33 -> 9.08 us/token (3.01x), 128k 31.62 -> 12.38 (2.56x); official bench 32k 8.50 vs llguidance 7.62 (~1.15x behind), 128k 11.46 vs 20.88 (~1.8x faster than llguidance); mask wire byte-identical; receipt benchmarks/sota/results/2026-12-17-constrain-mask-gap.md). Docs #985 the mask-gap scoreboard. Rubygems 1.8.11.0 (ruby#631), PyPI 1.8.11.0 (py#136), npm 1.8.110 (ts#156), @parsanol/wasm 1.8.110, pubid-ts pin 1.8.110 (#300)."
+ "engine_commit": "0766a5d148af7e7c505aa9197f1b065350bce7fc",
+ "crates": "1.8.12",
+ "wasm": "1.8.120",
+ "npm": "1.8.120",
+ "rubygems": "1.8.12.0",
+ "pypi": "1.8.12.0",
+ "released_at": "2026-12-17T08:29:15Z",
+ "_comment": "The 1.8.12 train: parsanol-rs#988 (definitive-failure retention + probe-table diet -- retained definitive-failure entries remove ~35% of the spine's misses (cache misses 34.5 -> 22.3/step), an atom-indexed probe table replaces the per-dispatch thread-local regex lookup, tail-only retention marking, the LCP prune skip, reusable mask wire buffer; instrumented mask_for 9,042 -> 7,229 ns/step (1.25x); 32k 12.29 -> 10.69 us/token (1.15x), 128k 16.21 -> 15.40 (1.05x); the delta applied to the clean-host receipt puts 32k at ~7.0 us (at/below llguidance's 7.38) and 128k at ~10.0 us (~2x faster than llguidance); mask wire byte-identical; receipt benchmarks/sota/results/2026-12-17-constrain-mask-32k.md). Docs #991 the mask-32k scoreboard. Rubygems 1.8.12.0 (ruby#632), PyPI 1.8.12.0 (py#137), npm 1.8.120 (ts#157), @parsanol/wasm 1.8.120, pubid-ts pin 1.8.120 (#303)."
 }
