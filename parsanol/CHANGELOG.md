@@ -109,6 +109,7 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Return the matched slice as the StateMatch value
 - Definitive-failure retention + probe-table diet ([#988](https://github.com/parsanol/parsanol-rs/pull/988)) ([#989](https://github.com/parsanol/parsanol-rs/pull/989))
 - Completion-certificate leaf probes close the mask gap ([#982](https://github.com/parsanol/parsanol-rs/pull/982)) ([#983](https://github.com/parsanol/parsanol-rs/pull/983))
 - Boundary-edit fast path — the item-level splice ([#973](https://github.com/parsanol/parsanol-rs/pull/973)) ([#978](https://github.com/parsanol/parsanol-rs/pull/978))
