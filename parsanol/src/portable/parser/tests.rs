@@ -1258,6 +1258,92 @@ mod state_tests {
         assert!(p.parse().is_err());
     }
 
+    // StateMatch's value is the matched input slice (Ruby StateMatch#try
+    // returns `[true, actual]`). The slice keeps enclosing sequences
+    // contiguous so a named capture that ends with a state-matched
+    // delimiter keeps its full span instead of truncating at the gap.
+    #[test]
+    fn state_match_value_covers_the_matched_slice() {
+        use crate::portable::grammar::RepetitionTag;
+
+        let mut g = Grammar::new();
+        let open = g.add_atom(Atom::Str {
+            pattern: "[".to_string(),
+        });
+        let eq = g.add_atom(Atom::Str {
+            pattern: "=".to_string(),
+        });
+        let eq_run = g.add_atom(Atom::Repetition {
+            atom: eq,
+            min: 0,
+            max: None,
+            tag: RepetitionTag::Repetition,
+        });
+        let set = g.add_atom(Atom::StateSet {
+            slot: "eq".to_string(),
+            value: None,
+            expr: Some(eq_run),
+        });
+        let open2 = g.add_atom(Atom::Str {
+            pattern: "[".to_string(),
+        });
+        let start = g.add_atom(Atom::Sequence {
+            atoms: vec![open, set, open2],
+        });
+        let body = g.add_atom(Atom::Str {
+            pattern: "x".to_string(),
+        });
+        let close_l = g.add_atom(Atom::Str {
+            pattern: "]".to_string(),
+        });
+        let close_m = g.add_atom(Atom::StateMatch {
+            slot: "eq".to_string(),
+        });
+        let close_r = g.add_atom(Atom::Str {
+            pattern: "]".to_string(),
+        });
+        let close = g.add_atom(Atom::Sequence {
+            atoms: vec![close_l, close_m, close_r],
+        });
+        let whole = g.add_atom(Atom::Sequence {
+            atoms: vec![start, body, close],
+        });
+        let named = g.add_atom(Atom::Named {
+            name: "long".to_string(),
+            atom: whole,
+        });
+        g.root = named;
+
+        let input = "[==[x]==]";
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, input, &mut arena);
+        let ast = p.parse().expect("state-delimited capture parses");
+        let shaped =
+            crate::portable::parslet_transform::to_parslet_compatible(&ast, &mut arena, input);
+
+        fn first_span(node: &AstNode, arena: &AstArena) -> Option<(u32, u32)> {
+            match node {
+                AstNode::InputRef { offset, length } => Some((*offset, *length)),
+                AstNode::Hash { pool_index, length } => arena
+                    .get_hash_items(*pool_index as usize, *length as usize)
+                    .into_iter()
+                    .find_map(|(_, value)| first_span(&value, arena)),
+                AstNode::Array { pool_index, length } => arena
+                    .get_array(*pool_index as usize, *length as usize)
+                    .iter()
+                    .find_map(|item| first_span(item, arena)),
+                _ => None,
+            }
+        }
+
+        let span = first_span(&shaped, &arena).expect("a span leaf");
+        assert_eq!(
+            span,
+            (0, input.len() as u32),
+            "capture must cover the state-matched close"
+        );
+    }
+
     // A switch routes by the slot's literal value to a named rule.
     #[test]
     fn state_switch_routes_by_slot_value() {
