@@ -4519,7 +4519,11 @@ impl<'a> PortableParser<'a> {
         if matches {
             let len = expected.len();
             Ok(AtomResult {
-                value: AstNode::Nil,
+                // The Ruby StateMatch atom returns the matched slice
+                // (`[true, actual]`); valueing it as an input span keeps
+                // enclosing sequences contiguous so named-capture spans
+                // (and token coverage) include the state-matched text.
+                value: self.arena.input_ref(pos, len),
                 end_pos: pos + len,
                 capture_state: None, // rs#270: no per-result state clone
             })
