@@ -109,6 +109,9 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.14 ([#1000](https://github.com/parsanol/parsanol-rs/pull/1000))
+- StateSwitch arm atom ids + state copy/eq atoms (#1001, #1002) ([#1003](https://github.com/parsanol/parsanol-rs/pull/1003))
+- PARG state stack + counter atoms ([#994](https://github.com/parsanol/parsanol-rs/pull/994)) ([#999](https://github.com/parsanol/parsanol-rs/pull/999))
 - StateSwitch arm atom ids + state copy/eq atoms (#1001, #1002) ([#1003](https://github.com/parsanol/parsanol-rs/pull/1003))
 - PARG state stack + counter atoms ([#994](https://github.com/parsanol/parsanol-rs/pull/994)) ([#999](https://github.com/parsanol/parsanol-rs/pull/999))
 - Return the matched slice as the StateMatch value
