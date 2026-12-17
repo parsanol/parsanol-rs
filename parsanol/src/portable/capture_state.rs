@@ -129,6 +129,13 @@ pub enum CaptureValue {
         /// Host-registry slot holding the live value
         handle: u64,
     },
+    /// A PARG state stack/queue slot (#994): the values pushed by
+    /// `StatePush`, in push order (index 0 is the oldest/queue front,
+    /// the last entry is the stack top).
+    Stack(Vec<String>),
+    /// A PARG state counter slot (#994): the integer maintained by
+    /// `StateInc`/`StateDec` and tested by `StateCount`.
+    Counter(i64),
 }
 
 impl CaptureValue {
@@ -163,6 +170,38 @@ impl CaptureValue {
                 // must tell two different chained expressions apart.
                 std::borrow::Cow::Owned(format!("\u{0}atom#{handle}"))
             }
+            Self::Stack(_) => std::borrow::Cow::Borrowed(""),
+            Self::Counter(n) => std::borrow::Cow::Owned(n.to_string()),
+        }
+    }
+
+    /// The scalar text of a state slot: `Some` only for the text-valued
+    /// forms (`Span`/`Text`). Stack and counter slots are not text, so
+    /// `state`/`switch` treat them as having no text value.
+    #[inline]
+    pub fn state_text<'a>(&self, input: &'a str) -> Option<std::borrow::Cow<'a, str>> {
+        match self {
+            Self::Span { offset, length } => Some(input[*offset..*offset + *length].into()),
+            Self::Text(t) => Some(std::borrow::Cow::Owned(t.to_string())),
+            Self::Opaque { .. } | Self::Stack(_) | Self::Counter(_) => None,
+        }
+    }
+
+    /// The stack entries, when this value is a stack/queue slot.
+    #[inline]
+    pub fn as_stack(&self) -> Option<&[String]> {
+        match self {
+            Self::Stack(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    /// The integer value, when this value is a counter slot.
+    #[inline]
+    pub fn as_counter(&self) -> Option<i64> {
+        match self {
+            Self::Counter(n) => Some(*n),
+            _ => None,
         }
     }
 
@@ -171,7 +210,7 @@ impl CaptureValue {
     pub fn span(&self) -> Option<(usize, usize)> {
         match self {
             Self::Span { offset, length } => Some((*offset, *length)),
-            Self::Text(_) | Self::Opaque { .. } => None,
+            Self::Text(_) | Self::Opaque { .. } | Self::Stack(_) | Self::Counter(_) => None,
         }
     }
 
@@ -180,7 +219,7 @@ impl CaptureValue {
     pub fn end(&self) -> usize {
         match self {
             Self::Span { offset, length } => offset + length,
-            Self::Text(_) | Self::Opaque { .. } => 0,
+            Self::Text(_) | Self::Opaque { .. } | Self::Stack(_) | Self::Counter(_) => 0,
         }
     }
 
@@ -191,6 +230,8 @@ impl CaptureValue {
             Self::Span { length, .. } => *length == 0,
             Self::Text(t) => t.is_empty(),
             Self::Opaque { .. } => false,
+            Self::Stack(items) => items.is_empty(),
+            Self::Counter(_) => false,
         }
     }
 }
@@ -440,6 +481,22 @@ impl CaptureState {
             }
             CaptureValue::Opaque { handle } => {
                 h ^= *handle;
+                h = h.wrapping_mul(0x1000_0000_01B3);
+            }
+            CaptureValue::Stack(items) => {
+                h ^= items.len() as u64;
+                h = h.wrapping_mul(0x1000_0000_01B3);
+                for item in items {
+                    for b in item.as_bytes() {
+                        h ^= *b as u64;
+                        h = h.wrapping_mul(0x1000_0000_01B3);
+                    }
+                    h ^= 0xff;
+                    h = h.wrapping_mul(0x1000_0000_01B3);
+                }
+            }
+            CaptureValue::Counter(n) => {
+                h ^= *n as u64;
                 h = h.wrapping_mul(0x1000_0000_01B3);
             }
         }

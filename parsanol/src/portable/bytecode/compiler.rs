@@ -406,9 +406,16 @@ impl Compiler {
             Atom::Dynamic { .. } | Atom::Custom { .. } | Atom::CustomRef { .. } => {
                 Err("a host-computed atom")
             }
-            Atom::StateSet { .. } | Atom::StateMatch { .. } | Atom::StateSwitch { .. } => {
-                Err("a stateful atom")
-            }
+            Atom::StateSet { .. }
+            | Atom::StatePush { .. }
+            | Atom::StatePop { .. }
+            | Atom::StatePeek { .. }
+            | Atom::StateShift { .. }
+            | Atom::StateInc { .. }
+            | Atom::StateDec { .. }
+            | Atom::StateCount { .. }
+            | Atom::StateMatch { .. }
+            | Atom::StateSwitch { .. } => Err("a stateful atom"),
         };
         in_progress.pop();
         verdict
@@ -883,6 +890,13 @@ impl Compiler {
                 })
             }
             Atom::StateSet { .. }
+            | Atom::StatePush { .. }
+            | Atom::StatePop { .. }
+            | Atom::StatePeek { .. }
+            | Atom::StateShift { .. }
+            | Atom::StateInc { .. }
+            | Atom::StateDec { .. }
+            | Atom::StateCount { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
             | Atom::CustomRef { .. } => Err(CompileError::UnsupportedFeature {
@@ -1038,6 +1052,13 @@ impl Compiler {
             // expr's first set, but the state write itself is a side
             // effect the bytecode compiler does not model.
             Atom::StateSet { .. }
+            | Atom::StatePush { .. }
+            | Atom::StatePop { .. }
+            | Atom::StatePeek { .. }
+            | Atom::StateShift { .. }
+            | Atom::StateInc { .. }
+            | Atom::StateDec { .. }
+            | Atom::StateCount { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
             | Atom::CustomRef { .. } => None,
@@ -3557,6 +3578,13 @@ mod tests {
                 Some(Atom::Custom { .. }) => "custom",
                 Some(Atom::CustomRef { .. }) => "custom-ref",
                 Some(Atom::StateSet { .. }) => "state-set",
+                Some(Atom::StatePush { .. }) => "state-push",
+                Some(Atom::StatePop { .. }) => "state-pop",
+                Some(Atom::StatePeek { .. }) => "state-peek",
+                Some(Atom::StateShift { .. }) => "state-shift",
+                Some(Atom::StateInc { .. }) => "state-inc",
+                Some(Atom::StateDec { .. }) => "state-dec",
+                Some(Atom::StateCount { .. }) => "state-count",
                 Some(Atom::StateMatch { .. }) => "state-match",
                 Some(Atom::StateSwitch { .. }) => "state-switch",
                 _ => "unknown",
@@ -3585,7 +3613,9 @@ mod tests {
                 | Some(Atom::TriviaCapture { atom, .. })
                 | Some(Atom::Capture { atom, .. })
                 | Some(Atom::Scope { atom }) => vec![*atom],
-                Some(Atom::StateSet { expr, .. }) => expr.iter().copied().collect(),
+                Some(Atom::StateSet { expr, .. }) | Some(Atom::StatePush { expr, .. }) => {
+                    expr.iter().copied().collect()
+                }
                 _ => Vec::new(),
             };
             for child in children {

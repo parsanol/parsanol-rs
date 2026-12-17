@@ -300,6 +300,65 @@ pub enum Atom {
         expr: Option<usize>,
     },
 
+    /// PARG runtime-state stack write (#994): a literal or an inline
+    /// expression's consumed text is appended to the slot's list (a
+    /// queue/stack slot, separate from the scalar text slot).
+    StatePush {
+        /// The state slot name
+        slot: String,
+        /// Literal value form
+        value: Option<String>,
+        /// Inline-expression form: index into the atoms array
+        expr: Option<usize>,
+    },
+
+    /// PARG runtime-state stack pop (#994): matches the slot's TOP
+    /// (most recently pushed) value verbatim at the position, consumes
+    /// it, and removes it from the slot.
+    StatePop {
+        /// The state slot name
+        slot: String,
+    },
+
+    /// PARG runtime-state stack peek (#994): matches the slot's TOP
+    /// value verbatim at the position without removing it.
+    StatePeek {
+        /// The state slot name
+        slot: String,
+    },
+
+    /// PARG runtime-state queue shift (#994): matches the slot's
+    /// OLDEST (first pushed) value verbatim at the position, consumes
+    /// it, and removes it from the slot — FIFO order (the heredoc queue).
+    StateShift {
+        /// The state slot name
+        slot: String,
+    },
+
+    /// PARG runtime-state counter increment (#994): adds one to the
+    /// integer slot (absent reads as zero), consumes nothing.
+    StateInc {
+        /// The state slot name
+        slot: String,
+    },
+
+    /// PARG runtime-state counter decrement (#994): subtracts one from
+    /// the integer slot (absent reads as zero), consumes nothing.
+    StateDec {
+        /// The state slot name
+        slot: String,
+    },
+
+    /// PARG runtime-state counter comparison (#994): succeeds (zero
+    /// width) when the integer slot equals `value` (absent reads as
+    /// zero), fails otherwise.
+    StateCount {
+        /// The state slot name
+        slot: String,
+        /// The expected counter value
+        value: i64,
+    },
+
     /// PARG runtime-state comparison: matches the slot's current value
     /// verbatim at the position (the block-delimiter close).
     StateMatch {
@@ -473,6 +532,13 @@ impl Grammar {
                 Atom::Scope { .. } => "scope",
                 Atom::Dynamic { .. } => "dynamic",
                 Atom::StateSet { .. }
+                | Atom::StatePush { .. }
+                | Atom::StatePop { .. }
+                | Atom::StatePeek { .. }
+                | Atom::StateShift { .. }
+                | Atom::StateInc { .. }
+                | Atom::StateDec { .. }
+                | Atom::StateCount { .. }
                 | Atom::StateMatch { .. }
                 | Atom::StateSwitch { .. }
                 | Atom::CustomRef { .. } => "ruby-state",
@@ -499,6 +565,13 @@ impl Grammar {
                     a,
                     Atom::Dynamic { .. }
                         | Atom::StateSet { .. }
+                        | Atom::StatePush { .. }
+                        | Atom::StatePop { .. }
+                        | Atom::StatePeek { .. }
+                        | Atom::StateShift { .. }
+                        | Atom::StateInc { .. }
+                        | Atom::StateDec { .. }
+                        | Atom::StateCount { .. }
                         | Atom::StateMatch { .. }
                         | Atom::StateSwitch { .. }
                         | Atom::CustomRef { .. }
@@ -856,7 +929,9 @@ impl Grammar {
                 // missing it compacted the expression away and the
                 // stale expr index then pointed at whatever landed
                 // there (the self-referential delimiter cycle).
-                Atom::StateSet { expr, .. } => expr.iter().copied().collect(),
+                Atom::StateSet { expr, .. } | Atom::StatePush { expr, .. } => {
+                    expr.iter().copied().collect()
+                }
                 _ => vec![],
             };
             for child in children {
@@ -918,7 +993,7 @@ impl Grammar {
                 Atom::Scope { atom } => {
                     *atom = remap[*atom];
                 }
-                Atom::StateSet { expr: Some(e), .. } => {
+                Atom::StateSet { expr: Some(e), .. } | Atom::StatePush { expr: Some(e), .. } => {
                     *e = remap[*e];
                 }
                 _ => {}
@@ -1152,6 +1227,13 @@ impl Grammar {
                     visitor.visit_custom(*id);
                 }
                 Atom::StateSet { .. } => visitor.visit_ruby_state("set"),
+                Atom::StatePush { .. } => visitor.visit_ruby_state("push"),
+                Atom::StatePop { .. } => visitor.visit_ruby_state("pop"),
+                Atom::StatePeek { .. } => visitor.visit_ruby_state("peek"),
+                Atom::StateShift { .. } => visitor.visit_ruby_state("shift"),
+                Atom::StateInc { .. } => visitor.visit_ruby_state("inc"),
+                Atom::StateDec { .. } => visitor.visit_ruby_state("dec"),
+                Atom::StateCount { .. } => visitor.visit_ruby_state("count"),
                 Atom::StateMatch { .. } => visitor.visit_ruby_state("match"),
                 Atom::StateSwitch { .. } => visitor.visit_ruby_state("switch"),
                 Atom::CustomRef { .. } => visitor.visit_ruby_state("custom"),

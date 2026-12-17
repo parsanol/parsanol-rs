@@ -144,4 +144,62 @@ fn dynamic_atom_wire_tags_are_pinned() {
         serde_json::to_value(&cr).unwrap(),
         json!({"CustomRef": {"name": "c"}})
     );
+
+    // #994 stack/queue + counter family.
+    let push = Atom::StatePush {
+        slot: "q".into(),
+        value: Some("A".into()),
+        expr: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&push).unwrap(),
+        json!({"StatePush": {"slot": "q", "value": "A", "expr": null}})
+    );
+    let push_expr = Atom::StatePush {
+        slot: "q".into(),
+        value: None,
+        expr: Some(3),
+    };
+    assert_eq!(
+        serde_json::to_value(&push_expr).unwrap(),
+        json!({"StatePush": {"slot": "q", "value": null, "expr": 3}})
+    );
+    let back: Atom = serde_json::from_value(json!(
+        {"StatePush": {"slot": "q", "value": null, "expr": 3}}
+    ))
+    .unwrap();
+    assert_eq!(back, push_expr);
+    for (atom, expected) in [
+        (
+            Atom::StatePop { slot: "q".into() },
+            json!({"StatePop": {"slot": "q"}}),
+        ),
+        (
+            Atom::StatePeek { slot: "q".into() },
+            json!({"StatePeek": {"slot": "q"}}),
+        ),
+        (
+            Atom::StateShift { slot: "q".into() },
+            json!({"StateShift": {"slot": "q"}}),
+        ),
+        (
+            Atom::StateInc { slot: "c".into() },
+            json!({"StateInc": {"slot": "c"}}),
+        ),
+        (
+            Atom::StateDec { slot: "c".into() },
+            json!({"StateDec": {"slot": "c"}}),
+        ),
+        (
+            Atom::StateCount {
+                slot: "c".into(),
+                value: -2,
+            },
+            json!({"StateCount": {"slot": "c", "value": -2}}),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&atom).unwrap(), expected);
+        let back: Atom = serde_json::from_value(expected).unwrap();
+        assert_eq!(back, atom);
+    }
 }

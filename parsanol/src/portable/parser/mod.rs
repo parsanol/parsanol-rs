@@ -801,11 +801,27 @@ fn atom_recursion_facts(grammar: &Grammar) -> (bool, bool) {
                 deferrable = false;
                 host_callback_free = false;
             }
-            Atom::StateMatch { .. } => deferrable = false,
+            Atom::StateMatch { .. }
+            | Atom::StatePop { .. }
+            | Atom::StatePeek { .. }
+            | Atom::StateShift { .. }
+            | Atom::StateCount { .. } => deferrable = false,
             _ => {}
         }
     }
     (deferrable, host_callback_free)
+}
+
+/// The stack/queue operation a `StatePop`/`StatePeek`/`StateShift`
+/// atom performs (#994).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StackOp {
+    /// Match and remove the most recently pushed value (stack top).
+    Pop,
+    /// Match the most recently pushed value without removing it.
+    Peek,
+    /// Match and remove the oldest pushed value (FIFO queue front).
+    Shift,
 }
 
 impl<'a> PortableParser<'a> {
@@ -2821,6 +2837,15 @@ impl<'a> PortableParser<'a> {
                 Atom::StateSet { slot, value, expr } => {
                     self.parse_state_set(slot, value, expr, pos, consume_all)
                 }
+                Atom::StatePush { slot, value, expr } => {
+                    self.parse_state_push(slot, value, expr, pos, consume_all)
+                }
+                Atom::StatePop { slot } => self.parse_state_stack_op(slot, pos, StackOp::Pop),
+                Atom::StatePeek { slot } => self.parse_state_stack_op(slot, pos, StackOp::Peek),
+                Atom::StateShift { slot } => self.parse_state_stack_op(slot, pos, StackOp::Shift),
+                Atom::StateInc { slot } => self.parse_state_counter(slot, 1, pos),
+                Atom::StateDec { slot } => self.parse_state_counter(slot, -1, pos),
+                Atom::StateCount { slot, value } => self.parse_state_count(slot, *value, pos),
                 Atom::StateMatch { slot } => self.parse_state_match(
                     slot,
                     pos,
@@ -4489,6 +4514,186 @@ impl<'a> PortableParser<'a> {
         })
     }
 
+    /// PARG runtime-state stack write (#994): appends a literal or the
+    /// inline expression's consumed text onto the slot's list. Mirrors
+    /// StateSet's two forms and return-value conventions (literal form
+    /// is zero-width; the expression form keeps the sub-atom outcome).
+    #[inline]
+    fn parse_state_push(
+        &mut self,
+        slot: &str,
+        value: &Option<String>,
+        expr: &Option<usize>,
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<AtomResult, ParseError> {
+        let current = self.capture_state.get(slot);
+        let base: Vec<String> = match &current {
+            None => Vec::new(),
+            Some(v) => match v.as_stack() {
+                Some(items) => items.to_vec(),
+                None => {
+                    self.note_failure(pos, format!("push({slot})"));
+                    return Err(ParseError::Failed { position: pos });
+                }
+            },
+        };
+        if let Some(literal) = value {
+            let mut items = base;
+            items.push(literal.clone());
+            self.capture_state
+                .store(slot, super::capture_state::CaptureValue::Stack(items));
+            return Ok(AtomResult {
+                value: AstNode::Nil,
+                end_pos: pos,
+                capture_state: Some(Box::new(self.capture_state.clone())),
+            });
+        }
+        let expr_id = expr.ok_or_else(|| ParseError::InvalidGrammar {
+            reason: "StatePush carries neither a literal value nor an expression".to_string(),
+        })?;
+        let result = self.try_atom_impl(expr_id, pos, consume_all)?;
+        let span = &self.input[pos..result.end_pos];
+        let mut items = base;
+        items.push(span.to_string());
+        self.capture_state
+            .store(slot, super::capture_state::CaptureValue::Stack(items));
+        Ok(AtomResult {
+            value: result.value,
+            end_pos: result.end_pos,
+            capture_state: None,
+        })
+    }
+
+    /// PARG runtime-state stack operation (#994): matches a list slot's
+    /// value verbatim at the position and returns the matched slice.
+    /// `Pop` matches and removes the top (last pushed), `Shift` matches
+    /// and removes the front (oldest — FIFO queue order), `Peek`
+    /// matches the top without removing it. A missing/empty slot or a
+    /// slot of another kind fails the atom without mutating.
+    #[inline]
+    fn parse_state_stack_op(
+        &mut self,
+        slot: &str,
+        pos: usize,
+        op: StackOp,
+    ) -> Result<AtomResult, ParseError> {
+        if let Some(p) = &mut self.probe {
+            p.mark_eof_all();
+        }
+        let label = |slot: &str| match op {
+            StackOp::Pop => format!("pop({slot})"),
+            StackOp::Peek => format!("peek({slot})"),
+            StackOp::Shift => format!("shift({slot})"),
+        };
+        let value = self.capture_state.get(slot);
+        let items: Vec<String> = match value.as_ref().and_then(|v| v.as_stack()) {
+            Some(items) if !items.is_empty() => items.to_vec(),
+            _ => {
+                self.note_failure(pos, label(slot));
+                return Err(ParseError::Failed { position: pos });
+            }
+        };
+        let expected = match op {
+            StackOp::Pop | StackOp::Peek => items.last().cloned().unwrap_or_default(),
+            StackOp::Shift => items.first().cloned().unwrap_or_default(),
+        };
+        if !self.input_bytes[pos..].starts_with(expected.as_bytes()) {
+            self.note_failure(pos, label(slot));
+            return Err(ParseError::Failed { position: pos });
+        }
+        let len = expected.len();
+        match op {
+            StackOp::Pop => {
+                let mut remaining = items;
+                remaining.pop();
+                self.capture_state
+                    .store(slot, super::capture_state::CaptureValue::Stack(remaining));
+            }
+            StackOp::Shift => {
+                let mut remaining = items;
+                remaining.remove(0);
+                self.capture_state
+                    .store(slot, super::capture_state::CaptureValue::Stack(remaining));
+            }
+            StackOp::Peek => {}
+        }
+        Ok(AtomResult {
+            value: self.arena.input_ref(pos, len),
+            end_pos: pos + len,
+            capture_state: None,
+        })
+    }
+
+    /// PARG runtime-state counter write (#994): `StateInc`/`StateDec`
+    /// add `delta` to the integer slot (absent reads as zero) and
+    /// consume nothing. A slot of another kind fails the atom.
+    #[inline]
+    fn parse_state_counter(
+        &mut self,
+        slot: &str,
+        delta: i64,
+        pos: usize,
+    ) -> Result<AtomResult, ParseError> {
+        let current = match self.capture_state.get(slot) {
+            None => 0,
+            Some(v) => match v.as_counter() {
+                Some(n) => n,
+                None => {
+                    let label = if delta >= 0 { "inc" } else { "dec" };
+                    self.note_failure(pos, format!("{label}({slot})"));
+                    return Err(ParseError::Failed { position: pos });
+                }
+            },
+        };
+        let next = current
+            .checked_add(delta)
+            .ok_or_else(|| ParseError::InvalidGrammar {
+                reason: format!("state counter {slot:?} overflowed"),
+            })?;
+        self.capture_state
+            .store(slot, super::capture_state::CaptureValue::Counter(next));
+        Ok(AtomResult {
+            value: AstNode::Nil,
+            end_pos: pos,
+            capture_state: None,
+        })
+    }
+
+    /// PARG runtime-state counter test (#994): zero-width assertion
+    /// that the integer slot equals `value` (absent reads as zero).
+    #[inline]
+    fn parse_state_count(
+        &mut self,
+        slot: &str,
+        value: i64,
+        pos: usize,
+    ) -> Result<AtomResult, ParseError> {
+        if let Some(p) = &mut self.probe {
+            p.mark_eof_all();
+        }
+        let current = match self.capture_state.get(slot) {
+            None => 0,
+            Some(v) => match v.as_counter() {
+                Some(n) => n,
+                None => {
+                    self.note_failure(pos, format!("count({slot})"));
+                    return Err(ParseError::Failed { position: pos });
+                }
+            },
+        };
+        if current == value {
+            Ok(AtomResult {
+                value: AstNode::Nil,
+                end_pos: pos,
+                capture_state: None,
+            })
+        } else {
+            self.note_failure(pos, format!("count({slot})={value}"));
+            Err(ParseError::Failed { position: pos })
+        }
+    }
+
     /// PARG runtime-state comparison: matches the slot's current value
     /// verbatim at the position (the block-delimiter close).
     #[inline]
@@ -4504,7 +4709,8 @@ impl<'a> PortableParser<'a> {
         let expected = self
             .capture_state
             .get(slot)
-            .map(|v| v.get_text(self.input).into_owned());
+            .and_then(|v| v.state_text(self.input))
+            .map(|text| text.into_owned());
         let Some(expected) = expected else {
             self.note_failure(pos, format!("state({slot})"));
             return Err(ParseError::Failed { position: pos });
@@ -4548,7 +4754,8 @@ impl<'a> PortableParser<'a> {
         let current = self
             .capture_state
             .get(slot)
-            .map(|v| v.get_text(self.input).into_owned());
+            .and_then(|v| v.state_text(self.input))
+            .map(|text| text.into_owned());
         let rule = current
             .as_deref()
             .and_then(|c| arms.get(c))
@@ -4882,7 +5089,7 @@ impl<'a> PortableParser<'a> {
             let new_value = temp_parser.capture_state.get(name);
             let old_value = seed.get(name);
             let text_changed = match (new_value, old_value) {
-                (Some(a), Some(b)) => a.get_text(self.input) != b.get_text(self.input),
+                (Some(a), Some(b)) => a != b || a.get_text(self.input) != b.get_text(self.input),
                 (Some(_), None) | (None, Some(_)) => true,
                 (None, None) => false,
             };

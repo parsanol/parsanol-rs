@@ -514,6 +514,13 @@ impl CharEquiv {
                 }
                 Atom::Custom { .. }
                 | Atom::Dynamic { .. }
+                | Atom::StatePush { .. }
+                | Atom::StatePop { .. }
+                | Atom::StatePeek { .. }
+                | Atom::StateShift { .. }
+                | Atom::StateInc { .. }
+                | Atom::StateDec { .. }
+                | Atom::StateCount { .. }
                 | Atom::StateMatch { .. }
                 | Atom::StateSwitch { .. }
                 | Atom::Lookbehind { .. } => {

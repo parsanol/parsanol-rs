@@ -285,6 +285,13 @@ fn capture_wire(value: &CaptureValue, input: &str) -> Value {
         }
         CaptureValue::Text(t) => Value::String(t.to_string()),
         CaptureValue::Opaque { .. } => Value::Null,
+        CaptureValue::Stack(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| Value::String(item.clone()))
+                .collect(),
+        ),
+        CaptureValue::Counter(n) => Value::Number((*n).into()),
     }
 }
 

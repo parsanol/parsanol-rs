@@ -233,6 +233,13 @@ fn thompson(
         | Atom::Custom { .. }
         | Atom::CustomRef { .. }
         | Atom::StateSet { .. }
+        | Atom::StatePush { .. }
+        | Atom::StatePop { .. }
+        | Atom::StatePeek { .. }
+        | Atom::StateShift { .. }
+        | Atom::StateInc { .. }
+        | Atom::StateDec { .. }
+        | Atom::StateCount { .. }
         | Atom::StateMatch { .. }
         | Atom::StateSwitch { .. } => None,
     };
