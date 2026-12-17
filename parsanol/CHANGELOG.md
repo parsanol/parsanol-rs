@@ -109,6 +109,7 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Completion-certificate leaf probes close the mask gap ([#982](https://github.com/parsanol/parsanol-rs/pull/982)) ([#983](https://github.com/parsanol/parsanol-rs/pull/983))
 - Boundary-edit fast path — the item-level splice ([#973](https://github.com/parsanol/parsanol-rs/pull/973)) ([#978](https://github.com/parsanol/parsanol-rs/pull/978))
 - Memoized partial resume — the arena-alive probe ([#972](https://github.com/parsanol/parsanol-rs/pull/972)) ([#976](https://github.com/parsanol/parsanol-rs/pull/976))
 - Additive shape_spans side table + recovery recall 97.5% (rs#956) ([#967](https://github.com/parsanol/parsanol-rs/pull/967))
