@@ -97,7 +97,16 @@ impl ParserAnalysis {
             |a| {
                 matches!(
                     a,
-                    Atom::Dynamic { .. } | Atom::StateMatch { .. } | Atom::StateSwitch { .. }
+                    Atom::Dynamic { .. }
+                        | Atom::StateMatch { .. }
+                        | Atom::StateSwitch { .. }
+                        | Atom::StatePush { .. }
+                        | Atom::StatePop { .. }
+                        | Atom::StatePeek { .. }
+                        | Atom::StateShift { .. }
+                        | Atom::StateInc { .. }
+                        | Atom::StateDec { .. }
+                        | Atom::StateCount { .. }
                 )
             },
             |_| false,
@@ -105,8 +114,21 @@ impl ParserAnalysis {
         // Ancestors of StateSet writes (parsanol-ruby#185): a dyn-cache
         // replay re-derives the VALUE but skips the slot write, so a later
         // reader sees a stale slot. These atoms bypass the dyn cache.
-        let state_write_dependent =
-            dependence_closure_until(grammar, |a| matches!(a, Atom::StateSet { .. }), |_| false);
+        let state_write_dependent = dependence_closure_until(
+            grammar,
+            |a| {
+                matches!(
+                    a,
+                    Atom::StateSet { .. }
+                        | Atom::StatePush { .. }
+                        | Atom::StatePop { .. }
+                        | Atom::StateShift { .. }
+                        | Atom::StateInc { .. }
+                        | Atom::StateDec { .. }
+                )
+            },
+            |_| false,
+        );
         // Capture writes are observable after their atom succeeds, but memo
         // entries contain only the parsed value and end position. Replaying a
         // capture-producing subtree after rollback would skip its writes. Scope

@@ -1463,6 +1463,247 @@ mod state_tests {
         let mut p = PortableParser::new(&g, "anything", &mut arena);
         assert!(p.parse().is_err());
     }
+
+    // #994 stack slot: push appends; peek matches the top without
+    // removing; pop matches-and-removes the top (LIFO); shift
+    // matches-and-removes the oldest (FIFO — the heredoc queue).
+    #[test]
+    fn state_stack_push_peek_pop_shift_ordering() {
+        let mut g = Grammar::new();
+        let push_a = g.add_atom(Atom::StatePush {
+            slot: "q".to_string(),
+            value: Some("a".to_string()),
+            expr: None,
+        });
+        let push_b = g.add_atom(Atom::StatePush {
+            slot: "q".to_string(),
+            value: Some("b".to_string()),
+            expr: None,
+        });
+        let peek = g.add_atom(Atom::StatePeek {
+            slot: "q".to_string(),
+        });
+        let pop = g.add_atom(Atom::StatePop {
+            slot: "q".to_string(),
+        });
+        let shift = g.add_atom(Atom::StateShift {
+            slot: "q".to_string(),
+        });
+        let end = g.add_atom(Atom::Str {
+            pattern: "z".to_string(),
+        });
+        let root = g.add_atom(Atom::Sequence {
+            atoms: vec![push_a, push_b, peek, pop, shift, end],
+        });
+        g.root = root;
+
+        // peek sees top "b", pop sees "b" again and removes it, shift
+        // then sees the oldest "a".
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "bbaz", &mut arena);
+        assert!(p.parse().is_ok());
+
+        // Wrong peek value fails.
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "abaz", &mut arena);
+        assert!(p.parse().is_err());
+
+        // Popping an empty slot fails.
+        let mut g2 = Grammar::new();
+        let pop_empty = g2.add_atom(Atom::StatePop {
+            slot: "q".to_string(),
+        });
+        g2.root = pop_empty;
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g2, "a", &mut arena);
+        assert!(p.parse().is_err());
+    }
+
+    // #994 push expression form stores the expression's consumed text
+    // (the StateSet inline-expression convention).
+    #[test]
+    fn state_push_expr_stores_consumed_text() {
+        let mut g = Grammar::new();
+        let lt = g.add_atom(Atom::Str {
+            pattern: "<<".to_string(),
+        });
+        let name = g.add_atom(Atom::Str {
+            pattern: "A".to_string(),
+        });
+        let expr = g.add_atom(Atom::Sequence {
+            atoms: vec![lt, name],
+        });
+        let push = g.add_atom(Atom::StatePush {
+            slot: "q".to_string(),
+            value: None,
+            expr: Some(expr),
+        });
+        let shift = g.add_atom(Atom::StateShift {
+            slot: "q".to_string(),
+        });
+        let root = g.add_atom(Atom::Sequence {
+            atoms: vec![push, shift],
+        });
+        g.root = root;
+
+        // push consumes "<<A", shift matches it again at the next
+        // position: "<<A<<A".
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "<<A<<A", &mut arena);
+        assert!(p.parse().is_ok());
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "<<A<<B", &mut arena);
+        assert!(p.parse().is_err());
+
+        // The expression survives JSON compaction like StateSet's.
+        let json = g.to_json().expect("serialize");
+        let loaded = Grammar::from_json(&json).expect("load");
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&loaded, "<<A<<A", &mut arena);
+        assert!(p.parse().is_ok());
+    }
+
+    // #994 counter: absent reads as zero; inc/dec accumulate; count is
+    // a zero-width equality test.
+    #[test]
+    fn state_counter_inc_dec_count() {
+        let mut g = Grammar::new();
+        let zero = g.add_atom(Atom::StateCount {
+            slot: "c".to_string(),
+            value: 0,
+        });
+        let inc = g.add_atom(Atom::StateInc {
+            slot: "c".to_string(),
+        });
+        let one = g.add_atom(Atom::StateCount {
+            slot: "c".to_string(),
+            value: 1,
+        });
+        let dec = g.add_atom(Atom::StateDec {
+            slot: "c".to_string(),
+        });
+        let dec2 = g.add_atom(Atom::StateDec {
+            slot: "c".to_string(),
+        });
+        let minus_one = g.add_atom(Atom::StateCount {
+            slot: "c".to_string(),
+            value: -1,
+        });
+        let root = g.add_atom(Atom::Sequence {
+            atoms: vec![zero, inc, one, dec, zero, dec2, minus_one],
+        });
+        g.root = root;
+
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "", &mut arena);
+        assert!(p.parse().is_ok());
+
+        // A mismatching count assertion fails.
+        let mut g2 = Grammar::new();
+        let bad = g2.add_atom(Atom::StateCount {
+            slot: "c".to_string(),
+            value: 1,
+        });
+        g2.root = bad;
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g2, "", &mut arena);
+        assert!(p.parse().is_err());
+    }
+
+    // Stack/counter mutations ride the capture undo log: a failed
+    // branch's writes must not leak into later alternatives.
+    #[test]
+    fn state_stack_and_counter_roll_back_on_failed_branch() {
+        // Stack: the failed branch pushes "zz", the second branch peeks
+        // and succeeds only when the stack is empty (i.e. rolled back).
+        let mut g = Grammar::new();
+        let push = g.add_atom(Atom::StatePush {
+            slot: "q".to_string(),
+            value: Some("zz".to_string()),
+            expr: None,
+        });
+        let fail = g.add_atom(Atom::Str {
+            pattern: "no".to_string(),
+        });
+        let leak = g.add_atom(Atom::Sequence {
+            atoms: vec![push, fail],
+        });
+        let peek = g.add_atom(Atom::StatePeek {
+            slot: "q".to_string(),
+        });
+        let root = g.add_atom(Atom::Alternative {
+            atoms: vec![leak, peek],
+        });
+        g.root = root;
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "zz", &mut arena);
+        assert!(p.parse().is_err(), "the leaked push would have matched");
+
+        // Counter: the failed branch increments; the second branch's
+        // count=0 assertion succeeds only on rollback.
+        let mut g = Grammar::new();
+        let inc = g.add_atom(Atom::StateInc {
+            slot: "c".to_string(),
+        });
+        let fail = g.add_atom(Atom::Str {
+            pattern: "no".to_string(),
+        });
+        let leak = g.add_atom(Atom::Sequence {
+            atoms: vec![inc, fail],
+        });
+        let zero = g.add_atom(Atom::StateCount {
+            slot: "c".to_string(),
+            value: 0,
+        });
+        let root = g.add_atom(Atom::Alternative {
+            atoms: vec![leak, zero],
+        });
+        g.root = root;
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "", &mut arena);
+        assert!(p.parse().is_ok(), "a leaked increment fails count=0");
+    }
+
+    // Slot kinds do not mix: a text slot rejects stack/counter ops and
+    // vice versa.
+    #[test]
+    fn state_slot_kind_mismatch_fails() {
+        let mut g = Grammar::new();
+        let set = g.add_atom(Atom::StateSet {
+            slot: "s".to_string(),
+            value: Some("x".to_string()),
+            expr: None,
+        });
+        let push = g.add_atom(Atom::StatePush {
+            slot: "s".to_string(),
+            value: Some("y".to_string()),
+            expr: None,
+        });
+        let root = g.add_atom(Atom::Sequence {
+            atoms: vec![set, push],
+        });
+        g.root = root;
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "", &mut arena);
+        assert!(p.parse().is_err());
+
+        let mut g = Grammar::new();
+        let inc = g.add_atom(Atom::StateInc {
+            slot: "c".to_string(),
+        });
+        let push = g.add_atom(Atom::StatePush {
+            slot: "c".to_string(),
+            value: Some("y".to_string()),
+            expr: None,
+        });
+        let root = g.add_atom(Atom::Sequence {
+            atoms: vec![inc, push],
+        });
+        g.root = root;
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "", &mut arena);
+        assert!(p.parse().is_err());
+    }
 }
 
 #[cfg(test)]

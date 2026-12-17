@@ -387,6 +387,20 @@ fn remap_atom(atom: &Atom, offset: usize) -> Atom {
             value: value.clone(),
             expr: expr.map(|a| a + offset),
         },
+        Atom::StatePush { slot, value, expr } => Atom::StatePush {
+            slot: slot.clone(),
+            value: value.clone(),
+            expr: expr.map(|a| a + offset),
+        },
+        Atom::StatePop { slot } => Atom::StatePop { slot: slot.clone() },
+        Atom::StatePeek { slot } => Atom::StatePeek { slot: slot.clone() },
+        Atom::StateShift { slot } => Atom::StateShift { slot: slot.clone() },
+        Atom::StateInc { slot } => Atom::StateInc { slot: slot.clone() },
+        Atom::StateDec { slot } => Atom::StateDec { slot: slot.clone() },
+        Atom::StateCount { slot, value } => Atom::StateCount {
+            slot: slot.clone(),
+            value: *value,
+        },
         Atom::StateMatch { slot } => Atom::StateMatch { slot: slot.clone() },
         Atom::StateSwitch {
             slot,

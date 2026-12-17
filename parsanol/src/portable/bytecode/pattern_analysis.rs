@@ -75,6 +75,13 @@ impl FixedLenAnalysis {
             Atom::Custom { .. } => PatternLength::Variable,
             // Ruby-tier state/custom atoms: variable
             Atom::StateSet { .. }
+            | Atom::StatePush { .. }
+            | Atom::StatePop { .. }
+            | Atom::StatePeek { .. }
+            | Atom::StateShift { .. }
+            | Atom::StateInc { .. }
+            | Atom::StateDec { .. }
+            | Atom::StateCount { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
             | Atom::CustomRef { .. } => PatternLength::Variable,
@@ -135,6 +142,13 @@ impl NullableAnalysis {
             Atom::Custom { .. } => PatternNullability::NotNullable,
             // Ruby-tier state/custom atoms: never nullable (conservative)
             Atom::StateSet { .. }
+            | Atom::StatePush { .. }
+            | Atom::StatePop { .. }
+            | Atom::StatePeek { .. }
+            | Atom::StateShift { .. }
+            | Atom::StateInc { .. }
+            | Atom::StateDec { .. }
+            | Atom::StateCount { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
             | Atom::CustomRef { .. } => PatternNullability::NotNullable,
@@ -253,6 +267,13 @@ impl FirstSetAnalysis {
                 nullable: false,
             },
             Atom::StateSet { .. }
+            | Atom::StatePush { .. }
+            | Atom::StatePop { .. }
+            | Atom::StatePeek { .. }
+            | Atom::StateShift { .. }
+            | Atom::StateInc { .. }
+            | Atom::StateDec { .. }
+            | Atom::StateCount { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
             | Atom::CustomRef { .. } => FirstSetAnalysis {

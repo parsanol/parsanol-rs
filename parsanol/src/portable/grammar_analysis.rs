@@ -386,10 +386,25 @@ impl<'a> GrammarAnalyzer<'a> {
                 expr: None,
                 ..
             }
+            | Atom::StatePush { value: Some(_), .. }
+            | Atom::StatePush {
+                value: None,
+                expr: None,
+                ..
+            }
+            | Atom::StatePop { .. }
+            | Atom::StatePeek { .. }
+            | Atom::StateShift { .. }
+            | Atom::StateInc { .. }
+            | Atom::StateDec { .. }
+            | Atom::StateCount { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
             | Atom::CustomRef { .. } => None,
             Atom::StateSet {
+                expr: Some(atom), ..
+            }
+            | Atom::StatePush {
                 expr: Some(atom), ..
             } => {
                 if *atom == target_atom {
@@ -455,6 +470,11 @@ impl<'a> GrammarAnalyzer<'a> {
             Atom::Capture { atom, .. } | Atom::Scope { atom } => self.is_nullable(*atom),
             Atom::Dynamic { .. }
             | Atom::StateSet { expr: Some(_), .. }
+            | Atom::StatePush { expr: Some(_), .. }
+            | Atom::StatePop { .. }
+            | Atom::StatePeek { .. }
+            | Atom::StateShift { .. }
+            | Atom::StateCount { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
             | Atom::CustomRef { .. } => false, // Ruby-tier state atoms are not nullable
@@ -463,7 +483,15 @@ impl<'a> GrammarAnalyzer<'a> {
                 value: None,
                 expr: None,
                 ..
-            } => true,
+            }
+            | Atom::StatePush { value: Some(_), .. }
+            | Atom::StatePush {
+                value: None,
+                expr: None,
+                ..
+            }
+            | Atom::StateInc { .. }
+            | Atom::StateDec { .. } => true,
         }
     }
 
@@ -501,6 +529,13 @@ impl<'a> GrammarAnalyzer<'a> {
             | Atom::Custom { .. }
             | Atom::Dynamic { .. }
             | Atom::StateSet { .. }
+            | Atom::StatePush { .. }
+            | Atom::StatePop { .. }
+            | Atom::StatePeek { .. }
+            | Atom::StateShift { .. }
+            | Atom::StateInc { .. }
+            | Atom::StateDec { .. }
+            | Atom::StateCount { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
             | Atom::CustomRef { .. } => {}

@@ -223,6 +223,13 @@ impl<'a> GrammarVisualizer<'a> {
         match atom {
             Atom::Str { pattern } => format!("str({:?})", pattern),
             Atom::StateSet { slot, .. } => format!("state_set({slot})"),
+            Atom::StatePush { slot, .. } => format!("state_push({slot})"),
+            Atom::StatePop { slot } => format!("state_pop({slot})"),
+            Atom::StatePeek { slot } => format!("state_peek({slot})"),
+            Atom::StateShift { slot } => format!("state_shift({slot})"),
+            Atom::StateInc { slot } => format!("state_inc({slot})"),
+            Atom::StateDec { slot } => format!("state_dec({slot})"),
+            Atom::StateCount { slot, value } => format!("state_count({slot}={value})"),
             Atom::StateMatch { slot } => format!("state_match({slot})"),
             Atom::StateSwitch { slot, .. } => format!("state_switch({slot})"),
             Atom::CustomRef { name } => format!("custom_ref({name})"),
