@@ -60,6 +60,10 @@
 // Allow some pedantic lints that are too noisy
 #![allow(clippy::module_inception)]
 #![allow(clippy::redundant_closure)]
+// PargError is this crate's rich public error type; the structured
+// diagnostic fields (rs#1010) push it past clippy's 128-byte budget on
+// every fallible API — accepted by design.
+#![allow(clippy::result_large_err)]
 
 // Prelude module for convenient imports
 pub mod prelude;
@@ -101,6 +105,7 @@ pub use portable::{
     AstArena,
     AstNode,
     Grammar,
+    ParseDiagnostic,
     ParseError,
     PortableParser,
 };

@@ -166,10 +166,18 @@ pub enum PargError {
         line: usize,
         /// One-based column of the deepest failure.
         column: usize,
-        /// The labels expected at that position.
+        /// The labels expected at that position (sorted, deduplicated).
         expected: Vec<String>,
         /// C4: ranked (position, expected) pairs, deepest first.
         ranked: Vec<(usize, Vec<String>)>,
+        /// rs#1010: stable diagnostic code (`unexpected_token` /
+        /// `unexpected_eof`).
+        code: String,
+        /// rs#1010: grammar rule names active at the deepest failure,
+        /// outermost-first (empty when no rule names are available).
+        rule_path: Vec<String>,
+        /// rs#1010: canonical human-readable message.
+        message: String,
     },
     /// A reject test unexpectedly parsed.
     UnexpectedParse(String),
@@ -302,11 +310,7 @@ impl fmt::Display for PargError {
                 "PARG parse failed: {}", crate::portable::ast::ParseError::RecursionLimitExceeded { depth: *depth, max_depth: *max_depth }),
             PargError::CallDepthLimitExceeded { depth, max_depth } => write!(f,
                 "PARG parse failed: VM call depth exceeded: depth {depth} exceeds limit of {max_depth}"),
-            PargError::ParseWire { offset, line, column, expected, .. } => write!(
-                f,
-                "Parse failed at offset {offset} (line {line}, column {column}): expected {}",
-                expected.join(", ")
-            ),
+            PargError::ParseWire { message, .. } => write!(f, "{message}"),
             PargError::UnexpectedParse(_input) => {
                 write!(f, "expected the input to be rejected")
             }
@@ -320,6 +324,45 @@ impl fmt::Display for PargError {
 }
 
 impl std::error::Error for PargError {}
+
+impl PargError {
+    /// The structured diagnostic for this error (rs#1010), when the
+    /// error is a parse failure or a parse abort. Non-parse errors
+    /// (artifact/IO/JSON problems) return `None`.
+    pub fn diagnostic(&self) -> Option<crate::portable::diagnostic::ParseDiagnostic> {
+        use crate::portable::diagnostic::{codes, ParseDiagnostic, SEVERITY_ERROR};
+        match self {
+            PargError::ParseWire {
+                offset,
+                line,
+                column,
+                expected,
+                code,
+                rule_path,
+                message,
+                ..
+            } => Some(ParseDiagnostic {
+                code: code.clone(),
+                offset: *offset,
+                line: *line,
+                column: *column,
+                expected: expected.clone(),
+                rule_path: rule_path.clone(),
+                message: message.clone(),
+                severity: SEVERITY_ERROR.to_string(),
+            }),
+            PargError::RecursionLimitExceeded { .. } => Some(ParseDiagnostic::abort(
+                codes::RECURSION_LIMIT,
+                self.to_string(),
+            )),
+            PargError::CallDepthLimitExceeded { .. } => Some(ParseDiagnostic::abort(
+                codes::CALL_DEPTH_LIMIT,
+                self.to_string(),
+            )),
+            _ => None,
+        }
+    }
+}
 
 /// The parsanol-shape contract this engine supports (F8). A mismatching
 /// artifact is refused loudly at load, never parsed with wrong semantics.
@@ -380,6 +423,12 @@ pub struct PargArtifact {
     /// Lowered derive templates per name (rs#459 slice 2). Clones share.
     gen_templates: TemplateCache,
     legacy_rule_identities: std::sync::OnceLock<std::collections::BTreeMap<String, Vec<usize>>>,
+    /// rs#1010 rule-name tables per entry (atom id -> rule name),
+    /// verified against the envelope's own entry grammar the same way
+    /// `legacy_rule_identities` verifies memo identity. Lazy: filled
+    /// only when a failure diagnostic needs the rule path.
+    rule_name_tables:
+        std::sync::OnceLock<std::collections::BTreeMap<String, Arc<Vec<Option<String>>>>>,
 }
 
 /// One decoded, analyzed entry: the grammar, its ascii-state-match
@@ -506,6 +555,94 @@ impl PargArtifact {
             })
             .get(entry)
             .map(Vec::as_slice)
+    }
+
+    /// Recover the rule-name table of an entry (rs#1010): `table[atom
+    /// id] = rule name` for the grammar's rule body root atoms, built
+    /// from the envelope's PARG source only when the recompiled grammar
+    /// matches the stored entry grammar wire exactly. Returns `None`
+    /// when the source is absent/foreign (rule_path stays empty).
+    /// Computed lazily — callers ask only on failure paths.
+    pub fn rule_name_table(&self, entry: &str) -> Option<Arc<Vec<Option<String>>>> {
+        self.rule_name_tables
+            .get_or_init(|| {
+                let mut tables = std::collections::BTreeMap::new();
+                let Some(source) = self.source() else {
+                    return tables;
+                };
+                let Ok((mut parsed, mode, glue)) =
+                    frontend::parser::parse_grammar_mode_glue(source)
+                else {
+                    return tables;
+                };
+                if frontend::imports::merge_with_atomic(
+                    &mut parsed.document,
+                    &[],
+                    &mut parsed.atomic_rules,
+                )
+                .is_err()
+                {
+                    return tables;
+                }
+                if let Some(entries) = self.envelope.get("entries").and_then(Value::as_object) {
+                    for (name, entry) in entries {
+                        if !parsed.document.entries.iter().any(|(n, _)| n == name) {
+                            if let Some(root) = entry.get("root").and_then(Value::as_str) {
+                                parsed
+                                    .document
+                                    .entries
+                                    .push((name.clone(), root.to_owned()));
+                            }
+                        }
+                    }
+                }
+                let tables_default = frontend::compile::Tables::default();
+                let Ok(mut compiler) = frontend::compile::compiler_for_legacy_identity(
+                    &parsed.document,
+                    &tables_default,
+                    &parsed.atomic_rules,
+                    mode.as_deref(),
+                    &glue,
+                ) else {
+                    return tables;
+                };
+                for (name, rule) in &parsed.document.entries {
+                    let Ok(grammar) = compiler.compile_entry_grammar(rule) else {
+                        continue;
+                    };
+                    let Ok(wire) = serde_json::to_value(&grammar) else {
+                        continue;
+                    };
+                    if self.entry_value(name, "grammar") == Some(&wire) {
+                        tables.insert(
+                            name.clone(),
+                            Arc::new(compiler.rule_name_table(grammar.atoms.len())),
+                        );
+                    }
+                }
+                tables
+            })
+            .get(entry)
+            .cloned()
+    }
+
+    /// Parse an entry and return its structured diagnostic (rs#1010):
+    /// `Ok(None)` on acceptance, `Ok(Some(diagnostic))` on a syntax
+    /// rejection, `Err` for artifact/runtime aborts. The JSON form of
+    /// the diagnostic is the shared cross-runtime wire
+    /// (`ParseDiagnostic::to_json`).
+    pub fn parse_diagnostic(
+        &self,
+        entry: &str,
+        input: &str,
+    ) -> Result<Option<crate::portable::diagnostic::ParseDiagnostic>, PargError> {
+        match self.parse_shape(entry, input) {
+            Ok(_) => Ok(None),
+            Err(error) => match error.diagnostic() {
+                Some(diagnostic) => Ok(Some(diagnostic)),
+                None => Err(error),
+            },
+        }
     }
 
     /// Parse and verify an envelope from its JSON text. When the bake
@@ -650,6 +787,7 @@ impl PargArtifact {
             generators: Arc::new(Mutex::new(HashMap::new())),
             gen_templates: Arc::new(Mutex::new(HashMap::new())),
             legacy_rule_identities: std::sync::OnceLock::new(),
+            rule_name_tables: std::sync::OnceLock::new(),
         }
     }
 

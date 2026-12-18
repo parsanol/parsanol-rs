@@ -55,6 +55,7 @@ pub mod capture_state;
 pub mod char_class;
 pub mod custom;
 pub mod debug;
+pub mod diagnostic;
 pub mod dynamic;
 pub mod error;
 pub mod events;
@@ -93,6 +94,7 @@ pub mod parallel;
 
 pub use arena::AstArena;
 pub use ast::{AstNode, ParseError, ParseResult};
+pub use diagnostic::{codes as diagnostic_codes, ParseDiagnostic};
 pub use grammar::{Atom, AtomTypeCounter, AtomVisitor, Grammar};
 pub use parser::{
     DiagnosticsPolicy, ParseContext, ParserCompatibility, ParserConfig, PortableParser,

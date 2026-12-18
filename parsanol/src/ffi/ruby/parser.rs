@@ -168,6 +168,9 @@ struct HandleEntry {
     /// Sticky VM disable: set once a parse tripped the backtrack budget,
     /// so backtracking-heavy grammars stop paying the retry cost.
     vm_disabled: Arc<std::sync::atomic::AtomicBool>,
+    /// rs#1010: rule-name table parsed from the grammar wire's optional
+    /// `rule_names` field, for rule-path diagnostics.
+    rule_names: Option<Arc<Vec<Option<String>>>>,
 }
 
 /// Inputs at or above this size parse on the bytecode VM when the
@@ -254,6 +257,28 @@ fn load_grammar(grammar_json: &str) -> Result<Grammar, serde_json::Error> {
     Grammar::from_json(grammar_json)
 }
 
+/// Deserialize a grammar wire, also extracting any optional
+/// `rule_names` table (rs#1010) with its atom ids remapped through the
+/// optimizer's compaction. `Grammar` ignores the extra field, so old
+/// engines keep parsing these wires.
+fn load_grammar_and_rule_names(
+    grammar_json: &str,
+) -> Result<(Grammar, Option<std::sync::Arc<Vec<Option<String>>>>), serde_json::Error> {
+    let (grammar, table) = Grammar::from_json_with_rule_names(grammar_json)?;
+    Ok((grammar, table.map(std::sync::Arc::new)))
+}
+
+/// The remapped rule-name table for a grammar wire, `None` when the
+/// wire carries no `rule_names` field.
+fn load_rule_names_for(grammar_json: &str) -> Option<std::sync::Arc<Vec<Option<String>>>> {
+    if !grammar_json.contains("\"rule_names\"") {
+        return None;
+    }
+    load_grammar_and_rule_names(grammar_json)
+        .ok()
+        .and_then(|(_, table)| table)
+}
+
 /// Check if native extension is available
 pub fn is_available() -> bool {
     true
@@ -291,7 +316,7 @@ pub fn set_cache_version(version: String) {
 /// ```
 pub fn register_grammar(grammar_json: String) -> Result<u64, Error> {
     let ruby = Ruby::get().unwrap();
-    let grammar: Grammar = load_grammar(&grammar_json)
+    let (grammar, rule_names) = load_grammar_and_rule_names(&grammar_json)
         .map_err(|e| Error::new(ruby.exception_arg_error(), e.to_string()))?;
     let has_dynamic = grammar
         .atoms
@@ -317,6 +342,7 @@ pub fn register_grammar(grammar_json: String) -> Result<u64, Error> {
             has_dynamic,
             program,
             vm_disabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rule_names,
         },
     );
     Ok(handle)
@@ -354,7 +380,14 @@ pub fn parse_handle(handle: u64, input: RString) -> Result<Value, Error> {
         .filter(|_| !entry.vm_disabled.load(Ordering::Relaxed));
     if entry.has_dynamic {
         let owned = input_str.to_string();
-        parse_with_grammar(&ruby, &entry.grammar, program, &owned, &entry.vm_disabled)
+        parse_with_grammar(
+            &ruby,
+            &entry.grammar,
+            program,
+            &owned,
+            &entry.vm_disabled,
+            entry.rule_names.as_ref(),
+        )
     } else {
         parse_with_grammar(
             &ruby,
@@ -362,6 +395,7 @@ pub fn parse_handle(handle: u64, input: RString) -> Result<Value, Error> {
             program,
             input_str,
             &entry.vm_disabled,
+            entry.rule_names.as_ref(),
         )
     }
 }
@@ -428,6 +462,7 @@ pub fn parse_handle_with_compatibility(
             &entry.vm_disabled,
             policy,
             diagnostics_policy,
+            entry.rule_names.as_ref(),
         )
     } else {
         parse_with_grammar_compatibility(
@@ -438,6 +473,7 @@ pub fn parse_handle_with_compatibility(
             &entry.vm_disabled,
             policy,
             diagnostics_policy,
+            entry.rule_names.as_ref(),
         )
     }
 }
@@ -465,9 +501,9 @@ pub fn parse_handle_reference(handle: u64, input: RString) -> Result<Value, Erro
     let input_str: &str = unsafe { input.as_str()? };
     if entry.has_dynamic {
         let owned = input_str.to_string();
-        parse_with_reference(&ruby, &entry.grammar, &owned)
+        parse_with_reference(&ruby, &entry.grammar, &owned, entry.rule_names.as_ref())
     } else {
-        parse_with_reference(&ruby, &entry.grammar, input_str)
+        parse_with_reference(&ruby, &entry.grammar, input_str, entry.rule_names.as_ref())
     }
 }
 
@@ -497,11 +533,15 @@ pub fn parse_handle_events(handle: u64, input: RString) -> Result<Value, Error> 
         crate::ffi::ruby::dynamic::reset_host_atoms();
     }
     let mut parser = PortableParser::new(&entry.grammar, input_str, &mut arena);
+    if let Some(table) = &entry.rule_names {
+        parser.set_rule_names(table.clone());
+    }
     let raw = parser.parse().map_err(|e| {
         let diagnostics = parser.failure_diagnostics();
+        let diagnostic = parser.structured_diagnostic(&e);
         Error::new(
             ruby.exception_runtime_error(),
-            native_failure_message(&e, diagnostics),
+            native_failure_message_with_diagnostic(&e, diagnostics, Some(&diagnostic)),
         )
     })?;
     let shaped = to_parslet_compatible(&raw, &mut arena, input_str);
@@ -560,9 +600,20 @@ pub fn parse_handle_prefix(handle: u64, input: RString) -> Result<Value, Error> 
                 let result = match result {
                     Ok(result) => result,
                     Err(e) => {
+                        let diagnostic =
+                            crate::portable::diagnostic::ParseDiagnostic::from_parse_error(
+                                &e,
+                                input_str,
+                                diagnostics.clone(),
+                                Vec::new(),
+                            );
                         return Err(Error::new(
                             ruby.exception_runtime_error(),
-                            native_failure_message(&e, diagnostics),
+                            native_failure_message_with_diagnostic(
+                                &e,
+                                diagnostics,
+                                Some(&diagnostic),
+                            ),
                         ));
                     }
                 };
@@ -583,13 +634,17 @@ pub fn parse_handle_prefix(handle: u64, input: RString) -> Result<Value, Error> 
         crate::ffi::ruby::dynamic::reset_host_atoms();
     }
     let mut parser = PortableParser::new(&entry.grammar, input_str, &mut arena);
+    if let Some(table) = &entry.rule_names {
+        parser.set_rule_names(table.clone());
+    }
     let result = match parser.parse_with_end_pos() {
         Ok(result) => result,
         Err(e) => {
             let diagnostics = parser.failure_diagnostics();
+            let diagnostic = parser.structured_diagnostic(&e);
             return Err(Error::new(
                 ruby.exception_runtime_error(),
-                native_failure_message(&e, diagnostics),
+                native_failure_message_with_diagnostic(&e, diagnostics, Some(&diagnostic)),
             ));
         }
     };
@@ -631,14 +686,32 @@ fn native_failure_message(e: &ParseError, diagnostics: Option<(usize, Vec<String
 fn native_failure_message_for_compatibility(
     error: &ParseError,
     diagnostics: Option<(usize, Vec<String>)>,
+    diagnostic: Option<&crate::portable::diagnostic::ParseDiagnostic>,
     compatibility: ParserCompatibility,
 ) -> String {
-    let message = native_failure_message(error, diagnostics);
+    let message = native_failure_message_with_diagnostic(error, diagnostics, diagnostic);
     if compatibility == ParserCompatibility::Parslet && matches!(error, ParseError::Failed { .. }) {
         message.replacen("Failed to match: expected ", "Expected ", 1)
     } else {
         message
     }
+}
+
+/// [`native_failure_message`] plus the structured diagnostic marker
+/// (rs#1010): a single-line `@@parsanol_diag:<json>` appended after the
+/// position marker. The Ruby side strips it before building the cause
+/// and attaches the parsed diagnostic to `Parsanol::ParseFailed`.
+fn native_failure_message_with_diagnostic(
+    e: &ParseError,
+    diagnostics: Option<(usize, Vec<String>)>,
+    diagnostic: Option<&crate::portable::diagnostic::ParseDiagnostic>,
+) -> String {
+    let mut message = native_failure_message(e, diagnostics);
+    if let Some(diagnostic) = diagnostic {
+        message.push_str("\n@@parsanol_diag:");
+        message.push_str(&diagnostic.to_json());
+    }
+    message
 }
 
 fn parse_with_grammar(
@@ -647,6 +720,7 @@ fn parse_with_grammar(
     program: Option<&Program>,
     input: &str,
     vm_disabled: &std::sync::atomic::AtomicBool,
+    rule_names: Option<&Arc<Vec<Option<String>>>>,
 ) -> Result<Value, Error> {
     parse_with_grammar_compatibility(
         ruby,
@@ -656,6 +730,7 @@ fn parse_with_grammar(
         vm_disabled,
         ParserCompatibility::Strict,
         DiagnosticsPolicy::Legacy,
+        rule_names,
     )
 }
 
@@ -667,6 +742,7 @@ fn parse_with_grammar_compatibility(
     vm_disabled: &std::sync::atomic::AtomicBool,
     compatibility: ParserCompatibility,
     diagnostics: DiagnosticsPolicy,
+    rule_names: Option<&Arc<Vec<Option<String>>>>,
 ) -> Result<Value, Error> {
     // Large inputs run on the precompiled bytecode VM (TODO.max-perf/4
     // phase 2): byte-identical trees per the differential gate, 2.76x
@@ -713,14 +789,23 @@ fn parse_with_grammar_compatibility(
     parser
         .set_diagnostics_policy(diagnostics)
         .map_err(|error| Error::new(ruby.exception_arg_error(), error.to_string()))?;
+    if let Some(table) = rule_names {
+        parser.set_rule_names(table.clone());
+    }
 
     let ast = match parser.parse() {
         Ok(ast) => ast,
         Err(e) => {
             let diagnostics = parser.failure_diagnostics();
+            let diagnostic = parser.structured_diagnostic(&e);
             return Err(Error::new(
                 ruby.exception_runtime_error(),
-                native_failure_message_for_compatibility(&e, diagnostics, compatibility),
+                native_failure_message_for_compatibility(
+                    &e,
+                    diagnostics,
+                    Some(&diagnostic),
+                    compatibility,
+                ),
             ));
         }
     };
@@ -741,20 +826,29 @@ fn parse_with_grammar_compatibility(
 
 /// The reference-walker half of [`parse_with_grammar`]: same shaping
 /// pipeline, plain recursive evaluation (B1).
-fn parse_with_reference(ruby: &Ruby, grammar: &Grammar, input: &str) -> Result<Value, Error> {
+fn parse_with_reference(
+    ruby: &Ruby,
+    grammar: &Grammar,
+    input: &str,
+    rule_names: Option<&Arc<Vec<Option<String>>>>,
+) -> Result<Value, Error> {
     let mut arena = AstArena::for_input(input.len());
     if !crate::portable::dynamic::in_dynamic_dispatch() {
         crate::ffi::ruby::dynamic::reset_host_atoms();
     }
     let mut parser = PortableParser::new_reference(grammar, input, &mut arena);
+    if let Some(table) = rule_names {
+        parser.set_rule_names(table.clone());
+    }
 
     let ast = match parser.parse() {
         Ok(ast) => ast,
         Err(e) => {
             let diagnostics = parser.failure_diagnostics();
+            let diagnostic = parser.structured_diagnostic(&e);
             return Err(Error::new(
                 ruby.exception_runtime_error(),
-                native_failure_message(&e, diagnostics),
+                native_failure_message_with_diagnostic(&e, diagnostics, Some(&diagnostic)),
             ));
         }
     };
@@ -944,7 +1038,15 @@ pub fn parse(grammar_json: String, input: String) -> Result<Value, Error> {
     // serves them directly.
     static NO_PROGRAM_OFF: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
-    parse_with_grammar(&ruby, &grammar, None, &input, &NO_PROGRAM_OFF)
+    let rule_names = load_rule_names_for(&grammar_json);
+    parse_with_grammar(
+        &ruby,
+        &grammar,
+        None,
+        &input,
+        &NO_PROGRAM_OFF,
+        rule_names.as_ref(),
+    )
 }
 
 /// Parse without packrat caching for memory-bounded operation
@@ -1011,14 +1113,19 @@ pub fn parse_fresh(grammar_json: String, input: String) -> Result<Value, Error> 
     // Create empty cache — every lookup misses, no memoization
     let cache = DenseCache::new(0);
     let mut parser = PortableParser::new_with_cache(&grammar, &input, &mut arena, cache);
+    let rule_names = load_rule_names_for(&grammar_json);
+    if let Some(table) = &rule_names {
+        parser.set_rule_names(table.clone());
+    }
 
     let ast = match parser.parse() {
         Ok(ast) => ast,
         Err(e) => {
             let diagnostics = parser.failure_diagnostics();
+            let diagnostic = parser.structured_diagnostic(&e);
             return Err(Error::new(
                 ruby.exception_runtime_error(),
-                native_failure_message(&e, diagnostics),
+                native_failure_message_with_diagnostic(&e, diagnostics, Some(&diagnostic)),
             ));
         }
     };

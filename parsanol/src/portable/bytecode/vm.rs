@@ -431,6 +431,9 @@ struct BacktrackFrame {
     /// For Return frames: the memo key's rule pc, recorded on return
     /// (success) or on unwinding past the frame (failure).
     memo_rule: Option<usize>,
+    /// rs#1010: the rule body pc this Call entered, for rule-path
+    /// diagnostics. Set on every Call frame (memoized or not).
+    rule_pc: Option<usize>,
 }
 
 /// A `Regex` instruction's once-per-parse resolution: validity plus the
@@ -518,6 +521,14 @@ pub struct BytecodeVM<'a> {
     /// advances).
     deferred_failure_furthest: usize,
 
+    /// rs#1010 rule-path tracking (opt-in via [`Self::set_rule_names`]):
+    /// rule names by rule-body pc, the root rule name, and the deepest
+    /// failure's captured rule path. Empty/off on ordinary parses.
+    pc_rule_names: std::collections::HashMap<usize, String>,
+    root_rule_name: Option<String>,
+    deepest_rule_path: Vec<String>,
+    has_rule_names: bool,
+
     /// Capture state for generational scopes
     capture_state: CaptureState,
 
@@ -601,6 +612,10 @@ impl<'a> BytecodeVM<'a> {
             error_tracker: ErrorTracker::new(),
             deferred_failures: Vec::new(),
             deferred_failure_furthest: 0,
+            pc_rule_names: std::collections::HashMap::new(),
+            root_rule_name: None,
+            deepest_rule_path: Vec::new(),
+            has_rule_names: false,
             regex_state: Vec::new(),
             capture_state: CaptureState::new(),
             value_stack: Vec::with_capacity(64),
@@ -1135,6 +1150,7 @@ impl<'a> BytecodeVM<'a> {
             caps_height: self.recorded_captures.len(),
             kind,
             memo_rule: None,
+            rule_pc: None,
         }
     }
 
@@ -1148,7 +1164,56 @@ impl<'a> BytecodeVM<'a> {
             caps_height: self.recorded_captures.len(),
             kind: FrameKind::Return,
             memo_rule: Some(memo_rule),
+            rule_pc: Some(memo_rule),
         }
+    }
+
+    /// Install the rule-name table for VM diagnostics (rs#1010):
+    /// `table[atom_id] = rule name` for rule body root atoms. Maps each
+    /// named atom's rule pc (via the program's rule addresses) so a
+    /// failure can report the active rule path.
+    pub fn set_rule_names(&mut self, table: std::sync::Arc<Vec<Option<String>>>) {
+        self.pc_rule_names.clear();
+        self.root_rule_name = None;
+        let entry = self.program.entry_point();
+        for (atom, name) in table.iter().enumerate() {
+            let Some(name) = name else { continue };
+            if let Some(pc) = self.program.get_rule_address(atom) {
+                if pc == entry && self.root_rule_name.is_none() {
+                    self.root_rule_name = Some(name.clone());
+                }
+                self.pc_rule_names.insert(pc, name.clone());
+            }
+        }
+        self.has_rule_names = true;
+        self.deepest_rule_path.clear();
+        self.capture_rule_path();
+    }
+
+    /// The rule path active at the deepest failure (outermost-first);
+    /// empty unless [`Self::set_rule_names`] was called.
+    pub fn failure_rule_path(&self) -> Vec<String> {
+        self.deepest_rule_path.clone()
+    }
+
+    fn capture_rule_path(&mut self) {
+        if !self.has_rule_names {
+            return;
+        }
+        let mut path = Vec::new();
+        if let Some(root) = &self.root_rule_name {
+            path.push(root.clone());
+        }
+        for frame in &self.backtrack_stack {
+            if frame.kind == FrameKind::Return {
+                if let Some(pc) = frame.rule_pc {
+                    if let Some(name) = self.pc_rule_names.get(&pc) {
+                        path.push(name.clone());
+                    }
+                }
+            }
+        }
+        self.deepest_rule_path = path;
     }
 
     /// Record a memo outcome unless the entry pool is saturated.
@@ -1918,8 +1983,9 @@ impl<'a> BytecodeVM<'a> {
                         Ok(ExecutionResult::Jump(*offset))
                     }
                 } else {
-                    self.backtrack_stack
-                        .push(self.frame_snapshot(self.ip + 1, FrameKind::Return));
+                    let mut frame = self.frame_snapshot(self.ip + 1, FrameKind::Return);
+                    frame.rule_pc = Some(target);
+                    self.backtrack_stack.push(frame);
                     Ok(ExecutionResult::Jump(*offset))
                 }
             }
@@ -2745,6 +2811,9 @@ impl<'a> BytecodeVM<'a> {
     fn track_failure(&mut self) {
         if self.position > self.furthest_failure {
             self.furthest_failure = self.position;
+            if self.has_rule_names {
+                self.capture_rule_path();
+            }
         }
     }
 
@@ -2777,6 +2846,14 @@ impl<'a> BytecodeVM<'a> {
         }
         if self.position > self.furthest_failure {
             self.furthest_failure = self.position;
+            if self.has_rule_names {
+                self.capture_rule_path();
+            }
+        } else if self.position == self.furthest_failure
+            && self.has_rule_names
+            && self.deepest_rule_path.is_empty()
+        {
+            self.capture_rule_path();
         }
     }
 
@@ -2860,6 +2937,99 @@ pub fn parse_with_vm_diag(
         None
     };
     (result, diagnostics)
+}
+
+/// A VM parse plus its structured diagnostic (rs#1010). `rule_names`
+/// installs the rule-name table (`table[atom_id] = rule name`) so
+/// `rule_path` is populated; `None` yields the same fields with an
+/// empty rule path. The diagnostic is `None` on success.
+pub fn parse_with_vm_structured(
+    program: &Program,
+    input: &str,
+    arena: &mut AstArena,
+    rule_names: Option<std::sync::Arc<Vec<Option<String>>>>,
+) -> (
+    Result<ParseResult, ParseError>,
+    Option<crate::portable::diagnostic::ParseDiagnostic>,
+) {
+    let config = VMConfig::default();
+    let mut vm = BytecodeVM::new(program, input, arena, config);
+    if let Some(table) = rule_names {
+        vm.set_rule_names(table);
+    }
+    let result = vm.run().map(|result| ParseResult {
+        value: result.value,
+        end_pos: result.end_pos,
+        capture_state: None,
+    });
+    if vm.error_tracker_has_failures() {
+        vm.materialize_deferred_failures();
+    }
+    // Canonicalise the VM's context labels to the walker's expected
+    // label convention (`'literal'`, raw regex patterns, `end of
+    // input`) so the shared diagnostic contract is engine-identical.
+    let furthest = vm.error_tracker.furthest_position();
+    let mut expected: Vec<String> = vm
+        .error_tracker
+        .contexts
+        .iter()
+        .filter(|ctx| ctx.position == furthest)
+        .map(|ctx| canonical_expected_label(&ctx.expected))
+        .collect();
+    expected.sort();
+    expected.dedup();
+    let wire = if expected.is_empty() {
+        None
+    } else {
+        Some((furthest, expected))
+    };
+    let diagnostic = match &result {
+        Err(error) => Some(
+            crate::portable::diagnostic::ParseDiagnostic::from_parse_error(
+                error,
+                input,
+                wire,
+                vm.failure_rule_path(),
+            ),
+        ),
+        // The VM's root can match a prefix; a short end position is
+        // the same trailing-input failure the walker reports.
+        Ok(parsed) if parsed.end_pos < input.len() => {
+            let rule_path = vm.failure_rule_path();
+            Some(match wire {
+                Some((offset, expected)) => crate::portable::diagnostic::ParseDiagnostic::syntax(
+                    offset, input, expected, rule_path,
+                ),
+                None => crate::portable::diagnostic::ParseDiagnostic::from_parse_error(
+                    &ParseError::Incomplete {
+                        expected: input.len(),
+                        actual: parsed.end_pos,
+                    },
+                    input,
+                    None,
+                    rule_path,
+                ),
+            })
+        }
+        Ok(_) => None,
+    };
+    (result, diagnostic)
+}
+
+/// The walker's expected-label convention for a VM failure context
+/// (rs#1010): single-quoted literals, raw regex patterns, `end of input`.
+fn canonical_expected_label(expected: &crate::portable::bytecode::error::Expected) -> String {
+    use crate::portable::bytecode::error::Expected;
+    match expected {
+        Expected::Char(c) => format!("'{}'", c.escape_default()),
+        Expected::String(s) => format!("'{s}'"),
+        Expected::Regex(p) => p.clone(),
+        Expected::CharSet(chars) => chars.clone(),
+        Expected::Any(_) => "any character".to_string(),
+        Expected::EndOfInput => "end of input".to_string(),
+        Expected::Label(label) => label.clone(),
+        Expected::Unknown => "input".to_string(),
+    }
 }
 
 /// Outcome of a budget-capped VM parse.

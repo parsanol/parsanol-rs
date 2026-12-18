@@ -422,6 +422,27 @@ impl PargArtifactJs {
             .map_err(|_| JsValue::from_str("Failed to serialize shape"))
     }
 
+    /// Structured parse diagnostic (rs#1010): `{"ok": true, "shape": ...}`
+    /// on acceptance, `{"ok": false, "diagnostic": {code, offset, line,
+    /// column, expected, rule_path, message, severity}}` on a syntax
+    /// rejection. Runtime aborts still throw.
+    #[wasm_bindgen(js_name = parseShapeDiagnostic)]
+    pub fn parse_shape_diagnostic(&self, entry: &str, input: &str) -> Result<JsString, JsValue> {
+        let value = match self.artifact.parse_shape(entry, input) {
+            Ok(shape) => serde_json::json!({"ok": true, "shape": shape}),
+            Err(error) => match error.diagnostic() {
+                Some(diagnostic) => serde_json::json!({
+                    "ok": false,
+                    "diagnostic": diagnostic.to_value(),
+                }),
+                None => return Err(parg_error_to_js(error)),
+            },
+        };
+        serde_json::to_string(&value)
+            .map(JsString::from)
+            .map_err(|_| JsValue::from_str("Failed to serialize parse diagnostic"))
+    }
+
     /// Explicit compatibility without changing parseShape defaults.
     /// The JSON envelope contains either shape or causal error diagnostics;
     /// it does not claim best-effort recovery captures.
@@ -677,8 +698,25 @@ impl PargArtifactJs {
             max_call_depth,
         ) {
             Ok(shape) => serde_json::json!({"ok": true, "shape": shape}),
-            Err(crate::parg::PargError::ParseWire { offset, ranked, .. }) => {
-                serde_json::json!({"ok": false, "error": {"offset": offset, "ranked": ranked}})
+            Err(error @ crate::parg::PargError::ParseWire { .. }) => {
+                let ranked = match &error {
+                    crate::parg::PargError::ParseWire { ranked, .. } => ranked.clone(),
+                    _ => Vec::new(),
+                };
+                let diagnostic = error
+                    .diagnostic()
+                    .expect("a ParseWire error carries a diagnostic");
+                serde_json::json!({"ok": false, "error": {
+                    "offset": diagnostic.offset,
+                    "ranked": ranked,
+                    "code": diagnostic.code,
+                    "line": diagnostic.line,
+                    "column": diagnostic.column,
+                    "expected": diagnostic.expected,
+                    "rule_path": diagnostic.rule_path,
+                    "message": diagnostic.message,
+                    "severity": diagnostic.severity,
+                }})
             }
             Err(crate::parg::PargError::RecursionLimitExceeded { depth, max_depth }) => {
                 serde_json::json!({"ok": false, "error": {"category": "recursion_limit", "offset": null, "depth": depth, "max_depth": max_depth}})

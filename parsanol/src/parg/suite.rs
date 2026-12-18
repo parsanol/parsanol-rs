@@ -9,8 +9,9 @@ use serde_json::Value;
 
 use super::bindings::{is_leaf, leaf_scalar};
 use super::{PargArtifact, PargError};
-use crate::portable::ast::AstNode;
+use crate::portable::ast::{AstNode, ParseError};
 use crate::portable::capture_state::CaptureValue;
+use crate::portable::diagnostic::ParseDiagnostic;
 use crate::portable::grammar::{Atom, RepetitionTag};
 use crate::portable::parslet_transform::to_parslet_compatible;
 use crate::portable::{AstArena, Grammar, PortableParser};
@@ -351,7 +352,7 @@ fn recovery_shape(
     entry: &str,
     journal: &[(String, CaptureValue)],
     consumed_upto: usize,
-    failure_wire: Option<(usize, Vec<String>)>,
+    failure_wire: Option<(usize, Vec<String>, Vec<String>)>,
     input: &str,
     arena: &mut AstArena,
     partial: Option<(usize, Vec<AstNode>, RepetitionTag)>,
@@ -374,15 +375,22 @@ fn recovery_shape(
             items.push(capture_wire(value, input));
         }
     }
-    let error = match failure_wire {
-        Some((offset, expected)) => {
-            let (line, column) = line_column(input, offset);
-            serde_json::json!({
-                "offset": offset, "line": line, "column": column, "expected": expected
-            })
+    let diag = match failure_wire {
+        Some((offset, expected, rule_path)) => {
+            ParseDiagnostic::syntax(offset, input, expected, rule_path)
         }
-        None => serde_json::json!({ "offset": input.len(), "expected": [] }),
+        None => ParseDiagnostic::syntax(input.len(), input, Vec::new(), Vec::new()),
     };
+    let error = serde_json::json!({
+        "offset": diag.offset,
+        "line": diag.line,
+        "column": diag.column,
+        "expected": diag.expected,
+        "code": diag.code,
+        "rule_path": diag.rule_path,
+        "message": diag.message,
+        "severity": diag.severity,
+    });
     // R1.5: the deepest repetition prefix the failed parse matched,
     // shaped exactly like the root would have been (tagged array, Named
     // wrapper when the root rule is named). Null when nothing matched.
@@ -532,32 +540,72 @@ impl PargArtifact {
                 parser.set_legacy_rule_identity(identity);
             }
         }
-        let raw = parser.parse().map_err(|err| {
-            if err.is_abort() {
-                // Resource and runtime aborts are not syntax expectations:
-                // the failure wire belongs to whatever branch was active, so
-                // rendering it would send users after a phantom `]`.
-                return PargError::runtime_abort(err, parser.call_depth_limit_hit());
-            }
-            match parser.failure_wire() {
-                Some((offset, expected)) => {
-                    let (line, column) = line_column(input, offset);
-                    let ranked = parser
-                        .failure_ranks()
-                        .iter()
-                        .map(|(p, labels)| (*p, labels.clone()))
-                        .collect();
-                    PargError::ParseWire {
-                        offset,
-                        line,
-                        column,
-                        expected,
-                        ranked,
-                    }
+        let raw_result = parser.parse();
+        let raw = match raw_result {
+            Ok(raw) => raw,
+            Err(err) => {
+                if err.is_abort() {
+                    // Resource and runtime aborts are not syntax expectations:
+                    // the failure wire belongs to whatever branch was active, so
+                    // rendering it would send users after a phantom `]`.
+                    return Err(PargError::runtime_abort(err, parser.call_depth_limit_hit()));
                 }
-                None => PargError::ParseFailed(err.to_string()),
+                let wire = parser.failure_wire();
+                let ranked = parser
+                    .failure_ranks()
+                    .iter()
+                    .map(|(p, labels)| (*p, labels.clone()))
+                    .collect();
+                // rs#1010: rule_path needs the rule-name table, which
+                // is derived lazily from the artifact source only on
+                // failure — the success path pays nothing. A tracked
+                // reparse recovers the deepest failure's rule stack
+                // with identical wire fields.
+                let rule_path = if wire.is_some() || matches!(&err, ParseError::Incomplete { .. }) {
+                    self.failure_rule_path_for(
+                        entry,
+                        input,
+                        compatibility,
+                        reporter,
+                        max_call_depth,
+                        decoded.as_ref(),
+                    )
+                } else {
+                    Vec::new()
+                };
+                return match wire {
+                    Some((offset, expected)) => {
+                        let diag = ParseDiagnostic::syntax(offset, input, expected, rule_path);
+                        Err(PargError::ParseWire {
+                            offset: diag.offset,
+                            line: diag.line,
+                            column: diag.column,
+                            expected: diag.expected,
+                            ranked,
+                            code: diag.code,
+                            rule_path: diag.rule_path,
+                            message: diag.message,
+                        })
+                    }
+                    // Root matched a prefix: the deeper failure wire is
+                    // absent, so report the trailing-input diagnostic.
+                    None if matches!(&err, ParseError::Incomplete { .. }) => {
+                        let diag = ParseDiagnostic::from_parse_error(&err, input, None, rule_path);
+                        Err(PargError::ParseWire {
+                            offset: diag.offset,
+                            line: diag.line,
+                            column: diag.column,
+                            expected: diag.expected,
+                            ranked,
+                            code: diag.code,
+                            rule_path: diag.rule_path,
+                            message: diag.message,
+                        })
+                    }
+                    None => Err(PargError::ParseFailed(err.to_string())),
+                };
             }
-        })?;
+        };
         let spans = if with_spans {
             Some(raw_spans_value(&raw, &arena))
         } else {
@@ -565,6 +613,54 @@ impl PargArtifact {
         };
         let shaped = to_parslet_compatible(&raw, &mut arena, input);
         Ok((ast_to_value(&shaped, &arena, input), spans))
+    }
+
+    /// The rule path active at a failed parse's deepest failure
+    /// (rs#1010): derived by re-running the derivation with the
+    /// artifact's verified rule-name table installed. Only runs on
+    /// failure paths; the table itself is compiled from the envelope
+    /// source lazily (cached on the artifact). Empty when the source is
+    /// absent/foreign.
+    #[allow(clippy::too_many_arguments)]
+    fn failure_rule_path_for(
+        &self,
+        entry: &str,
+        input: &str,
+        compatibility: crate::portable::parser::ParserCompatibility,
+        reporter: crate::portable::parser::FailureReporter,
+        max_call_depth: Option<usize>,
+        decoded: &super::DecodedEntry,
+    ) -> Vec<String> {
+        let Some(table) = self.rule_name_table(entry) else {
+            return Vec::new();
+        };
+        let mut arena = AstArena::for_input(input.len().max(1 << 16));
+        let mut parser =
+            PortableParser::with_analysis(&decoded.grammar, input, &mut arena, &decoded.analysis);
+        if parser
+            .set_ascii_state_match_atoms(&decoded.ascii_matches)
+            .is_err()
+        {
+            return Vec::new();
+        }
+        if parser.set_compatibility(compatibility).is_err() {
+            return Vec::new();
+        }
+        parser.set_failure_reporter(reporter);
+        if let Some(depth) = max_call_depth {
+            parser.set_max_call_depth(depth);
+        }
+        if compatibility == crate::portable::parser::ParserCompatibility::Parslet {
+            if let Some(identity) = self.legacy_rule_identity(entry) {
+                parser.set_legacy_rule_identity(identity);
+            }
+        }
+        parser.set_rule_names(table);
+        if parser.parse().is_err() {
+            parser.failure_rule_path()
+        } else {
+            Vec::new()
+        }
     }
 
     /// Parse and bind in one step, mirroring `Artifact#parse_and_bind`.
@@ -659,6 +755,12 @@ impl PargArtifact {
                 journaling
                     .set_ascii_state_match_atoms(ascii_matches)
                     .map_err(|err| PargError::ParseFailed(err.to_string()))?;
+                // rs#1010: rule names ride the journaling parse (already a
+                // failure path), so the recovery envelope's error wire
+                // carries the rule path with no extra derivation.
+                if let Some(table) = self.rule_name_table(entry) {
+                    journaling.set_rule_names(table);
+                }
                 journaling.capture_state_mut().set_journaling(true);
                 journaling.set_track_max_end(true);
                 journaling.set_collect_partial(true);
@@ -675,6 +777,7 @@ impl PargArtifact {
                     journaling.capture_state().journal().to_vec();
                 let consumed_upto = journaling.max_end_pos();
                 let failure_wire = journaling.failure_wire();
+                let failure_rule_path = journaling.failure_rule_path();
                 drop(journaling);
                 // The stash items carry journal_arena pool indexes; the
                 // recovery envelope renders through the render arena.
@@ -1183,6 +1286,8 @@ impl PargArtifact {
                 } else {
                     None
                 };
+                let failure_wire =
+                    failure_wire.map(|(offset, expected)| (offset, expected, failure_rule_path));
                 Ok(recovery_shape(
                     entry,
                     &journal,

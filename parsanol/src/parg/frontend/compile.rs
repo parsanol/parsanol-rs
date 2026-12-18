@@ -441,6 +441,10 @@ pub struct Compiler<'a> {
     /// object memo: a COMPLETED body is shared; a body still being
     /// serialized is duplicated, exactly like the Ruby).
     rule_indices: BTreeMap<String, usize>,
+    /// Emitted body atom index → owning rule name (rs#1010): one entry
+    /// per rule reference target, including recursive duplicates. Feeds
+    /// the parser's `rule_path` tracking.
+    rule_name_targets: BTreeMap<usize, String>,
     /// (owner rule, node's structural path inside that body) → emitted
     /// atom. The Ruby serializer memoizes every atom object, so a
     /// completed subtree is shared while a subtree still on the
@@ -504,6 +508,7 @@ impl<'a> Compiler<'a> {
             trees: BTreeMap::new(),
             building: Vec::new(),
             rule_indices: BTreeMap::new(),
+            rule_name_targets: BTreeMap::new(),
             atom_ids: BTreeMap::new(),
             atom_aliases: Vec::new(),
             nullable_roots: std::sync::Mutex::new(BTreeMap::new()),
@@ -1662,16 +1667,35 @@ impl<'a> Compiler<'a> {
     fn flatten(&mut self, tree: &INode, owner: &str) -> Result<Grammar, CompileError> {
         self.atoms.clear();
         self.rule_indices.clear();
+        self.rule_name_targets.clear();
         self.atom_ids.clear();
         self.atom_aliases.clear();
         self.skip_wrap_index = None;
         let mut path = Vec::new();
         let root = self.walk(tree, owner, &mut path)?;
+        if !owner.starts_with('@') {
+            self.rule_name_targets
+                .entry(root)
+                .or_insert_with(|| owner.to_string());
+        }
         Ok(Grammar {
             atoms: std::mem::take(&mut self.atoms),
             root,
             no_cache: Vec::new(),
         })
+    }
+
+    /// The rule-name table for the grammar just flattened (rs#1010):
+    /// `table[atom_id] = rule name` for rule body root atoms, sized for
+    /// `atom_count`. Deterministic; empty entries mean "not a rule".
+    pub(crate) fn rule_name_table(&self, atom_count: usize) -> Vec<Option<String>> {
+        let mut table = vec![None; atom_count];
+        for (index, name) in &self.rule_name_targets {
+            if *index < atom_count {
+                table[*index] = Some(name.clone());
+            }
+        }
+        table
     }
 
     /// Memo identities of this entry's exact source objects. Equal syntax in
@@ -1705,12 +1729,18 @@ impl<'a> Compiler<'a> {
     /// hit their memo entries (rs#334).
     fn walk_rule(&mut self, rule: &str) -> Result<usize, CompileError> {
         if let Some(&index) = self.rule_indices.get(rule) {
+            self.rule_name_targets
+                .entry(index)
+                .or_insert_with(|| rule.to_string());
             return Ok(index);
         }
         let tree = self.rule_tree(rule)?;
         let mut path = Vec::new();
         let index = self.walk(&tree, rule, &mut path)?;
         self.rule_indices.insert(rule.to_string(), index);
+        self.rule_name_targets
+            .entry(index)
+            .or_insert_with(|| rule.to_string());
         Ok(index)
     }
 

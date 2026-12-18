@@ -142,6 +142,34 @@ fn fixture() -> &'static Fixture {
     })
 }
 
+/// Drop the `rule_path: [...], ` segment of a ParseWire Debug string.
+fn without_rule_path(text: &str) -> String {
+    let Some(start) = text.find("rule_path: [") else {
+        return text.to_string();
+    };
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut end = start;
+    for (i, &b) in bytes[start..].iter().enumerate() {
+        match b {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = start + i + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut rest = end;
+    if text[rest..].starts_with(", ") {
+        rest += 2;
+    }
+    format!("{}{}", &text[..start], &text[rest..])
+}
+
 fn shape_text(artifact: &PargArtifact, input: &str) -> Result<String, String> {
     match artifact.parse_shape("main", input) {
         Ok(tree) => Ok(serde_json::to_string(&tree).expect("serializes")),
@@ -234,7 +262,16 @@ fn a_stripped_runtime_artifact_loads_identically_with_its_own_checksum() {
         shape_text(&stripped, &fx.input),
         shape_text(&legacy, &fx.input)
     );
-    assert_eq!(shape_text(&stripped, "NOPE"), shape_text(&legacy, "NOPE"));
+    // Reject wire: identical except the rule_path — the stripped artifact
+    // carries no source, so rule names cannot be derived (rs#1010 keeps
+    // rule_path empty there); offset/expected/ranked/code/message match.
+    let legacy_err = shape_text(&legacy, "NOPE").expect_err("legacy rejects");
+    let stripped_err = shape_text(&stripped, "NOPE").expect_err("stripped rejects");
+    assert!(stripped_err.contains("rule_path: []"));
+    assert_eq!(
+        without_rule_path(&stripped_err),
+        without_rule_path(&legacy_err)
+    );
     assert_eq!(
         stripped.entry_grammar_json("main"),
         legacy.entry_grammar_json("main")
