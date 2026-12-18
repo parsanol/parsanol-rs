@@ -58,6 +58,7 @@ pub mod export;
 pub mod export_text;
 pub mod frontend;
 pub mod generate;
+pub mod metadata;
 pub mod packed;
 pub mod render;
 pub mod schema;
@@ -345,16 +346,27 @@ pub const SUPPORTED_BINDING_VERSION: i64 = 2;
 /// exists for a mismatched envelope.
 #[derive(Debug, Clone)]
 pub struct PargArtifact {
-    /// The verified envelope. On a JSON load it is the whole tree; on a
-    /// packed load (format v2) it is every member but the entry grammar
-    /// bodies, which live in `packed` and decode on first use -- the
-    /// whole tree is [`Self::envelope_value`].
+    /// The verified envelope. On a JSON load it is the whole tree unless
+    /// compile-time metadata was skipped (rs#1009): then the four
+    /// metadata fields live in `metadata` and this is every runtime
+    /// member. On a packed load (format v2) it is every member but the
+    /// entry grammar bodies (which live in `packed` and decode on first
+    /// use) and the lazy metadata blocks -- the whole tree is
+    /// [`Self::envelope_value`].
     envelope: Value,
+    /// Compile-time metadata (`lint`, `source`, `docs`, `tests`) skipped
+    /// on a sealed JSON load, kept as raw JSON text and decoded only on
+    /// demand (rs#1009). `None` on a full parse or a packed load.
+    metadata: Option<Arc<metadata::SkippedMetadata>>,
     /// The entry grammar bodies of a packed artifact; `None` on a JSON
     /// load.
     packed: Option<packed::PackedBodies>,
-    /// The whole tree of a packed artifact, assembled once.
+    /// The whole tree of a packed artifact (or of a JSON load whose
+    /// metadata was skipped), assembled once.
     whole_envelope: std::sync::OnceLock<Value>,
+    /// The small envelope on a packed load whose metadata rides lazy
+    /// blocks: assembled once, on the first `small_envelope()` ask.
+    small_with_metadata: std::sync::OnceLock<Value>,
     /// Decoded grammars per entry, filled on first parse. The envelope
     /// is immutable after the verified load, so the decode is a pure
     /// cache: without it every `parse_and_bind` re-ran
@@ -434,7 +446,7 @@ impl PargArtifact {
         self.legacy_rule_identities
             .get_or_init(|| {
                 let mut identities = std::collections::BTreeMap::new();
-                let Some(source) = self.envelope.get("source").and_then(Value::as_str) else {
+                let Some(source) = self.source() else {
                     return identities;
                 };
                 let Ok((mut parsed, mode, glue)) =
@@ -500,6 +512,13 @@ impl PargArtifact {
     /// sealed the file (parsanol-ruby#443), the byte-level checksum is
     /// verified first: a zero-hole sha256 over the exact input text, one
     /// O(bytes) pass before any structural work.
+    ///
+    /// On a sealed artifact the compile-time metadata (`lint`, `source`,
+    /// `docs`, `tests`) is skipped at load (rs#1009): the four fields are
+    /// kept as raw JSON slices, decoded only when a metadata accessor or
+    /// the whole-envelope read asks. An unsealed artifact's canonical
+    /// checksum covers the whole payload including metadata, so it takes
+    /// the full-tree parse.
     pub fn from_json(text: &str) -> Result<Self, PargError> {
         let instrument = LoadInstrument::start();
         // rs#799: the zero-hole digest is independent of the structural
@@ -509,10 +528,37 @@ impl PargArtifact {
         // adopted, and any disagreement falls back to the sequential
         // tier.
         let raw_stored = raw_byte_checksum(text);
-        let (parsed, prehashed) = parse_with_byte_digest(text, raw_stored);
-        let envelope: Value = parsed.map_err(PargError::Json)?;
-        let byte_verified = verify_byte_tier_prehashed(&envelope, text, prehashed)?;
+        // rs#1009: a sealed artifact verifies from its raw bytes, so the
+        // compile-time metadata never needs a Value tree: parse the
+        // top-level object with those four fields kept as raw JSON.
+        // Anything not starting with `{` takes the full parse so the
+        // non-object error shapes (`InvalidEnvelope`) stay unchanged.
+        let skip_metadata = raw_stored.is_some() && text.trim_start().starts_with('{');
+        let (envelope, metadata, prehashed) = if skip_metadata {
+            let (parsed, prehashed) = parse_with_byte_digest(text, raw_stored, |text| {
+                serde_json::from_str::<metadata::SkippingEnvelope>(text)
+            });
+            let skipping = parsed.map_err(PargError::Json)?;
+            (skipping.envelope, skipping.metadata, prehashed)
+        } else {
+            let (parsed, prehashed) = parse_with_byte_digest(text, raw_stored, |text| {
+                serde_json::from_str::<Value>(text)
+            });
+            let envelope: Value = parsed.map_err(PargError::Json)?;
+            (envelope, None, prehashed)
+        };
+        let byte_verified = verify_byte_tier_prehashed(&envelope, text, prehashed, raw_stored)?;
         let parse_done = instrument.ms();
+        // The skipped parse is only usable when the byte tier proved the
+        // bytes: the canonical tier covers the skipped payload too. The
+        // raw scan is a hint, so a false positive falls back to the
+        // full-tree parse before verification.
+        let (envelope, metadata) = if metadata.is_some() && !byte_verified {
+            let full: Value = serde_json::from_str(text).map_err(PargError::Json)?;
+            (full, None)
+        } else {
+            (envelope, metadata)
+        };
         check_envelope(&envelope)?;
         // The byte-exact tier is the superset proof: when it verifies,
         // the artifact is byte-identical to its bake and the canonical
@@ -536,21 +582,24 @@ impl PargArtifact {
                     canonical = canonical_ms,
                 ),
                 None => eprintln!(
-                    "ARTIFACT-LOAD bytes={bytes} total={total:.2}ms parse+digest={parse:.2}ms byte-tier=verified",
+                    "ARTIFACT-LOAD bytes={bytes} total={total:.2}ms parse+digest={parse:.2}ms byte-tier=verified metadata_skipped={skipped}",
                     bytes = text.len(),
                     total = instrument.ms(),
                     parse = parse_done,
+                    skipped = metadata.is_some(),
                 ),
             }
         }
-        Ok(Self::adopted(envelope, None))
+        Ok(Self::adopted(envelope, None, metadata))
     }
 
     /// Load and verify a PACKED artifact (format v2, rs#799). The digest
     /// over the bytes is the verification -- only an artifact that passed
     /// [`Self::from_json`]'s own tiers is ever packed -- and the load
     /// decodes the small envelope only: an entry's grammar decodes from
-    /// its block on first use. The envelope checks are the JSON load's.
+    /// its block on first use, and compile-time metadata (index format 2,
+    /// rs#1009) from its own block. The envelope checks are the JSON
+    /// load's.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, PargError> {
         let instrument = LoadInstrument::start();
         let (small, bodies) = packed::unpack(bytes)?.split();
@@ -558,12 +607,13 @@ impl PargArtifact {
         check_envelope(&small)?;
         if instrument.enabled() {
             eprintln!(
-                "ARTIFACT-LOAD bytes={bytes} total={total:.2}ms packed=verified digest+index={verified:.2}ms",
+                "ARTIFACT-LOAD bytes={bytes} total={total:.2}ms packed=verified digest+index={verified:.2}ms metadata_skipped={skipped}",
                 bytes = bytes.len(),
                 total = instrument.ms(),
+                skipped = bodies.has_metadata(),
             );
         }
-        Ok(Self::adopted(small, Some(bodies)))
+        Ok(Self::adopted(small, Some(bodies), None))
     }
 
     /// Whether this artifact was loaded packed (format v2).
@@ -585,16 +635,60 @@ impl PargArtifact {
     }
 
     /// Adopt a VERIFIED envelope with empty per-entry caches.
-    fn adopted(envelope: Value, packed: Option<packed::PackedBodies>) -> Self {
+    fn adopted(
+        envelope: Value,
+        packed: Option<packed::PackedBodies>,
+        metadata: Option<Arc<metadata::SkippedMetadata>>,
+    ) -> Self {
         Self {
             envelope,
+            metadata,
             packed,
             whole_envelope: std::sync::OnceLock::new(),
+            small_with_metadata: std::sync::OnceLock::new(),
             grammar_cache: Arc::new(Mutex::new(HashMap::new())),
             generators: Arc::new(Mutex::new(HashMap::new())),
             gen_templates: Arc::new(Mutex::new(HashMap::new())),
             legacy_rule_identities: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The envelope's runtime members as loaded: every member except the
+    /// entry grammar bodies (packed loads) and the compile-time metadata
+    /// the load skipped. This is the metadata-free view; a consumer that
+    /// needs `lint`/`source`/`docs`/`tests` asks [`Self::source`],
+    /// [`Self::tests`] or [`Self::envelope_value`], which materialize
+    /// them.
+    pub(crate) fn runtime_envelope(&self) -> &Value {
+        &self.envelope
+    }
+
+    /// Whether the load skipped compile-time metadata (kept lazily, not
+    /// decoded): true for a sealed JSON artifact or a format-2 packed
+    /// artifact that carries any of `lint`, `source`, `docs`, `tests`.
+    pub fn metadata_skipped(&self) -> bool {
+        self.metadata.is_some()
+            || self
+                .packed
+                .as_ref()
+                .is_some_and(|packed| packed.has_metadata())
+    }
+
+    /// A top-level compile-time metadata member, decoded on first read
+    /// when the load skipped it; otherwise read from the envelope.
+    fn metadata_value(&self, field: &str) -> Option<&Value> {
+        if let Some(metadata) = &self.metadata {
+            return metadata.field(field);
+        }
+        if let Some(packed) = self.packed.as_ref().filter(|packed| packed.has_metadata()) {
+            return packed.metadata(field);
+        }
+        self.envelope.get(field)
+    }
+
+    /// The `lint` payload (compile-time metadata, materialized on read).
+    fn lint_value(&self) -> Option<&Value> {
+        self.metadata_value("lint")
     }
 
     /// The language edition the artifact's trees carry (ruby#357):
@@ -649,7 +743,24 @@ impl PargArtifact {
     /// construction -- the scalars, the entries' roots and bindings, the
     /// preprocess steps and tables, the tests. The whole tree is
     /// [`Self::envelope_value`].
+    ///
+    /// Metadata the load skipped (`lint`, `source`, `docs`, `tests`;
+    /// rs#1009) is materialized here on the first ask, so the returned
+    /// value carries every member it always did.
     pub fn small_envelope(&self) -> &Value {
+        if let Some(packed) = &self.packed {
+            return if packed.has_metadata() {
+                self.small_with_metadata
+                    .get_or_init(|| packed.assemble_top(self.envelope.clone()))
+            } else {
+                &self.envelope
+            };
+        }
+        if self.metadata.is_some() {
+            // A JSON load whose metadata was skipped: the small envelope
+            // is the whole envelope (the grammar bodies are inline).
+            return self.envelope_value();
+        }
         &self.envelope
     }
 
@@ -681,8 +792,16 @@ impl PargArtifact {
     }
 
     /// The verified envelope (read-only): the pure functions over the
-    /// wire — export, schema, derive — take it from here.
+    /// wire — export, schema, derive — take it from here. On a load that
+    /// skipped compile-time metadata (rs#1009) or carries lazy body
+    /// blocks, the whole tree is assembled here, once, in the original
+    /// member order.
     pub fn envelope_value(&self) -> &Value {
+        if let Some(metadata) = &self.metadata {
+            return self
+                .whole_envelope
+                .get_or_init(|| metadata.assemble_into(&self.envelope));
+        }
         if self.packed.is_none() {
             return &self.envelope;
         }
@@ -694,13 +813,18 @@ impl PargArtifact {
                     .expect("checked above")
                     .reassemble_into(entries);
             }
-            whole
+            self.packed
+                .as_ref()
+                .expect("checked above")
+                .assemble_top(whole)
         })
     }
 
-    /// The embedded PARG source text (self-contained artifacts).
+    /// The embedded PARG source text (self-contained artifacts). On a
+    /// load that skipped compile-time metadata the field decodes on this
+    /// first read (rs#1009).
     pub fn source(&self) -> Option<&str> {
-        self.envelope.get("source").and_then(Value::as_str)
+        self.metadata_value("source").and_then(Value::as_str)
     }
 
     /// The SHA-256 of the .parg text at compile time (parsanol-ruby#209
@@ -741,10 +865,11 @@ impl PargArtifact {
         terms
     }
 
-    /// The artifact's embedded test list.
+    /// The artifact's embedded test list. On a load that skipped
+    /// compile-time metadata the list decodes on this first read
+    /// (rs#1009); an artifact without tests answers the empty slice.
     pub fn tests(&self) -> &[Value] {
-        self.envelope
-            .get("tests")
+        self.metadata_value("tests")
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or(&[])
@@ -892,22 +1017,24 @@ const PARALLEL_VERIFY_MIN: usize = 64 * 1024;
 
 /// The structural parse and the byte tier's digest over the same
 /// immutable text. Native targets overlap the two on large envelopes;
-/// wasm has no threads and runs them in sequence.
-fn parse_with_byte_digest(
+/// wasm has no threads and runs them in sequence. `parse` is the full
+/// tree (`Value`) or the metadata-skipping envelope (rs#1009).
+fn parse_with_byte_digest<T>(
     text: &str,
     raw_stored: Option<&str>,
-) -> (Result<Value, serde_json::Error>, Option<String>) {
+    parse: impl FnOnce(&str) -> Result<T, serde_json::Error>,
+) -> (Result<T, serde_json::Error>, Option<String>) {
     #[cfg(not(target_arch = "wasm32"))]
     if text.len() >= PARALLEL_VERIFY_MIN {
         return std::thread::scope(|scope| {
             let handle = raw_stored.map(|stored| scope.spawn(|| byte_tier_digest(text, stored)));
-            let parsed = serde_json::from_str(text);
+            let parsed = parse(text);
             let digest = handle.map(|handle| handle.join().expect("the byte tier digest"));
             (parsed, digest)
         });
     }
     (
-        serde_json::from_str(text),
+        parse(text),
         raw_stored.map(|stored| byte_tier_digest(text, stored)),
     )
 }
@@ -1007,22 +1134,23 @@ fn byte_tier_digest(text: &str, stored: &str) -> String {
 /// precomputed digest is adopted ONLY when the parsed envelope carries
 /// the same stored value the raw scan hashed; otherwise the tier
 /// re-decides sequentially (the hint was wrong, never the verdict).
+/// `raw_hint` is the initial scan's value (rs#1009: avoids scanning the
+/// text a second time on the common sealed path).
 fn verify_byte_tier_prehashed(
     envelope: &Value,
     text: &str,
     prehashed: Option<String>,
+    raw_hint: Option<&str>,
 ) -> Result<bool, PargError> {
     let Some(stored) = envelope.get("byte_checksum").and_then(Value::as_str) else {
         return Ok(false); // pre-seal artifact: the canonical tier covers it
     };
     match prehashed {
-        Some(computed) if raw_byte_checksum(text) == Some(stored) && stored == computed => Ok(true),
-        Some(computed) if raw_byte_checksum(text) == Some(stored) => {
-            Err(PargError::ChecksumMismatch {
-                stored: stored.to_string(),
-                computed,
-            })
-        }
+        Some(computed) if raw_hint == Some(stored) && stored == computed => Ok(true),
+        Some(computed) if raw_hint == Some(stored) => Err(PargError::ChecksumMismatch {
+            stored: stored.to_string(),
+            computed,
+        }),
         _ => verify_byte_tier(envelope, text),
     }
 }

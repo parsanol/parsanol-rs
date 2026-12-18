@@ -307,6 +307,27 @@ fails on a budget regression and publishes the JSON receipt as the
 See [`benchmarks/receipts/README.md`](../benchmarks/receipts/README.md) for
 the lanes, fixture hashes, token definition and per-runtime matrix.
 
+### Compile-time metadata off the runtime path (1.8.15, 2026-12-18)
+
+The envelope's compile-time fields (`lint`, `source`, `docs`, `tests`)
+are skipped on sealed JSON loads (raw JSON slices, decoded only on a
+metadata accessor), carried as lazy blocks by packed index format 2, and
+removable via `PargArtifact::strip_metadata_json` (+ the
+`parg.lint-meta` sidecar, parsanol-ruby#650). On the sealed EXPRESS
+artifact (1,140,235 B; ~940 KB lint) the process-CPU min-of-15 probe
+reads: pre-#1009 equivalent **3.98 ms CPU / 46.3k allocs / 7.71 MB** →
+skipping load **2.97 ms / 38.8k / 6.55 MB** (−25% CPU, −33% wall) →
+stripped re-sealed JSON (183,638 B) **1.90 ms** → packed legacy
+(1,076,587 B) **0.53 ms / 101 allocs** → packed stripped (127,409 B)
+**0.065 ms / 70 allocs / 0.13 MB**. The unsealed 963 KB EXPRESS
+artifact (canonical tier, metadata in the checksum payload) reads
+6.36 ms; stripping it drops the load to 1.28 ms (JSON) and 0.045 ms
+(packed). Documented cold-load ceilings: JSON `2 ms + 0.02 ms/KB`,
+packed `0.5 ms + 0.002 ms/KB` (enforced by
+`parsanol/tests/parg_load_budget.rs`, plus the small/medium/express
+criterion bench `benches/artifact-load.rs`). Receipt:
+[the artifact-metadata receipt](../benchmarks/sota/results/2026-12-18-artifact-metadata-load.md).
+
 ## Reproducing
 
 See [`benchmarks/sota/README.md`](../benchmarks/sota/README.md) — one

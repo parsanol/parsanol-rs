@@ -43,8 +43,9 @@ serde = { workspace = true }
 # unbounded_depth: the bindings-shape decoder (ffi::shared) disables
 # serde's implicit 127-container budget behind its own explicit scan,
 # in EVERY build — the C ABI and the wasm export must accept the same
-# shapes (issue #906).
-serde_json = { workspace = true, features = ["unbounded_depth"] }
+# shapes (issue #906). raw_value: the metadata-skipping envelope parse
+# keeps compile-time fields as raw JSON slices (rs#1009).
+serde_json = { workspace = true, features = ["unbounded_depth", "raw_value"] }
 rmp-serde = { workspace = true }
 regex = { workspace = true }
 regex-automata = { workspace = true }
@@ -76,6 +77,10 @@ criterion = { version = "0.8", features = ["html_reports"] }
 # 1.12 raised its MSRV past the workspace's 1.86 leg; the
 # feature-set re-resolution on that CI leg picks the newest 1.x.
 proptest = "=1.11.0"
+# The load-budget test and bench seal synthetic artifacts with the
+# byte-tier protocol and read process CPU (rs#1009).
+sha2 = { workspace = true }
+libc = "0.2"
 
 
 # Examples
@@ -277,4 +282,9 @@ wasm-opt = ["-O3", "--enable-simd"]
 [[bench]]
 name = "eval-fixed-cost"
 path = "../benches/eval-fixed-cost.rs"
+harness = false
+
+[[bench]]
+name = "artifact-load"
+path = "../benches/artifact-load.rs"
 harness = false

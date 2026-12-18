@@ -47,14 +47,18 @@ offset  size
 ```
 
 - **The small envelope** is the artifact envelope with every entry's
-  `grammar` and `resync` members taken out: the scalars (`shape`,
-  `version`, `grammar`, `checksum`, `compiler_version`, `edition`,
-  `binding_version`, `source`, `source_hash`, `semantics_hash`), the
-  entries' other members (`root`, `bindings`), `preprocess`, `tables`,
-  `tests`, `render`, `derive`, `lint`, `default_entry`.
+  `grammar` and `resync` members taken out — and, in index format 2
+  (rs#1009), the four compile-time metadata members (`lint`, `source`,
+  `docs`, `tests`) moved to their own lazy blocks. What remains is the
+  scalars (`shape`, `version`, `schema_version`, `grammar`, `checksum`,
+  `compiler_version`, `edition`, `binding_version`, `source_hash`,
+  `semantics_hash`), the entries' other members (`root`, `bindings`),
+  `preprocess`, `tables`, `render`, `derive`, `default_entry`.
 - **The body blocks** are the removed members, one block each, with their
-  offset and length in the index.
-- **The member order** of every touched entry is recorded, so the whole
+  offset and length in the index: the entry `grammar`/`resync` bodies,
+  and (index format 2) the top-level metadata fields.
+- **The member order** of every touched entry and the envelope's original
+  top-level member order are recorded, so the whole
   tree reassembles in the order the JSON had it.
 - The encoding is MessagePack through serde (`rmp-serde`): a standard
   self-describing format. The tree is a `serde_json::Value` on every
@@ -67,7 +71,11 @@ offset  size
   an npm package) for the runtimes that load it.
 
 The container version is the magic's last byte; the index carries its own
-`format` version (today `1`). A loader refuses any other.
+`format` version. Format 2 adds the lazy metadata blocks; a loader
+accepts formats 1 and 2 (a format-1 file keeps its metadata inline in
+the small envelope) and refuses any other. A pre-#1009 engine asked to
+load a format-2 file refuses it loudly ("unsupported format version")
+rather than silently loading a tree without its metadata members.
 
 ## The verification model
 
@@ -75,6 +83,7 @@ The container version is the magic's last byte; the index carries its own
 |---|---|---|
 | verified by | the byte tier (a sealed bake) or the canonical tier (the JSON walk) | one sha256 over the file's bytes |
 | grammar bodies | in the text | decode on first use |
+| compile-time metadata | skipped on a sealed load (raw JSON slices, decode on first read); part of the canonical payload on an unsealed load | lazy block (index format 2), decodes on first read |
 | a flipped byte | refuses (`ChecksumMismatch` / `ChecksumCompilerMismatch`) | refuses (`ChecksumMismatch`), whatever region it lies in |
 | canonical `checksum` | verified | carried as provenance; verified before packing |
 
@@ -102,6 +111,62 @@ that entry's first use, which costs about what the JSON parse of that
 part cost. Load plus the first use of every entry still drops 31-37%,
 and a consumer that loads an artifact and uses one of several entries
 pays less still. At ~0.9 us/KB a 3 MB artifact loads in ~2.7 ms.
+
+## Compile-time metadata on the runtime path (rs#1009)
+
+Four top-level envelope members are compile-time-only — never read while
+parsing: `lint` (order-dependence warnings), `source` (the embedded PARG
+text), `docs` (rule doc comments) and `tests` (the inline test list).
+On a large grammar the lint payload alone can dwarf the runtime grammar
+(the EXPRESS artifact was ~963 KB, ~812 KB of it lint). Both carriers now
+keep those four fields off the load path:
+
+- **JSON load.** A sealed artifact (one with `byte_checksum`) verifies
+  its bytes first; the loader then parses the envelope with the four
+  fields kept as raw JSON text (`serde_json::value::RawValue` slices,
+  validated but never decoded into a `Value` tree). A metadata accessor,
+  `tests()`, `source()` or the whole-envelope read decodes a field on its
+  first ask; a load that only parses never decodes them. An **unsealed**
+  artifact's canonical `checksum` covers the whole payload including the
+  metadata, so it keeps the full-tree parse (and the canonical walk) —
+  the checksum contract is unchanged. `artifact.metadata_skipped()` says
+  whether the load took the skipping path.
+- **Packed load (index format 2).** `pack` moves the metadata fields to
+  lazy body blocks like an entry's grammar; the small envelope keeps
+  every runtime member in its original order (the original top-level
+  member order rides the index). Format-1 files (metadata inline) still
+  load.
+- **Stripping helper.** `PargArtifact::strip_metadata_json(text)` loads
+  and verifies a JSON artifact, removes the four fields and re-derives
+  the canonical `checksum` over the runtime payload — the runtime
+  artifact the sidecar contract describes (parsanol-ruby#640). The
+  emitted text is re-sealed with the byte tier using the same
+  `Compiler.seal_json` protocol as `parg compile --lint-sidecar`
+  (parsanol-ruby#650), so the stripped artifact loads on the sealed fast
+  path; `artifact.metadata_stripped_envelope()` returns the same
+  envelope without the seal. `source_hash`, `semantics_hash` and the
+  bindings pairing pins are kept; stripping is a representation change,
+  not a grammar change. `PargArtifact::strip_metadata_with_lint_sidecar(text)`
+  also returns the `parg.lint-meta` sidecar text (sorted keys, trailing
+  newline, `artifact_checksum` bound to the stripped artifact's
+  checksum), byte-compatible with the Ruby compiler's
+  `Compiler.lint_meta_json`.
+- **Compatibility.** A metadata-absent artifact (the sidecar emission)
+  loads and parses identically — trees are byte-identical; `source()`
+  and `tests()` simply answer `None` / empty. Legacy artifacts with
+  `lint`/`source` still load and expose their metadata lazily. The
+  `schema_version` gate runs on both carriers and both paths.
+
+`PargArtifact::strip_metadata_json` does not decode the skipped
+metadata, so stripping a sealed EXPRESS-sized artifact is a load plus a
+serialization, not a full metadata parse.
+
+Documented cold-load ceilings (release; `parsanol/tests/parg_load_budget.rs`
+scales them ×20 for debug builds): JSON `2.0 ms floor + 0.02 ms/KB`,
+packed `.pargc` `0.5 ms floor + 0.002 ms/KB`. The EXPRESS-sized
+measurements, the small/medium/express bench (`benches/artifact-load.rs`)
+and the probe (`parsanol/examples/artifact_load_probe.rs`) are in
+`benchmarks/sota/results/2026-12-18-artifact-metadata-load.md`.
 
 ## Rust
 
@@ -137,6 +202,14 @@ let artifact = PargArtifact::from_path("calculator.pargc")?;
   `apply_bindings`, `render_string`, `derive_string`, `run_tests`,
   `export`, `entry_names`, `checksum`, `source_hash` -- reads exactly as
   on a JSON load.
+- `PargArtifact::metadata_skipped()` -- whether the load skipped
+  compile-time metadata (kept lazily).
+- `PargArtifact::strip_metadata_json(json)` /
+  `PargArtifact::strip_metadata_with_lint_sidecar(json)` /
+  `artifact.metadata_stripped_envelope()` -- the runtime-artifact
+  stripping helper (rs#1009). `parg::metadata::strip_runtime`,
+  `parg::metadata::lint_sidecar_json` and
+  `parg::metadata::METADATA_FIELDS` are the primitives.
 
 ## The C ABI
 
@@ -204,6 +277,10 @@ envelope and takes one entry's wire at a time.
 - A loader refuses: a damaged magic ("not a packed artifact"), a digest
   mismatch, an index that overruns the file, an unsupported index format,
   a block that overruns the body, JSON text handed to `from_bytes`.
+- Index format 2 (rs#1009) adds lazy metadata blocks; a loader accepts
+  formats 1 and 2 and refuses any other. A pre-#1009 engine refuses a
+  format-2 file loudly instead of loading it without its metadata
+  members.
 - Adding a packed file beside the JSON is additive: every loader that
   sniffs the magic (`PargArtifact::from_path`) keeps loading the JSON
   files it loaded before.
@@ -216,3 +293,8 @@ are the PR's rotated A/B -- three arms: v1.6.1's JSON load, the
 branch's JSON load (the control, equal to v1.6.1's) and the branch's
 packed load. The corpus gate replays every pubid-grammar artifact through
 both loads with identical trees, bound maps, renders and derivations.
+
+The metadata-skipping load path, the index format 2 metadata blocks, the
+stripping helper / `parg.lint-meta` sidecar, the load budgets and the
+EXPRESS-sized load gate landed in rs#1009 (engine 1.8.15); the receipt is
+`benchmarks/sota/results/2026-12-18-artifact-metadata-load.md`.
