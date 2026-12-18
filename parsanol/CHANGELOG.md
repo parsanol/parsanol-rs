@@ -109,6 +109,10 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Structured parse diagnostics, rule paths, and cross-runtime parity ([#1010](https://github.com/parsanol/parsanol-rs/pull/1010)) ([#1023](https://github.com/parsanol/parsanol-rs/pull/1023))
+- Lazy repetition in the frontend + portable engine ([#641](https://github.com/parsanol/parsanol-rs/pull/641)) ([#1021](https://github.com/parsanol/parsanol-rs/pull/1021))
+- Unicode classes, word boundary, and lookbehind categories in the engine ([#642](https://github.com/parsanol/parsanol-rs/pull/642)) ([#1022](https://github.com/parsanol/parsanol-rs/pull/1022))
+- Lazy/skip metadata on the artifact load path + load-time budgets ([#1009](https://github.com/parsanol/parsanol-rs/pull/1009)) ([#1017](https://github.com/parsanol/parsanol-rs/pull/1017))
 - Route the snapshot-tier derivation through the parser stack worker ([#1008](https://github.com/parsanol/parsanol-rs/pull/1008)) ([#1013](https://github.com/parsanol/parsanol-rs/pull/1013))
 - Schema_version in the PARG envelope + loader validation + corpus re-bake ([#1007](https://github.com/parsanol/parsanol-rs/pull/1007)) ([#1012](https://github.com/parsanol/parsanol-rs/pull/1012))
 - StateSwitch arm atom ids + state copy/eq atoms (#1001, #1002) ([#1003](https://github.com/parsanol/parsanol-rs/pull/1003))
