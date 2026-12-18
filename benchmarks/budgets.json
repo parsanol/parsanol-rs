@@ -1,0 +1,154 @@
+{
+  "schema": "parsanol-bench-budgets/v1",
+  "issue": "parsanol/parsanol-rs#1011",
+  "updated": "2026-12-18",
+  "measured_receipt": "benchmarks/receipts/2026-12-18.json",
+  "comparator": "process CPU (getrusage) for load/parse/incremental/recovery; wall-clock minimum recorded alongside",
+  "headroom_policy": "Ceilings are ~5x (or more for fixed-overhead load) the 2026-12-18 measured value; throughput floors are ~1/5 the measured value; correctness metrics (identity_failures, recovery coverage/diagnostics) are pinned directly. Shared-runner variance is expected to be several-fold, so these gate catastrophic regressions rather than small fluctuations.",
+  "rules": [
+    {
+      "metric": "load.json_artifact.json.ms_per_kb",
+      "direction": "max",
+      "limit": 0.25,
+      "basis": "measured 0.0205 ms/KB (0.18 ms / 9,228 B); fixed-overhead-dominated small artifact, ~12x headroom"
+    },
+    {
+      "metric": "load.json_artifact.pargc.ms_per_kb",
+      "direction": "max",
+      "limit": 0.25,
+      "basis": "measured 0.0098 ms/KB (packed 7,442 B); ~25x headroom"
+    },
+    {
+      "metric": "load.express_sized.json.ms_per_kb",
+      "direction": "max",
+      "limit": 0.25,
+      "basis": "measured 0.0176 ms/KB (3.85 ms / 224,043 B); ~14x headroom"
+    },
+    {
+      "metric": "load.express_sized.pargc.ms_per_kb",
+      "direction": "max",
+      "limit": 0.05,
+      "basis": "measured 0.00104 ms/KB (0.16 ms / 160,049 B); packed load ~48x headroom — the large-artifact linearity ceiling"
+    },
+    {
+      "metric": "load.json_artifact.json.peak_rss_mb",
+      "direction": "max",
+      "limit": 64.0,
+      "basis": "measured 1.70 MB median; platform/allocator headroom"
+    },
+    {
+      "metric": "load.express_sized.pargc.peak_rss_mb",
+      "direction": "max",
+      "limit": 64.0,
+      "basis": "measured 1.89 MB median; platform/allocator headroom"
+    },
+    {
+      "metric": "parse.json_corpus.vm.tokens_per_second",
+      "direction": "min",
+      "limit": 1000000.0,
+      "basis": "measured 4,161,252 tokens/s (0.0207 us/byte CPU min); ~1/4 floor"
+    },
+    {
+      "metric": "parse.json_corpus.vm.peak_rss_mb",
+      "direction": "max",
+      "limit": 512.0,
+      "basis": "measured 75.2 MB peak RSS for the 447 KB corpus; generous cross-platform ceiling"
+    },
+    {
+      "metric": "parse.express_sized.vm.tokens_per_second",
+      "direction": "min",
+      "limit": 500000.0,
+      "basis": "measured 2,540,055 tokens/s (8.06 ms CPU for 113,793 B); ~1/5 floor"
+    },
+    {
+      "metric": "parse.express_sized.vm.peak_rss_mb",
+      "direction": "max",
+      "limit": 512.0,
+      "basis": "measured 68.9 MB peak RSS; generous cross-platform ceiling"
+    },
+    {
+      "metric": "parse.state_atoms.counter.walker.tokens_per_second",
+      "direction": "min",
+      "limit": 200000.0,
+      "basis": "measured 891,583 tokens/s (8.41 ms CPU for 88,890 B); ~1/4 floor"
+    },
+    {
+      "metric": "parse.state_atoms.stack.walker.tokens_per_second",
+      "direction": "min",
+      "limit": 1000000.0,
+      "basis": "measured 4,787,234 tokens/s (0.75 ms CPU for 12,800 B); ~1/4 floor"
+    },
+    {
+      "metric": "linearity.express_parse_full_over_half_ratio",
+      "direction": "max",
+      "limit": 3.0,
+      "basis": "measured 1.78 for 2.03x bytes; leak/regression ceiling catches super-linear (>3x) large-grammar parsing"
+    },
+    {
+      "metric": "linearity.express_parse_us_per_byte_ratio",
+      "direction": "max",
+      "limit": 2.0,
+      "basis": "measured 0.88 (full input is slightly cheaper per byte than half); ceiling catches per-byte blowup on the large grammar"
+    },
+    {
+      "metric": "incremental.doc0.cpu_p50_us",
+      "direction": "max",
+      "limit": 120.0,
+      "basis": "measured 16.0 us CPU p50; ~7x headroom (wall p50 15.6 us)"
+    },
+    {
+      "metric": "incremental.doc0.cpu_p95_us",
+      "direction": "max",
+      "limit": 800.0,
+      "basis": "measured 58.0 us CPU p95; ~13x headroom"
+    },
+    {
+      "metric": "incremental.doc0.identity_failures",
+      "direction": "max",
+      "limit": 0.0,
+      "basis": "tree identity pinned at zero failures across all 200 steps"
+    },
+    {
+      "metric": "incremental.doc3.cpu_p50_us",
+      "direction": "max",
+      "limit": 600.0,
+      "basis": "measured 97.0 us CPU p50; ~6x headroom (wall p50 100.5 us)"
+    },
+    {
+      "metric": "incremental.doc3.cpu_p95_us",
+      "direction": "max",
+      "limit": 3000.0,
+      "basis": "measured 467 us CPU p95; ~6x headroom"
+    },
+    {
+      "metric": "incremental.doc3.identity_failures",
+      "direction": "max",
+      "limit": 0.0,
+      "basis": "tree identity pinned at zero failures across all 200 steps"
+    },
+    {
+      "metric": "recovery.corrupted_json.suffix_coverage_mean",
+      "direction": "min",
+      "limit": 0.9,
+      "basis": "measured 94.7% on the doc0+doc2 subset (all classes/depths); 90% floor"
+    },
+    {
+      "metric": "recovery.corrupted_json.diag_distance_mean_bytes",
+      "direction": "max",
+      "limit": 5000.0,
+      "basis": "measured 1,250 B on reported-error subset cases; ~4x ceiling"
+    },
+    {
+      "metric": "recovery.corrupted_json.bytes_per_second",
+      "direction": "min",
+      "limit": 300000.0,
+      "basis": "measured 1.66 MB/s process-CPU recovery throughput; ~1/5 floor"
+    },
+    {
+      "metric": "recovery.corrupted_json.tokens_per_second",
+      "direction": "min",
+      "limit": 30000.0,
+      "basis": "measured 150,889 tokens/s; ~1/5 floor"
+    }
+  ]
+}

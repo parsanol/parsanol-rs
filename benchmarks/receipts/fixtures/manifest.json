@@ -1,0 +1,42 @@
+{
+  "schema": "parsanol-bench-fixtures/v1",
+  "issue": "parsanol/parsanol-rs#1011",
+  "generator": "parsanol-receipts gen-fixtures",
+  "fixtures": {
+    "express_sized": {
+      "source": "express_sized.parg",
+      "source_bytes": 30210,
+      "source_sha256": "aafb61083ef760e49f41efb930e680c30671556695451d4cb48930d11835755f",
+      "artifact": "express_sized.artifact.json",
+      "artifact_bytes": 224043,
+      "artifact_sha256": "bcbf5dc9180394906b54aac3b078d6f733b27b8faddb172707cbe01687aae04a",
+      "rules": 128,
+      "atoms": 6214,
+      "input": "express_sized.input",
+      "input_bytes": 113793,
+      "input_sha256": "546b0d375a19670cbbf0d61a34eddca20b7fbf2282ff69bac1272e436a7d263d",
+      "half_input": "express_sized.half.input",
+      "half_input_bytes": 56003,
+      "half_input_sha256": "cba9cefa8621579ffd9f249d278d24d67bf01e389d16b2268a8462a76796f6bf"
+    },
+    "state_atoms": {
+      "artifact": "state_atoms.json",
+      "artifact_bytes": 1547,
+      "artifact_sha256": "15a258b9eb2daa23e7363a04c420d93f49d1c7c988fab4a2fa1672c84638d4ab",
+      "entries": {
+        "counter": {
+          "atoms": 17,
+          "input": "state_atoms.counter.input",
+          "input_bytes": 88890,
+          "input_sha256": "7fe09fbdc0bfc1c8cb576a92b225243597af4d60b9bdb4051b00038c8ffa6fc7"
+        },
+        "stack": {
+          "atoms": 13,
+          "input": "state_atoms.stack.input",
+          "input_bytes": 12800,
+          "input_sha256": "ca0c4ca92e09eb323d942f1091e30b6ad2ec6e484cf59f3a45cc80a47a0ba4ad"
+        }
+      }
+    }
+  }
+}

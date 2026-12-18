@@ -1,0 +1,3962 @@
+{
+  "schema": "parsanol-bench-receipt/v1",
+  "issue": "parsanol/parsanol-rs#1011",
+  "date": "2026-12-18",
+  "generated_at": "2026-12-18T10:58:53+00:00",
+  "engine_version": "1.8.14",
+  "commit": "7188475dedff55e34d04dbe40afaeba6b23faff4",
+  "worktree_clean": false,
+  "host": {
+    "platform": "macOS-14.1.1-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpus": 10,
+    "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18) (Homebrew)",
+    "python": "3.10.5"
+  },
+  "methodology": {
+    "parse_rounds": 5,
+    "load_legs": 5,
+    "recovery_rounds": 2,
+    "identity_check": true,
+    "load_metric": "process CPU (getrusage), min over rotated fresh-subprocess legs; wall + peak RSS + cold-start allocation count/bytes recorded",
+    "parse_metric": "process CPU (getrusage) min-of-rounds per document; total is the sum of per-document minima; wall min also recorded",
+    "token_definition": "JSON lexical tokens (strings/numbers/literals/punctuation) for JSON lanes; lexical words/literals/punctuation for the EXPRESS and state fixtures"
+  },
+  "fixtures": {
+    "json_artifact": {
+      "path": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/json-artifact.json",
+      "bytes": 9228,
+      "sha256": "0e2de279ef9fea178a99636255313bb864ebd81280a1e6d10641d9621c5bff66"
+    },
+    "express_sized": {
+      "artifact": "express_sized.artifact.json",
+      "artifact_bytes": 224043,
+      "artifact_sha256": "bcbf5dc9180394906b54aac3b078d6f733b27b8faddb172707cbe01687aae04a",
+      "source": "express_sized.parg",
+      "source_bytes": 30210,
+      "source_sha256": "aafb61083ef760e49f41efb930e680c30671556695451d4cb48930d11835755f",
+      "rules": 128,
+      "atoms": 6214,
+      "input": "express_sized.input",
+      "input_bytes": 113793,
+      "input_sha256": "546b0d375a19670cbbf0d61a34eddca20b7fbf2282ff69bac1272e436a7d263d",
+      "half_input_bytes": 56003,
+      "half_input_sha256": "cba9cefa8621579ffd9f249d278d24d67bf01e389d16b2268a8462a76796f6bf"
+    },
+    "state_atoms": {
+      "artifact": "state_atoms.json",
+      "artifact_bytes": 1547,
+      "artifact_sha256": "15a258b9eb2daa23e7363a04c420d93f49d1c7c988fab4a2fa1672c84638d4ab",
+      "entries": {
+        "counter": {
+          "atoms": 17,
+          "input": "state_atoms.counter.input",
+          "input_bytes": 88890,
+          "input_sha256": "7fe09fbdc0bfc1c8cb576a92b225243597af4d60b9bdb4051b00038c8ffa6fc7"
+        },
+        "stack": {
+          "atoms": 13,
+          "input": "state_atoms.stack.input",
+          "input_bytes": 12800,
+          "input_sha256": "ca0c4ca92e09eb323d942f1091e30b6ad2ec6e484cf59f3a45cc80a47a0ba4ad"
+        }
+      }
+    },
+    "json_corpus": {
+      "documents": {
+        "doc0.json": {
+          "bytes": 13290,
+          "sha256": "69c6abb5402f4cd5724a1ba4f244a6af98bd754d45f6ffc890832fa6325ea1e0"
+        },
+        "doc1.json": {
+          "bytes": 281181,
+          "sha256": "c73531b2156ddc88a99157b024bf35ebdb4c0587e7e33fee96dabd2b677fce3b"
+        },
+        "doc2.json": {
+          "bytes": 1507,
+          "sha256": "99fa4bbb8ab4a6acddf005270b6bee242cf69d8a8dde257d19ad3d4e30895dd3"
+        },
+        "doc3.json": {
+          "bytes": 151823,
+          "sha256": "10c811836ae6d30d7b4ef6ff0d6483caa55f00a885216d3740bea83d7da62beb"
+        }
+      },
+      "bytes": 447801,
+      "tokens": 38554
+    },
+    "corrupted_json_corpus": {
+      "manifest_bytes": 12831,
+      "manifest_sha256": "f0422e733018ae47815081dee331006c19e5b28434d76f63a7064f57fc3c9698",
+      "cases": 60,
+      "recovery_subset_cases": 30,
+      "recovery_subset_sources": [
+        "doc0.json",
+        "doc2.json"
+      ],
+      "recovery_subset_note": "doc0 (13 KB) + doc2 (1.5 KB) cases \u2014 all classes and depths over two document sizes; use --full-recovery for all 60 cases",
+      "aggregate_sha256": "ecf134a11359c1c7dee9cb47e01a22c9cd70207f79e0810aab73e11649507167",
+      "bytes": 5968854
+    },
+    "targets": {
+      "doc0": {
+        "path": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/corpora/json/doc0.json",
+        "bytes": 13290,
+        "sha256": "69c6abb5402f4cd5724a1ba4f244a6af98bd754d45f6ffc890832fa6325ea1e0"
+      },
+      "doc0_trace": {
+        "path": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/corpora/traces/doc0-trace.json",
+        "bytes": 10766,
+        "sha256": "62a577f78e46f94eace7196b70f935fe722dbcfb11237ef51480bc857bd04df3"
+      },
+      "doc3": {
+        "path": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/corpora/json/doc3.json",
+        "bytes": 151823,
+        "sha256": "10c811836ae6d30d7b4ef6ff0d6483caa55f00a885216d3740bea83d7da62beb"
+      },
+      "doc3_trace": {
+        "path": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/corpora/traces/doc3-trace.json",
+        "bytes": 11027,
+        "sha256": "09042d40d5e0b2e0635029360149976baf33dba05e34e9ec4f7396f2dcb0f53f"
+      }
+    }
+  },
+  "packed": {
+    "json_artifact": {
+      "input": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/json-artifact.json",
+      "output": "/var/folders/2t/xmdrn2sd2lv2w49dv0zw9_q00000gp/T/parsanol-receipts-6_ckzuke/json-artifact.pargc",
+      "bytes": 7442,
+      "sha256": "26c1534cd85f7f54a1fb16547b24676ccf4f1e9c81714f77a6d2b18809fe94eb",
+      "magic": "PARGBIN1"
+    },
+    "express_sized": {
+      "input": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/receipts/fixtures/express_sized.artifact.json",
+      "output": "/var/folders/2t/xmdrn2sd2lv2w49dv0zw9_q00000gp/T/parsanol-receipts-6_ckzuke/express_sized.pargc",
+      "bytes": 160049,
+      "sha256": "42840e9dcb9fc9ebd5fcf83a4d83345b440721242d627aec1667780a9a844e45",
+      "magic": "PARGBIN1"
+    }
+  },
+  "load": {
+    "json_artifact.json": {
+      "fixture": "json_artifact",
+      "format": "json",
+      "path": "benchmarks/sota/json-artifact.json",
+      "bytes": 9228,
+      "sha256": "0e2de279ef9fea178a99636255313bb864ebd81280a1e6d10641d9621c5bff66",
+      "samples": 5,
+      "cpu_ms_min": 0.186,
+      "cpu_ms_median": 0.191,
+      "cpu_ms_max": 0.892,
+      "wall_ms_min": 0.184666,
+      "ms_per_kb": 0.020639791937581274,
+      "peak_rss_mb_median": 1.703125,
+      "peak_rss_mb_max": 2.109375,
+      "alloc_count_median": 1580,
+      "alloc_count_min": 1580,
+      "alloc_bytes_median": 191371,
+      "alloc_bytes_min": 191371
+    },
+    "json_artifact.pargc": {
+      "fixture": "json_artifact",
+      "format": "pargc",
+      "path": "generated .pargc of benchmarks/sota/json-artifact.json",
+      "bytes": 7442,
+      "sha256": "26c1534cd85f7f54a1fb16547b24676ccf4f1e9c81714f77a6d2b18809fe94eb",
+      "samples": 5,
+      "cpu_ms_min": 0.074,
+      "cpu_ms_median": 0.086,
+      "cpu_ms_max": 0.187,
+      "wall_ms_min": 0.072917,
+      "ms_per_kb": 0.010182209083579682,
+      "peak_rss_mb_median": 1.578125,
+      "peak_rss_mb_max": 1.71875,
+      "alloc_count_median": 288,
+      "alloc_count_min": 288,
+      "alloc_bytes_median": 48980,
+      "alloc_bytes_min": 48980
+    },
+    "express_sized.json": {
+      "fixture": "express_sized",
+      "format": "json",
+      "path": "benchmarks/receipts/fixtures/express_sized.artifact.json",
+      "bytes": 224043,
+      "sha256": "bcbf5dc9180394906b54aac3b078d6f733b27b8faddb172707cbe01687aae04a",
+      "samples": 5,
+      "cpu_ms_min": 3.907,
+      "cpu_ms_median": 4.023,
+      "cpu_ms_max": 6.342,
+      "wall_ms_min": 3.906541,
+      "ms_per_kb": 0.017857143494775556,
+      "peak_rss_mb_median": 8.234375,
+      "peak_rss_mb_max": 8.453125,
+      "alloc_count_median": 64783,
+      "alloc_count_min": 64783,
+      "alloc_bytes_median": 7662384,
+      "alloc_bytes_min": 7662384
+    },
+    "express_sized.pargc": {
+      "fixture": "express_sized",
+      "format": "pargc",
+      "path": "generated .pargc of express_sized.artifact.json",
+      "bytes": 160049,
+      "sha256": "42840e9dcb9fc9ebd5fcf83a4d83345b440721242d627aec1667780a9a844e45",
+      "samples": 5,
+      "cpu_ms_min": 0.187,
+      "cpu_ms_median": 0.19,
+      "cpu_ms_max": 0.199,
+      "wall_ms_min": 0.186833,
+      "ms_per_kb": 0.001196433592212385,
+      "peak_rss_mb_median": 1.890625,
+      "peak_rss_mb_max": 2.046875,
+      "alloc_count_median": 70,
+      "alloc_count_min": 70,
+      "alloc_bytes_median": 327877,
+      "alloc_bytes_min": 327877
+    }
+  },
+  "parse": {
+    "json_corpus": {
+      "engine": "vm",
+      "total_bytes": 447801,
+      "total_cpu_ns": 9166000,
+      "total_wall_ns": 9166542,
+      "maxrss_kb": 76256,
+      "documents": [
+        {
+          "name": "doc0.json",
+          "bytes": 13290,
+          "min_cpu_ns": 294000,
+          "min_wall_ns": 293875,
+          "tokens": 1197
+        },
+        {
+          "name": "doc1.json",
+          "bytes": 281181,
+          "min_cpu_ns": 5713000,
+          "min_wall_ns": 5713500,
+          "tokens": 23717
+        },
+        {
+          "name": "doc2.json",
+          "bytes": 1507,
+          "min_cpu_ns": 33000,
+          "min_wall_ns": 33125,
+          "tokens": 157
+        },
+        {
+          "name": "doc3.json",
+          "bytes": 151823,
+          "min_cpu_ns": 3126000,
+          "min_wall_ns": 3126042,
+          "tokens": 13483
+        }
+      ],
+      "total_ns": 9166000,
+      "tokens": 38554,
+      "us_per_byte": 0.020468913646910124,
+      "bytes_per_second": 48854571.24154484,
+      "tokens_per_second": 4206196.814313768,
+      "peak_rss_mb": 74.46875
+    },
+    "express_sized": {
+      "full": {
+        "engine": "vm",
+        "total_bytes": 113793,
+        "total_cpu_ns": 9729000,
+        "total_wall_ns": 9731583,
+        "maxrss_kb": 69392,
+        "documents": [
+          {
+            "name": "express_sized.input",
+            "bytes": 113793,
+            "min_cpu_ns": 9729000,
+            "min_wall_ns": 9731583
+          }
+        ],
+        "total_ns": 9729000,
+        "tokens": 20483,
+        "us_per_byte": 0.08549735045213677,
+        "bytes_per_second": 11696268.88683318,
+        "tokens_per_second": 2105355.1238565114,
+        "peak_rss_mb": 67.765625
+      },
+      "half": {
+        "engine": "vm",
+        "total_bytes": 56003,
+        "total_cpu_ns": 4599000,
+        "total_wall_ns": 4602584,
+        "maxrss_kb": 58224,
+        "documents": [
+          {
+            "name": "express_sized.half.input",
+            "bytes": 56003,
+            "min_cpu_ns": 4599000,
+            "min_wall_ns": 4602584
+          }
+        ],
+        "total_ns": 4599000,
+        "tokens": 10241,
+        "us_per_byte": 0.08212060068210632,
+        "bytes_per_second": 12177212.43748641,
+        "tokens_per_second": 2226788.4322678843,
+        "peak_rss_mb": 56.859375
+      }
+    }
+  },
+  "state_atoms": {
+    "artifact": "benchmarks/receipts/fixtures/state_atoms.json",
+    "artifact_bytes": 1547,
+    "artifact_sha256": "15a258b9eb2daa23e7363a04c420d93f49d1c7c988fab4a2fa1672c84638d4ab",
+    "entries": {
+      "counter": {
+        "engine": "walker",
+        "total_bytes": 88890,
+        "total_cpu_ns": 8821000,
+        "total_wall_ns": 10181958,
+        "maxrss_kb": 20880,
+        "documents": [
+          {
+            "name": "state_atoms.counter.input",
+            "bytes": 88890,
+            "min_cpu_ns": 8821000,
+            "min_wall_ns": 10181958
+          }
+        ],
+        "total_ns": 8821000,
+        "tokens": 7500,
+        "us_per_byte": 0.09923500956238047,
+        "bytes_per_second": 10077088.765446095,
+        "tokens_per_second": 850243.7365378075,
+        "peak_rss_mb": 20.390625,
+        "atoms": 17
+      },
+      "stack": {
+        "engine": "walker",
+        "total_bytes": 12800,
+        "total_cpu_ns": 749000,
+        "total_wall_ns": 748916,
+        "maxrss_kb": 5120,
+        "documents": [
+          {
+            "name": "state_atoms.stack.input",
+            "bytes": 12800,
+            "min_cpu_ns": 749000,
+            "min_wall_ns": 748916
+          }
+        ],
+        "total_ns": 749000,
+        "tokens": 3600,
+        "us_per_byte": 0.058515625,
+        "bytes_per_second": 17089452.603471294,
+        "tokens_per_second": 4806408.544726302,
+        "peak_rss_mb": 5.0,
+        "atoms": 13
+      }
+    }
+  },
+  "linearity": {
+    "express_parse_full_over_half_ratio": 2.11545988258317,
+    "express_bytes_ratio": 2.031909004874739,
+    "express_parse_us_per_byte_ratio": 1.0411193992978942
+  },
+  "incremental": {
+    "doc0": {
+      "trace": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/corpora/traces/doc0-trace.json",
+      "source": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/corpora/json/doc0.json",
+      "source_bytes": 13290,
+      "steps": 200,
+      "p50_ns": 16083,
+      "p95_ns": 89958,
+      "max_ns": 70414875,
+      "mean_ns": 690703,
+      "cpu_p50_ns": 16000,
+      "cpu_p95_ns": 76000,
+      "fresh_p50_ns": 1043875,
+      "fresh_p95_ns": 41541833,
+      "sum_ns": 138140755,
+      "identity_failures": 0,
+      "reused_cache_entries": 1672384,
+      "invalidated_cache_entries": 0,
+      "spliced_parses": 0,
+      "spliced_fastpath": 200,
+      "fastpath_steps": 200,
+      "maxrss_kb": 24688,
+      "per_step": [
+        {
+          "step": 1,
+          "ns": 22334,
+          "cpu_ns": 23000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 2,
+          "ns": 12792,
+          "cpu_ns": 12000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 3,
+          "ns": 21875,
+          "cpu_ns": 21000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 4,
+          "ns": 10625,
+          "cpu_ns": 11000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 5,
+          "ns": 16417,
+          "cpu_ns": 16000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 6,
+          "ns": 9875,
+          "cpu_ns": 10000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 7,
+          "ns": 9167,
+          "cpu_ns": 9000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 8,
+          "ns": 8583,
+          "cpu_ns": 9000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 9,
+          "ns": 12833,
+          "cpu_ns": 13000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 10,
+          "ns": 8708,
+          "cpu_ns": 9000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 11,
+          "ns": 8208,
+          "cpu_ns": 8000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 12,
+          "ns": 39417,
+          "cpu_ns": 39000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 13,
+          "ns": 16750,
+          "cpu_ns": 17000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 14,
+          "ns": 10416,
+          "cpu_ns": 10000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 15,
+          "ns": 18708,
+          "cpu_ns": 19000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 16,
+          "ns": 82667,
+          "cpu_ns": 33000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 17,
+          "ns": 20750,
+          "cpu_ns": 20000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 18,
+          "ns": 14042,
+          "cpu_ns": 14000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 19,
+          "ns": 9958,
+          "cpu_ns": 10000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 20,
+          "ns": 7917,
+          "cpu_ns": 9000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 21,
+          "ns": 28917,
+          "cpu_ns": 29000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 22,
+          "ns": 8917,
+          "cpu_ns": 8000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 23,
+          "ns": 7834,
+          "cpu_ns": 8000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 24,
+          "ns": 17959,
+          "cpu_ns": 19000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 25,
+          "ns": 19083,
+          "cpu_ns": 20000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 26,
+          "ns": 11333,
+          "cpu_ns": 12000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 27,
+          "ns": 55121584,
+          "cpu_ns": 63000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 28,
+          "ns": 2656834,
+          "cpu_ns": 44000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 29,
+          "ns": 28875,
+          "cpu_ns": 29000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 30,
+          "ns": 21167,
+          "cpu_ns": 21000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 31,
+          "ns": 16333,
+          "cpu_ns": 16000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 32,
+          "ns": 26584,
+          "cpu_ns": 25000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 33,
+          "ns": 33000,
+          "cpu_ns": 33000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 34,
+          "ns": 18875,
+          "cpu_ns": 19000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 35,
+          "ns": 13834,
+          "cpu_ns": 13000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 36,
+          "ns": 12583,
+          "cpu_ns": 13000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 37,
+          "ns": 25000,
+          "cpu_ns": 25000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 38,
+          "ns": 26167,
+          "cpu_ns": 27000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 39,
+          "ns": 115667,
+          "cpu_ns": 113000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 40,
+          "ns": 76292,
+          "cpu_ns": 76000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 41,
+          "ns": 86292,
+          "cpu_ns": 87000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 42,
+          "ns": 99250,
+          "cpu_ns": 100000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 43,
+          "ns": 14625,
+          "cpu_ns": 14000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 44,
+          "ns": 16667,
+          "cpu_ns": 17000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 45,
+          "ns": 4905000,
+          "cpu_ns": 56000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 46,
+          "ns": 20333,
+          "cpu_ns": 21000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 47,
+          "ns": 16500,
+          "cpu_ns": 16000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 48,
+          "ns": 13917,
+          "cpu_ns": 14000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 49,
+          "ns": 19667,
+          "cpu_ns": 20000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 50,
+          "ns": 8042,
+          "cpu_ns": 7000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 51,
+          "ns": 9792,
+          "cpu_ns": 10000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 52,
+          "ns": 7000,
+          "cpu_ns": 7000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 53,
+          "ns": 11000,
+          "cpu_ns": 10000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 54,
+          "ns": 10375,
+          "cpu_ns": 10000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 55,
+          "ns": 16083,
+          "cpu_ns": 16000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 56,
+          "ns": 15166,
+          "cpu_ns": 15000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 57,
+          "ns": 13667,
+          "cpu_ns": 14000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 58,
+          "ns": 20917,
+          "cpu_ns": 20000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 59,
+          "ns": 8792,
+          "cpu_ns": 8000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 60,
+          "ns": 9792,
+          "cpu_ns": 10000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 61,
+          "ns": 20667,
+          "cpu_ns": 21000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 62,
+          "ns": 10542,
+          "cpu_ns": 11000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 63,
+          "ns": 9083,
+          "cpu_ns": 9000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 64,
+          "ns": 11917,
+          "cpu_ns": 12000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 65,
+          "ns": 37500,
+          "cpu_ns": 38000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 66,
+          "ns": 15791,
+          "cpu_ns": 16000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 67,
+          "ns": 29083,
+          "cpu_ns": 29000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 68,
+          "ns": 15666,
+          "cpu_ns": 16000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 69,
+          "ns": 43875,
+          "cpu_ns": 44000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 70,
+          "ns": 18167,
+          "cpu_ns": 18000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 71,
+          "ns": 60083,
+          "cpu_ns": 60000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 72,
+          "ns": 50083,
+          "cpu_ns": 50000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 73,
+          "ns": 63542,
+          "cpu_ns": 64000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 74,
+          "ns": 49542,
+          "cpu_ns": 50000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 75,
+          "ns": 19000,
+          "cpu_ns": 19000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 76,
+          "ns": 14250,
+          "cpu_ns": 14000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 77,
+          "ns": 21875,
+          "cpu_ns": 22000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 78,
+          "ns": 33875,
+          "cpu_ns": 34000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 79,
+          "ns": 11000,
+          "cpu_ns": 12000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 80,
+          "ns": 13000,
+          "cpu_ns": 12000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 81,
+          "ns": 11042,
+          "cpu_ns": 11000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 82,
+          "ns": 16542,
+          "cpu_ns": 16000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 83,
+          "ns": 17416,
+          "cpu_ns": 17000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 84,
+          "ns": 14125,
+          "cpu_ns": 14000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 85,
+          "ns": 17750,
+          "cpu_ns": 17000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 86,
+          "ns": 7792,
+          "cpu_ns": 8000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 87,
+          "ns": 6875,
+          "cpu_ns": 6000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 88,
+          "ns": 14542,
+          "cpu_ns": 14000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 89,
+          "ns": 14000,
+          "cpu_ns": 14000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 90,
+          "ns": 10667,
+          "cpu_ns": 11000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 91,
+          "ns": 9250,
+          "cpu_ns": 9000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 92,
+          "ns": 9500,
+          "cpu_ns": 10000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 93,
+          "ns": 17583,
+          "cpu_ns": 18000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 94,
+          "ns": 9084,
+          "cpu_ns": 10000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 95,
+          "ns": 12417,
+          "cpu_ns": 13000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 96,
+          "ns": 10125,
+          "cpu_ns": 11000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 97,
+          "ns": 22291,
+          "cpu_ns": 22000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 98,
+          "ns": 15292,
+          "cpu_ns": 15000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 99,
+          "ns": 10333,
+          "cpu_ns": 9000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 100,
+          "ns": 13875,
+          "cpu_ns": 14000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 101,
+          "ns": 19125,
+          "cpu_ns": 19000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 102,
+          "ns": 9083,
+          "cpu_ns": 8000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 103,
+          "ns": 89958,
+          "cpu_ns": 79000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 104,
+          "ns": 77208,
+          "cpu_ns": 78000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 105,
+          "ns": 70414875,
+          "cpu_ns": 125000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 106,
+          "ns": 297125,
+          "cpu_ns": 290000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 107,
+          "ns": 26333,
+          "cpu_ns": 25000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 108,
+          "ns": 19625,
+          "cpu_ns": 20000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 109,
+          "ns": 14333,
+          "cpu_ns": 15000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 110,
+          "ns": 8041,
+          "cpu_ns": 8000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 111,
+          "ns": 17708,
+          "cpu_ns": 18000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 112,
+          "ns": 13375,
+          "cpu_ns": 13000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 113,
+          "ns": 14708,
+          "cpu_ns": 15000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 114,
+          "ns": 18000,
+          "cpu_ns": 19000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 115,
+          "ns": 12708,
+          "cpu_ns": 13000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 116,
+          "ns": 11375,
+          "cpu_ns": 11000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 117,
+          "ns": 13291,
+          "cpu_ns": 13000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 118,
+          "ns": 14125,
+          "cpu_ns": 14000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 119,
+          "ns": 16750,
+          "cpu_ns": 16000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 120,
+          "ns": 21459,
+          "cpu_ns": 21000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 121,
+          "ns": 22167,
+          "cpu_ns": 22000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 122,
+          "ns": 23333,
+          "cpu_ns": 23000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 123,
+          "ns": 18500,
+          "cpu_ns": 18000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 124,
+          "ns": 39000,
+          "cpu_ns": 39000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 125,
+          "ns": 22042,
+          "cpu_ns": 22000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 126,
+          "ns": 12500,
+          "cpu_ns": 13000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 127,
+          "ns": 13167,
+          "cpu_ns": 13000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 128,
+          "ns": 12833,
+          "cpu_ns": 13000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 129,
+          "ns": 23500,
+          "cpu_ns": 20000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 130,
+          "ns": 14333,
+          "cpu_ns": 13000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 131,
+          "ns": 17083,
+          "cpu_ns": 17000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 132,
+          "ns": 15083,
+          "cpu_ns": 15000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 133,
+          "ns": 18459,
+          "cpu_ns": 19000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 134,
+          "ns": 14125,
+          "cpu_ns": 14000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 135,
+          "ns": 61084,
+          "cpu_ns": 61000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 136,
+          "ns": 51250,
+          "cpu_ns": 52000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 137,
+          "ns": 64375,
+          "cpu_ns": 65000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 138,
+          "ns": 59917,
+          "cpu_ns": 60000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 139,
+          "ns": 9167,
+          "cpu_ns": 9000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 140,
+          "ns": 10291,
+          "cpu_ns": 11000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 141,
+          "ns": 11375,
+          "cpu_ns": 12000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 142,
+          "ns": 14750,
+          "cpu_ns": 15000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 143,
+          "ns": 14542,
+          "cpu_ns": 14000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 144,
+          "ns": 9458,
+          "cpu_ns": 9000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 145,
+          "ns": 11958,
+          "cpu_ns": 11000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 146,
+          "ns": 4666,
+          "cpu_ns": 5000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 147,
+          "ns": 7167,
+          "cpu_ns": 6000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 148,
+          "ns": 9167,
+          "cpu_ns": 9000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 149,
+          "ns": 15166,
+          "cpu_ns": 16000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 150,
+          "ns": 11250,
+          "cpu_ns": 10000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 151,
+          "ns": 10750,
+          "cpu_ns": 10000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 152,
+          "ns": 15292,
+          "cpu_ns": 15000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 153,
+          "ns": 17417,
+          "cpu_ns": 16000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 154,
+          "ns": 9250,
+          "cpu_ns": 8000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 155,
+          "ns": 13833,
+          "cpu_ns": 14000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 156,
+          "ns": 27125,
+          "cpu_ns": 28000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 157,
+          "ns": 17292,
+          "cpu_ns": 17000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 158,
+          "ns": 42709,
+          "cpu_ns": 42000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 159,
+          "ns": 20500,
+          "cpu_ns": 20000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 160,
+          "ns": 16625,
+          "cpu_ns": 16000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 161,
+          "ns": 17166,
+          "cpu_ns": 18000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 162,
+          "ns": 13750,
+          "cpu_ns": 13000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 163,
+          "ns": 14958,
+          "cpu_ns": 15000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 164,
+          "ns": 15708,
+          "cpu_ns": 16000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 165,
+          "ns": 29500,
+          "cpu_ns": 29000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 166,
+          "ns": 24750,
+          "cpu_ns": 24000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 167,
+          "ns": 54833,
+          "cpu_ns": 56000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 168,
+          "ns": 46459,
+          "cpu_ns": 47000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 169,
+          "ns": 105958,
+          "cpu_ns": 105000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 170,
+          "ns": 77666,
+          "cpu_ns": 77000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 171,
+          "ns": 9083,
+          "cpu_ns": 9000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 172,
+          "ns": 14292,
+          "cpu_ns": 14000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 173,
+          "ns": 23584,
+          "cpu_ns": 24000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 174,
+          "ns": 15958,
+          "cpu_ns": 16000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 175,
+          "ns": 9667,
+          "cpu_ns": 10000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 176,
+          "ns": 8334,
+          "cpu_ns": 8000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 177,
+          "ns": 13750,
+          "cpu_ns": 14000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 178,
+          "ns": 9917,
+          "cpu_ns": 9000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 179,
+          "ns": 10250,
+          "cpu_ns": 10000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 180,
+          "ns": 7458,
+          "cpu_ns": 7000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 181,
+          "ns": 14167,
+          "cpu_ns": 13000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 182,
+          "ns": 8833,
+          "cpu_ns": 9000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 183,
+          "ns": 17083,
+          "cpu_ns": 17000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 184,
+          "ns": 13125,
+          "cpu_ns": 12000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 185,
+          "ns": 19875,
+          "cpu_ns": 20000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 186,
+          "ns": 9750,
+          "cpu_ns": 9000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 187,
+          "ns": 9042,
+          "cpu_ns": 9000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 188,
+          "ns": 379959,
+          "cpu_ns": 52000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 189,
+          "ns": 27083,
+          "cpu_ns": 27000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 190,
+          "ns": 22542,
+          "cpu_ns": 22000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 191,
+          "ns": 24875,
+          "cpu_ns": 24000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 192,
+          "ns": 14750,
+          "cpu_ns": 14000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 193,
+          "ns": 34917,
+          "cpu_ns": 35000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 194,
+          "ns": 20708,
+          "cpu_ns": 21000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 195,
+          "ns": 19375,
+          "cpu_ns": 19000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 196,
+          "ns": 31250,
+          "cpu_ns": 30000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 197,
+          "ns": 33458,
+          "cpu_ns": 33000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 198,
+          "ns": 23792,
+          "cpu_ns": 23000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 199,
+          "ns": 101875,
+          "cpu_ns": 77000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 200,
+          "ns": 58750,
+          "cpu_ns": 59000,
+          "tier": "F",
+          "identity_ok": true
+        }
+      ],
+      "p50_us": 16.083,
+      "p95_us": 89.958,
+      "max_us": 70414.875,
+      "cpu_p50_us": 16.0,
+      "cpu_p95_us": 76.0,
+      "fresh_p50_us": 1043.875,
+      "fastpath_pct": 100.0
+    },
+    "doc3": {
+      "trace": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/corpora/traces/doc3-trace.json",
+      "source": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/corpora/json/doc3.json",
+      "source_bytes": 151823,
+      "steps": 200,
+      "p50_ns": 102625,
+      "p95_ns": 813583,
+      "max_ns": 181243084,
+      "mean_ns": 4652803,
+      "cpu_p50_ns": 99000,
+      "cpu_p95_ns": 424000,
+      "fresh_p50_ns": 220569291,
+      "fresh_p95_ns": 417038334,
+      "sum_ns": 930560634,
+      "identity_failures": 0,
+      "reused_cache_entries": 9541550,
+      "invalidated_cache_entries": 0,
+      "spliced_parses": 0,
+      "spliced_fastpath": 200,
+      "fastpath_steps": 200,
+      "maxrss_kb": 102496,
+      "per_step": [
+        {
+          "step": 1,
+          "ns": 112792,
+          "cpu_ns": 112000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 2,
+          "ns": 102625,
+          "cpu_ns": 103000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 3,
+          "ns": 107292,
+          "cpu_ns": 107000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 4,
+          "ns": 133458,
+          "cpu_ns": 133000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 5,
+          "ns": 559167,
+          "cpu_ns": 560000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 6,
+          "ns": 87375,
+          "cpu_ns": 88000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 7,
+          "ns": 80000,
+          "cpu_ns": 80000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 8,
+          "ns": 158375,
+          "cpu_ns": 116000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 9,
+          "ns": 795792,
+          "cpu_ns": 227000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 10,
+          "ns": 93791,
+          "cpu_ns": 94000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 11,
+          "ns": 128666,
+          "cpu_ns": 128000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 12,
+          "ns": 214459,
+          "cpu_ns": 124000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 13,
+          "ns": 187000,
+          "cpu_ns": 187000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 14,
+          "ns": 49167,
+          "cpu_ns": 48000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 15,
+          "ns": 437375,
+          "cpu_ns": 73000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 16,
+          "ns": 94917,
+          "cpu_ns": 64000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 17,
+          "ns": 303250,
+          "cpu_ns": 303000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 18,
+          "ns": 65542,
+          "cpu_ns": 65000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 19,
+          "ns": 285917,
+          "cpu_ns": 90000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 20,
+          "ns": 64458,
+          "cpu_ns": 64000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 21,
+          "ns": 169375,
+          "cpu_ns": 169000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 22,
+          "ns": 243958,
+          "cpu_ns": 141000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 23,
+          "ns": 75417,
+          "cpu_ns": 74000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 24,
+          "ns": 66875,
+          "cpu_ns": 66000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 25,
+          "ns": 123417,
+          "cpu_ns": 124000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 26,
+          "ns": 91000,
+          "cpu_ns": 91000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 27,
+          "ns": 83334,
+          "cpu_ns": 83000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 28,
+          "ns": 86417,
+          "cpu_ns": 86000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 29,
+          "ns": 165322375,
+          "cpu_ns": 319000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 30,
+          "ns": 72250,
+          "cpu_ns": 72000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 31,
+          "ns": 88917,
+          "cpu_ns": 88000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 32,
+          "ns": 85333,
+          "cpu_ns": 85000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 33,
+          "ns": 114333,
+          "cpu_ns": 115000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 34,
+          "ns": 88000,
+          "cpu_ns": 88000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 35,
+          "ns": 102209,
+          "cpu_ns": 102000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 36,
+          "ns": 84917,
+          "cpu_ns": 84000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 37,
+          "ns": 190250,
+          "cpu_ns": 191000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 38,
+          "ns": 98542,
+          "cpu_ns": 98000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 39,
+          "ns": 420375,
+          "cpu_ns": 362000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 40,
+          "ns": 311584,
+          "cpu_ns": 309000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 41,
+          "ns": 587292,
+          "cpu_ns": 587000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 42,
+          "ns": 449042,
+          "cpu_ns": 450000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 43,
+          "ns": 87875,
+          "cpu_ns": 87000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 44,
+          "ns": 53167,
+          "cpu_ns": 53000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 45,
+          "ns": 152917,
+          "cpu_ns": 153000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 46,
+          "ns": 52042,
+          "cpu_ns": 52000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 47,
+          "ns": 84584,
+          "cpu_ns": 85000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 48,
+          "ns": 89292,
+          "cpu_ns": 89000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 49,
+          "ns": 134625,
+          "cpu_ns": 135000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 50,
+          "ns": 136292,
+          "cpu_ns": 107000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 51,
+          "ns": 87666,
+          "cpu_ns": 88000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 52,
+          "ns": 163750,
+          "cpu_ns": 94000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 53,
+          "ns": 145666,
+          "cpu_ns": 145000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 54,
+          "ns": 80042,
+          "cpu_ns": 78000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 55,
+          "ns": 66583,
+          "cpu_ns": 67000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 56,
+          "ns": 126459,
+          "cpu_ns": 127000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 57,
+          "ns": 84458,
+          "cpu_ns": 85000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 58,
+          "ns": 56625,
+          "cpu_ns": 56000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 59,
+          "ns": 120875,
+          "cpu_ns": 121000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 60,
+          "ns": 101419166,
+          "cpu_ns": 158000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 61,
+          "ns": 112875,
+          "cpu_ns": 113000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 62,
+          "ns": 117833,
+          "cpu_ns": 80000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 63,
+          "ns": 813583,
+          "cpu_ns": 814000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 64,
+          "ns": 55709,
+          "cpu_ns": 55000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 65,
+          "ns": 147209,
+          "cpu_ns": 147000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 66,
+          "ns": 97250,
+          "cpu_ns": 98000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 67,
+          "ns": 48208,
+          "cpu_ns": 48000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 68,
+          "ns": 90167,
+          "cpu_ns": 90000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 69,
+          "ns": 44646042,
+          "cpu_ns": 253000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 70,
+          "ns": 72875,
+          "cpu_ns": 73000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 71,
+          "ns": 108916,
+          "cpu_ns": 109000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 72,
+          "ns": 101167,
+          "cpu_ns": 94000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 73,
+          "ns": 131709,
+          "cpu_ns": 131000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 74,
+          "ns": 101875,
+          "cpu_ns": 102000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 75,
+          "ns": 80459,
+          "cpu_ns": 80000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 76,
+          "ns": 111333,
+          "cpu_ns": 111000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 77,
+          "ns": 232542,
+          "cpu_ns": 186000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 78,
+          "ns": 104042,
+          "cpu_ns": 105000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 79,
+          "ns": 166494541,
+          "cpu_ns": 71000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 80,
+          "ns": 127208,
+          "cpu_ns": 108000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 81,
+          "ns": 139250,
+          "cpu_ns": 132000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 82,
+          "ns": 86541,
+          "cpu_ns": 87000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 83,
+          "ns": 126125,
+          "cpu_ns": 125000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 84,
+          "ns": 254917,
+          "cpu_ns": 254000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 85,
+          "ns": 388000,
+          "cpu_ns": 387000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 86,
+          "ns": 181243084,
+          "cpu_ns": 410000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 87,
+          "ns": 451542,
+          "cpu_ns": 448000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 88,
+          "ns": 54416,
+          "cpu_ns": 54000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 89,
+          "ns": 138208,
+          "cpu_ns": 139000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 90,
+          "ns": 59084,
+          "cpu_ns": 59000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 91,
+          "ns": 73417,
+          "cpu_ns": 73000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 92,
+          "ns": 78541,
+          "cpu_ns": 78000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 93,
+          "ns": 129875,
+          "cpu_ns": 131000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 94,
+          "ns": 79500,
+          "cpu_ns": 79000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 95,
+          "ns": 70750,
+          "cpu_ns": 71000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 96,
+          "ns": 100500,
+          "cpu_ns": 100000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 97,
+          "ns": 124417,
+          "cpu_ns": 125000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 98,
+          "ns": 107791,
+          "cpu_ns": 108000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 99,
+          "ns": 82334,
+          "cpu_ns": 83000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 100,
+          "ns": 78458,
+          "cpu_ns": 78000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 101,
+          "ns": 344458,
+          "cpu_ns": 157000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 102,
+          "ns": 53916,
+          "cpu_ns": 54000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 103,
+          "ns": 82167,
+          "cpu_ns": 82000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 104,
+          "ns": 101958,
+          "cpu_ns": 103000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 105,
+          "ns": 142708,
+          "cpu_ns": 142000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 106,
+          "ns": 108000,
+          "cpu_ns": 109000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 107,
+          "ns": 76167,
+          "cpu_ns": 76000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 108,
+          "ns": 64459,
+          "cpu_ns": 65000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 109,
+          "ns": 216250,
+          "cpu_ns": 161000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 110,
+          "ns": 75833,
+          "cpu_ns": 76000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 111,
+          "ns": 119702042,
+          "cpu_ns": 109000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 112,
+          "ns": 72291,
+          "cpu_ns": 73000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 113,
+          "ns": 358417,
+          "cpu_ns": 174000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 114,
+          "ns": 153250,
+          "cpu_ns": 99000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 115,
+          "ns": 104875,
+          "cpu_ns": 105000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 116,
+          "ns": 103541,
+          "cpu_ns": 104000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 117,
+          "ns": 337041,
+          "cpu_ns": 336000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 118,
+          "ns": 402167,
+          "cpu_ns": 402000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 119,
+          "ns": 374709,
+          "cpu_ns": 375000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 120,
+          "ns": 392208,
+          "cpu_ns": 393000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 121,
+          "ns": 248875,
+          "cpu_ns": 249000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 122,
+          "ns": 51750,
+          "cpu_ns": 51000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 123,
+          "ns": 57417,
+          "cpu_ns": 58000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 124,
+          "ns": 70875,
+          "cpu_ns": 71000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 125,
+          "ns": 131791,
+          "cpu_ns": 132000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 126,
+          "ns": 65375,
+          "cpu_ns": 65000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 127,
+          "ns": 57709,
+          "cpu_ns": 57000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 128,
+          "ns": 82458,
+          "cpu_ns": 82000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 129,
+          "ns": 83750,
+          "cpu_ns": 83000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 130,
+          "ns": 90875,
+          "cpu_ns": 91000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 131,
+          "ns": 65084,
+          "cpu_ns": 65000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 132,
+          "ns": 46042,
+          "cpu_ns": 47000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 133,
+          "ns": 97916,
+          "cpu_ns": 98000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 134,
+          "ns": 81083,
+          "cpu_ns": 81000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 135,
+          "ns": 75584,
+          "cpu_ns": 75000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 136,
+          "ns": 88083,
+          "cpu_ns": 88000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 137,
+          "ns": 160125,
+          "cpu_ns": 160000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 138,
+          "ns": 136167,
+          "cpu_ns": 137000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 139,
+          "ns": 91000,
+          "cpu_ns": 91000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 140,
+          "ns": 76750,
+          "cpu_ns": 77000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 141,
+          "ns": 132625,
+          "cpu_ns": 129000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 142,
+          "ns": 78167,
+          "cpu_ns": 78000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 143,
+          "ns": 108125,
+          "cpu_ns": 107000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 144,
+          "ns": 177500,
+          "cpu_ns": 113000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 145,
+          "ns": 204042,
+          "cpu_ns": 204000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 146,
+          "ns": 85250,
+          "cpu_ns": 85000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 147,
+          "ns": 80875,
+          "cpu_ns": 80000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 148,
+          "ns": 103041,
+          "cpu_ns": 103000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 149,
+          "ns": 561583,
+          "cpu_ns": 368000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 150,
+          "ns": 362625,
+          "cpu_ns": 364000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 151,
+          "ns": 120737917,
+          "cpu_ns": 546000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 152,
+          "ns": 423834,
+          "cpu_ns": 424000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 153,
+          "ns": 88375,
+          "cpu_ns": 89000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 154,
+          "ns": 65417,
+          "cpu_ns": 65000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 155,
+          "ns": 81792,
+          "cpu_ns": 81000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 156,
+          "ns": 71459,
+          "cpu_ns": 71000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 157,
+          "ns": 135208,
+          "cpu_ns": 135000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 158,
+          "ns": 65541,
+          "cpu_ns": 66000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 159,
+          "ns": 71250,
+          "cpu_ns": 72000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 160,
+          "ns": 95875,
+          "cpu_ns": 96000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 161,
+          "ns": 129334,
+          "cpu_ns": 130000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 162,
+          "ns": 55375,
+          "cpu_ns": 55000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 163,
+          "ns": 74708,
+          "cpu_ns": 75000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 164,
+          "ns": 106833,
+          "cpu_ns": 100000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 165,
+          "ns": 156000,
+          "cpu_ns": 156000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 166,
+          "ns": 53041,
+          "cpu_ns": 53000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 167,
+          "ns": 66084,
+          "cpu_ns": 66000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 168,
+          "ns": 446458,
+          "cpu_ns": 101000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 169,
+          "ns": 195917,
+          "cpu_ns": 176000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 170,
+          "ns": 826000,
+          "cpu_ns": 770000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 171,
+          "ns": 135334,
+          "cpu_ns": 82000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 172,
+          "ns": 102667,
+          "cpu_ns": 101000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 173,
+          "ns": 381625,
+          "cpu_ns": 382000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 174,
+          "ns": 140541,
+          "cpu_ns": 141000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 175,
+          "ns": 65417,
+          "cpu_ns": 66000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 176,
+          "ns": 69417,
+          "cpu_ns": 70000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 177,
+          "ns": 188292,
+          "cpu_ns": 188000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 178,
+          "ns": 89042,
+          "cpu_ns": 71000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 179,
+          "ns": 94042,
+          "cpu_ns": 84000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 180,
+          "ns": 56708,
+          "cpu_ns": 57000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 181,
+          "ns": 839000,
+          "cpu_ns": 686000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 182,
+          "ns": 102083,
+          "cpu_ns": 102000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 183,
+          "ns": 99541,
+          "cpu_ns": 101000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 184,
+          "ns": 81958,
+          "cpu_ns": 82000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 185,
+          "ns": 139125,
+          "cpu_ns": 137000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 186,
+          "ns": 62542,
+          "cpu_ns": 62000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 187,
+          "ns": 69167,
+          "cpu_ns": 68000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 188,
+          "ns": 972959,
+          "cpu_ns": 402000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 189,
+          "ns": 514584,
+          "cpu_ns": 514000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 190,
+          "ns": 443833,
+          "cpu_ns": 444000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 191,
+          "ns": 376209,
+          "cpu_ns": 376000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 192,
+          "ns": 91208,
+          "cpu_ns": 91000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 193,
+          "ns": 146916,
+          "cpu_ns": 146000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 194,
+          "ns": 54833,
+          "cpu_ns": 55000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 195,
+          "ns": 47417,
+          "cpu_ns": 48000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 196,
+          "ns": 62875,
+          "cpu_ns": 62000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 197,
+          "ns": 120542,
+          "cpu_ns": 122000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 198,
+          "ns": 109875,
+          "cpu_ns": 110000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 199,
+          "ns": 66875,
+          "cpu_ns": 66000,
+          "tier": "F",
+          "identity_ok": true
+        },
+        {
+          "step": 200,
+          "ns": 49583,
+          "cpu_ns": 49000,
+          "tier": "F",
+          "identity_ok": true
+        }
+      ],
+      "p50_us": 102.625,
+      "p95_us": 813.583,
+      "max_us": 181243.084,
+      "cpu_p50_us": 99.0,
+      "cpu_p95_us": 424.0,
+      "fresh_p50_us": 220569.291,
+      "fastpath_pct": 100.0
+    }
+  },
+  "recovery": {
+    "corrupted_json": {
+      "corridor": "json-corrupted",
+      "cases": [
+        {
+          "file": "doc0.delete-1.json",
+          "class": "delete",
+          "depth": 1,
+          "bytes": 13289,
+          "ok": true,
+          "covered": 13289,
+          "first_error": null,
+          "corruption_site": 1935,
+          "min_wall_ns": 6412417,
+          "min_cpu_ns": 5361000,
+          "coverage": 1.0,
+          "diag_distance": null
+        },
+        {
+          "file": "doc0.delete-5.json",
+          "class": "delete",
+          "depth": 5,
+          "bytes": 13285,
+          "ok": false,
+          "covered": 13216,
+          "first_error": 9291,
+          "corruption_site": 4303,
+          "min_wall_ns": 10174916,
+          "min_cpu_ns": 8330000,
+          "coverage": 0.9923179692718771,
+          "diag_distance": 4988
+        },
+        {
+          "file": "doc0.delete-20.json",
+          "class": "delete",
+          "depth": 20,
+          "bytes": 13270,
+          "ok": false,
+          "covered": 13187,
+          "first_error": 6399,
+          "corruption_site": 349,
+          "min_wall_ns": 15739625,
+          "min_cpu_ns": 11248000,
+          "coverage": 0.9935763485798312,
+          "diag_distance": 6050
+        },
+        {
+          "file": "doc0.insert-1.json",
+          "class": "insert",
+          "depth": 1,
+          "bytes": 13291,
+          "ok": true,
+          "covered": 13291,
+          "first_error": null,
+          "corruption_site": 1142,
+          "min_wall_ns": 11764500,
+          "min_cpu_ns": 7990000,
+          "coverage": 1.0,
+          "diag_distance": null
+        },
+        {
+          "file": "doc0.insert-5.json",
+          "class": "insert",
+          "depth": 5,
+          "bytes": 13295,
+          "ok": false,
+          "covered": 13191,
+          "first_error": 9651,
+          "corruption_site": 2629,
+          "min_wall_ns": 9571292,
+          "min_cpu_ns": 8839000,
+          "coverage": 0.9902493905869116,
+          "diag_distance": 7022
+        },
+        {
+          "file": "doc0.insert-20.json",
+          "class": "insert",
+          "depth": 20,
+          "bytes": 13310,
+          "ok": false,
+          "covered": 13114,
+          "first_error": 4422,
+          "corruption_site": 337,
+          "min_wall_ns": 7379500,
+          "min_cpu_ns": 6891000,
+          "coverage": 0.9848916981422955,
+          "diag_distance": 4085
+        },
+        {
+          "file": "doc0.mutate-1.json",
+          "class": "mutate",
+          "depth": 1,
+          "bytes": 13290,
+          "ok": true,
+          "covered": 13290,
+          "first_error": null,
+          "corruption_site": 3558,
+          "min_wall_ns": 5533167,
+          "min_cpu_ns": 5007000,
+          "coverage": 1.0,
+          "diag_distance": null
+        },
+        {
+          "file": "doc0.mutate-5.json",
+          "class": "mutate",
+          "depth": 5,
+          "bytes": 13290,
+          "ok": false,
+          "covered": 13227,
+          "first_error": 4333,
+          "corruption_site": 2399,
+          "min_wall_ns": 13717042,
+          "min_cpu_ns": 9308000,
+          "coverage": 0.9942154072169681,
+          "diag_distance": 1934
+        },
+        {
+          "file": "doc0.mutate-20.json",
+          "class": "mutate",
+          "depth": 20,
+          "bytes": 13290,
+          "ok": false,
+          "covered": 13085,
+          "first_error": 7682,
+          "corruption_site": 830,
+          "min_wall_ns": 9738750,
+          "min_cpu_ns": 8256000,
+          "coverage": 0.9835473515248796,
+          "diag_distance": 6852
+        },
+        {
+          "file": "doc0.truncate-1.json",
+          "class": "truncate",
+          "depth": 1,
+          "bytes": 510,
+          "ok": false,
+          "covered": 492,
+          "first_error": 510,
+          "corruption_site": 509,
+          "min_wall_ns": 3176083,
+          "min_cpu_ns": 1092000,
+          "coverage": null,
+          "diag_distance": 1
+        },
+        {
+          "file": "doc0.truncate-5.json",
+          "class": "truncate",
+          "depth": 5,
+          "bytes": 10209,
+          "ok": false,
+          "covered": 10191,
+          "first_error": 10209,
+          "corruption_site": 10208,
+          "min_wall_ns": 8791000,
+          "min_cpu_ns": 7922000,
+          "coverage": null,
+          "diag_distance": 1
+        },
+        {
+          "file": "doc0.truncate-20.json",
+          "class": "truncate",
+          "depth": 20,
+          "bytes": 7780,
+          "ok": false,
+          "covered": 7762,
+          "first_error": 7780,
+          "corruption_site": 7779,
+          "min_wall_ns": 10138125,
+          "min_cpu_ns": 7269000,
+          "coverage": null,
+          "diag_distance": 1
+        },
+        {
+          "file": "doc0.unterminated-1.json",
+          "class": "unterminated",
+          "depth": 1,
+          "bytes": 13289,
+          "ok": false,
+          "covered": 13245,
+          "first_error": 2230,
+          "corruption_site": 2224,
+          "min_wall_ns": 10546375,
+          "min_cpu_ns": 7529000,
+          "coverage": 0.996023497514686,
+          "diag_distance": 6
+        },
+        {
+          "file": "doc0.unterminated-5.json",
+          "class": "unterminated",
+          "depth": 5,
+          "bytes": 13285,
+          "ok": false,
+          "covered": 13028,
+          "first_error": 4547,
+          "corruption_site": 4538,
+          "min_wall_ns": 8035166,
+          "min_cpu_ns": 7036000,
+          "coverage": 0.9706184977706642,
+          "diag_distance": 9
+        },
+        {
+          "file": "doc0.unterminated-20.json",
+          "class": "unterminated",
+          "depth": 20,
+          "bytes": 13273,
+          "ok": false,
+          "covered": 12468,
+          "first_error": 303,
+          "corruption_site": 286,
+          "min_wall_ns": 7898292,
+          "min_cpu_ns": 7259000,
+          "coverage": 0.938014938014938,
+          "diag_distance": 17
+        },
+        {
+          "file": "doc2.delete-1.json",
+          "class": "delete",
+          "depth": 1,
+          "bytes": 1506,
+          "ok": true,
+          "covered": 1506,
+          "first_error": null,
+          "corruption_site": 1381,
+          "min_wall_ns": 5193334,
+          "min_cpu_ns": 929000,
+          "coverage": 1.0,
+          "diag_distance": null
+        },
+        {
+          "file": "doc2.delete-5.json",
+          "class": "delete",
+          "depth": 5,
+          "bytes": 1502,
+          "ok": true,
+          "covered": 1502,
+          "first_error": null,
+          "corruption_site": 319,
+          "min_wall_ns": 793792,
+          "min_cpu_ns": 671000,
+          "coverage": 1.0,
+          "diag_distance": null
+        },
+        {
+          "file": "doc2.delete-20.json",
+          "class": "delete",
+          "depth": 20,
+          "bytes": 1487,
+          "ok": false,
+          "covered": 1419,
+          "first_error": 65,
+          "corruption_site": 64,
+          "min_wall_ns": 1429292,
+          "min_cpu_ns": 1159000,
+          "coverage": 0.9522136331693605,
+          "diag_distance": 1
+        },
+        {
+          "file": "doc2.insert-1.json",
+          "class": "insert",
+          "depth": 1,
+          "bytes": 1508,
+          "ok": false,
+          "covered": 1474,
+          "first_error": 515,
+          "corruption_site": 515,
+          "min_wall_ns": 1401334,
+          "min_cpu_ns": 1153000,
+          "coverage": 0.9657603222557906,
+          "diag_distance": 0
+        },
+        {
+          "file": "doc2.insert-5.json",
+          "class": "insert",
+          "depth": 5,
+          "bytes": 1512,
+          "ok": false,
+          "covered": 1400,
+          "first_error": 139,
+          "corruption_site": 139,
+          "min_wall_ns": 1412000,
+          "min_cpu_ns": 1238000,
+          "coverage": 0.9184268026219956,
+          "diag_distance": 0
+        },
+        {
+          "file": "doc2.insert-20.json",
+          "class": "insert",
+          "depth": 20,
+          "bytes": 1527,
+          "ok": false,
+          "covered": 1286,
+          "first_error": 3,
+          "corruption_site": 3,
+          "min_wall_ns": 2388250,
+          "min_cpu_ns": 1710000,
+          "coverage": 0.8418635170603674,
+          "diag_distance": 0
+        },
+        {
+          "file": "doc2.mutate-1.json",
+          "class": "mutate",
+          "depth": 1,
+          "bytes": 1507,
+          "ok": false,
+          "covered": 1468,
+          "first_error": 1042,
+          "corruption_site": 1042,
+          "min_wall_ns": 2698458,
+          "min_cpu_ns": 1686000,
+          "coverage": 0.9161290322580645,
+          "diag_distance": 0
+        },
+        {
+          "file": "doc2.mutate-5.json",
+          "class": "mutate",
+          "depth": 5,
+          "bytes": 1507,
+          "ok": false,
+          "covered": 1438,
+          "first_error": 1144,
+          "corruption_site": 933,
+          "min_wall_ns": 3564000,
+          "min_cpu_ns": 1981000,
+          "coverage": 0.8797909407665505,
+          "diag_distance": 211
+        },
+        {
+          "file": "doc2.mutate-20.json",
+          "class": "mutate",
+          "depth": 20,
+          "bytes": 1507,
+          "ok": false,
+          "covered": 1399,
+          "first_error": 68,
+          "corruption_site": 5,
+          "min_wall_ns": 1202292,
+          "min_cpu_ns": 970000,
+          "coverage": 0.9280958721704394,
+          "diag_distance": 63
+        },
+        {
+          "file": "doc2.truncate-1.json",
+          "class": "truncate",
+          "depth": 1,
+          "bytes": 657,
+          "ok": false,
+          "covered": 639,
+          "first_error": 657,
+          "corruption_site": 656,
+          "min_wall_ns": 2264084,
+          "min_cpu_ns": 1122000,
+          "coverage": null,
+          "diag_distance": 1
+        },
+        {
+          "file": "doc2.truncate-5.json",
+          "class": "truncate",
+          "depth": 5,
+          "bytes": 1091,
+          "ok": false,
+          "covered": 1060,
+          "first_error": 1091,
+          "corruption_site": 1090,
+          "min_wall_ns": 2104000,
+          "min_cpu_ns": 1558000,
+          "coverage": null,
+          "diag_distance": 1
+        },
+        {
+          "file": "doc2.truncate-20.json",
+          "class": "truncate",
+          "depth": 20,
+          "bytes": 666,
+          "ok": false,
+          "covered": 647,
+          "first_error": 666,
+          "corruption_site": 665,
+          "min_wall_ns": 3938500,
+          "min_cpu_ns": 2273000,
+          "coverage": null,
+          "diag_distance": 1
+        },
+        {
+          "file": "doc2.unterminated-1.json",
+          "class": "unterminated",
+          "depth": 1,
+          "bytes": 1506,
+          "ok": false,
+          "covered": 1466,
+          "first_error": 1227,
+          "corruption_site": 1216,
+          "min_wall_ns": 3832750,
+          "min_cpu_ns": 1921000,
+          "coverage": 0.8620689655172413,
+          "diag_distance": 11
+        },
+        {
+          "file": "doc2.unterminated-5.json",
+          "class": "unterminated",
+          "depth": 5,
+          "bytes": 1502,
+          "ok": false,
+          "covered": 1405,
+          "first_error": 113,
+          "corruption_site": 109,
+          "min_wall_ns": 1317750,
+          "min_cpu_ns": 1263000,
+          "coverage": 0.9303661162957645,
+          "diag_distance": 4
+        },
+        {
+          "file": "doc2.unterminated-20.json",
+          "class": "unterminated",
+          "depth": 20,
+          "bytes": 1490,
+          "ok": false,
+          "covered": 1040,
+          "first_error": 12,
+          "corruption_site": 9,
+          "min_wall_ns": 2791250,
+          "min_cpu_ns": 1886000,
+          "coverage": 0.6961512491559757,
+          "diag_distance": 3
+        }
+      ],
+      "case_count": 30,
+      "total_bytes": 198431,
+      "total_wall_ns": 174947336,
+      "total_cpu_ns": 130857000,
+      "maxrss_kb": 83888,
+      "total_ns": 130857000,
+      "ok_cases": 5,
+      "suffix_coverage_mean": 0.9472633979122751,
+      "diag_distance_mean_bytes": 1250.48,
+      "reported_error_cases": 25,
+      "bytes_per_second": 1516395.76025738,
+      "tokens_per_second": 138234.86706863216,
+      "wall_bytes_per_second": 1134232.7613379606,
+      "peak_rss_mb": 81.921875
+    }
+  },
+  "matrix": {
+    "rust": {
+      "status": "ok",
+      "runtime": "rust",
+      "version": "1.8.14",
+      "note": "measured by this harness (VM parse lane; process-CPU load)",
+      "load_json_ms": 0.186,
+      "json_tokens_per_second": 4206196.814313768,
+      "express_tokens_per_second": 2105355.1238565114
+    },
+    "python": {
+      "status": "ok",
+      "runtime": "python",
+      "version": "1.5.28.0",
+      "load_json_ms": 18.852334,
+      "json_tokens_per_second": 3846.8662718920714,
+      "express_tokens_per_second": 7767.750345973773,
+      "json_parse_ns": 10022183584,
+      "express_parse_ns": 2636928208
+    },
+    "ruby": {
+      "status": "ok",
+      "runtime": "ruby",
+      "version": "1.8.14.1",
+      "load_json_ms": 484.024,
+      "json_tokens_per_second": 9808.892727797756,
+      "express_tokens_per_second": 6508.297976654265,
+      "json_parse_ns": 3930515000,
+      "express_parse_ns": 3147213000
+    },
+    "typescript": {
+      "status": "skipped",
+      "runtime": "typescript",
+      "reason": "import parsanol: Cannot find package 'parsanol' imported from /Users/mulgogi/src/parsanol/worktrees/rs-1011/[eval1]"
+    },
+    "wasm": {
+      "status": "skipped",
+      "runtime": "wasm",
+      "reason": "module @parsanol/wasm not installed: Cannot find package '@parsanol/wasm' imported from /Users/mulgogi/src/parsanol/worktrees/rs-1011/[eval1]"
+    }
+  },
+  "metrics": {
+    "load.json_artifact.json.ms_per_kb": 0.020639791937581274,
+    "load.json_artifact.pargc.ms_per_kb": 0.010182209083579682,
+    "load.express_sized.json.ms_per_kb": 0.017857143494775556,
+    "load.express_sized.pargc.ms_per_kb": 0.001196433592212385,
+    "load.json_artifact.json.peak_rss_mb": 1.703125,
+    "load.express_sized.pargc.peak_rss_mb": 1.890625,
+    "parse.json_corpus.vm.tokens_per_second": 4206196.814313768,
+    "parse.json_corpus.vm.peak_rss_mb": 74.46875,
+    "parse.express_sized.vm.tokens_per_second": 2105355.1238565114,
+    "parse.express_sized.vm.peak_rss_mb": 67.765625,
+    "parse.state_atoms.counter.walker.tokens_per_second": 850243.7365378075,
+    "parse.state_atoms.stack.walker.tokens_per_second": 4806408.544726302,
+    "linearity.express_parse_full_over_half_ratio": 2.11545988258317,
+    "linearity.express_parse_us_per_byte_ratio": 1.0411193992978942,
+    "incremental.doc0.p50_us": 16.083,
+    "incremental.doc0.p95_us": 89.958,
+    "incremental.doc0.cpu_p50_us": 16.0,
+    "incremental.doc0.cpu_p95_us": 76.0,
+    "incremental.doc0.identity_failures": 0,
+    "incremental.doc3.p50_us": 102.625,
+    "incremental.doc3.p95_us": 813.583,
+    "incremental.doc3.cpu_p50_us": 99.0,
+    "incremental.doc3.cpu_p95_us": 424.0,
+    "incremental.doc3.identity_failures": 0,
+    "recovery.corrupted_json.suffix_coverage_mean": 0.9472633979122751,
+    "recovery.corrupted_json.diag_distance_mean_bytes": 1250.48,
+    "recovery.corrupted_json.bytes_per_second": 1516395.76025738,
+    "recovery.corrupted_json.tokens_per_second": 138234.86706863216
+  },
+  "budgets": {
+    "schema": "parsanol-bench-budgets/v1",
+    "file": "benchmarks/budgets.json",
+    "updated": "2026-12-18",
+    "ok": true,
+    "results": [
+      {
+        "metric": "load.json_artifact.json.ms_per_kb",
+        "direction": "max",
+        "limit": 0.25,
+        "measured": 0.020639791937581274,
+        "ok": true,
+        "headroom": 11.112525201612904,
+        "basis": "measured 0.0205 ms/KB (0.18 ms / 9,228 B); fixed-overhead-dominated small artifact, ~12x headroom"
+      },
+      {
+        "metric": "load.json_artifact.pargc.ms_per_kb",
+        "direction": "max",
+        "limit": 0.25,
+        "measured": 0.010182209083579682,
+        "ok": true,
+        "headroom": 23.552628800675677,
+        "basis": "measured 0.0098 ms/KB (packed 7,442 B); ~25x headroom"
+      },
+      {
+        "metric": "load.express_sized.json.ms_per_kb",
+        "direction": "max",
+        "limit": 0.25,
+        "measured": 0.017857143494775556,
+        "ok": true,
+        "headroom": 12.999999500095981,
+        "basis": "measured 0.0176 ms/KB (3.85 ms / 224,043 B); ~14x headroom"
+      },
+      {
+        "metric": "load.express_sized.pargc.ms_per_kb",
+        "direction": "max",
+        "limit": 0.05,
+        "measured": 0.001196433592212385,
+        "ok": true,
+        "headroom": 40.790869401737964,
+        "basis": "measured 0.00104 ms/KB (0.16 ms / 160,049 B); packed load ~48x headroom \u2014 the large-artifact linearity ceiling"
+      },
+      {
+        "metric": "load.json_artifact.json.peak_rss_mb",
+        "direction": "max",
+        "limit": 64.0,
+        "measured": 1.703125,
+        "ok": true,
+        "headroom": 36.57798165137615,
+        "basis": "measured 1.70 MB median; platform/allocator headroom"
+      },
+      {
+        "metric": "load.express_sized.pargc.peak_rss_mb",
+        "direction": "max",
+        "limit": 64.0,
+        "measured": 1.890625,
+        "ok": true,
+        "headroom": 32.85123966942149,
+        "basis": "measured 1.89 MB median; platform/allocator headroom"
+      },
+      {
+        "metric": "parse.json_corpus.vm.tokens_per_second",
+        "direction": "min",
+        "limit": 1000000.0,
+        "measured": 4206196.814313768,
+        "ok": true,
+        "headroom": 3.2061968143137687,
+        "basis": "measured 4,161,252 tokens/s (0.0207 us/byte CPU min); ~1/4 floor"
+      },
+      {
+        "metric": "parse.json_corpus.vm.peak_rss_mb",
+        "direction": "max",
+        "limit": 512.0,
+        "measured": 74.46875,
+        "ok": true,
+        "headroom": 5.875367184221569,
+        "basis": "measured 75.2 MB peak RSS for the 447 KB corpus; generous cross-platform ceiling"
+      },
+      {
+        "metric": "parse.express_sized.vm.tokens_per_second",
+        "direction": "min",
+        "limit": 500000.0,
+        "measured": 2105355.1238565114,
+        "ok": true,
+        "headroom": 3.210710247713023,
+        "basis": "measured 2,540,055 tokens/s (8.06 ms CPU for 113,793 B); ~1/5 floor"
+      },
+      {
+        "metric": "parse.express_sized.vm.peak_rss_mb",
+        "direction": "max",
+        "limit": 512.0,
+        "measured": 67.765625,
+        "ok": true,
+        "headroom": 6.55545307816463,
+        "basis": "measured 68.9 MB peak RSS; generous cross-platform ceiling"
+      },
+      {
+        "metric": "parse.state_atoms.counter.walker.tokens_per_second",
+        "direction": "min",
+        "limit": 200000.0,
+        "measured": 850243.7365378075,
+        "ok": true,
+        "headroom": 3.2512186826890375,
+        "basis": "measured 891,583 tokens/s (8.41 ms CPU for 88,890 B); ~1/4 floor"
+      },
+      {
+        "metric": "parse.state_atoms.stack.walker.tokens_per_second",
+        "direction": "min",
+        "limit": 1000000.0,
+        "measured": 4806408.544726302,
+        "ok": true,
+        "headroom": 3.8064085447263016,
+        "basis": "measured 4,787,234 tokens/s (0.75 ms CPU for 12,800 B); ~1/4 floor"
+      },
+      {
+        "metric": "linearity.express_parse_full_over_half_ratio",
+        "direction": "max",
+        "limit": 3.0,
+        "measured": 2.11545988258317,
+        "ok": true,
+        "headroom": 0.4181313598519889,
+        "basis": "measured 1.78 for 2.03x bytes; leak/regression ceiling catches super-linear (>3x) large-grammar parsing"
+      },
+      {
+        "metric": "linearity.express_parse_us_per_byte_ratio",
+        "direction": "max",
+        "limit": 2.0,
+        "measured": 1.0411193992978942,
+        "ok": true,
+        "headroom": 0.9210092534523435,
+        "basis": "measured 0.88 (full input is slightly cheaper per byte than half); ceiling catches per-byte blowup on the large grammar"
+      },
+      {
+        "metric": "incremental.doc0.cpu_p50_us",
+        "direction": "max",
+        "limit": 120.0,
+        "measured": 16.0,
+        "ok": true,
+        "headroom": 6.5,
+        "basis": "measured 16.0 us CPU p50; ~7x headroom (wall p50 15.6 us)"
+      },
+      {
+        "metric": "incremental.doc0.cpu_p95_us",
+        "direction": "max",
+        "limit": 800.0,
+        "measured": 76.0,
+        "ok": true,
+        "headroom": 9.526315789473685,
+        "basis": "measured 58.0 us CPU p95; ~13x headroom"
+      },
+      {
+        "metric": "incremental.doc0.identity_failures",
+        "direction": "max",
+        "limit": 0.0,
+        "measured": 0,
+        "ok": true,
+        "headroom": null,
+        "basis": "tree identity pinned at zero failures across all 200 steps"
+      },
+      {
+        "metric": "incremental.doc3.cpu_p50_us",
+        "direction": "max",
+        "limit": 600.0,
+        "measured": 99.0,
+        "ok": true,
+        "headroom": 5.0606060606060606,
+        "basis": "measured 97.0 us CPU p50; ~6x headroom (wall p50 100.5 us)"
+      },
+      {
+        "metric": "incremental.doc3.cpu_p95_us",
+        "direction": "max",
+        "limit": 3000.0,
+        "measured": 424.0,
+        "ok": true,
+        "headroom": 6.0754716981132075,
+        "basis": "measured 467 us CPU p95; ~6x headroom"
+      },
+      {
+        "metric": "incremental.doc3.identity_failures",
+        "direction": "max",
+        "limit": 0.0,
+        "measured": 0,
+        "ok": true,
+        "headroom": null,
+        "basis": "tree identity pinned at zero failures across all 200 steps"
+      },
+      {
+        "metric": "recovery.corrupted_json.suffix_coverage_mean",
+        "direction": "min",
+        "limit": 0.9,
+        "measured": 0.9472633979122751,
+        "ok": true,
+        "headroom": 0.05251488656919445,
+        "basis": "measured 94.7% on the doc0+doc2 subset (all classes/depths); 90% floor"
+      },
+      {
+        "metric": "recovery.corrupted_json.diag_distance_mean_bytes",
+        "direction": "max",
+        "limit": 5000.0,
+        "measured": 1250.48,
+        "ok": true,
+        "headroom": 2.9984645895975945,
+        "basis": "measured 1,250 B on reported-error subset cases; ~4x ceiling"
+      },
+      {
+        "metric": "recovery.corrupted_json.bytes_per_second",
+        "direction": "min",
+        "limit": 300000.0,
+        "measured": 1516395.76025738,
+        "ok": true,
+        "headroom": 4.054652534191267,
+        "basis": "measured 1.66 MB/s process-CPU recovery throughput; ~1/5 floor"
+      },
+      {
+        "metric": "recovery.corrupted_json.tokens_per_second",
+        "direction": "min",
+        "limit": 30000.0,
+        "measured": 138234.86706863216,
+        "ok": true,
+        "headroom": 3.6078289022877383,
+        "basis": "measured 150,889 tokens/s; ~1/5 floor"
+      }
+    ]
+  }
+}

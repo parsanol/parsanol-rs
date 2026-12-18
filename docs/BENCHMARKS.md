@@ -289,6 +289,24 @@ but parsanol-packed is now **below tree-sitter's verification-free
 0.055 ms and untouched). Receipt:
 [the load-lane cut](../benchmarks/sota/results/2026-12-16-load-lane-cut.md).
 
+## Operational receipts and linearity budgets (rs#1011)
+
+`benchmarks/receipts/run.py` is the one-command harness for operational
+receipts: artifact load (small JSON artifact + large synthetic
+EXPRESS-sized artifact, JSON and packed `.pargc`, fresh subprocesses with
+peak RSS and cold-start allocations), full parse (JSON corpus +
+EXPRESS-sized grammar), state-atom grammars, incremental edits, and error
+recovery. `benchmarks/budgets.json` pins the documented regression
+budgets (load ms/KB, tokens/s floors, incremental delta latency ceilings,
+large-grammar linearity); CI
+([`benchmark-receipts.yml`](../.github/workflows/benchmark-receipts.yml))
+fails on a budget regression and publishes the JSON receipt as the
+`benchmark-receipts` artifact. Dated summary:
+[the 2026-12-18 receipt](../benchmarks/sota/results/2026-12-18-benchmark-receipts.md).
+
+See [`benchmarks/receipts/README.md`](../benchmarks/receipts/README.md) for
+the lanes, fixture hashes, token definition and per-runtime matrix.
+
 ## Reproducing
 
 See [`benchmarks/sota/README.md`](../benchmarks/sota/README.md) — one
