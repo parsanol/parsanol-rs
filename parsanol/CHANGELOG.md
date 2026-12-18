@@ -109,6 +109,11 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.16 ([#1018](https://github.com/parsanol/parsanol-rs/pull/1018))
+- Structured parse diagnostics, rule paths, and cross-runtime parity ([#1010](https://github.com/parsanol/parsanol-rs/pull/1010)) ([#1023](https://github.com/parsanol/parsanol-rs/pull/1023))
+- Lazy repetition in the frontend + portable engine ([#641](https://github.com/parsanol/parsanol-rs/pull/641)) ([#1021](https://github.com/parsanol/parsanol-rs/pull/1021))
+- Unicode classes, word boundary, and lookbehind categories in the engine ([#642](https://github.com/parsanol/parsanol-rs/pull/642)) ([#1022](https://github.com/parsanol/parsanol-rs/pull/1022))
+- Lazy/skip metadata on the artifact load path + load-time budgets ([#1009](https://github.com/parsanol/parsanol-rs/pull/1009)) ([#1017](https://github.com/parsanol/parsanol-rs/pull/1017))
 - Structured parse diagnostics, rule paths, and cross-runtime parity ([#1010](https://github.com/parsanol/parsanol-rs/pull/1010)) ([#1023](https://github.com/parsanol/parsanol-rs/pull/1023))
 - Lazy repetition in the frontend + portable engine ([#641](https://github.com/parsanol/parsanol-rs/pull/641)) ([#1021](https://github.com/parsanol/parsanol-rs/pull/1021))
 - Unicode classes, word boundary, and lookbehind categories in the engine ([#642](https://github.com/parsanol/parsanol-rs/pull/642)) ([#1022](https://github.com/parsanol/parsanol-rs/pull/1022))
