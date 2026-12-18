@@ -162,7 +162,7 @@ metadata, so stripping a sealed EXPRESS-sized artifact is a load plus a
 serialization, not a full metadata parse.
 
 Documented cold-load ceilings (release; `parsanol/tests/parg_load_budget.rs`
-scales them ×50 for debug builds): JSON `2.0 ms floor + 0.02 ms/KB`,
+scales them ×200 for debug builds): JSON `2.0 ms floor + 0.02 ms/KB`,
 packed `.pargc` `0.5 ms floor + 0.002 ms/KB`. The EXPRESS-sized
 measurements, the small/medium/express bench (`benches/artifact-load.rs`)
 and the probe (`parsanol/examples/artifact_load_probe.rs`) are in

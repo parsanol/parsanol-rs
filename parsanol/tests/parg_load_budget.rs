@@ -423,11 +423,10 @@ fn express_sized_load_stays_within_budget() {
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     assert!(artifact.metadata_skipped());
     let bytes = fx.sealed_text.len() as f64;
-    // Debug builds pay unoptimised serde/alloc costs; the Windows
-    // debug leg is the slowest (24.5 ms measured on the packed EXPRESS
-    // load vs 15.1 ms at ×20) — x50 keeps this a catastrophic-regression
-    // gate only.
-    let scale = if cfg!(debug_assertions) { 50.0 } else { 1.0 };
+    // Debug builds pay unoptimised serde/alloc costs; debug legs vary widely
+    // (Windows 24.5 ms, macos-15-intel 38.3 ms on the packed EXPRESS load
+    // in debug) — x200 keeps this a catastrophic-regression gate only.
+    let scale = if cfg!(debug_assertions) { 200.0 } else { 1.0 };
     let budget_ms = scale * (LOAD_FLOOR_MS + LOAD_MS_PER_KB * bytes / 1024.0);
     assert!(
         elapsed_ms <= budget_ms,
