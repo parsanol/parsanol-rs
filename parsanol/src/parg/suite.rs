@@ -723,7 +723,8 @@ impl PargArtifact {
                                 continue;
                             }
                             match grammar.get_atom(idx) {
-                                Some(Atom::Repetition { atom, max, .. }) => {
+                                Some(Atom::Repetition { atom, max, .. })
+                                | Some(Atom::LazyRepetition { atom, max, .. }) => {
                                     // substantial when the body anchors at
                                     // fixed literals (":" "," "\"") and is not a
                                     // char matcher: a bare class run (`*digit`),
@@ -757,6 +758,7 @@ impl PargArtifact {
                                                 .iter()
                                                 .any(|&a| anchors_iteration(grammar, a, seen)),
                                             Some(Atom::Repetition { atom, .. })
+                                            | Some(Atom::LazyRepetition { atom, .. })
                                             | Some(Atom::Ignore { atom })
                                             | Some(Atom::Trivia { atom })
                                             | Some(Atom::Capture { atom, .. })
@@ -790,6 +792,7 @@ impl PargArtifact {
                                                 .iter()
                                                 .any(|&a| char_matcher_body(grammar, a, seen)),
                                             Some(Atom::Repetition { atom, .. })
+                                            | Some(Atom::LazyRepetition { atom, .. })
                                             | Some(Atom::Ignore { atom })
                                             | Some(Atom::Trivia { atom })
                                             | Some(Atom::Capture { atom, .. })

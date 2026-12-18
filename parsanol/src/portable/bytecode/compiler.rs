@@ -13,6 +13,15 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// Placeholder for forward references (will be patched later)
 const PLACEHOLDER_OFFSET: i32 = 0;
 
+/// A sequence element's lazy-repetition spine (parsanol-ruby#641).
+struct LazySpineInfo {
+    body: usize,
+    min: usize,
+    max: Option<usize>,
+    maybe: bool,
+    names: Vec<String>,
+}
+
 /// Compiler state
 #[derive(Debug)]
 struct CompilerState {
@@ -392,6 +401,7 @@ impl Compiler {
                 let n = self.lr_states(*atom, &inner_follow, in_progress)?;
                 Ok(n)
             }
+            Atom::LazyRepetition { .. } => Err("a lazy repetition"),
             Atom::Named { atom, .. }
             | Atom::Capture { atom, .. }
             | Atom::Scope { atom }
@@ -874,6 +884,21 @@ impl Compiler {
                 self.repetition_depth -= 1;
                 result
             }
+            Atom::LazyRepetition {
+                atom,
+                min,
+                max,
+                tag,
+            } => {
+                // Standalone lazy repetition: the minimal match is exactly
+                // `min` iterations — the greedy compiler with max = min
+                // delivers the same value shape and failure behavior.
+                let _ = max;
+                self.repetition_depth += 1;
+                let result = self.compile_repetition(atom, min, Some(min), tag);
+                self.repetition_depth -= 1;
+                result
+            }
             Atom::Named { name, atom } => self.compile_named(&name, atom),
             Atom::Entity { atom } => self.compile_reference(atom),
             Atom::Lookahead { atom, positive } => self.compile_lookahead(atom, positive),
@@ -998,6 +1023,16 @@ impl Compiler {
     fn compile_sequence(&mut self, atoms: &[usize]) -> Result<usize, CompileError> {
         let entry = self.program.instruction_count();
 
+        // Lazy repetition (parsanol-ruby#641): a sequence containing a
+        // lazy-spine element takes the continuation-backtracking
+        // lowering.
+        if atoms
+            .iter()
+            .any(|&atom_idx| self.lazy_spine_info(atom_idx).is_some())
+        {
+            return self.compile_lazy_sequence(atoms);
+        }
+
         // Each child pushes one value; fold them into a :sequence-tagged
         // envelope exactly like the tree-walker's parse_sequence.
         for &atom_idx in atoms {
@@ -1007,6 +1042,106 @@ impl Compiler {
             .add_instruction(Instruction::build_seq(atoms.len() as u32));
 
         Ok(entry)
+    }
+
+    /// Resolve an element's lazy-repetition spine (parsanol-ruby#641):
+    /// walk Entity/Named wrappers to an Atom::LazyRepetition.
+    fn lazy_spine_info(&self, atom_idx: usize) -> Option<LazySpineInfo> {
+        let mut idx = atom_idx;
+        let mut names: Vec<String> = Vec::new();
+        for _ in 0..64 {
+            match self.grammar.get_atom(idx)? {
+                Atom::Entity { atom } => idx = *atom,
+                Atom::Named { name, atom } => {
+                    names.push(name.clone());
+                    idx = *atom;
+                }
+                Atom::LazyRepetition {
+                    atom,
+                    min,
+                    max,
+                    tag,
+                } => {
+                    return Some(LazySpineInfo {
+                        body: *atom,
+                        min: *min,
+                        max: *max,
+                        maybe: *tag == RepetitionTag::Maybe,
+                        names,
+                    });
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Compile a sequence containing lazy repetitions: each lazy element
+    /// compiles to a minimal-first loop whose Choice keeps the
+    /// continuation reachable for expansion. Body blocks are emitted
+    /// after the sequence tail and jumped over.
+    fn compile_lazy_sequence(&mut self, atoms: &[usize]) -> Result<usize, CompileError> {
+        let entry = self.program.instruction_count();
+        self.program
+            .add_instruction(Instruction::lazy_epoch_begin());
+        let mut bodies: Vec<(usize, usize)> = Vec::new();
+        for &atom_idx in atoms {
+            if let Some(spine) = self.lazy_spine_info(atom_idx) {
+                // The VM program itself is prefix-semantics (callers apply
+                // full consumption through end_pos); check_full stays false.
+                self.compile_lazy_element(&spine, false, &mut bodies)?;
+            } else {
+                self.compile_atom(atom_idx)?;
+            }
+        }
+        self.program
+            .add_instruction(Instruction::build_seq(atoms.len() as u32));
+        self.program.add_instruction(Instruction::lazy_epoch_end());
+        let skip = self
+            .program
+            .add_instruction(Instruction::jump(PLACEHOLDER_OFFSET));
+        for (choice_idx, body) in bodies {
+            let body_pc = self.program.instruction_count();
+            let choice_offset = (body_pc as i32) - (choice_idx as i32 + 1);
+            self.program
+                .set_instruction(choice_idx, Instruction::lazy_rep_choice(choice_offset));
+            self.compile_atom(body)?;
+            self.program.add_instruction(Instruction::lazy_rep_count());
+            let jump_idx = self.program.instruction_count();
+            let back_offset = (choice_idx as i32) - (jump_idx as i32 + 1);
+            self.program.add_instruction(Instruction::jump(back_offset));
+        }
+        let end_pc = self.program.instruction_count();
+        let skip_offset = (end_pc as i32) - (skip as i32 + 1);
+        self.program
+            .set_instruction(skip, Instruction::jump(skip_offset));
+        Ok(entry)
+    }
+
+    fn compile_lazy_element(
+        &mut self,
+        spine: &LazySpineInfo,
+        check_full: bool,
+        bodies: &mut Vec<(usize, usize)>,
+    ) -> Result<(), CompileError> {
+        self.program
+            .add_instruction(Instruction::lazy_rep_init(spine.max, spine.min));
+        for _ in 0..spine.min {
+            self.compile_atom(spine.body)?;
+            self.program.add_instruction(Instruction::lazy_rep_count());
+        }
+        let choice_idx = self
+            .program
+            .add_instruction(Instruction::lazy_rep_choice(PLACEHOLDER_OFFSET));
+        self.program
+            .add_instruction(Instruction::lazy_rep_exit(spine.maybe, check_full));
+        for name in spine.names.iter().rev() {
+            let name_idx = self.program.add_string(name);
+            self.program
+                .add_instruction(Instruction::build_hash(name_idx));
+        }
+        bodies.push((choice_idx, spine.body));
+        Ok(())
     }
 
     /// Conservative first-byte analysis for dispatch compilation.
@@ -1045,7 +1180,7 @@ impl Compiler {
                 }
                 Some((union, all_non_nullable))
             }
-            Atom::Repetition { atom, min, .. } => {
+            Atom::Repetition { atom, min, .. } | Atom::LazyRepetition { atom, min, .. } => {
                 let (set, non_nullable) = self.provable_first_set(*atom, visited)?;
                 Some((set, non_nullable && *min >= 1))
             }

@@ -55,7 +55,7 @@ impl FixedLenAnalysis {
             Atom::Re { .. } => PatternLength::Variable,
             Atom::Sequence { .. } => PatternLength::Variable,
             Atom::Alternative { .. } => PatternLength::Variable,
-            Atom::Repetition { .. } => PatternLength::Variable,
+            Atom::Repetition { .. } | Atom::LazyRepetition { .. } => PatternLength::Variable,
 
             // Patterns that don't consume input
             Atom::Lookahead { .. }
@@ -125,7 +125,9 @@ impl NullableAnalysis {
             | Atom::Constant { .. }
             | Atom::Lookbehind { .. }
             | Atom::WordBoundary { .. } => PatternNullability::Nullable,
-            Atom::Repetition { min: 0, .. } => PatternNullability::Nullable,
+            Atom::Repetition { min: 0, .. } | Atom::LazyRepetition { min: 0, .. } => {
+                PatternNullability::Nullable
+            }
             Atom::Str { pattern } if pattern.is_empty() => PatternNullability::Nullable,
 
             // Never nullable (cannot match empty)
@@ -133,7 +135,9 @@ impl NullableAnalysis {
             Atom::Re { .. } => PatternNullability::NotNullable,
             Atom::Sequence { .. } => PatternNullability::NotNullable,
             Atom::Alternative { .. } => PatternNullability::NotNullable,
-            Atom::Repetition { .. } => PatternNullability::NotNullable,
+            Atom::Repetition { .. } | Atom::LazyRepetition { .. } => {
+                PatternNullability::NotNullable
+            }
             Atom::Named { .. } => PatternNullability::NotNullable,
             Atom::Ignore { .. } | Atom::Trivia { .. } | Atom::TriviaCapture { .. } => {
                 PatternNullability::NotNullable
@@ -218,7 +222,7 @@ impl FirstSetAnalysis {
             },
 
             // Repetition: nullable, first set is inner's first set
-            Atom::Repetition { .. } => FirstSetAnalysis {
+            Atom::Repetition { .. } | Atom::LazyRepetition { .. } => FirstSetAnalysis {
                 charset: vec![],
                 nullable: false,
             },

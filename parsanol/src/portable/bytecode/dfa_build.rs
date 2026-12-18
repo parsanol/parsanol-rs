@@ -165,6 +165,7 @@ fn thompson(
             }
             Some((s, a))
         }
+        Atom::LazyRepetition { .. } => None,
         Atom::Repetition {
             atom: body,
             min,

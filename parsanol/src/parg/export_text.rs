@@ -434,7 +434,7 @@ impl<'a> TextRenderer<'a> {
                     }
                     Ok(())
                 }
-                "rep" | "opt" | "pred" | "cap" => {
+                "rep" | "opt" | "lazy_rep" | "lazy_opt" | "pred" | "cap" => {
                     if let Some(child) = node.child.as_deref() {
                         walk(child, renderer)?;
                     }
@@ -596,6 +596,11 @@ impl<'a> TextRenderer<'a> {
                     .ok_or_else(|| self.fail("an optional without a body"))?;
                 self.optional(child)
             }
+            "lazy_rep" | "lazy_opt" => Err(self.fail(&format!(
+                "a lazy repetition has no {} equivalent (its semantics depend \
+                 on the enclosing sequence's continuation)",
+                self.format.label(),
+            ))),
             "pred" => Err(self.fail(&format!(
                 "{} has no {} equivalent (only a negative lookahead directly in front \
                  of a character match, inside a sequence, lowers — to the exact class \
@@ -995,7 +1000,9 @@ fn element_name(node: &Node) -> String {
         "seq" => "a sequence".to_string(),
         "alt" => "an alternation".to_string(),
         "rep" => "a repetition".to_string(),
+        "lazy_rep" => "a lazy repetition".to_string(),
         "opt" => "an optional".to_string(),
+        "lazy_opt" => "a lazy optional".to_string(),
         "lit" => format!("a literal ({:?})", node.text.clone().unwrap_or_default()),
         "class" => "a character class".to_string(),
         other => format!("a {other} node"),

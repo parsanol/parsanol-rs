@@ -288,7 +288,7 @@ fn collect_tables(node: &Node, referenced: &mut Vec<String>) {
                 collect_tables(child, referenced);
             }
         }
-        "rep" | "opt" | "cap" | "pred" => {
+        "rep" | "opt" | "lazy_rep" | "lazy_opt" | "cap" | "pred" => {
             if let Some(child) = node.child.as_deref() {
                 collect_tables(child, referenced);
             }

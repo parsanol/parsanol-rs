@@ -56,6 +56,7 @@ fn dependence_closure_until(
         match atom {
             Atom::Sequence { atoms } | Atom::Alternative { atoms } => children.extend(atoms),
             Atom::Repetition { atom, .. }
+            | Atom::LazyRepetition { atom, .. }
             | Atom::Named { atom, .. }
             | Atom::Entity { atom }
             | Atom::Lookahead { atom, .. }

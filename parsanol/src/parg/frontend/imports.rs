@@ -228,8 +228,8 @@ fn copy(node: &Node, prefix: &str) -> Node {
             ),
             ..Node::default()
         },
-        "rep" => Node {
-            kind: "rep".to_string(),
+        "rep" | "lazy_rep" => Node {
+            kind: node.kind.clone(),
             child: Some(Box::new(copy(
                 node.child.as_deref().expect("rep child"),
                 prefix,
@@ -238,8 +238,8 @@ fn copy(node: &Node, prefix: &str) -> Node {
             max: node.max,
             ..Node::default()
         },
-        "opt" => Node {
-            kind: "opt".to_string(),
+        "opt" | "lazy_opt" => Node {
+            kind: node.kind.clone(),
             child: Some(Box::new(copy(
                 node.child.as_deref().expect("opt child"),
                 prefix,

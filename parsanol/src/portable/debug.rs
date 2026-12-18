@@ -246,6 +246,14 @@ impl<'a> GrammarVisualizer<'a> {
                     .unwrap_or_else(|| "∞".to_string());
                 format!("rep({}..{})", min, max_str)
             }
+            Atom::LazyRepetition {
+                atom: _, min, max, ..
+            } => {
+                let max_str = max
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "∞".to_string());
+                format!("lazy_rep({}..{})", min, max_str)
+            }
             Atom::Named { name, .. } => format!("named({:?})", name),
             Atom::Entity { .. } => "entity".to_string(),
             Atom::Lookahead { positive, .. } => {
