@@ -58,6 +58,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
+#[cfg(unix)]
 fn cpu_ms() -> f64 {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe {
@@ -66,6 +67,19 @@ fn cpu_ms() -> f64 {
     let sec = usage.ru_utime.tv_sec as f64 + usage.ru_stime.tv_sec as f64;
     let usec = usage.ru_utime.tv_usec as f64 + usage.ru_stime.tv_usec as f64;
     sec * 1000.0 + usec / 1000.0
+}
+
+/// Windows has no `getrusage`: fall back to monotonic elapsed time from
+/// the probe's first call (the CPU comparator degrades to wall time).
+#[cfg(not(unix))]
+fn cpu_ms() -> f64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+        * 1000.0
 }
 
 struct Sample {

@@ -10,9 +10,9 @@
 //!
 //! This module gives the runtime load path two ways out:
 //!
-//! - **Skip at load.** [`SkippingEnvelope`] deserializes the envelope
+//! - **Skip at load.** `SkippingEnvelope` deserializes the envelope
 //!   into a `serde_json::Value` without building trees for those four
-//!   members: their text is kept verbatim ([`SkippedMetadata`], one raw
+//!   members: their text is kept verbatim (`SkippedMetadata`, one raw
 //!   JSON slice each) and decoded only if a metadata accessor, the
 //!   whole-envelope door, or an explicit materialization asks. A load
 //!   that never reads them never decodes them.
@@ -23,7 +23,7 @@
 //!   JSON text is re-sealed with the byte tier (the same zero-hole
 //!   protocol as the Ruby compiler's `Compiler.seal_json`), so the
 //!   stripped runtime artifact loads on the fast sealed path; the
-//!   in-memory [`PargArtifact::metadata_stripped_envelope`] carries the
+//!   in-memory [`crate::parg::PargArtifact::metadata_stripped_envelope`] carries the
 //!   canonical checksum alone. `semantics_hash` (and `source_hash`, the
 //!   bindings pairing pin) stay: stripping is a representation change,
 //!   not a grammar change. [`lint_sidecar_json`] emits the companion
@@ -287,7 +287,7 @@ impl super::PargArtifact {
 
     /// Remove compile-time metadata from a verified JSON artifact and
     /// return the stripped runtime artifact text. The input must verify
-    /// through [`PargArtifact::from_json`]'s tiers; the canonical
+    /// through [`Self::from_json`]'s tiers; the canonical
     /// `checksum` is re-derived over the runtime payload and the text is
     /// re-sealed with the byte tier (the same `Compiler.seal_json`
     /// protocol as parsanol-ruby#650's `parg compile --lint-sidecar`),
