@@ -48,6 +48,9 @@ impl Server {
                 column,
                 expected,
                 ranked,
+                code,
+                rule_path,
+                ..
             }) => {
                 let mut message = format!("grammar does not parse at line {line}, column {column}");
                 if !expected.is_empty() {
@@ -75,6 +78,10 @@ impl Server {
                         })
                     });
                 let mut parsanol_field = json!({
+                    "code": code,
+                    "line": line,
+                    "column": column,
+                    "rule_path": rule_path,
                     "expected": expected,
                     "ranked": ranked.iter().map(|(pos, labels)| json!({
                         "offset": pos,
@@ -88,6 +95,7 @@ impl Server {
                     "range": rules::range_of(text, offset, offset),
                     "severity": 1,
                     "source": "parsanol",
+                    "code": code,
                     "message": message,
                     "parsanol": parsanol_field,
                 }));

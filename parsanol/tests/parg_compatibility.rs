@@ -459,6 +459,7 @@ fn c_deepest_reporter_is_additive_and_validates_reporter() {
 fn explicit_call_budget_is_finite_typed_and_local_to_one_parse() {
     use parsanol::portable::parser::FailureReporter;
     let artifact = PargArtifact::from_json(&artifact("a")).unwrap();
+    #[allow(clippy::result_large_err)]
     let parse = |depth| {
         artifact.parse_shape_with_call_depth(
             "main",

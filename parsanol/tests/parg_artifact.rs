@@ -3,6 +3,8 @@
 //! (`Parsanol::PARG`). If Rust can verify its checksum, extract the grammar
 //! and parse with it, Ruby and Rust agree on the artifact contract.
 
+#![allow(clippy::result_large_err)] // PargError's structured diagnostic fields exceed the lint budget (rs#1010)
+
 use parsanol::parg::{canonical_json, PargError};
 use parsanol::portable::{AstArena, PortableParser};
 use parsanol::PargArtifact;

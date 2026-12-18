@@ -467,6 +467,10 @@ pub struct Grammar {
     pub no_cache: Vec<bool>,
 }
 
+/// A grammar plus its optional rule-name side table (`rule_names`,
+/// rs#1010; `None` when the wire carries no table).
+pub type GrammarWithRuleNames = (Grammar, Option<Vec<Option<String>>>);
+
 impl Grammar {
     /// Create a new empty grammar
     #[inline]
@@ -566,10 +570,47 @@ impl Grammar {
     /// Deserialize from JSON and optimize
     #[inline]
     pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
-        let mut grammar: Grammar = serde_json::from_str(s)?;
-        grammar.optimize();
+        Ok(Self::from_json_with_rule_names(s)?.0)
+    }
+
+    /// Deserialize from JSON and optimize, also extracting the optional
+    /// `rule_names` side table (`{"rule_names": {"<atom id>": "<rule
+    /// name>"}}`, rs#1010) and remapping its indices through the
+    /// optimizer's atom compaction. Returns `None` when the wire
+    /// carries no table; the grammar itself parses identically either
+    /// way.
+    pub fn from_json_with_rule_names(s: &str) -> Result<GrammarWithRuleNames, serde_json::Error> {
+        if !s.contains("\"rule_names\"") {
+            let mut grammar: Grammar = serde_json::from_str(s)?;
+            grammar.optimize();
+            grammar.compute_no_cache();
+            return Ok((grammar, None));
+        }
+        let value: serde_json::Value = serde_json::from_str(s)?;
+        let raw_names: Vec<(usize, String)> = value
+            .get("rule_names")
+            .and_then(serde_json::Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(key, name)| {
+                        Some((key.parse::<usize>().ok()?, name.as_str()?.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut grammar: Grammar = serde_json::from_value(value)?;
+        let remap = grammar.optimize_with_remap();
         grammar.compute_no_cache();
-        Ok(grammar)
+        let mut table = vec![None; grammar.atoms.len()];
+        for (old, name) in raw_names {
+            if let Some(&new) = remap.get(old) {
+                if new < table.len() && new != usize::MAX {
+                    table[new] = Some(name);
+                }
+            }
+        }
+        let has_names = table.iter().any(Option::is_some);
+        Ok((grammar, has_names.then_some(table)))
     }
 
     /// Analyze the grammar for optimization opportunities
@@ -872,6 +913,16 @@ impl Grammar {
     /// - Fewer arena allocations during parsing
     /// - Less memory overall
     pub fn optimize(&mut self) {
+        let _ = self.optimize_with_remap();
+    }
+
+    /// [`Self::optimize`] returning the old-atom-id → new-atom-id remap
+    /// (unreachable/compacted atoms map to `usize::MAX`). Used by
+    /// [`Self::from_json_with_rule_names`] to keep external atom-id
+    /// tables aligned across compaction. The returned vector covers
+    /// every atom id present after the merge step (which may exceed
+    /// the input atom count by the appended merged literals).
+    pub(crate) fn optimize_with_remap(&mut self) -> Vec<usize> {
         // Phase 1: For each Sequence, merge adjacent Re/Str runs. The merged
         // pattern is appended as a NEW atom and only this sequence's children
         // are rewritten to point at it — the original atoms are never
@@ -960,7 +1011,7 @@ impl Grammar {
         }
 
         // Phase 2: Compact — remove unreferenced atoms and remap indices.
-        self.compact_atoms();
+        self.compact_atoms_with_remap()
     }
 
     /// Remove unreferenced atoms from the grammar and remap all indices.
@@ -971,7 +1022,9 @@ impl Grammar {
     /// 2. Builds a remap table (old_idx → new_idx)
     /// 3. Rewrites all atom references using the remap table
     /// 4. Removes dead atoms from self.atoms
-    fn compact_atoms(&mut self) {
+    ///
+    /// Returns the old→new remap (`usize::MAX` for removed atoms).
+    fn compact_atoms_with_remap(&mut self) -> Vec<usize> {
         let n = self.atoms.len();
 
         // Step 1: Mark reachable atoms
@@ -1023,7 +1076,7 @@ impl Grammar {
         }
 
         // Step 2: Build remap table
-        let mut remap = vec![0usize; n];
+        let mut remap = vec![usize::MAX; n];
         let mut new_idx = 0;
         for old_idx in 0..n {
             if reachable[old_idx] {
@@ -1034,7 +1087,7 @@ impl Grammar {
 
         // If everything is reachable, no compaction needed
         if new_idx == n {
-            return;
+            return remap;
         }
 
         // Step 3: Rewrite all references
@@ -1104,6 +1157,7 @@ impl Grammar {
             }
         }
         self.atoms.truncate(write);
+        remap
     }
 }
 
@@ -1567,6 +1621,27 @@ mod tests {
         assert_eq!(analysis.total_atoms, 2);
         assert!(analysis.has_repetitions);
         assert!(!analysis.has_lookaheads);
+    }
+
+    #[test]
+    fn from_json_with_rule_names_remaps_through_optimization() {
+        let json = r#"{"atoms":[{"Str":{"pattern":"a"}},{"Str":{"pattern":"b"}},{"Sequence":{"atoms":[0,1]}},{"Str":{"pattern":"dead"}}],"root":2,"rule_names":{"2":"root","3":"dead","0":"left"}}"#;
+        let (grammar, table) = Grammar::from_json_with_rule_names(json).unwrap();
+        // Optimize merges "a"+"b" into an appended atom and compacts the
+        // unreached old atoms: old sequence 2 becomes root 0.
+        assert_eq!(grammar.root, 0);
+        assert_eq!(grammar.atoms.len(), 2);
+        let table = table.expect("rule_names table");
+        assert_eq!(table.len(), 2);
+        assert_eq!(table[0].as_deref(), Some("root"));
+        assert_eq!(table[1], None);
+
+        let plain = Grammar::from_json(
+            r#"{"atoms":[{"Str":{"pattern":"a"}},{"Str":{"pattern":"b"}},{"Sequence":{"atoms":[0,1]}},{"Str":{"pattern":"dead"}}],"root":2}"#,
+        )
+        .unwrap();
+        assert_eq!(plain.root, grammar.root);
+        assert_eq!(plain.atoms.len(), grammar.atoms.len());
     }
 }
 

@@ -690,6 +690,7 @@ enum Outcome {
     Failed {
         offset: usize,
         ranked: Vec<(usize, Vec<String>)>,
+        diagnostic: crate::portable::diagnostic::ParseDiagnostic,
     },
 }
 
@@ -711,20 +712,33 @@ fn execute_inner(text: &str, input: &str, collect: bool) -> Result<Outcome, Stri
             Ok(value) => serde_json::to_string(&value)
                 .map(Outcome::Shape)
                 .map_err(|e| e.to_string()),
-            Err(crate::parg::PargError::ParseWire { offset, ranked, .. }) => {
-                Ok(Outcome::Failed { offset, ranked })
+            Err(error @ crate::parg::PargError::ParseWire { .. }) => {
+                let ranked = match &error {
+                    crate::parg::PargError::ParseWire { ranked, .. } => ranked.clone(),
+                    _ => Vec::new(),
+                };
+                let diagnostic = error
+                    .diagnostic()
+                    .expect("a ParseWire error carries a diagnostic");
+                Ok(Outcome::Failed {
+                    offset: diagnostic.offset,
+                    ranked,
+                    diagnostic,
+                })
             }
             Err(e) => Err(e.to_string()),
         };
     }
 
-    let grammar: Grammar = serde_json::from_value(probe).map_err(|e| e.to_string())?;
+    let grammar: Grammar = serde_json::from_value(probe.clone()).map_err(|e| e.to_string())?;
     let analysis = std::sync::Arc::new(crate::portable::parser_analysis::ParserAnalysis::compute(
         &grammar,
     ));
+    let rule_names = rule_names_from_value(&probe, grammar.atoms.len());
     let prepared = PreparedPargGrammar {
         grammar: Box::new(grammar),
         analysis,
+        rule_names,
     };
     parse_prepared_inner(&prepared, input, collect)
 }
@@ -740,6 +754,9 @@ fn parse_prepared_inner(
     let mut arena = AstArena::for_input(input.len().max(1 << 12));
     let mut parser =
         PortableParser::with_analysis(&prepared.grammar, input, &mut arena, &prepared.analysis);
+    if let Some(table) = &prepared.rule_names {
+        parser.set_rule_names(table.clone());
+    }
     if collect {
         // The failure-wire entry point only ever runs a failing parse:
         // one collecting derivation instead of the light pass plus the
@@ -760,14 +777,18 @@ fn parse_prepared_inner(
             parser.call_depth_limit_hit(),
         )
         .to_string()),
-        Err(_) => {
-            let offset = parser.failure_wire().map_or(0, |(o, _)| o);
+        Err(error) => {
+            let diagnostic = parser.structured_diagnostic(&error);
             let ranked = parser
                 .failure_ranks()
                 .iter()
                 .map(|(p, labels)| (*p, labels.clone()))
                 .collect();
-            Ok(Outcome::Failed { offset, ranked })
+            Ok(Outcome::Failed {
+                offset: diagnostic.offset,
+                ranked,
+                diagnostic,
+            })
         }
     }
 }
@@ -794,6 +815,28 @@ fn run(
 pub struct PreparedPargGrammar {
     grammar: Box<Grammar>,
     analysis: std::sync::Arc<crate::portable::parser_analysis::ParserAnalysis>,
+    rule_names: Option<std::sync::Arc<Vec<Option<String>>>>,
+}
+
+/// Read an optional `rule_names` object (rs#1010) from a grammar wire
+/// value: keys are atom ids, values rule names.
+fn rule_names_from_value(
+    value: &serde_json::Value,
+    atom_count: usize,
+) -> Option<std::sync::Arc<Vec<Option<String>>>> {
+    let map = value.get("rule_names")?.as_object()?;
+    if map.is_empty() {
+        return None;
+    }
+    let mut table = vec![None; atom_count];
+    for (key, name) in map {
+        let index: usize = key.parse().ok()?;
+        let name = name.as_str()?.to_string();
+        if index < table.len() {
+            table[index] = Some(name);
+        }
+    }
+    Some(std::sync::Arc::new(table))
 }
 
 impl PreparedPargGrammar {
@@ -805,13 +848,15 @@ impl PreparedPargGrammar {
         if value.get("entries").is_some() {
             return Err("expected a portable grammar, got an artifact envelope".into());
         }
-        let grammar: Grammar = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        let grammar: Grammar = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+        let rule_names = rule_names_from_value(&value, grammar.atoms.len());
         let analysis = std::sync::Arc::new(
             crate::portable::parser_analysis::ParserAnalysis::compute(&grammar),
         );
         Ok(Self {
             grammar: Box::new(grammar),
             analysis,
+            rule_names,
         })
     }
 
@@ -823,12 +868,14 @@ impl PreparedPargGrammar {
         entry: &str,
     ) -> Result<Self, String> {
         let grammar = artifact.grammar(entry).map_err(|e| e.to_string())?;
+        let rule_names = artifact.rule_name_table(entry);
         let analysis = std::sync::Arc::new(
             crate::portable::parser_analysis::ParserAnalysis::compute(&grammar),
         );
         Ok(Self {
             grammar: Box::new(grammar),
             analysis,
+            rule_names,
         })
     }
 }
@@ -858,13 +905,32 @@ fn finish_shape(result: Result<Outcome, String>) -> *mut c_char {
     }
 }
 
-/// The failure-wire half of the result protocol: `{offset, ranked}` on
-/// rejection, NULL on success and on error.
+/// The failure-wire half of the result protocol: `{offset, ranked}` plus
+/// the structured diagnostic fields (`code`, `line`, `column`,
+/// `expected`, `rule_path`, `message`, `severity`) on rejection, NULL
+/// on success and on error.
 fn finish_wire(result: Result<Outcome, String>) -> *mut c_char {
     match result {
-        Ok(Outcome::Failed { offset, ranked }) => {
+        Ok(Outcome::Failed {
+            offset,
+            ranked,
+            diagnostic,
+        }) => {
             c_set_error("");
-            to_c(serde_json::json!({ "offset": offset, "ranked": ranked }).to_string())
+            to_c(
+                serde_json::json!({
+                    "offset": offset,
+                    "ranked": ranked,
+                    "code": diagnostic.code,
+                    "line": diagnostic.line,
+                    "column": diagnostic.column,
+                    "expected": diagnostic.expected,
+                    "rule_path": diagnostic.rule_path,
+                    "message": diagnostic.message,
+                    "severity": diagnostic.severity,
+                })
+                .to_string(),
+            )
         }
         Ok(_) => {
             c_set_error("");
@@ -1173,8 +1239,25 @@ fn compatibility_envelope(
 ) -> Result<serde_json::Value, String> {
     match artifact.parse_shape_with_reporter(entry, input, compatibility, reporter) {
         Ok(shape) => Ok(serde_json::json!({"ok": true, "shape": shape})),
-        Err(crate::parg::PargError::ParseWire { offset, ranked, .. }) => {
-            Ok(serde_json::json!({"ok": false, "error": {"offset": offset, "ranked": ranked}}))
+        Err(error @ crate::parg::PargError::ParseWire { .. }) => {
+            let ranked = match &error {
+                crate::parg::PargError::ParseWire { ranked, .. } => ranked.clone(),
+                _ => Vec::new(),
+            };
+            let diagnostic = error
+                .diagnostic()
+                .expect("a ParseWire error carries a diagnostic");
+            Ok(serde_json::json!({"ok": false, "error": {
+                "offset": diagnostic.offset,
+                "ranked": ranked,
+                "code": diagnostic.code,
+                "line": diagnostic.line,
+                "column": diagnostic.column,
+                "expected": diagnostic.expected,
+                "rule_path": diagnostic.rule_path,
+                "message": diagnostic.message,
+                "severity": diagnostic.severity,
+            }}))
         }
         Err(crate::parg::PargError::RecursionLimitExceeded { depth, max_depth }) => Ok(
             serde_json::json!({"ok": false, "error": {"category": "recursion_limit", "offset": null, "depth": depth, "max_depth": max_depth}}),

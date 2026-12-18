@@ -462,6 +462,17 @@ pub struct PortableParser<'a> {
     /// `DiagnosticsPolicy::Pending`; the legacy fields above stay
     /// untouched during the parse and materialize at parse end.
     pending_failure: pending::PendingFailure,
+    /// Rule-name table by atom id (rs#1010): `Some` only on PARG
+    /// artifact parses whose rule map was verified. Absent on bare
+    /// portable grammars; rule-path tracking then stays off (zero cost).
+    rule_names: Option<std::sync::Arc<Vec<Option<String>>>>,
+    /// Active rule path (rule root atom ids, outermost-first) while
+    /// `rule_names` is installed. Push/pop happens at `Atom::Entity`.
+    rule_stack: Vec<usize>,
+    /// Snapshot of `rule_stack` when the deepest failure was recorded.
+    deepest_rule_path: Vec<usize>,
+    /// Snapshot for the explicit `FailureReporter::Deepest` surface.
+    reporter_rule_path: Vec<usize>,
 
     // ========================================================================
     // Output (mutable)
@@ -1026,6 +1037,10 @@ impl<'a> PortableParser<'a> {
             empty_legacy_failure: LegacyFailure::default(),
             label_buf: String::new(),
             pending_failure: pending::PendingFailure::default(),
+            rule_names: None,
+            rule_stack: Vec::new(),
+            deepest_rule_path: Vec::new(),
+            reporter_rule_path: Vec::new(),
             has_failure: false,
             expected_labels: Default::default(),
             expected_label_hashes: None,
@@ -1148,6 +1163,10 @@ impl<'a> PortableParser<'a> {
             empty_legacy_failure: LegacyFailure::default(),
             label_buf: String::new(),
             pending_failure: pending::PendingFailure::default(),
+            rule_names: None,
+            rule_stack: Vec::new(),
+            deepest_rule_path: Vec::new(),
+            reporter_rule_path: Vec::new(),
             has_failure: false,
             expected_labels: Default::default(),
             expected_label_hashes: None,
@@ -1306,6 +1325,90 @@ impl<'a> PortableParser<'a> {
         self.defer_labels
     }
 
+    /// Install the rule-name table (rs#1010): `table[atom_id]` is the
+    /// rule name for a grammar rule's root atom. Enables rule-path
+    /// tracking; parsers without a table pay nothing and report an
+    /// empty `rule_path`.
+    pub fn set_rule_names(&mut self, table: std::sync::Arc<Vec<Option<String>>>) {
+        self.rule_stack.clear();
+        if table
+            .get(self.grammar.root)
+            .and_then(|name| name.as_deref())
+            .is_some()
+        {
+            self.rule_stack.push(self.grammar.root);
+        }
+        self.deepest_rule_path.clear();
+        self.deepest_rule_path.extend_from_slice(&self.rule_stack);
+        self.reporter_rule_path.clear();
+        self.reporter_rule_path.extend_from_slice(&self.rule_stack);
+        self.rule_names = Some(table);
+    }
+
+    /// Whether rule-path tracking is active.
+    pub fn tracks_rule_path(&self) -> bool {
+        self.rule_names.is_some()
+    }
+
+    /// The grammar rule names active at the deepest recorded failure,
+    /// outermost-first. Empty unless [`Self::set_rule_names`] was called.
+    pub fn failure_rule_path(&self) -> Vec<String> {
+        let ids = match self.failure_reporter {
+            FailureReporter::Deepest => &self.reporter_rule_path,
+            _ => &self.deepest_rule_path,
+        };
+        match self.rule_names.as_deref() {
+            Some(table) => ids
+                .iter()
+                .filter_map(|&id| table.get(id).and_then(|name| name.clone()))
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The structured diagnostic for a failed parse (rs#1010): code,
+    /// offset, line, column, expected set (sorted), rule path, message.
+    pub fn structured_diagnostic(
+        &self,
+        error: &ParseError,
+    ) -> crate::portable::diagnostic::ParseDiagnostic {
+        crate::portable::diagnostic::ParseDiagnostic::from_parse_error(
+            error,
+            self.input,
+            self.failure_wire(),
+            self.failure_rule_path(),
+        )
+    }
+
+    #[inline]
+    fn push_rule_if_named(&mut self, atom: usize) -> bool {
+        let named = self
+            .rule_names
+            .as_deref()
+            .and_then(|table| table.get(atom))
+            .is_some_and(|name| name.is_some());
+        if named {
+            self.rule_stack.push(atom);
+        }
+        named
+    }
+
+    #[inline]
+    fn capture_rule_path(&mut self) {
+        if self.rule_names.is_some() {
+            self.deepest_rule_path.clear();
+            self.deepest_rule_path.extend_from_slice(&self.rule_stack);
+        }
+    }
+
+    #[inline]
+    fn capture_reporter_rule_path(&mut self) {
+        if self.rule_names.is_some() {
+            self.reporter_rule_path.clear();
+            self.reporter_rule_path.extend_from_slice(&self.rule_stack);
+        }
+    }
+
     fn reset_policy_state(&mut self, compatibility: ParserCompatibility) {
         self.cache.clear();
         self.legacy_cache.clear();
@@ -1320,6 +1423,18 @@ impl<'a> PortableParser<'a> {
         self.ranked_failures = self.empty_legacy_failure.ranks.clone();
         self.pending_failure = pending::PendingFailure::default();
         self.reporter_failure = pending::PendingFailure::default();
+        self.deepest_rule_path.clear();
+        self.reporter_rule_path.clear();
+        self.rule_stack.clear();
+        if let Some(name) = self
+            .rule_names
+            .as_deref()
+            .and_then(|table| table.get(self.grammar.root))
+            .and_then(|name| name.as_deref())
+        {
+            let _ = name;
+            self.rule_stack.push(self.grammar.root);
+        }
         self.max_end_pos = 0;
         self.partial_stash = None;
         self.spine_trace.clear();
@@ -1778,6 +1893,9 @@ impl<'a> PortableParser<'a> {
         probe.ascii_state_match_atoms = self.ascii_state_match_atoms.clone();
         probe.legacy_memo_identity = std::mem::take(&mut self.legacy_memo_identity);
         probe.legacy_diagnostic_bytes = self.legacy_diagnostic_bytes;
+        if let Some(table) = self.rule_names.clone() {
+            probe.set_rule_names(table);
+        }
         let _ = probe.try_atom_impl(grammar.root, pos, consume_all);
         probe.sync_failure_surface();
         self.has_failure = probe.has_failure;
@@ -1787,6 +1905,8 @@ impl<'a> PortableParser<'a> {
         self.ranked_failures = std::mem::take(&mut probe.ranked_failures);
         self.pending_failure = std::mem::take(&mut probe.pending_failure);
         self.reporter_failure = std::mem::take(&mut probe.reporter_failure);
+        self.deepest_rule_path = std::mem::take(&mut probe.deepest_rule_path);
+        self.reporter_rule_path = std::mem::take(&mut probe.reporter_rule_path);
         self.legacy_cache = std::mem::take(&mut probe.legacy_cache);
         self.legacy_memo_identity = std::mem::take(&mut probe.legacy_memo_identity);
         self.legacy_diagnostic_bytes = probe.legacy_diagnostic_bytes;
@@ -2428,6 +2548,7 @@ impl<'a> PortableParser<'a> {
         self.expected_labels = self.empty_legacy_failure.labels.clone();
         self.expected_label_hashes = None;
         self.ranked_failures = self.empty_legacy_failure.ranks.clone();
+        self.deepest_rule_path.clear();
     }
 
     /// Application frames and memo entries already own canonical diagnostics.
@@ -2450,6 +2571,7 @@ impl<'a> PortableParser<'a> {
             if !self.has_failure || *position > self.deepest_failure_pos {
                 self.has_failure = true;
                 self.deepest_failure_pos = *position;
+                self.capture_rule_path();
                 self.expected_labels = self.empty_legacy_failure.labels.clone();
                 self.expected_label_hashes = None;
             }
@@ -2510,7 +2632,10 @@ impl<'a> PortableParser<'a> {
     fn clear_failure_state(&mut self) {
         match self.diagnostics_policy {
             DiagnosticsPolicy::Legacy => self.clear_legacy_failure(),
-            DiagnosticsPolicy::Pending => self.pending_failure.clear(),
+            DiagnosticsPolicy::Pending => {
+                self.pending_failure.clear();
+                self.deepest_rule_path.clear();
+            }
         }
     }
 
@@ -2745,7 +2870,11 @@ impl<'a> PortableParser<'a> {
                 }
                 Atom::Entity { atom } => {
                     self.enter_recursive()?;
+                    let pushed = self.push_rule_if_named(*atom);
                     let result = self.try_atom_impl(*atom, pos, consume_all);
+                    if pushed {
+                        self.rule_stack.pop();
+                    }
                     self.exit_recursive();
                     result
                 }
@@ -3071,13 +3200,24 @@ impl<'a> PortableParser<'a> {
         if self.defer_labels {
             perf_count!(self.note_failure);
             if self.failure_reporter == FailureReporter::Deepest && self.trivia_depth == 0 {
+                let new_deepest =
+                    !self.reporter_failure.present || pos > self.reporter_failure.deepest;
                 self.reporter_failure.note_position(pos);
+                if new_deepest {
+                    self.capture_reporter_rule_path();
+                }
             }
             if self.diagnostics_policy == DiagnosticsPolicy::Pending {
+                let new_deepest =
+                    !self.pending_failure.present || pos > self.pending_failure.deepest;
                 self.pending_failure.note_position(pos);
+                if new_deepest {
+                    self.capture_rule_path();
+                }
             } else if !self.has_failure || pos > self.deepest_failure_pos {
                 self.has_failure = true;
                 self.deepest_failure_pos = pos;
+                self.capture_rule_path();
             }
             return;
         }
@@ -3090,13 +3230,21 @@ impl<'a> PortableParser<'a> {
         // These notes survive successful speculative frames. Cached failures
         // were already observed when first evaluated in this same pass.
         if self.failure_reporter == FailureReporter::Deepest && self.trivia_depth == 0 {
+            let new_deepest = !self.reporter_failure.present || pos > self.reporter_failure.deepest;
             self.reporter_failure.note(pos, label);
+            if new_deepest {
+                self.capture_reporter_rule_path();
+            }
         }
         // rs#498: the pending policy keeps note-ordered inline labels
         // with hash-first per-position dedup; the legacy buffer work
         // below runs only under the legacy policy.
         if self.diagnostics_policy == DiagnosticsPolicy::Pending {
+            let new_deepest = !self.pending_failure.present || pos > self.pending_failure.deepest;
             self.pending_failure.note(pos, label);
+            if new_deepest {
+                self.capture_rule_path();
+            }
             return;
         }
         // rs#171: the deepest POSITION is tracked regardless of trivia
@@ -3116,6 +3264,7 @@ impl<'a> PortableParser<'a> {
         if !self.has_failure || pos > self.deepest_failure_pos {
             self.has_failure = true;
             self.deepest_failure_pos = pos;
+            self.capture_rule_path();
             match std::sync::Arc::get_mut(&mut self.expected_labels) {
                 Some(labels) => Self::replace_with_label(labels, label),
                 None => self.expected_labels = std::sync::Arc::new(vec![label.to_owned()]),
