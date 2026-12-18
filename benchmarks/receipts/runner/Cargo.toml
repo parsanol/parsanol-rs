@@ -1,0 +1,25 @@
+[package]
+name = "parsanol-bench-receipts"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+parsanol = { path = "../../../parsanol" }
+serde_json = "1"
+sha2 = "=0.11.0"
+libc = "0.2"
+
+[[bin]]
+name = "parsanol-receipts"
+path = "src/bin/receipts.rs"
+
+[[bin]]
+name = "parsanol-receipts-load"
+path = "src/bin/load.rs"
+
+[profile.release]
+opt-level = 3
+codegen-units = 16
+debug = false
+
+[workspace]

@@ -1,0 +1,89 @@
+# Load/parse/incremental/recovery benchmark receipts + regression budgets
+# (parsanol/parsanol-rs#1011).
+#
+# Runs the receipt harness on the committed fixtures, fails the job when a
+# documented budget in `benchmarks/budgets.json` is regressed, and publishes
+# the machine-readable JSON receipt + dated markdown summary as an artifact.
+# Bounded rounds keep it lightweight for GitHub runners: identity-checked
+# incremental traces and the corrupted-JSON recovery corpus run at small N.
+name: Benchmark Receipts
+
+on:
+  pull_request:
+    paths:
+      - "benchmarks/receipts/**"
+      - "benchmarks/budgets.json"
+      - "benchmarks/sota/json-artifact.json"
+      - "benchmarks/sota/corpora/**"
+      - "parsanol/**"
+      - "Cargo.toml"
+      - ".github/workflows/benchmark-receipts.yml"
+  push:
+    branches: [main]
+    paths:
+      - "benchmarks/receipts/**"
+      - "benchmarks/budgets.json"
+      - "benchmarks/sota/json-artifact.json"
+      - "benchmarks/sota/corpora/**"
+      - "parsanol/**"
+      - "Cargo.toml"
+      - ".github/workflows/benchmark-receipts.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  receipts:
+    name: Receipts + budgets
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Build receipt harness
+        run: cargo build --release --manifest-path benchmarks/receipts/runner/Cargo.toml
+
+      - name: Run benchmark receipts and budget gate
+        run: |
+          python3 benchmarks/receipts/run.py \
+            --skip-build \
+            --date "$(date -u +%F)" \
+            --parse-rounds 3 \
+            --load-legs 3 \
+            --recovery-rounds 1 \
+            --out-json "$RUNNER_TEMP/receipt.json" \
+            --out-md "$RUNNER_TEMP/receipt.md"
+
+      - name: Publish receipt summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/receipt.md" ]; then
+            cat "$RUNNER_TEMP/receipt.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload JSON receipt
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-receipts
+          path: |
+            ${{ runner.temp }}/receipt.json
+            ${{ runner.temp }}/receipt.md
+          if-no-files-found: warn
+          retention-days: 30
