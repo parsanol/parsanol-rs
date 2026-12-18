@@ -91,7 +91,7 @@ Stripping an unsealed legacy artifact drops its load **−80% CPU**
 ## Documented load-time budgets
 
 Release cold load; enforced by `parsanol/tests/parg_load_budget.rs`
-(debug builds scale the ceiling ×20):
+(debug builds scale the ceiling ×50):
 
 | carrier | budget (ceiling) | at EXPRESS sizes | measured |
 |---|---|---|---|
