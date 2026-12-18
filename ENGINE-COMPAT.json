@@ -1,10 +1,10 @@
 {
- "engine_commit": "c21b00cfe3a1336b0200ff833ea7614faac11311",
- "crates": "1.8.14",
- "wasm": "1.8.140",
- "npm": "1.8.140",
- "rubygems": "1.8.14.1",
- "pypi": "1.8.14.0",
- "released_at": "2026-12-17T16:11:44Z",
- "_comment": "The 1.8.14 train: parsanol-rs#994 (PARG state stack/queue and counter atoms: StatePush/Pop/Peek/Shift, StateInc/Dec/Count; the Crystal heredoc queue and Tcl brace counter shapes), #1001 (StateSwitch arm targets: the compiler/serializer emit the resolved target atom ids on the wire StateSwitch so capture-bearing arm rules resolve in the Rust artifact runtime; named_atoms fallback kept for old artifacts), #1002 (StateCopy `copy src -> dst` and StateEq `eq slot = \"literal\"` zero-width atoms). Rubygems 1.8.14.1 (ruby#637 ride 1.8.14.0 + ruby#638 revision 1 carrying the #1001/#1002 ruby atoms), PyPI 1.8.14.0 (py#139), npm 1.8.140 (ts#159), @parsanol/wasm 1.8.140, pubid-ts pin 1.8.140 (#306)."
+ "engine_commit": "0940b4e6968ade0561cdc23a20ad006fc805a94d",
+ "crates": "1.8.15",
+ "wasm": "1.8.150",
+ "npm": "1.8.150",
+ "rubygems": "1.8.15.0",
+ "pypi": "1.8.15.0",
+ "released_at": "2026-12-18T11:31:00Z",
+ "_comment": "The 1.8.15 train: parsanol-rs#1007 (explicit envelope schema_version + loader validation \u2014 legacy artifacts without the field still load \u2014 and the conformance corpus re-bake), #1008 (incremental session snapshot-tier derivation routed through the parser stack worker \u2014 fixes the 408 KB EXPRESS SystemStackError), #1009 (lazy/skip compile-time metadata on the artifact load path: lint/source/docs/tests kept as raw JSON slices on sealed JSON loads, packed index format 2, strip_metadata_json + parg.lint-meta sidecar), #1011 (operational benchmark receipts + large-grammar linearity budgets). Ruby 1.8.15.0 (ruby#656 ride carrying ruby#650: envelope schema_version + lint sidecar), PyPI 1.8.15.0 (py#141), npm 1.8.150 (ts#161), @parsanol/wasm 1.8.150."
 }
