@@ -211,3 +211,194 @@ fn checksum_refusal_names_the_compiler_version() {
         "the refusal must name the producer: {message}"
     );
 }
+
+const SCHEMA_SOURCE: &str = concat!(
+    "grammar SchemaVersion version \"1.0.0\" edition 2 {\n",
+    "  entry main: main\n",
+    "  main = \"a\"\n",
+    "}\n",
+);
+
+/// A Rust-compiled envelope as a JSON value (it carries its checksum).
+fn rust_compiled_envelope() -> serde_json::Value {
+    let artifact = parsanol::parg::frontend::envelope::compile_source(SCHEMA_SOURCE)
+        .unwrap_or_else(|err| panic!("grammar compiles: {err}"));
+    serde_json::to_value(&artifact).expect("serializes")
+}
+
+/// Replace a top-level field and re-sign the envelope's canonical
+/// checksum, so the loader's tier only sees the field under test.
+fn resign_with(key: &str, value: serde_json::Value) -> Result<PargArtifact, PargError> {
+    let mut envelope = rust_compiled_envelope();
+    envelope[key] = value;
+    resigned(envelope)
+}
+
+fn resigned(mut envelope: serde_json::Value) -> Result<PargArtifact, PargError> {
+    envelope.as_object_mut().unwrap().remove("checksum");
+    let computed = parsanol::parg::checksum_hex(&envelope).expect("checksum");
+    envelope["checksum"] = serde_json::Value::String(computed);
+    PargArtifact::from_json(&serde_json::to_string(&envelope).unwrap())
+}
+
+#[test]
+fn a_rust_compiled_envelope_carries_schema_version_1_0_0() {
+    let envelope = rust_compiled_envelope();
+    assert_eq!(
+        envelope["schema_version"],
+        serde_json::json!("1.0.0"),
+        "the compiler emits the explicit schema_version"
+    );
+    let artifact = PargArtifact::from_json(&serde_json::to_string(&envelope).unwrap())
+        .expect("the compiled envelope loads");
+    assert_eq!(artifact.schema_version(), Some("1.0.0"));
+    assert!(artifact.parse_shape("main", "a").is_ok());
+}
+
+#[test]
+fn an_envelope_with_schema_version_1_0_0_loads_and_parses() {
+    for version in ["1.0.0", "1.2.3", "1.999.999"] {
+        let artifact = resign_with("schema_version", serde_json::json!(version))
+            .unwrap_or_else(|err| panic!("version {version} must load: {err}"));
+        assert_eq!(artifact.schema_version(), Some(version));
+        let parsed = artifact
+            .parse_shape("main", "a")
+            .unwrap_or_else(|err| panic!("version {version} must parse: {err}"));
+        assert!(!parsed.is_null());
+    }
+}
+
+#[test]
+fn a_legacy_envelope_without_schema_version_still_loads() {
+    let mut envelope = rust_compiled_envelope();
+    envelope
+        .as_object_mut()
+        .unwrap()
+        .remove("schema_version")
+        .expect("the compiled envelope carries the field");
+    let artifact = resigned(envelope).expect("a legacy envelope must load");
+    assert_eq!(artifact.schema_version(), None);
+    assert!(artifact.parse_shape("main", "a").is_ok());
+
+    // Null is the other spelling of "legacy".
+    let null_artifact =
+        resign_with("schema_version", serde_json::Value::Null).expect("null schema_version loads");
+    assert_eq!(null_artifact.schema_version(), None);
+    assert!(null_artifact.parse_shape("main", "a").is_ok());
+}
+
+#[test]
+fn rejects_an_unsupported_schema_version() {
+    let err = resign_with("schema_version", serde_json::json!("2.0.0"))
+        .expect_err("schema_version 2.0.0 must refuse");
+    match &err {
+        PargError::UnsupportedSchemaVersion(version) => assert_eq!(version, "2.0.0"),
+        other => panic!("expected UnsupportedSchemaVersion, got {other:?}"),
+    }
+    let message = err.to_string();
+    assert!(
+        message.contains("schema_version") && message.contains("\"2.0.0\""),
+        "the refusal names the version: {message}"
+    );
+    assert!(
+        message.contains("not supported by this runtime") && message.contains("1.x.y"),
+        "the refusal names the supported contract: {message}"
+    );
+}
+
+#[test]
+fn malformed_schema_version_refusals_say_so() {
+    for spelling in [
+        serde_json::json!("1.0"),
+        serde_json::json!("1.0.0.0"),
+        serde_json::json!("1.x.0"),
+        serde_json::json!("v1.0.0"),
+        serde_json::json!(""),
+        serde_json::json!("-1.0.0"),
+        serde_json::json!(1),
+        serde_json::json!(true),
+    ] {
+        let err = resign_with("schema_version", spelling.clone())
+            .expect_err("malformed schema_version must refuse");
+        match &err {
+            PargError::UnsupportedSchemaVersion(_) => {}
+            other => {
+                panic!("spelling {spelling}: expected UnsupportedSchemaVersion, got {other:?}")
+            }
+        }
+        let message = err.to_string();
+        assert!(
+            message.contains("schema_version") && message.contains("malformed"),
+            "spelling {spelling}: the refusal says malformed: {message}"
+        );
+    }
+}
+
+#[test]
+fn the_semantics_hash_is_unchanged_by_schema_version() {
+    let envelope = rust_compiled_envelope();
+    let stored = envelope["semantics_hash"]
+        .as_str()
+        .expect("stamped")
+        .to_string();
+
+    let excluded = [
+        "checksum",
+        "byte_checksum",
+        "compiler_version",
+        "unicode_tables",
+        "semantics_hash",
+        "validated",
+        "model_bindings",
+        "schema_version",
+    ];
+    let mut without = envelope.clone();
+    if let Some(obj) = without.as_object_mut() {
+        for key in excluded {
+            obj.remove(key);
+        }
+    }
+    assert_eq!(
+        parsanol::parg::checksum_hex(&without).unwrap(),
+        stored,
+        "the semantics hash excludes schema_version"
+    );
+
+    // If schema_version were covered, the hash would move.
+    let mut with_field = without.clone();
+    with_field["schema_version"] = serde_json::json!("1.0.0");
+    assert_ne!(
+        parsanol::parg::checksum_hex(&with_field).unwrap(),
+        stored,
+        "schema_version is a real field whose omission is what keeps the hash stable"
+    );
+}
+
+#[test]
+fn an_envelope_without_lint_loads_and_parses_identically() {
+    let with_lint = rust_compiled_envelope();
+    let loaded_with_lint =
+        PargArtifact::from_json(&serde_json::to_string(&with_lint).unwrap()).expect("loads");
+
+    let mut without_lint = with_lint;
+    without_lint
+        .as_object_mut()
+        .unwrap()
+        .remove("lint")
+        .expect("the compiled envelope carries lint");
+    let loaded_without_lint = resigned(without_lint).expect("an envelope without lint must load");
+    assert!(
+        loaded_without_lint.envelope_value().get("lint").is_none(),
+        "lint is absent from the loaded envelope"
+    );
+    assert_eq!(
+        loaded_without_lint.parse_shape("main", "a").unwrap(),
+        loaded_with_lint.parse_shape("main", "a").unwrap(),
+        "parsing is identical without lint"
+    );
+    assert_eq!(
+        format!("{:?}", loaded_without_lint.parse_shape("main", "b")),
+        format!("{:?}", loaded_with_lint.parse_shape("main", "b")),
+        "rejection is identical without lint"
+    );
+}

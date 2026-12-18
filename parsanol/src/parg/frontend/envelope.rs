@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use super::compile::{self, CompileError, Tables};
 use super::imports;
 use super::parser::{self, Document, Node, ParsedSource};
-use crate::parg::checksum_hex;
+use crate::parg::{checksum_hex, SCHEMA_VERSION};
 
 /// Assemble the full envelope a Ruby compile would emit (minus
 /// `checksum` and `compiler_version`).
@@ -115,6 +115,7 @@ pub fn build_mode_glue(
         "version": document.version,
         "grammar": document.grammar_name,
         "shape": "parsanol-tree/v2",
+        "schema_version": SCHEMA_VERSION,
         "binding_version": binding_version,
         "entries": entries,
         "preprocess": serde_json::to_value(&document.preprocess)
@@ -197,9 +198,11 @@ pub fn compile_source(source: &str) -> Result<Value, String> {
 /// (`compiler_version`, `unicode_tables`) are the producer identity a
 /// re-bake legitimately changes. The integrity stamps
 /// (`byte_checksum`, `validated` — ruby#443) are the bake receipt,
-/// likewise producer-side (rs#397), and `model_bindings`
-/// (ruby#447) is additive metadata, not parse semantics.
-const SEMANTICS_EXCLUDED: [&str; 7] = [
+/// likewise producer-side (rs#397), `model_bindings`
+/// (ruby#447) is additive metadata, not parse semantics, and
+/// `schema_version` (rs#1007) versions the envelope schema rather than
+/// the grammar's parse semantics.
+const SEMANTICS_EXCLUDED: [&str; 8] = [
     "checksum",
     "byte_checksum",
     "compiler_version",
@@ -207,6 +210,7 @@ const SEMANTICS_EXCLUDED: [&str; 7] = [
     "semantics_hash",
     "validated",
     "model_bindings",
+    "schema_version",
 ];
 
 fn semantics_hash(value: &Value) -> Result<String, String> {
