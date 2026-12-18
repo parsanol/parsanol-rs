@@ -93,7 +93,12 @@ impl Backend {
     ///
     /// Uses the hard rule: nested repetitions → Packrat, otherwise → Bytecode
     pub fn default_for_grammar(grammar: &Grammar) -> Self {
-        if has_nested_repetition(grammar) {
+        if has_nested_repetition(grammar)
+            || grammar
+                .atoms
+                .iter()
+                .any(crate::portable::grammar::is_state_atom)
+        {
             Backend::Packrat
         } else {
             Backend::Bytecode

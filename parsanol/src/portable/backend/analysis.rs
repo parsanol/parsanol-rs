@@ -41,6 +41,11 @@ pub struct GrammarAnalysis {
     /// Nested repetitions cause exponential backtracking O(2^n) in bytecode VM,
     /// while Packrat guarantees O(n).
     pub has_nested_repetition: bool,
+
+    /// Whether the grammar carries PARG state-machine atoms (#644):
+    /// the bytecode VM declines stateful atoms, so the automatic
+    /// selection routes these to the packrat walker instead of failing.
+    pub has_state_atoms: bool,
 }
 
 impl GrammarAnalysis {
@@ -49,13 +54,18 @@ impl GrammarAnalysis {
         Self {
             atom_count: grammar.atoms.len(),
             has_nested_repetition: has_nested_repetition(grammar),
+            has_state_atoms: grammar
+                .atoms
+                .iter()
+                .any(crate::portable::grammar::is_state_atom),
         }
     }
 
     /// Recommend a backend based on analysis
-    /// Hard rule: nested repetitions → Packrat, otherwise → Bytecode
+    /// Hard rule: nested repetitions or state atoms → Packrat,
+    /// otherwise → Bytecode.
     pub fn recommended_backend(&self) -> Backend {
-        if self.has_nested_repetition {
+        if self.has_nested_repetition || self.has_state_atoms {
             Backend::Packrat
         } else {
             Backend::Bytecode

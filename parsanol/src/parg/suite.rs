@@ -293,6 +293,11 @@ fn capture_wire(value: &CaptureValue, input: &str) -> Value {
                 .collect(),
         ),
         CaptureValue::Counter(n) => Value::Number((*n).into()),
+        CaptureValue::Map(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+                .collect(),
+        ),
     }
 }
 

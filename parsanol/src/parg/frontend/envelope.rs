@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::compile::{self, CompileError, Tables};
 use super::imports;
-use super::parser::{self, Document, Node, ParsedSource};
+use super::parser::{self, Document, Node, ParsedSource, StateDeclarations};
 use crate::parg::{checksum_hex, SCHEMA_VERSION};
 
 /// Assemble the full envelope a Ruby compile would emit (minus
@@ -44,9 +44,35 @@ pub fn build_mode_glue(
     mode: Option<&str>,
     glue_rules: &[String],
 ) -> Result<Value, CompileError> {
+    build_mode_glue_state(
+        parsed,
+        tables,
+        bindings,
+        mode,
+        glue_rules,
+        &StateDeclarations::default(),
+    )
+}
+
+/// The state-declarations-carrying envelope build (#644).
+#[allow(clippy::too_many_arguments)]
+pub fn build_mode_glue_state(
+    parsed: &ParsedSource,
+    tables: &Tables,
+    bindings: Option<Value>,
+    mode: Option<&str>,
+    glue_rules: &[String],
+    state_decls: &StateDeclarations,
+) -> Result<Value, CompileError> {
     let document = &parsed.document;
-    let mut compiler =
-        compile::compiler_for_mode_glue(document, tables, &parsed.atomic_rules, mode, glue_rules)?;
+    let mut compiler = compile::compiler_for_mode_glue_state(
+        document,
+        tables,
+        &parsed.atomic_rules,
+        mode,
+        glue_rules,
+        state_decls,
+    )?;
 
     let mut entries = Map::new();
     for (name, rule) in &document.entries {
@@ -140,6 +166,16 @@ pub fn build_mode_glue(
     if document.skip_declaration.is_some() {
         envelope["skip"] = skip_source(document.skip_declaration.as_deref());
     }
+    if !state_decls.states.is_empty() {
+        envelope["states"] = serde_json::to_value(&state_decls.states).expect("states serialize");
+    }
+    if !state_decls.defaults.is_empty() {
+        envelope["state_defaults"] =
+            serde_json::to_value(&state_decls.defaults).expect("state defaults serialize");
+    }
+    if compiler.is_dynamic() {
+        envelope["dynamic"] = Value::Bool(true);
+    }
     // The semantics hash (ruby#377): everything except producer
     // metadata — stamped on the shared builder so both the parity
     // artifacts and compile_source's complete envelope carry it; the
@@ -157,16 +193,17 @@ pub fn build_mode_glue(
 /// checksum covers this crate's version stamp, so the artifact is
 /// self-consistent and honestly provenance-stamped.
 pub fn compile_source(source: &str) -> Result<Value, String> {
-    let (mut parsed, mode, glue_rules) =
-        parser::parse_grammar_mode_glue(source).map_err(|e| e.to_string())?;
+    let (mut parsed, mode, glue_rules, state_decls) =
+        parser::parse_grammar_mode_glue_state(source).map_err(|e| e.to_string())?;
     imports::merge_with_atomic(&mut parsed.document, &[], &mut parsed.atomic_rules)
         .map_err(|e| e.to_string())?;
-    let mut value = build_mode_glue(
+    let mut value = build_mode_glue_state(
         &parsed,
         &Tables::default(),
         None,
         mode.as_deref(),
         &glue_rules,
+        &state_decls,
     )
     .map_err(|e| e.to_string())?;
     if let Some(obj) = value.as_object_mut() {
@@ -288,7 +325,8 @@ fn collect_tables(node: &Node, referenced: &mut Vec<String>) {
                 collect_tables(child, referenced);
             }
         }
-        "rep" | "opt" | "lazy_rep" | "lazy_opt" | "cap" | "pred" => {
+        "rep" | "opt" | "lazy_rep" | "lazy_opt" | "cap" | "pred" | "state_scope" | "set"
+        | "state_push" => {
             if let Some(child) = node.child.as_deref() {
                 collect_tables(child, referenced);
             }

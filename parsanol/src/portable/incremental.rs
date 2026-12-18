@@ -64,7 +64,7 @@ use super::{
     arena::{AstArena, ContainerSpan},
     ast::{AstNode, ParseError},
     cache::{DenseCache, FrameEdit, NodeTag},
-    grammar::{Atom, Grammar, RepetitionTag},
+    grammar::{is_state_atom, Atom, Grammar, RepetitionTag},
     parser::StackDispatch,
 };
 
@@ -1862,10 +1862,13 @@ impl<'a> IncrementalParser<'a> {
         let spines = crate::portable::spine::discover_spines(grammar);
         let spine_bodies = spines.iter().map(|s| s.body).collect();
         let spine_first = spines.into_iter().next();
+        // State-machine grammars are dynamic for incremental
+        // purposes (#644): a cached/spliced derivation must never
+        // bypass a state write or read.
         let has_dynamic = grammar
             .atoms
             .iter()
-            .any(|a| matches!(a, Atom::Dynamic { .. }));
+            .any(|a| matches!(a, Atom::Dynamic { .. }) || is_state_atom(a));
         let body_reps = body_reps_of(grammar);
         let cert = std::sync::Arc::new(crate::portable::token_cert::TokenCert::compute(grammar));
         let span_specs = span_specs_of(grammar, &cert);
@@ -1943,10 +1946,13 @@ impl<'a> IncrementalParser<'a> {
         let spines = crate::portable::spine::discover_spines(&grammar);
         let spine_bodies = spines.iter().map(|s| s.body).collect();
         let spine_first = spines.into_iter().next();
+        // State-machine grammars are dynamic for incremental
+        // purposes (#644): a cached/spliced derivation must never
+        // bypass a state write or read.
         let has_dynamic = grammar
             .atoms
             .iter()
-            .any(|a| matches!(a, Atom::Dynamic { .. }));
+            .any(|a| matches!(a, Atom::Dynamic { .. }) || is_state_atom(a));
         let body_reps = body_reps_of(&grammar);
         let cert = std::sync::Arc::new(crate::portable::token_cert::TokenCert::compute(&grammar));
         let span_specs = span_specs_of(&grammar, &cert);

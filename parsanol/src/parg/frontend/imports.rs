@@ -271,15 +271,34 @@ fn copy(node: &Node, prefix: &str) -> Node {
         // are prefixed by their own merge).
         "ref" => Node {
             kind: "ref".to_string(),
-            name: node.name.as_deref().map(|name| {
-                if name.contains('.') {
-                    name.to_string()
-                } else {
-                    format!("{prefix}{name}")
-                }
-            }),
+            name: node.name.as_deref().map(|name| qualify_ref(name, prefix)),
             ..Node::default()
         },
+        "state_scope" | "state_push" | "set" => {
+            let mut out = node.clone();
+            out.child = node
+                .child
+                .as_deref()
+                .map(|child| Box::new(copy(child, prefix)));
+            out
+        }
+        "switch" => {
+            let mut out = node.clone();
+            if let Some(arms) = out.arms.as_mut() {
+                for arm in arms.iter_mut() {
+                    arm.rule = qualify_ref(&arm.rule, prefix);
+                }
+            }
+            out
+        }
         _ => node.clone(),
+    }
+}
+
+fn qualify_ref(name: &str, prefix: &str) -> String {
+    if name.contains('.') {
+        name.to_string()
+    } else {
+        format!("{prefix}{name}")
     }
 }

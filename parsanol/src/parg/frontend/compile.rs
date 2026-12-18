@@ -8,8 +8,8 @@
 //! injection (the skip declaration), left-recursion tier rewriting,
 //! use-import merging, and table expressions.
 
-use super::parser::{Document, Node};
-use crate::portable::grammar::{Atom, Grammar, LookSpec, RepetitionTag};
+use super::parser::{Document, Node, StateDeclarations};
+use crate::portable::grammar::{Atom, Grammar, LookSpec, RepetitionTag, StateConditionArm};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The Ruby compiler's builtin class table (ABNF core rules), mirrored
@@ -384,6 +384,79 @@ enum INode {
     /// it. Flattens to `Trivia`, or `TriviaCapture` when the skip
     /// declaration carries a capture suffix.
     SkipWrap(Box<INode>),
+    /// A scoped state block (`state { expr }`) — flattens to Scope.
+    Scope(Box<INode>),
+    /// State writes/reads (#644); map keys ride `key`, inline
+    /// expressions ride `child`.
+    StateSet {
+        slot: String,
+        key: Option<String>,
+        value: Option<String>,
+        child: Option<Box<INode>>,
+    },
+    StatePush {
+        slot: String,
+        value: Option<String>,
+        child: Option<Box<INode>>,
+    },
+    StatePop {
+        slot: String,
+    },
+    StatePeek {
+        slot: String,
+    },
+    StateShift {
+        slot: String,
+    },
+    StateInc {
+        slot: String,
+    },
+    StateDec {
+        slot: String,
+    },
+    StateCount {
+        slot: String,
+        value: i64,
+    },
+    StateCopy {
+        src: String,
+        dst: String,
+    },
+    StateEq {
+        slot: String,
+        key: Option<String>,
+        value: String,
+    },
+    StateMatch {
+        slot: String,
+        key: Option<String>,
+    },
+    /// State switch (#644): literal-only scalar switches flatten to the
+    /// historical StateSwitch; condition arms / map keys flatten to
+    /// StateSwitchCond.
+    StateSwitch {
+        slot: String,
+        key: Option<String>,
+        arms: Vec<INodeStateArm>,
+        default: Option<String>,
+        cond: bool,
+    },
+}
+
+/// One ordered state switch arm in the intermediate tree (#644).
+#[derive(Clone)]
+struct INodeStateArm {
+    op: String,
+    operand: INodeOperand,
+    rule: String,
+}
+
+/// The condition operand of a state switch arm.
+#[derive(Clone)]
+enum INodeOperand {
+    Text(String),
+    Int(i64),
+    Slot(String),
 }
 
 impl INode {
@@ -400,6 +473,23 @@ impl INode {
             INode::Lookahead { .. } => true,
             INode::Named { child, .. } => child.nullable(),
             INode::Entity { .. } | INode::SkipWrap(_) => false,
+            INode::Scope(child) => child.nullable(),
+            INode::StateSet { value, child, .. } | INode::StatePush { value, child, .. } => {
+                if value.is_some() {
+                    true
+                } else {
+                    child.is_none()
+                }
+            }
+            INode::StateInc { .. } | INode::StateDec { .. } => true,
+            INode::StatePop { .. }
+            | INode::StatePeek { .. }
+            | INode::StateShift { .. }
+            | INode::StateCount { .. }
+            | INode::StateCopy { .. }
+            | INode::StateEq { .. }
+            | INode::StateMatch { .. }
+            | INode::StateSwitch { .. } => false,
         }
     }
 }
@@ -478,6 +568,11 @@ pub struct Compiler<'a> {
     capture_reachable: Option<std::collections::BTreeSet<String>>,
     skip_exempt: Vec<String>,
     skip_markers: Vec<(String, String)>,
+    /// Declared state slots/defaults (#644).
+    state_decls: StateDeclarations,
+    /// Whether any built rule node carried a state atom (the envelope's
+    /// `dynamic` flag; mirrors the Ruby compiler's @dynamic).
+    saw_state: bool,
     atoms: Vec<Atom>,
 }
 
@@ -488,6 +583,27 @@ impl<'a> Compiler<'a> {
         atomic_rules: &[String],
         mode: Option<&str>,
         glue_rules: &[String],
+        diagnostics: bool,
+    ) -> Result<Self, CompileError> {
+        Self::new_mode_state(
+            document,
+            tables,
+            atomic_rules,
+            mode,
+            glue_rules,
+            &StateDeclarations::default(),
+            diagnostics,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_mode_state(
+        document: &'a Document,
+        tables: &'a Tables,
+        atomic_rules: &[String],
+        mode: Option<&str>,
+        glue_rules: &[String],
+        state_decls: &StateDeclarations,
         diagnostics: bool,
     ) -> Result<Self, CompileError> {
         // Edition 2 is the only edition: the modern wrap is
@@ -525,9 +641,12 @@ impl<'a> Compiler<'a> {
             capture_reachable: None,
             skip_exempt: Vec::new(),
             skip_markers: Vec::new(),
+            state_decls: state_decls.clone(),
+            saw_state: false,
             atoms: Vec::new(),
         };
         compiler.expand_left_recursion()?;
+        compiler.validate_state_program()?;
         compiler.skip_exempt = compiler.collect_skip_exempt();
         compiler.skip_markers = compiler.collect_skip_markers();
         // The Ruby compile warms every rule (build errors surface even
@@ -548,16 +667,72 @@ impl<'a> Compiler<'a> {
         Ok(compiler)
     }
 
+    /// Compile-time validation of the state machine program against
+    /// the declared slots (#644): undeclared slots, wrong-type
+    /// operations, copy kind mismatches, unreachable switch arms and
+    /// condition operand kind mismatches.
+    fn validate_state_program(&self) -> Result<(), CompileError> {
+        let rule_names: BTreeSet<String> = self.rules.iter().map(|(n, _)| n.clone()).collect();
+        let mut validator = StateValidator {
+            kinds: &self.state_decls.kinds,
+            states: &self.state_decls.states,
+            rules: &rule_names,
+            errors: Vec::new(),
+        };
+        for (rule, node) in &self.rules {
+            validator.walk(rule, node);
+        }
+        if validator.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(CompileError {
+                message: validator.errors.join("\n"),
+            })
+        }
+    }
+
     /// The envelope-carried order-dependence findings, in lint order.
     pub fn order_warnings(&self) -> &[String] {
         &self.order_warnings
     }
 
+    /// Whether the compiled document is a dynamic artifact (state
+    /// atoms or declared state defaults; the envelope's `dynamic` flag).
+    pub fn is_dynamic(&self) -> bool {
+        self.saw_state || !self.state_decls.defaults.is_empty()
+    }
+
+    /// Whether the grammar declared any state slots/defaults.
+    pub fn state_decls(&self) -> &StateDeclarations {
+        &self.state_decls
+    }
+
     /// One entry's portable grammar: the tree, flattened fresh (the
-    /// Ruby portable_json).
+    /// Ruby portable_json). When the grammar declares state-slot
+    /// defaults, the root is wrapped in a StateSeed atom that installs
+    /// them before the entry root runs (mirroring the Ruby compiler's
+    /// entry_root_atom).
     pub fn compile_entry_grammar(&mut self, rule: &str) -> Result<Grammar, CompileError> {
         let tree = self.rule_tree(rule)?;
-        self.flatten(&tree, rule)
+        if self.state_decls.defaults.is_empty() {
+            return self.flatten(&tree, rule);
+        }
+        self.atoms.clear();
+        self.rule_indices.clear();
+        self.atom_ids.clear();
+        self.atom_aliases.clear();
+        self.skip_wrap_index = None;
+        let mut path = Vec::new();
+        let child = self.walk(&tree, rule, &mut path)?;
+        let root = self.push(Atom::StateSeed {
+            defaults: self.state_decls.defaults.clone(),
+            atom: child,
+        });
+        Ok(Grammar {
+            atoms: std::mem::take(&mut self.atoms),
+            root,
+            no_cache: Vec::new(),
+        })
     }
 
     /// A resync pattern as its own mini-grammar: raw match, no trivia
@@ -1106,6 +1281,9 @@ impl<'a> Compiler<'a> {
                 let skip = self.skip_maybe()?;
                 INode::Seq(vec![skip, terminal])
             }
+            // State atoms and state scopes pass through untouched (the
+            // Ruby atom-level injection pass treats them as opaque).
+            other => other,
         })
     }
 
@@ -1284,6 +1462,138 @@ impl<'a> Compiler<'a> {
                     });
                 }
                 Ok(INode::Alt(values.into_iter().map(INode::Str).collect()))
+            }
+            "state_scope" => {
+                let child = node.child.as_deref().ok_or_else(|| CompileError {
+                    message: "state_scope without a child".to_string(),
+                })?;
+                Ok(INode::Scope(Box::new(self.build(child)?)))
+            }
+            "set" => {
+                self.saw_state = true;
+                let slot = node.name.clone().unwrap_or_default();
+                let child = match node.child.as_deref() {
+                    Some(inner) => Some(Box::new(self.build(inner)?)),
+                    None => None,
+                };
+                Ok(INode::StateSet {
+                    slot,
+                    key: node.key.clone(),
+                    value: node.text.clone(),
+                    child,
+                })
+            }
+            "state_push" => {
+                self.saw_state = true;
+                let slot = node.name.clone().unwrap_or_default();
+                let child = match node.child.as_deref() {
+                    Some(inner) => Some(Box::new(self.build(inner)?)),
+                    None => None,
+                };
+                Ok(INode::StatePush {
+                    slot,
+                    value: node.text.clone(),
+                    child,
+                })
+            }
+            "state_pop" | "state_peek" | "state_shift" | "state_inc" | "state_dec" => {
+                self.saw_state = true;
+                let slot = node.name.clone().unwrap_or_default();
+                Ok(match node.kind.as_str() {
+                    "state_pop" => INode::StatePop { slot },
+                    "state_peek" => INode::StatePeek { slot },
+                    "state_shift" => INode::StateShift { slot },
+                    "state_inc" => INode::StateInc { slot },
+                    _ => INode::StateDec { slot },
+                })
+            }
+            "state_count" => {
+                self.saw_state = true;
+                let slot = node.name.clone().unwrap_or_default();
+                let value = node.int.ok_or_else(|| CompileError {
+                    message: "state_count without a value".to_string(),
+                })?;
+                Ok(INode::StateCount { slot, value })
+            }
+            "state_copy" => {
+                self.saw_state = true;
+                let src = node.name.clone().unwrap_or_default();
+                let dst = node.dst.clone().ok_or_else(|| CompileError {
+                    message: "state_copy without a destination".to_string(),
+                })?;
+                Ok(INode::StateCopy { src, dst })
+            }
+            "state_eq" => {
+                self.saw_state = true;
+                let slot = node.name.clone().unwrap_or_default();
+                let value = node.text.clone().ok_or_else(|| CompileError {
+                    message: "state_eq without a value".to_string(),
+                })?;
+                Ok(INode::StateEq {
+                    slot,
+                    key: node.key.clone(),
+                    value,
+                })
+            }
+            "state_match" => {
+                self.saw_state = true;
+                Ok(INode::StateMatch {
+                    slot: node.name.clone().unwrap_or_default(),
+                    key: node.key.clone(),
+                })
+            }
+            "switch" => {
+                self.saw_state = true;
+                let slot = node.name.clone().unwrap_or_default();
+                let key = node.key.clone();
+                let mut cond = key.is_some();
+                let mut arms = Vec::new();
+                let mut default = None;
+                for arm in node.arms.as_deref().unwrap_or_default() {
+                    match arm.kind.as_str() {
+                        "default" => default = Some(arm.rule.clone()),
+                        "literal" => arms.push(INodeStateArm {
+                            op: "eq".to_string(),
+                            operand: INodeOperand::Text(arm.value.clone().unwrap_or_default()),
+                            rule: arm.rule.clone(),
+                        }),
+                        "cond" => {
+                            cond = true;
+                            let op = arm.op.clone().unwrap_or_else(|| "eq".to_string());
+                            let operand = match arm.operand.as_deref() {
+                                Some("text") => {
+                                    INodeOperand::Text(arm.text.clone().unwrap_or_default())
+                                }
+                                Some("int") => INodeOperand::Int(arm.int.unwrap_or(0)),
+                                Some("slot") => {
+                                    INodeOperand::Slot(arm.slot.clone().unwrap_or_default())
+                                }
+                                _ => {
+                                    return Err(CompileError {
+                                        message: "malformed switch condition arm".to_string(),
+                                    })
+                                }
+                            };
+                            arms.push(INodeStateArm {
+                                op,
+                                operand,
+                                rule: arm.rule.clone(),
+                            });
+                        }
+                        other => {
+                            return Err(CompileError {
+                                message: format!("unknown switch arm kind {other:?}"),
+                            })
+                        }
+                    }
+                }
+                Ok(INode::StateSwitch {
+                    slot,
+                    key,
+                    arms,
+                    default,
+                    cond,
+                })
             }
             other => Err(CompileError {
                 message: format!("unknown node kind {other}"),
@@ -1498,7 +1808,7 @@ impl<'a> Compiler<'a> {
                         refs(child, names);
                     }
                 }
-                "cap" => {
+                "cap" | "state_scope" => {
                     if let Some(child) = node.child.as_deref() {
                         refs(child, names);
                     }
@@ -1576,6 +1886,10 @@ impl<'a> Compiler<'a> {
                 }
             }
             "cap" => node
+                .child
+                .as_deref()
+                .is_some_and(|child| self.node_first_epsp(child, stack)),
+            "state_scope" => node
                 .child
                 .as_deref()
                 .is_some_and(|child| self.node_first_epsp(child, stack)),
@@ -1661,7 +1975,12 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
-            "cap" => {
+            "cap" | "state_scope" => {
+                if let Some(child) = node.child.as_deref() {
+                    self.leftmost_walk(child, foldable, refs);
+                }
+            }
+            "set" | "state_push" => {
                 if let Some(child) = node.child.as_deref() {
                     self.leftmost_walk(child, foldable, refs);
                 }
@@ -1895,6 +2214,186 @@ impl<'a> Compiler<'a> {
                 self.skip_wrap_index = Some(index);
                 index
             }
+            INode::Scope(child) => {
+                path.push(0);
+                let inner = self.walk(child, owner, path)?;
+                path.pop();
+                self.push(Atom::Scope { atom: inner })
+            }
+            INode::StateSet {
+                slot,
+                key: map_key,
+                value,
+                child,
+            } => {
+                let expr = match child {
+                    Some(expr) => {
+                        path.push(0);
+                        let id = self.walk(expr, owner, path)?;
+                        path.pop();
+                        Some(id)
+                    }
+                    None => None,
+                };
+                if let Some(map_key) = map_key {
+                    self.push(Atom::StateMapSet {
+                        slot: slot.clone(),
+                        key: map_key.clone(),
+                        value: value.clone(),
+                        expr,
+                    })
+                } else {
+                    self.push(Atom::StateSet {
+                        slot: slot.clone(),
+                        value: value.clone(),
+                        expr,
+                    })
+                }
+            }
+            INode::StatePush { slot, value, child } => {
+                let expr = match child {
+                    Some(expr) => {
+                        path.push(0);
+                        let id = self.walk(expr, owner, path)?;
+                        path.pop();
+                        Some(id)
+                    }
+                    None => None,
+                };
+                self.push(Atom::StatePush {
+                    slot: slot.clone(),
+                    value: value.clone(),
+                    expr,
+                })
+            }
+            INode::StatePop { slot } => self.push(Atom::StatePop { slot: slot.clone() }),
+            INode::StatePeek { slot } => self.push(Atom::StatePeek { slot: slot.clone() }),
+            INode::StateShift { slot } => self.push(Atom::StateShift { slot: slot.clone() }),
+            INode::StateInc { slot } => self.push(Atom::StateInc { slot: slot.clone() }),
+            INode::StateDec { slot } => self.push(Atom::StateDec { slot: slot.clone() }),
+            INode::StateCount { slot, value } => self.push(Atom::StateCount {
+                slot: slot.clone(),
+                value: *value,
+            }),
+            INode::StateCopy { src, dst } => self.push(Atom::StateCopy {
+                src: src.clone(),
+                dst: dst.clone(),
+            }),
+            INode::StateEq {
+                slot,
+                key: map_key,
+                value,
+            } => {
+                if let Some(map_key) = map_key {
+                    self.push(Atom::StateMapEq {
+                        slot: slot.clone(),
+                        key: map_key.clone(),
+                        value: value.clone(),
+                    })
+                } else {
+                    self.push(Atom::StateEq {
+                        slot: slot.clone(),
+                        value: value.clone(),
+                    })
+                }
+            }
+            INode::StateMatch { slot, key: map_key } => {
+                if let Some(map_key) = map_key {
+                    self.push(Atom::StateMapMatch {
+                        slot: slot.clone(),
+                        key: map_key.clone(),
+                    })
+                } else {
+                    self.push(Atom::StateMatch { slot: slot.clone() })
+                }
+            }
+            INode::StateSwitch {
+                slot,
+                key: map_key,
+                arms,
+                default,
+                cond,
+            } => {
+                let is_cond = *cond || map_key.is_some();
+                let reserved = if is_cond {
+                    self.push(Atom::StateSwitchCond {
+                        slot: slot.clone(),
+                        key: map_key.clone(),
+                        arms: Vec::new(),
+                        default: default.clone(),
+                        default_target: None,
+                    })
+                } else {
+                    self.push(Atom::StateSwitch {
+                        slot: slot.clone(),
+                        arms: BTreeMap::new(),
+                        default: default.clone(),
+                        arm_targets: BTreeMap::new(),
+                        default_target: None,
+                    })
+                };
+                self.atom_ids.insert(key.clone(), reserved);
+                if is_cond {
+                    let mut out_arms = Vec::with_capacity(arms.len());
+                    for arm in arms {
+                        let target = self.walk_rule(&arm.rule)?;
+                        let (text, int, slot_operand) = match &arm.operand {
+                            INodeOperand::Text(text) => (Some(text.clone()), None, None),
+                            INodeOperand::Int(value) => (None, Some(*value), None),
+                            INodeOperand::Slot(name) => (None, None, Some(name.clone())),
+                        };
+                        out_arms.push(StateConditionArm {
+                            op: arm.op.clone(),
+                            text,
+                            int,
+                            slot: slot_operand,
+                            rule: arm.rule.clone(),
+                            target: Some(target),
+                        });
+                    }
+                    let default_target = match default {
+                        Some(rule) => Some(self.walk_rule(rule)?),
+                        None => None,
+                    };
+                    self.atoms[reserved] = Atom::StateSwitchCond {
+                        slot: slot.clone(),
+                        key: map_key.clone(),
+                        arms: out_arms,
+                        default: default.clone(),
+                        default_target,
+                    };
+                } else {
+                    let mut arm_map = BTreeMap::new();
+                    let mut ordered_rules: Vec<String> = Vec::new();
+                    for arm in arms {
+                        let literal = match &arm.operand {
+                            INodeOperand::Text(text) => text.clone(),
+                            _ => String::new(),
+                        };
+                        arm_map.insert(literal, arm.rule.clone());
+                        if !ordered_rules.contains(&arm.rule) {
+                            ordered_rules.push(arm.rule.clone());
+                        }
+                    }
+                    let mut arm_targets = BTreeMap::new();
+                    for rule in &ordered_rules {
+                        let target = self.walk_rule(rule)?;
+                        arm_targets.insert(rule.clone(), target);
+                    }
+                    let default_target = match default {
+                        Some(rule) => Some(self.walk_rule(rule)?),
+                        None => None,
+                    };
+                    self.atoms[reserved] = Atom::StateSwitch {
+                        slot: slot.clone(),
+                        arms: arm_map,
+                        default: default.clone(),
+                        arm_targets,
+                        default_target,
+                    };
+                }
+                reserved
+            }
         })
     }
 }
@@ -2035,6 +2534,11 @@ impl<'a> Compiler<'a> {
                     .unwrap_or_default()
             }
             "cap" => node
+                .child
+                .as_deref()
+                .map(|child| self.first_set(child, stack))
+                .unwrap_or_default(),
+            "state_scope" => node
                 .child
                 .as_deref()
                 .map(|child| self.first_set(child, stack))
@@ -2509,6 +3013,367 @@ fn literal_string(node: &Node) -> Option<String> {
     }
 }
 
+/// Compile-time state-program validator (#644): mirrors the Ruby
+/// StateSchema diagnostics (undeclared slots, wrong-kind operations,
+/// copy kind mismatch, unreachable switch arms, condition operand
+/// kinds). Rule names are included; line/column locations are a Ruby
+/// compiler surface (the Rust frontend's nodes carry no offsets).
+struct StateValidator<'a> {
+    kinds: &'a BTreeMap<String, String>,
+    states: &'a BTreeMap<String, String>,
+    rules: &'a BTreeSet<String>,
+    errors: Vec<String>,
+}
+
+impl<'a> StateValidator<'a> {
+    fn report(&mut self, rule: &str, message: String) {
+        self.errors.push(format!("rule {rule}: {message}"));
+    }
+
+    fn kind_of(&self, slot: &str) -> Option<String> {
+        self.kinds.get(slot).cloned()
+    }
+
+    fn check_slot(
+        &mut self,
+        rule: &str,
+        slot: &str,
+        expected: Option<&str>,
+        op: &str,
+    ) -> Option<String> {
+        let Some(kind) = self.kind_of(slot) else {
+            self.report(
+                rule,
+                format!(
+                    "{op}: undeclared state slot {slot:?} \
+                     (declare it in the grammar header as `state {slot}: <type>`)"
+                ),
+            );
+            return None;
+        };
+        if let Some(expected) = expected {
+            if kind != expected {
+                let declared = self
+                    .states
+                    .get(slot)
+                    .cloned()
+                    .unwrap_or_else(|| kind.clone());
+                self.report(
+                    rule,
+                    format!(
+                        "{op}: slot {slot:?} is declared {declared}, \
+                         but this operation requires a {expected} slot"
+                    ),
+                );
+            }
+        }
+        Some(kind)
+    }
+
+    fn check_slot_access(
+        &mut self,
+        rule: &str,
+        node: &Node,
+        slot: &str,
+        key: Option<&str>,
+        expected: &str,
+        op: &str,
+    ) {
+        if let Some(key) = key {
+            self.check_slot(rule, slot, Some("map"), &format!("{op}({slot}.{key})"));
+        } else {
+            self.check_slot(rule, slot, Some(expected), op);
+        }
+        let _ = node;
+    }
+
+    fn walk(&mut self, rule: &str, node: &Node) {
+        match node.kind.as_str() {
+            "seq" | "alt" => {
+                for child in node.items.iter().chain(node.branches.iter()).flatten() {
+                    self.walk(rule, child);
+                }
+            }
+            "rep" | "opt" | "pred" | "cap" => {
+                if let Some(child) = node.child.as_deref() {
+                    self.walk(rule, child);
+                }
+            }
+            "state_scope" => {
+                if let Some(child) = node.child.as_deref() {
+                    self.walk(rule, child);
+                }
+            }
+            "set" => {
+                let slot = node.name.clone().unwrap_or_default();
+                self.check_slot_access(rule, node, &slot, node.key.as_deref(), "string", "set");
+                if let Some(child) = node.child.as_deref() {
+                    self.walk(rule, child);
+                }
+            }
+            "state_push" => {
+                let slot = node.name.clone().unwrap_or_default();
+                self.check_slot(rule, &slot, Some("stack"), "push");
+                if let Some(child) = node.child.as_deref() {
+                    self.walk(rule, child);
+                }
+            }
+            "state_pop" | "state_peek" | "state_shift" => {
+                let slot = node.name.clone().unwrap_or_default();
+                let op = node.kind.strip_prefix("state_").unwrap_or("state");
+                self.check_slot(rule, &slot, Some("stack"), op);
+            }
+            "state_inc" | "state_dec" | "state_count" => {
+                let slot = node.name.clone().unwrap_or_default();
+                let op = node.kind.strip_prefix("state_").unwrap_or("state");
+                self.check_slot(rule, &slot, Some("counter"), op);
+            }
+            "state_copy" => {
+                let src = node.name.clone().unwrap_or_default();
+                let dst = node.dst.clone().unwrap_or_default();
+                let src_kind = self.check_slot(rule, &src, None, "copy");
+                let dst_kind = self.check_slot(rule, &dst, None, "copy");
+                if let (Some(sk), Some(dk)) = (src_kind, dst_kind) {
+                    if sk != dk {
+                        self.report(
+                            rule,
+                            format!("copy {src} -> {dst}: slot kind mismatch ({sk} -> {dk})"),
+                        );
+                    }
+                }
+            }
+            "state_eq" => {
+                let slot = node.name.clone().unwrap_or_default();
+                self.check_slot_access(rule, node, &slot, node.key.as_deref(), "string", "eq");
+            }
+            "state_match" => {
+                let slot = node.name.clone().unwrap_or_default();
+                self.check_slot_access(rule, node, &slot, node.key.as_deref(), "string", "state");
+            }
+            "switch" => self.check_switch(rule, node),
+            _ => {}
+        }
+    }
+
+    fn check_switch(&mut self, rule: &str, node: &Node) {
+        let slot = node.name.clone().unwrap_or_default();
+        let key = node.key.clone();
+        let base_kind = match self.kind_of(&slot) {
+            None => {
+                self.report(
+                    rule,
+                    format!(
+                        "switch({slot}): undeclared state slot {slot:?} \
+                         (declare it in the grammar header as `state {slot}: <type>`)"
+                    ),
+                );
+                None
+            }
+            Some(kind) => {
+                if let Some(k) = &key {
+                    if kind != "map" {
+                        let declared = self
+                            .states
+                            .get(&slot)
+                            .cloned()
+                            .unwrap_or_else(|| kind.clone());
+                        self.report(
+                            rule,
+                            format!(
+                                "switch({slot}.{k}): slot {slot:?} is declared {declared}, \
+                                 but a keyed switch requires a map slot"
+                            ),
+                        );
+                        None
+                    } else {
+                        Some("string".to_string())
+                    }
+                } else if kind != "string" && kind != "counter" {
+                    let suffix = if kind == "map" {
+                        " without a key (`slot.key`)"
+                    } else {
+                        ""
+                    };
+                    self.report(
+                        rule,
+                        format!("switch({slot}): cannot switch on a {kind} slot{suffix}"),
+                    );
+                    None
+                } else {
+                    Some(kind)
+                }
+            }
+        };
+
+        let mut seen_default = false;
+        let mut literals: BTreeSet<String> = BTreeSet::new();
+        let mut conditions: BTreeSet<(String, String, String)> = BTreeSet::new();
+        for arm in node.arms.as_deref().unwrap_or_default() {
+            if !self.rules.contains(&arm.rule) && builtin_ranges(&arm.rule).is_none() {
+                self.report(
+                    rule,
+                    format!("switch arm references unknown rule {:?}", arm.rule),
+                );
+            }
+            if arm.kind == "default" {
+                if seen_default {
+                    self.report(rule, "duplicate `_` default switch arm".to_string());
+                }
+                seen_default = true;
+                continue;
+            }
+            if seen_default {
+                self.report(
+                    rule,
+                    format!(
+                        "unreachable switch arm -> {}: arms after the `_` default are dead",
+                        arm.rule
+                    ),
+                );
+                continue;
+            }
+            match arm.kind.as_str() {
+                "literal" => {
+                    let literal = arm.value.clone().unwrap_or_default();
+                    match base_kind.as_deref() {
+                        Some("counter") => self.report(
+                            rule,
+                            format!(
+                                "literal switch arm {literal:?} on a counter slot — \
+                                 use an integer condition (e.g. `== 0`)"
+                            ),
+                        ),
+                        Some("string") => {
+                            if literals.contains(&literal) {
+                                self.report(
+                                    rule,
+                                    format!(
+                                        "unreachable switch arm {literal:?}: a duplicate arm \
+                                         already matches (the later arm is dead)"
+                                    ),
+                                );
+                            } else {
+                                literals.insert(literal);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "cond" => {
+                    if let Some(base) = base_kind.as_deref() {
+                        self.check_condition_arm(rule, base, arm, &mut conditions);
+                    }
+                }
+                other => self.report(rule, format!("malformed switch arm matcher {other:?}")),
+            }
+        }
+    }
+
+    fn check_condition_arm(
+        &mut self,
+        rule: &str,
+        base_kind: &str,
+        arm: &super::parser::SwitchArmNode,
+        conditions: &mut BTreeSet<(String, String, String)>,
+    ) {
+        let op = arm.op.clone().unwrap_or_default();
+        let operand_kind = arm.operand.clone().unwrap_or_default();
+        if !matches!(op.as_str(), "eq" | "ne" | "lt" | "le" | "gt" | "ge") {
+            self.report(rule, format!("unknown switch condition operator {op:?}"));
+            return;
+        }
+        let signature = match operand_kind.as_str() {
+            "text" => {
+                if base_kind != "string" {
+                    let value = arm.text.clone().unwrap_or_default();
+                    self.report(
+                        rule,
+                        format!("text condition {op} {value:?} on a {base_kind} slot"),
+                    );
+                    return;
+                }
+                if op != "eq" && op != "ne" {
+                    self.report(
+                        rule,
+                        format!(
+                            "comparison {op} is not supported on text slots — \
+                             use `==` or `!=`"
+                        ),
+                    );
+                    return;
+                }
+                (
+                    op.clone(),
+                    operand_kind.clone(),
+                    arm.text.clone().unwrap_or_default(),
+                )
+            }
+            "int" => {
+                if base_kind != "counter" {
+                    let value = arm.int.unwrap_or(0);
+                    self.report(
+                        rule,
+                        format!("integer condition {op} {value} on a {base_kind} slot"),
+                    );
+                    return;
+                }
+                (
+                    op.clone(),
+                    operand_kind.clone(),
+                    arm.int.unwrap_or(0).to_string(),
+                )
+            }
+            "slot" => {
+                let other = arm.slot.clone().unwrap_or_default();
+                let Some(other_kind) = self.kind_of(&other) else {
+                    self.report(
+                        rule,
+                        format!(
+                            "switch condition compares against undeclared state slot \
+                             {other:?} (declare it in the grammar header)"
+                        ),
+                    );
+                    return;
+                };
+                if other_kind != base_kind {
+                    self.report(
+                        rule,
+                        format!(
+                            "switch condition compares a {base_kind} slot against \
+                             {other:?} ({other_kind})"
+                        ),
+                    );
+                    return;
+                }
+                if base_kind == "string" && op != "eq" && op != "ne" {
+                    self.report(
+                        rule,
+                        format!(
+                            "comparison {op} is not supported on text slots — \
+                             use `==` or `!=`"
+                        ),
+                    );
+                    return;
+                }
+                (op.clone(), operand_kind.clone(), other)
+            }
+            other => {
+                self.report(
+                    rule,
+                    format!("malformed switch condition operand {other:?}"),
+                );
+                return;
+            }
+        };
+        if !conditions.insert(signature) {
+            self.report(
+                rule,
+                "unreachable switch arm: an identical condition appeared earlier".to_string(),
+            );
+        }
+    }
+}
+
 /// Rule references inside a node, in order (the skip-exemption
 /// seed).
 fn collect_node_refs(node: &Node, names: &mut Vec<String>) {
@@ -2527,6 +3392,18 @@ fn collect_node_refs(node: &Node, names: &mut Vec<String>) {
         "rep" | "opt" | "lazy_rep" | "lazy_opt" | "cap" | "pred" => {
             if let Some(child) = node.child.as_deref() {
                 collect_node_refs(child, names);
+            }
+        }
+        "state_scope" | "set" | "state_push" => {
+            if let Some(child) = node.child.as_deref() {
+                collect_node_refs(child, names);
+            }
+        }
+        "switch" => {
+            for arm in node.arms.as_deref().unwrap_or_default() {
+                if !names.contains(&arm.rule) {
+                    names.push(arm.rule.clone());
+                }
             }
         }
         _ => {}
@@ -2628,6 +3505,25 @@ fn substitute_refs(node: &Node, from: &str, to: &str) -> Node {
             ))),
             ..Node::default()
         },
+        "state_scope" | "set" | "state_push" => {
+            let mut out = node.clone();
+            out.child = node
+                .child
+                .as_deref()
+                .map(|child| Box::new(substitute_refs(child, from, to)));
+            out
+        }
+        "switch" => {
+            let mut out = node.clone();
+            if let Some(arms) = out.arms.as_mut() {
+                for arm in arms.iter_mut() {
+                    if arm.rule == from {
+                        arm.rule = to.to_string();
+                    }
+                }
+            }
+            out
+        }
         _ => node.clone(),
     }
 }
@@ -2667,8 +3563,39 @@ pub fn compile_entry_mode_glue(
         })?;
 
     let mut compiler = Compiler::new_mode(document, tables, atomic_rules, mode, glue_rules, true)?;
-    let tree = compiler.rule_tree(&rule)?;
-    compiler.flatten(&tree, &rule)
+    compiler.compile_entry_grammar(&rule)
+}
+
+/// The state-declarations-carrying entry compile (#644): validation
+/// against declared slots and the StateSeed root wrapper when defaults
+/// are declared.
+pub fn compile_entry_mode_glue_state(
+    document: &Document,
+    entry: &str,
+    tables: &Tables,
+    atomic_rules: &[String],
+    mode: Option<&str>,
+    glue_rules: &[String],
+    state_decls: &StateDeclarations,
+) -> Result<Grammar, CompileError> {
+    let rule = document
+        .entries
+        .iter()
+        .find(|(name, _)| name == entry)
+        .map(|(_, rule)| rule.clone())
+        .ok_or_else(|| CompileError {
+            message: format!("unknown entry {entry:?}"),
+        })?;
+    let mut compiler = Compiler::new_mode_state(
+        document,
+        tables,
+        atomic_rules,
+        mode,
+        glue_rules,
+        state_decls,
+        true,
+    )?;
+    compiler.compile_entry_grammar(&rule)
 }
 
 /// The classic shape (no capture wrapping): none of the structural
@@ -2725,17 +3652,44 @@ pub fn compiler_for_mode_glue<'a>(
     Compiler::new_mode(document, tables, atomic_rules, mode, glue_rules, true)
 }
 
-/// Reconstruct identities for an already loaded artifact. Normal compilation
-/// still runs every diagnostic; this path must verify the emitted grammar
-/// against the artifact before using any identities.
-pub(crate) fn compiler_for_legacy_identity<'a>(
+/// The state-declarations-carrying prepared compiler (#644).
+#[allow(clippy::too_many_arguments)]
+pub fn compiler_for_mode_glue_state<'a>(
     document: &'a Document,
     tables: &'a Tables,
     atomic_rules: &[String],
     mode: Option<&str>,
     glue_rules: &[String],
+    state_decls: &StateDeclarations,
 ) -> Result<Compiler<'a>, CompileError> {
-    Compiler::new_mode(document, tables, atomic_rules, mode, glue_rules, false)
+    Compiler::new_mode_state(
+        document,
+        tables,
+        atomic_rules,
+        mode,
+        glue_rules,
+        state_decls,
+        true,
+    )
+}
+
+pub(crate) fn compiler_for_legacy_identity_state<'a>(
+    document: &'a Document,
+    tables: &'a Tables,
+    atomic_rules: &[String],
+    mode: Option<&str>,
+    glue_rules: &[String],
+    state_decls: &StateDeclarations,
+) -> Result<Compiler<'a>, CompileError> {
+    Compiler::new_mode_state(
+        document,
+        tables,
+        atomic_rules,
+        mode,
+        glue_rules,
+        state_decls,
+        false,
+    )
 }
 
 #[cfg(test)]

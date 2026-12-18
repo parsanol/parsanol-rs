@@ -49,6 +49,35 @@ pub struct Node {
     pub table: Option<String>,
     /// `table`: the column expanded into alternatives.
     pub column: Option<String>,
+    /// State atoms: the map key of a `slot.key` path (#644).
+    pub key: Option<String>,
+    /// `state_copy`: the destination slot (#644).
+    pub dst: Option<String>,
+    /// State atoms: integer literal (`count` / condition operand) (#644).
+    pub int: Option<i64>,
+    /// `switch`: the ordered arms (#644).
+    pub arms: Option<Vec<SwitchArmNode>>,
+}
+
+/// One arm of a state `switch` (#644).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SwitchArmNode {
+    /// "literal" | "default" | "cond"
+    pub kind: String,
+    /// literal arm text
+    pub value: Option<String>,
+    /// condition operator: eq / ne / lt / le / gt / ge
+    pub op: Option<String>,
+    /// condition operand kind: "text" | "int" | "slot"
+    pub operand: Option<String>,
+    /// condition text operand
+    pub text: Option<String>,
+    /// condition integer operand
+    pub int: Option<i64>,
+    /// condition slot operand
+    pub slot: Option<String>,
+    /// target rule name
+    pub rule: String,
 }
 
 impl Node {
@@ -69,6 +98,10 @@ impl Node {
             behind: None,
             table: None,
             column: None,
+            key: None,
+            dst: None,
+            int: None,
+            arms: None,
         }
     }
 
@@ -335,6 +368,61 @@ impl Serialize for Node {
                 map.serialize_entry("table", &self.table)?;
                 map.serialize_entry("column", &self.column)?;
             }
+            "state_scope" => map.serialize_entry("child", &self.child)?,
+            "set" => {
+                map.serialize_entry("slot", &self.name)?;
+                map.serialize_entry("key", &self.key)?;
+                map.serialize_entry("value", &self.text)?;
+                map.serialize_entry("child", &self.child)?;
+            }
+            "state_push" => {
+                map.serialize_entry("slot", &self.name)?;
+                map.serialize_entry("value", &self.text)?;
+                map.serialize_entry("child", &self.child)?;
+            }
+            "state_pop" | "state_peek" | "state_shift" | "state_inc" | "state_dec" => {
+                map.serialize_entry("slot", &self.name)?;
+            }
+            "state_count" => {
+                map.serialize_entry("slot", &self.name)?;
+                map.serialize_entry("value", &self.int)?;
+            }
+            "state_copy" => {
+                map.serialize_entry("src", &self.name)?;
+                map.serialize_entry("dst", &self.dst)?;
+            }
+            "state_eq" => {
+                map.serialize_entry("slot", &self.name)?;
+                map.serialize_entry("key", &self.key)?;
+                map.serialize_entry("value", &self.text)?;
+            }
+            "state_match" => {
+                map.serialize_entry("slot", &self.name)?;
+                map.serialize_entry("key", &self.key)?;
+            }
+            "switch" => {
+                map.serialize_entry("slot", &self.name)?;
+                map.serialize_entry("key", &self.key)?;
+                let arms: Vec<serde_json::Value> = self
+                    .arms
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|arm| {
+                        serde_json::json!({
+                            "type": arm.kind,
+                            "value": arm.value,
+                            "op": arm.op,
+                            "operand": arm.operand,
+                            "text": arm.text,
+                            "int": arm.int,
+                            "slot": arm.slot,
+                            "rule": arm.rule,
+                        })
+                    })
+                    .collect();
+                map.serialize_entry("arms", &arms)?;
+            }
             _ => {}
         }
         map.end()
@@ -416,7 +504,28 @@ type ParsedFile = (
     BTreeMap<String, String>,
     Option<String>,
     Vec<String>,
+    StateDeclarations,
 );
+
+/// Declared PARG state slots (#644): the raw type spelling per slot
+/// (the envelope's historical "states" map), the canonical kind used
+/// by compile-time validation, and the declared default values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StateDeclarations {
+    /// slot name -> raw declared type spelling ("string", "symbol", ...)
+    pub states: BTreeMap<String, String>,
+    /// slot name -> canonical kind ("string" | "stack" | "counter" | "map")
+    pub kinds: BTreeMap<String, String>,
+    /// slot name -> declared default value
+    pub defaults: BTreeMap<String, crate::portable::grammar::StateDefaultValue>,
+}
+
+impl StateDeclarations {
+    /// Whether no state slots/patterns are declared.
+    pub fn is_empty(&self) -> bool {
+        self.states.is_empty() && self.defaults.is_empty()
+    }
+}
 
 /// The parse output that compiles from: the parity document plus the
 /// out-of-band facts the envelope and the compiler need (atomic rule
@@ -461,6 +570,15 @@ pub fn parse_grammar_with_glue(
     parse_grammar_mode_glue(source)
 }
 
+/// The state-declaration-carrying parse (#644): the declared state
+/// slots/defaults ride the tuple like mode and glue (never a public
+/// Document field — semver).
+pub fn parse_grammar_with_state(
+    source: &str,
+) -> Result<(ParsedSource, Option<String>, Vec<String>, StateDeclarations), ParseError> {
+    parse_grammar_mode_glue_state(source)
+}
+
 /// The document plus its `atomic` rule names (the slice-4b shape).
 pub fn parse_with_atomic(source: &str) -> Result<(Document, Vec<String>), ParseError> {
     parse_grammar(source).map(|parsed| (parsed.document, parsed.atomic_rules))
@@ -486,8 +604,15 @@ pub(crate) fn parse_grammar_mode(
 pub(crate) fn parse_grammar_mode_glue(
     source: &str,
 ) -> Result<(ParsedSource, Option<String>, Vec<String>), ParseError> {
+    parse_grammar_mode_glue_state(source)
+        .map(|(parsed, mode, glue_rules, _states)| (parsed, mode, glue_rules))
+}
+
+pub(crate) fn parse_grammar_mode_glue_state(
+    source: &str,
+) -> Result<(ParsedSource, Option<String>, Vec<String>, StateDeclarations), ParseError> {
     let tokens = lex(source)?;
-    let (document, atomic_rules, docs, mode, glue_rules) = Parser::new(tokens).file()?;
+    let (document, atomic_rules, docs, mode, glue_rules, states) = Parser::new(tokens).file()?;
     let own_entries = document
         .entries
         .iter()
@@ -503,6 +628,7 @@ pub(crate) fn parse_grammar_mode_glue(
         },
         mode,
         glue_rules,
+        states,
     ))
 }
 
@@ -654,6 +780,7 @@ impl Parser {
         let mut document_docs = BTreeMap::new();
         let mut atomic_rules = Vec::new();
         let mut glue_rules = Vec::new();
+        let mut states = StateDeclarations::default();
         let mut mode = None;
         // Top-level items: `##` doc comments and `use` imports precede
         // the grammar block.
@@ -708,9 +835,17 @@ impl Parser {
             &mut atomic_rules,
             &mut glue_rules,
             &mut Vec::new(),
+            &mut states,
         )?;
         self.skip_blank();
-        Ok((document, atomic_rules, document_docs, mode, glue_rules))
+        Ok((
+            document,
+            atomic_rules,
+            document_docs,
+            mode,
+            glue_rules,
+            states,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -721,6 +856,7 @@ impl Parser {
         atomic_rules: &mut Vec<String>,
         glue_rules: &mut Vec<String>,
         docs: &mut Vec<String>,
+        states: &mut StateDeclarations,
     ) -> Result<(), ParseError> {
         loop {
             self.skip_blank();
@@ -768,6 +904,10 @@ impl Parser {
                     "glue" => {
                         docs.clear();
                         self.glue_names(glue_rules)?;
+                    }
+                    "state" => {
+                        docs.clear();
+                        self.state_declaration(states)?;
                     }
                     "render" | "derive" | "import" => {
                         // No corpus fixture exercises these; recognized
@@ -823,6 +963,171 @@ impl Parser {
         }
         glue_rules.extend(names);
         Ok(())
+    }
+
+    /// `state <slot>: <type> [= <default>]` (#644): a typed state-slot
+    /// declaration with an optional initial value.
+    fn state_declaration(&mut self, states: &mut StateDeclarations) -> Result<(), ParseError> {
+        self.pos += 1; // the `state` keyword
+        let slot = self.expect_ident()?;
+        if states.states.contains_key(&slot) {
+            return Err(ParseError {
+                message: format!("duplicate state declaration for {slot:?}"),
+            });
+        }
+        self.expect_punct(":")?;
+        let type_name = self.expect_ident()?;
+        let kind = match type_name.as_str() {
+            "string" | "text" | "symbol" => "string",
+            "stack" => "stack",
+            "counter" => "counter",
+            "map" => "map",
+            other => {
+                return Err(ParseError {
+                    message: format!(
+                        "unknown state slot type {other:?} for {slot:?} \
+                         (use string, stack, counter, or map)"
+                    ),
+                })
+            }
+        };
+        states.states.insert(slot.clone(), type_name);
+        states.kinds.insert(slot.clone(), kind.to_string());
+        if self.is_punct("=") {
+            self.pos += 1;
+            let value = self.state_default(kind, &slot)?;
+            states.defaults.insert(slot, value);
+        }
+        Ok(())
+    }
+
+    fn state_default(
+        &mut self,
+        kind: &str,
+        slot: &str,
+    ) -> Result<crate::portable::grammar::StateDefaultValue, ParseError> {
+        use crate::portable::grammar::StateDefaultValue;
+        match kind {
+            "string" => {
+                if self.peek().map(|t| t.kind) != Some(TokenKind::Str) {
+                    return Err(ParseError {
+                        message: format!("state {slot:?}: string default must be a quoted string"),
+                    });
+                }
+                let value = unquote(&self.bump().expect("peeked").value)?;
+                Ok(StateDefaultValue::Text(value))
+            }
+            "counter" => {
+                let mut negative = false;
+                if self.is_punct("-") {
+                    self.pos += 1;
+                    negative = true;
+                }
+                let value = self.counter_integer(slot)?;
+                Ok(StateDefaultValue::Counter(if negative {
+                    -value
+                } else {
+                    value
+                }))
+            }
+            "stack" => {
+                self.expect_punct("[")?;
+                let mut values = Vec::new();
+                self.skip_blank();
+                while !self.is_punct("]") {
+                    if self.peek().map(|t| t.kind) != Some(TokenKind::Str) {
+                        return Err(ParseError {
+                            message: format!(
+                                "state {slot:?}: stack default entries must be quoted strings"
+                            ),
+                        });
+                    }
+                    values.push(unquote(&self.bump().expect("peeked").value)?);
+                    self.skip_blank();
+                    if self.is_punct(",") {
+                        self.pos += 1;
+                    }
+                    self.skip_blank();
+                }
+                self.expect_punct("]")?;
+                Ok(StateDefaultValue::Stack(values))
+            }
+            "map" => {
+                self.expect_punct("{")?;
+                let mut entries = BTreeMap::new();
+                self.skip_blank();
+                while !self.is_punct("}") {
+                    if self.peek().map(|t| t.kind) != Some(TokenKind::Str) {
+                        return Err(ParseError {
+                            message: format!(
+                                "state {slot:?}: map default keys must be quoted strings"
+                            ),
+                        });
+                    }
+                    let key = unquote(&self.bump().expect("peeked").value)?;
+                    self.expect_punct(":")?;
+                    if self.peek().map(|t| t.kind) != Some(TokenKind::Str) {
+                        return Err(ParseError {
+                            message: format!(
+                                "state {slot:?}: map default values must be quoted strings"
+                            ),
+                        });
+                    }
+                    let value = unquote(&self.bump().expect("peeked").value)?;
+                    entries.insert(key, value);
+                    self.skip_blank();
+                    if self.is_punct(",") {
+                        self.pos += 1;
+                    }
+                    self.skip_blank();
+                }
+                self.expect_punct("}")?;
+                Ok(StateDefaultValue::Map(entries))
+            }
+            other => Err(ParseError {
+                message: format!("state {slot:?}: unknown state kind {other:?}"),
+            }),
+        }
+    }
+
+    fn counter_integer(&mut self, slot: &str) -> Result<i64, ParseError> {
+        let Some(token) = self.peek().cloned() else {
+            return Err(ParseError {
+                message: format!("state {slot:?}: counter value must be an integer"),
+            });
+        };
+        if token.kind != TokenKind::Num {
+            return Err(ParseError {
+                message: format!("state {slot:?}: counter value must be an integer"),
+            });
+        }
+        self.pos += 1;
+        token.value.parse::<i64>().map_err(|_| ParseError {
+            message: format!("state {slot:?}: counter value {} overflows", token.value),
+        })
+    }
+
+    fn signed_integer(&mut self) -> Result<i64, ParseError> {
+        let mut negative = false;
+        if self.is_punct("-") {
+            self.pos += 1;
+            negative = true;
+        }
+        let Some(token) = self.peek().cloned() else {
+            return Err(ParseError {
+                message: "expected an integer".to_string(),
+            });
+        };
+        if token.kind != TokenKind::Num {
+            return Err(ParseError {
+                message: format!("expected an integer, got {:?}", token.value),
+            });
+        }
+        self.pos += 1;
+        let value = token.value.parse::<i64>().map_err(|_| ParseError {
+            message: format!("integer {} overflows", token.value),
+        })?;
+        Ok(if negative { -value } else { value })
     }
 
     fn entry(&mut self, document: &mut Document) -> Result<(), ParseError> {
@@ -1565,6 +1870,9 @@ impl Parser {
                 })))
             }
             TokenKind::Ident => {
+                if let Some(node) = self.state_atom_primary(true)? {
+                    return Ok(Some(node));
+                }
                 self.pos += 1;
                 let mut name = token.value;
                 // Qualified references: helper.code (use imports).
@@ -1814,6 +2122,9 @@ impl Parser {
                 })))
             }
             TokenKind::Ident => {
+                if let Some(node) = self.state_atom_primary(false)? {
+                    return Ok(Some(node));
+                }
                 self.pos += 1;
                 let mut name = token.value;
                 // Qualified references: helper.code (use imports).
@@ -1828,5 +2139,313 @@ impl Parser {
             }
             _ => Ok(None),
         }
+    }
+
+    // ---- state atoms (#644) ----
+
+    fn is_punct_at(&self, ahead: usize, ch: &str) -> bool {
+        self.peek_at(ahead)
+            .is_some_and(|t| t.kind == TokenKind::Punct && t.value == ch)
+    }
+
+    /// Parses a state machine expression atom when the current token is
+    /// one; returns `None` (position unchanged) when the identifier is
+    /// an ordinary rule reference. `brace` selects the expression lane
+    /// for nested parenthesized expressions / state blocks.
+    fn state_atom_primary(&mut self, brace: bool) -> Result<Option<Node>, ParseError> {
+        let Some(token) = self.peek().cloned() else {
+            return Ok(None);
+        };
+        if token.kind != TokenKind::Ident {
+            return Ok(None);
+        }
+        match token.value.as_str() {
+            "state" => {
+                let scope = self.is_punct_at(1, "{");
+                self.pos += 1;
+                if scope {
+                    self.pos += 1; // {
+                    let inner = if brace {
+                        self.skip_blank();
+                        self.brace_choice()?
+                    } else {
+                        self.line_expression()?.ok_or_else(|| ParseError {
+                            message: "empty state block".to_string(),
+                        })?
+                    };
+                    if brace {
+                        self.skip_blank();
+                    }
+                    self.expect_punct("}")?;
+                    Ok(Some(
+                        Node::leaf("state_scope").with(|n| n.child = Some(Box::new(inner))),
+                    ))
+                } else {
+                    let (slot, key) = self.slot_ref()?;
+                    Ok(Some(Node::leaf("state_match").with(|n| {
+                        n.name = Some(slot);
+                        n.key = key;
+                    })))
+                }
+            }
+            "set" => {
+                self.pos += 1;
+                let (slot, key) = self.slot_ref()?;
+                self.expect_punct("=")?;
+                let (text, child) = self.state_value(brace)?;
+                Ok(Some(Node::leaf("set").with(|n| {
+                    n.name = Some(slot);
+                    n.key = key;
+                    n.text = text;
+                    n.child = child;
+                })))
+            }
+            "push" => {
+                self.pos += 1;
+                let slot = self.expect_ident()?;
+                self.expect_punct("=")?;
+                let (text, child) = self.state_value(brace)?;
+                Ok(Some(Node::leaf("state_push").with(|n| {
+                    n.name = Some(slot);
+                    n.text = text;
+                    n.child = child;
+                })))
+            }
+            "pop" | "peek" | "shift" | "inc" | "dec" => {
+                let kind = match token.value.as_str() {
+                    "pop" => "state_pop",
+                    "peek" => "state_peek",
+                    "shift" => "state_shift",
+                    "inc" => "state_inc",
+                    _ => "state_dec",
+                };
+                self.pos += 1;
+                let slot = self.expect_ident()?;
+                Ok(Some(Node::leaf(kind).with(|n| n.name = Some(slot))))
+            }
+            "count" => {
+                self.pos += 1;
+                let slot = self.expect_ident()?;
+                self.expect_punct("=")?;
+                let value = self.signed_integer()?;
+                Ok(Some(Node::leaf("state_count").with(|n| {
+                    n.name = Some(slot);
+                    n.int = Some(value);
+                })))
+            }
+            "copy" => {
+                let operator_shape = self.peek_at(1).map(|t| t.kind) == Some(TokenKind::Ident)
+                    && self.peek_at(2).map(|t| t.kind) == Some(TokenKind::Arrow);
+                if !operator_shape {
+                    return Ok(None);
+                }
+                self.pos += 1;
+                let src = self.expect_ident()?;
+                self.expect_arrow()?;
+                let dst = self.expect_ident()?;
+                Ok(Some(Node::leaf("state_copy").with(|n| {
+                    n.name = Some(src);
+                    n.dst = Some(dst);
+                })))
+            }
+            "eq" => {
+                if !self.state_eq_shape() {
+                    return Ok(None);
+                }
+                self.pos += 1;
+                let (slot, key) = self.slot_ref()?;
+                self.expect_punct("=")?;
+                let value = unquote(&self.expect_string()?)?;
+                Ok(Some(Node::leaf("state_eq").with(|n| {
+                    n.name = Some(slot);
+                    n.key = key;
+                    n.text = Some(value);
+                })))
+            }
+            "switch" => {
+                self.pos += 1;
+                let (slot, key) = self.slot_ref()?;
+                self.expect_punct("{")?;
+                let arms = self.switch_arms()?;
+                Ok(Some(Node::leaf("switch").with(|n| {
+                    n.name = Some(slot);
+                    n.key = key;
+                    n.arms = Some(arms);
+                })))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn slot_ref(&mut self) -> Result<(String, Option<String>), ParseError> {
+        let slot = self.expect_ident()?;
+        let mut key = None;
+        if self.is_punct(".") {
+            self.pos += 1;
+            key = Some(self.expect_ident()?);
+        }
+        Ok((slot, key))
+    }
+
+    fn state_value(
+        &mut self,
+        brace: bool,
+    ) -> Result<(Option<String>, Option<Box<Node>>), ParseError> {
+        if self.peek().map(|t| t.kind) == Some(TokenKind::Str) {
+            let value = unquote(&self.bump().expect("peeked").value)?;
+            return Ok((Some(value), None));
+        }
+        self.expect_punct("(")?;
+        let inner = if brace {
+            self.brace_choice()?
+        } else {
+            self.line_expression()?.ok_or_else(|| ParseError {
+                message: "empty state value".to_string(),
+            })?
+        };
+        if brace {
+            self.skip_blank();
+        }
+        self.expect_punct(")")?;
+        Ok((None, Some(Box::new(inner))))
+    }
+
+    fn state_eq_shape(&self) -> bool {
+        if self.peek_at(1).map(|t| t.kind) != Some(TokenKind::Ident) {
+            return false;
+        }
+        let mut index = self.pos + 2;
+        if self.is_punct_at(2, ".") && self.peek_at(3).is_some_and(|t| t.kind == TokenKind::Ident) {
+            index += 2;
+        }
+        self.tokens
+            .get(index)
+            .is_some_and(|t| t.kind == TokenKind::Punct && t.value == "=")
+    }
+
+    fn switch_operator(&mut self) -> Option<String> {
+        let token = self.peek()?.clone();
+        if token.kind != TokenKind::Punct {
+            return None;
+        }
+        let next_eq = self.is_punct_at(1, "=");
+        let op = match token.value.as_str() {
+            "=" => {
+                if next_eq {
+                    self.pos += 2;
+                } else {
+                    self.pos += 1;
+                }
+                "eq"
+            }
+            "!" if next_eq => {
+                self.pos += 2;
+                "ne"
+            }
+            "<" => {
+                if next_eq {
+                    self.pos += 2;
+                    "le"
+                } else {
+                    self.pos += 1;
+                    "lt"
+                }
+            }
+            ">" => {
+                if next_eq {
+                    self.pos += 2;
+                    "ge"
+                } else {
+                    self.pos += 1;
+                    "gt"
+                }
+            }
+            _ => return None,
+        };
+        Some(op.to_string())
+    }
+
+    fn switch_arms(&mut self) -> Result<Vec<SwitchArmNode>, ParseError> {
+        let mut arms = Vec::new();
+        self.skip_blank();
+        while !self.is_punct("}") {
+            let Some(token) = self.peek().cloned() else {
+                return Err(ParseError {
+                    message: "unterminated switch".to_string(),
+                });
+            };
+            let mut arm = SwitchArmNode::default();
+            if token.kind == TokenKind::Ident && token.value == "_" {
+                self.pos += 1;
+                arm.kind = "default".to_string();
+            } else if token.kind == TokenKind::Str {
+                self.pos += 1;
+                arm.kind = "literal".to_string();
+                arm.value = Some(unquote(&token.value)?);
+            } else if let Some(op) = self.switch_operator() {
+                arm.kind = "cond".to_string();
+                arm.op = Some(op);
+                self.switch_operand(&mut arm)?;
+            } else {
+                return Err(ParseError {
+                    message: format!(
+                        "expected a switch arm (\"value\", a comparison condition, or _), \
+                         got {} {:?}",
+                        token.kind.as_ruby_name(),
+                        token.value
+                    ),
+                });
+            }
+            self.expect_arrow()?;
+            arm.rule = self.expect_ident()?;
+            arms.push(arm);
+            self.skip_blank();
+        }
+        self.expect_punct("}")?;
+        Ok(arms)
+    }
+
+    fn switch_operand(&mut self, arm: &mut SwitchArmNode) -> Result<(), ParseError> {
+        let Some(token) = self.peek().cloned() else {
+            return Err(ParseError {
+                message: "expected a switch condition operand".to_string(),
+            });
+        };
+        match token.kind {
+            TokenKind::Str => {
+                self.pos += 1;
+                arm.operand = Some("text".to_string());
+                arm.text = Some(unquote(&token.value)?);
+            }
+            TokenKind::Num => {
+                self.pos += 1;
+                arm.operand = Some("int".to_string());
+                arm.int = Some(token.value.parse::<i64>().map_err(|_| ParseError {
+                    message: format!("integer {} overflows", token.value),
+                })?);
+            }
+            TokenKind::Punct if token.value == "-" => {
+                self.pos += 1;
+                let negative = self.signed_integer()?;
+                arm.operand = Some("int".to_string());
+                arm.int = Some(-negative);
+            }
+            TokenKind::Ident => {
+                self.pos += 1;
+                arm.operand = Some("slot".to_string());
+                arm.slot = Some(token.value);
+            }
+            _ => {
+                return Err(ParseError {
+                    message: format!(
+                        "expected a switch condition operand (string, integer, or slot name), \
+                         got {} {:?}",
+                        token.kind.as_ruby_name(),
+                        token.value
+                    ),
+                })
+            }
+        }
+        Ok(())
     }
 }

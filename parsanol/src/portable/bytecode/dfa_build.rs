@@ -245,7 +245,12 @@ fn thompson(
         | Atom::StateCopy { .. }
         | Atom::StateEq { .. }
         | Atom::StateMatch { .. }
-        | Atom::StateSwitch { .. } => None,
+        | Atom::StateSwitch { .. }
+        | Atom::StateMapSet { .. }
+        | Atom::StateMapMatch { .. }
+        | Atom::StateMapEq { .. }
+        | Atom::StateSwitchCond { .. }
+        | Atom::StateSeed { .. } => None,
     };
     in_progress.pop();
     fragment

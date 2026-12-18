@@ -440,12 +440,140 @@ pub enum Atom {
         default_target: Option<usize>,
     },
 
+    /// PARG map-slot write (#644): stores a literal value or an inline
+    /// expression's consumed text under `key` of the map slot `slot`.
+    /// An absent slot reads as the empty map; a slot of another kind
+    /// fails the atom.
+    StateMapSet {
+        /// The state slot name
+        slot: String,
+        /// The map key
+        key: String,
+        /// Literal value form
+        value: Option<String>,
+        /// Inline-expression form: index into the atoms array
+        expr: Option<usize>,
+    },
+
+    /// PARG map-slot entry match (#644): matches the stored value for
+    /// `key` verbatim at the position and consumes it.
+    StateMapMatch {
+        /// The state slot name
+        slot: String,
+        /// The map key
+        key: String,
+    },
+
+    /// PARG map-slot entry equality (#644): zero-width assertion that
+    /// `slot.key` holds the literal text value.
+    StateMapEq {
+        /// The state slot name
+        slot: String,
+        /// The map key
+        key: String,
+        /// The expected text value
+        value: String,
+    },
+
+    /// PARG conditional state switch (#644): ordered condition arms
+    /// evaluated against the slot value (or the map entry when `key`
+    /// is present). The first matching arm dispatches to its rule;
+    /// `default` is used when none matches.
+    StateSwitchCond {
+        /// The state slot name
+        slot: String,
+        /// Map key for a map-slot dispatch
+        key: Option<String>,
+        /// Ordered condition arms
+        arms: Vec<StateConditionArm>,
+        /// Default rule name
+        default: Option<String>,
+        /// Default rule's resolved target atom index
+        #[serde(default)]
+        default_target: Option<usize>,
+    },
+
+    /// PARG state-slot defaults seed (#644): installs the declared
+    /// initial values into the fresh parse's state, then delegates to
+    /// the entry root atom. The compiler wraps each entry root when the
+    /// grammar declares defaults; engines predating it reject the
+    /// unknown variant loudly.
+    StateSeed {
+        /// Slot name -> declared default value
+        defaults: std::collections::BTreeMap<String, StateDefaultValue>,
+        /// Entry root atom index
+        atom: usize,
+    },
+
     /// PARG custom-atom binding (a Ruby class in the artifact's customs
     /// section).
     CustomRef {
         /// The binding name
         name: String,
     },
+}
+
+/// A declared state-slot default value (#644): the wire form of the
+/// `state slot: type = default` literal. Untagged — plain JSON values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StateDefaultValue {
+    /// Scalar text default
+    Text(String),
+    /// Integer counter default
+    Counter(i64),
+    /// Stack default (push order)
+    Stack(Vec<String>),
+    /// Map default (key -> text)
+    Map(std::collections::BTreeMap<String, String>),
+}
+
+/// One ordered condition arm of a `StateSwitchCond` (#644).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct StateConditionArm {
+    /// Comparison operator: eq / ne / lt / le / gt / ge
+    pub op: String,
+    /// Literal text operand
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Literal integer operand
+    #[serde(default)]
+    pub int: Option<i64>,
+    /// Another slot name operand
+    #[serde(default)]
+    pub slot: Option<String>,
+    /// Target rule name
+    pub rule: String,
+    /// Resolved target atom index
+    #[serde(default)]
+    pub target: Option<usize>,
+}
+
+/// Whether `atom` belongs to the PARG runtime-state machine (#644):
+/// reads/writes of state slots, switches, defaults seeding. State-
+/// dependent grammars are dynamic for caching/splice purposes.
+pub fn is_state_atom(atom: &Atom) -> bool {
+    matches!(
+        atom,
+        Atom::StateSet { .. }
+            | Atom::StatePush { .. }
+            | Atom::StatePop { .. }
+            | Atom::StatePeek { .. }
+            | Atom::StateShift { .. }
+            | Atom::StateInc { .. }
+            | Atom::StateDec { .. }
+            | Atom::StateCount { .. }
+            | Atom::StateCopy { .. }
+            | Atom::StateEq { .. }
+            | Atom::StateMatch { .. }
+            | Atom::StateSwitch { .. }
+            | Atom::StateMapSet { .. }
+            | Atom::StateMapMatch { .. }
+            | Atom::StateMapEq { .. }
+            | Atom::StateSwitchCond { .. }
+            | Atom::StateSeed { .. }
+            | Atom::CustomRef { .. }
+    )
 }
 
 /// A complete grammar
@@ -649,6 +777,11 @@ impl Grammar {
                 | Atom::StateEq { .. }
                 | Atom::StateMatch { .. }
                 | Atom::StateSwitch { .. }
+                | Atom::StateMapSet { .. }
+                | Atom::StateMapMatch { .. }
+                | Atom::StateMapEq { .. }
+                | Atom::StateSwitchCond { .. }
+                | Atom::StateSeed { .. }
                 | Atom::CustomRef { .. } => "ruby-state",
                 Atom::Custom { .. } => "custom",
             };
@@ -684,6 +817,11 @@ impl Grammar {
                         | Atom::StateEq { .. }
                         | Atom::StateMatch { .. }
                         | Atom::StateSwitch { .. }
+                        | Atom::StateMapSet { .. }
+                        | Atom::StateMapMatch { .. }
+                        | Atom::StateMapEq { .. }
+                        | Atom::StateSwitchCond { .. }
+                        | Atom::StateSeed { .. }
                         | Atom::CustomRef { .. }
                 )
             }),
@@ -1065,6 +1203,17 @@ impl Grammar {
                     .copied()
                     .chain(default_target.iter().copied())
                     .collect(),
+                Atom::StateMapSet { expr, .. } => expr.iter().copied().collect(),
+                Atom::StateSwitchCond {
+                    arms,
+                    default_target,
+                    ..
+                } => arms
+                    .iter()
+                    .filter_map(|arm| arm.target)
+                    .chain(default_target.iter().copied())
+                    .collect(),
+                Atom::StateSeed { atom, .. } => vec![*atom],
                 _ => vec![],
             };
             for child in children {
@@ -1140,6 +1289,26 @@ impl Grammar {
                     if let Some(idx) = default_target {
                         *idx = remap[*idx];
                     }
+                }
+                Atom::StateMapSet { expr: Some(e), .. } => {
+                    *e = remap[*e];
+                }
+                Atom::StateSwitchCond {
+                    arms,
+                    default_target,
+                    ..
+                } => {
+                    for arm in arms.iter_mut() {
+                        if let Some(idx) = arm.target.as_mut() {
+                            *idx = remap[*idx];
+                        }
+                    }
+                    if let Some(idx) = default_target {
+                        *idx = remap[*idx];
+                    }
+                }
+                Atom::StateSeed { atom, .. } => {
+                    *atom = remap[*atom];
                 }
                 _ => {}
             }
@@ -1385,6 +1554,11 @@ impl Grammar {
                 Atom::StateEq { .. } => visitor.visit_ruby_state("eq"),
                 Atom::StateMatch { .. } => visitor.visit_ruby_state("match"),
                 Atom::StateSwitch { .. } => visitor.visit_ruby_state("switch"),
+                Atom::StateMapSet { .. } => visitor.visit_ruby_state("map_set"),
+                Atom::StateMapMatch { .. } => visitor.visit_ruby_state("map_match"),
+                Atom::StateMapEq { .. } => visitor.visit_ruby_state("map_eq"),
+                Atom::StateSwitchCond { .. } => visitor.visit_ruby_state("switch_cond"),
+                Atom::StateSeed { .. } => visitor.visit_ruby_state("seed"),
                 Atom::CustomRef { .. } => visitor.visit_ruby_state("custom"),
             }
         }

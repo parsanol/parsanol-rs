@@ -14,7 +14,7 @@
 //!     .build();
 //! ```
 
-use super::grammar::{Atom, Grammar, RepetitionTag};
+use super::grammar::{Atom, Grammar, RepetitionTag, StateConditionArm};
 use std::collections::HashMap;
 
 /// Parslet trait - implemented by all parser combinators
@@ -439,6 +439,53 @@ fn remap_atom(atom: &Atom, offset: usize) -> Atom {
                 .map(|(name, idx)| (name.clone(), idx + offset))
                 .collect(),
             default_target: default_target.map(|idx| idx + offset),
+        },
+        Atom::StateMapSet {
+            slot,
+            key,
+            value,
+            expr,
+        } => Atom::StateMapSet {
+            slot: slot.clone(),
+            key: key.clone(),
+            value: value.clone(),
+            expr: expr.map(|a| a + offset),
+        },
+        Atom::StateMapMatch { slot, key } => Atom::StateMapMatch {
+            slot: slot.clone(),
+            key: key.clone(),
+        },
+        Atom::StateMapEq { slot, key, value } => Atom::StateMapEq {
+            slot: slot.clone(),
+            key: key.clone(),
+            value: value.clone(),
+        },
+        Atom::StateSwitchCond {
+            slot,
+            key,
+            arms,
+            default,
+            default_target,
+        } => Atom::StateSwitchCond {
+            slot: slot.clone(),
+            key: key.clone(),
+            arms: arms
+                .iter()
+                .map(|arm| StateConditionArm {
+                    op: arm.op.clone(),
+                    text: arm.text.clone(),
+                    int: arm.int,
+                    slot: arm.slot.clone(),
+                    rule: arm.rule.clone(),
+                    target: arm.target.map(|idx| idx + offset),
+                })
+                .collect(),
+            default: default.clone(),
+            default_target: default_target.map(|idx| idx + offset),
+        },
+        Atom::StateSeed { defaults, atom } => Atom::StateSeed {
+            defaults: defaults.clone(),
+            atom: atom + offset,
         },
         Atom::CustomRef { name } => Atom::CustomRef { name: name.clone() },
         Atom::Custom { id } => Atom::Custom { id: *id },
