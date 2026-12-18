@@ -13,6 +13,53 @@
 
 use std::sync::OnceLock;
 
+/// The PARG shorthand Unicode class patterns (parsanol-ruby#642).
+///
+/// Each string IS the cross-engine definition: the PARG compilers (Ruby
+/// and the Rust frontend) emit it verbatim as the `Re` pattern, and the
+/// word-boundary predicate tests the exact same set through
+/// [`is_parg_word_char`]. `\w` is the UTS#18 word set (Alphabetic + M +
+/// Nd + Pc + Join_Control), so combining marks stay inside a word run.
+pub const PARG_WORD_CLASS: &str = r"[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}]";
+/// The negated PARG word class (`\W`).
+pub const PARG_NON_WORD_CLASS: &str = r"[^\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}]";
+/// The PARG digit shorthand (`\d`): Unicode decimal numbers.
+pub const PARG_DIGIT_CLASS: &str = r"[\p{Nd}]";
+/// The negated PARG digit class (`\D`).
+pub const PARG_NON_DIGIT_CLASS: &str = r"[^\p{Nd}]";
+/// The PARG whitespace shorthand (`\s`): Unicode White_Space.
+pub const PARG_SPACE_CLASS: &str = r"[\p{White_Space}]";
+/// The negated PARG whitespace class (`\S`).
+pub const PARG_NON_SPACE_CLASS: &str = r"[^\p{White_Space}]";
+
+/// Whether `ch` is a PARG word character: the documented `\w` set
+/// (`\p{Alphabetic}` + `\p{M}` + `\p{Nd}` + `\p{Pc}` + `\p{Join_Control}`).
+///
+/// Decoded once from [`PARG_WORD_CLASS`] through the same regex HIR the
+/// `Re` fast path uses, so `\w` and `\b` can never disagree.
+pub fn is_parg_word_char(ch: char) -> bool {
+    static WORD_RANGES: OnceLock<Option<CharRanges>> = OnceLock::new();
+    let ranges = WORD_RANGES.get_or_init(|| CharRanges::from_pattern(PARG_WORD_CLASS));
+    ranges
+        .as_ref()
+        .is_some_and(|ranges| ranges.contains_char(ch))
+}
+
+/// The documented PARG `\b` test at byte `pos` of valid UTF-8 `input`:
+/// true iff exactly one of the neighbouring code points (the one ending
+/// at `pos`, the one starting at `pos`) is a PARG word character.
+/// Out-of-input counts as a non-word character. `pos` must sit on a
+/// char boundary (every parser position does).
+#[inline]
+pub fn parg_word_boundary(input: &str, pos: usize) -> bool {
+    let before = input[..pos]
+        .chars()
+        .next_back()
+        .is_some_and(is_parg_word_char);
+    let after = input[pos..].chars().next().is_some_and(is_parg_word_char);
+    before != after
+}
+
 /// Static lookup table for pattern -> CharacterPattern
 /// Uses OnceLock for lazy initialization (done once, O(1) lookup thereafter)
 static PATTERN_MAP: OnceLock<std::collections::HashMap<&'static str, CharacterPattern>> =
@@ -648,6 +695,17 @@ impl CharRanges {
             Some(len)
         } else {
             None
+        }
+    }
+
+    /// Whether one code point is a member of the class.
+    #[inline]
+    pub fn contains_char(&self, ch: char) -> bool {
+        let code = ch as u32;
+        if code <= 0x7F {
+            self.ascii[code as usize]
+        } else {
+            self.full || self.ranges.iter().any(|&(lo, hi)| code >= lo && code <= hi)
         }
     }
 }

@@ -2831,6 +2831,22 @@ impl<'a> PortableParser<'a> {
                         Err(ParseError::Failed { position: pos })
                     }
                 }
+                Atom::WordBoundary { positive } => {
+                    // parsanol-ruby#642: the zero-width word-boundary
+                    // predicate. Same definition as the Ruby atom and
+                    // the VM instruction: the documented `\w` set, both
+                    // neighbouring code points, out-of-input = non-word.
+                    let matched = crate::portable::char_class::parg_word_boundary(self.input, pos);
+                    if matched == *positive {
+                        Ok(AtomResult {
+                            value: AstNode::Nil,
+                            end_pos: pos,
+                            capture_state: None,
+                        })
+                    } else {
+                        Err(ParseError::Failed { position: pos })
+                    }
+                }
                 Atom::Custom { id } => self.parse_custom(*id, pos),
                 Atom::Capture { name, atom } => self.parse_capture(name, *atom, pos, consume_all),
                 Atom::Scope { atom } => self.parse_scope(*atom, pos, consume_all),

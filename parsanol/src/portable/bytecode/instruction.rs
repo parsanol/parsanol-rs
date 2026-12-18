@@ -44,6 +44,7 @@
 //! - `Behind`: Move position backward
 //! - `NoOp`: No operation
 
+use crate::portable::grammar::LookSpec;
 use std::fmt;
 
 /// Opcode enum representing all VM instructions
@@ -300,6 +301,13 @@ pub enum Opcode {
 
     /// Run a rule graph's LR(1) table (rs#574 Phase 2, option B)
     LrRun = 46,
+
+    /// PARG word-boundary predicate (`\b` / `\B`, parsanol-ruby#642)
+    WordBoundary = 47,
+
+    /// Lookbehind behind-window test (the VM parity of the walker's
+    /// `Atom::Lookbehind`, parsanol-ruby#642)
+    Lookbehind = 48,
 }
 
 /// Capture kind for capture instructions
@@ -671,6 +679,27 @@ pub enum Instruction {
         /// Index into the program's LR-table registry
         table_idx: u32,
     },
+
+    /// PARG word-boundary predicate (`\b` / `\B`, parsanol-ruby#642):
+    /// zero-width; succeeds with nil when the documented boundary
+    /// holds (or is absent, for `positive: false`). Declared LAST: the
+    /// enum carries implicit discriminants — the release-plz lesson.
+    WordBoundary {
+        /// True for `\b` (boundary must hold), false for `\B`
+        positive: bool,
+    },
+
+    /// Behind-window test (the VM parity of `Atom::Lookbehind`):
+    /// zero-width; succeeds with nil when the look spec matches (or
+    /// does not, for `positive: false`) the text ending at the
+    /// position. Declared LAST: the enum carries implicit
+    /// discriminants — the release-plz lesson.
+    Lookbehind {
+        /// The behind-window test
+        look: LookSpec,
+        /// Positive (assert) or negative (refute) lookbehind
+        positive: bool,
+    },
 }
 
 impl Instruction {
@@ -710,6 +739,8 @@ impl Instruction {
             Instruction::ScanUntil { .. } => Opcode::ScanUntil,
             Instruction::StringSpan { .. } => Opcode::StringSpan,
             Instruction::LrRun { .. } => Opcode::LrRun,
+            Instruction::WordBoundary { .. } => Opcode::WordBoundary,
+            Instruction::Lookbehind { .. } => Opcode::Lookbehind,
             Instruction::Custom { .. } => Opcode::Custom,
             Instruction::PushScope => Opcode::PushScope,
             Instruction::PopScope => Opcode::PopScope,
@@ -745,6 +776,8 @@ impl Instruction {
                 | Instruction::FailTwice
                 | Instruction::StringSpan { .. }
                 | Instruction::LrRun { .. }
+                | Instruction::WordBoundary { .. }
+                | Instruction::Lookbehind { .. }
                 | Instruction::Throw { .. }
                 | Instruction::ThrowRec { .. }
         )
@@ -1001,6 +1034,18 @@ impl Instruction {
         Instruction::LrRun { table_idx }
     }
 
+    /// Create a WordBoundary instruction
+    #[inline]
+    pub fn word_boundary(positive: bool) -> Self {
+        Instruction::WordBoundary { positive }
+    }
+
+    /// Create a Lookbehind instruction
+    #[inline]
+    pub fn lookbehind(look: LookSpec, positive: bool) -> Self {
+        Instruction::Lookbehind { look, positive }
+    }
+
     /// Create a Custom instruction
     #[inline]
     pub fn custom(id: u64) -> Self {
@@ -1109,6 +1154,12 @@ impl fmt::Display for Instruction {
             Instruction::ScopeEnd => write!(f, "ScopeEnd"),
             Instruction::PushNil => write!(f, "PushNil"),
             Instruction::ByteDispatch { table_idx } => write!(f, "ByteDispatch [{}]", table_idx),
+            Instruction::WordBoundary { positive } => {
+                write!(f, "WordBoundary {}", if *positive { "\\b" } else { "\\B" })
+            }
+            Instruction::Lookbehind { look, positive } => {
+                write!(f, "Lookbehind {:?} +{}", look, positive)
+            }
         }
     }
 }

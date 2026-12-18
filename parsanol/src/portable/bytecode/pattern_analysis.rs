@@ -58,9 +58,10 @@ impl FixedLenAnalysis {
             Atom::Repetition { .. } => PatternLength::Variable,
 
             // Patterns that don't consume input
-            Atom::Lookahead { .. } | Atom::Constant { .. } | Atom::Lookbehind { .. } => {
-                PatternLength::CannotMatch
-            }
+            Atom::Lookahead { .. }
+            | Atom::Constant { .. }
+            | Atom::Lookbehind { .. }
+            | Atom::WordBoundary { .. } => PatternLength::CannotMatch,
             Atom::Cut => PatternLength::CannotMatch,
 
             // Named captures preserve the inner pattern's length (need atom index)
@@ -120,9 +121,10 @@ impl NullableAnalysis {
     pub fn analyze(&self, atom: &Atom) -> PatternNullability {
         match atom {
             // Always nullable (can match empty)
-            Atom::Lookahead { .. } | Atom::Constant { .. } | Atom::Lookbehind { .. } => {
-                PatternNullability::Nullable
-            }
+            Atom::Lookahead { .. }
+            | Atom::Constant { .. }
+            | Atom::Lookbehind { .. }
+            | Atom::WordBoundary { .. } => PatternNullability::Nullable,
             Atom::Repetition { min: 0, .. } => PatternNullability::Nullable,
             Atom::Str { pattern } if pattern.is_empty() => PatternNullability::Nullable,
 
@@ -222,7 +224,7 @@ impl FirstSetAnalysis {
             },
 
             // Patterns with no predictable first set
-            Atom::Lookahead { .. } => FirstSetAnalysis {
+            Atom::Lookahead { .. } | Atom::WordBoundary { .. } => FirstSetAnalysis {
                 charset: vec![],
                 nullable: true,
             },

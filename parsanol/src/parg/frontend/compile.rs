@@ -40,6 +40,130 @@ pub(crate) fn builtin_ranges(name: &str) -> Option<Vec<(u32, u32)>> {
     Some(ranges)
 }
 
+/// The PARG shorthand Unicode class patterns (parsanol-ruby#642) —
+/// the same strings the Ruby compiler emits, and the same set the
+/// engine's word-boundary predicate tests.
+fn shorthand_pattern(letter: &str) -> Option<&'static str> {
+    Some(match letter {
+        "w" => crate::portable::char_class::PARG_WORD_CLASS,
+        "W" => crate::portable::char_class::PARG_NON_WORD_CLASS,
+        "d" => crate::portable::char_class::PARG_DIGIT_CLASS,
+        "D" => crate::portable::char_class::PARG_NON_DIGIT_CLASS,
+        "s" => crate::portable::char_class::PARG_SPACE_CLASS,
+        "S" => crate::portable::char_class::PARG_NON_SPACE_CLASS,
+        _ => return None,
+    })
+}
+
+/// Named character classes (`%c{name}`): documented Unicode sets.
+fn named_class_pattern(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "word" => crate::portable::char_class::PARG_WORD_CLASS,
+        "digit" => crate::portable::char_class::PARG_DIGIT_CLASS,
+        "space" => crate::portable::char_class::PARG_SPACE_CLASS,
+        "alpha" => r"[\p{Alphabetic}]",
+        "alnum" => r"[\p{Alphabetic}\p{Nd}]",
+        "letter" => r"[\p{L}]",
+        "upper" => r"[\p{Lu}]",
+        "lower" => r"[\p{Ll}]",
+        "title" => r"[\p{Lt}]",
+        "mark" => r"[\p{M}]",
+        "number" => r"[\p{N}]",
+        "punct" => r"[\p{P}]",
+        "symbol" => r"[\p{S}]",
+        "separator" => r"[\p{Z}]",
+        "control" => r"[\p{Cc}]",
+        "blank" => r"[\p{Zs}\t]",
+        "xdigit" => r"[0-9A-Fa-f]",
+        "ascii" => r"[\x00-\x7f]",
+        "any" => r"[\x00-\u{10ffff}]",
+        _ => return None,
+    })
+}
+
+/// Apply the `%i` fold flag to a compiled class pattern.
+fn fold_pattern(pattern: String, fold: Option<bool>) -> String {
+    if fold == Some(true) {
+        format!("(?i:{pattern})")
+    } else {
+        pattern
+    }
+}
+
+/// The end-anchored regex source for a behind-guard body: literals
+/// (optionally folded), classes, categories, named/shorthand classes,
+/// builtin class references, and alternations/sequences of those.
+fn lookbehind_source(node: &Node) -> Result<String, CompileError> {
+    match node.kind.as_str() {
+        "lit" => {
+            let body = regexp_escape(&node.text.clone().unwrap_or_default());
+            Ok(if node.fold == Some(true) {
+                format!("(?i:{body})")
+            } else {
+                body
+            })
+        }
+        "class" => Ok(fold_pattern(
+            class_pattern(node.ranges.as_deref().unwrap_or_default()),
+            node.fold,
+        )),
+        "category" => Ok(fold_pattern(
+            format!("[\\p{{{}}}]", node.code.clone().unwrap_or_default()),
+            node.fold,
+        )),
+        "named_class" => {
+            let name = node.code.clone().unwrap_or_default();
+            named_class_pattern(&name)
+                .map(|pattern| fold_pattern(pattern.to_string(), node.fold))
+                .ok_or_else(|| CompileError {
+                    message: format!("unknown named character class %c{{{name}}}"),
+                })
+        }
+        "shorthand" => {
+            let letter = node.code.clone().unwrap_or_default();
+            shorthand_pattern(&letter)
+                .map(|pattern| fold_pattern(pattern.to_string(), node.fold))
+                .ok_or_else(|| CompileError {
+                    message: format!("unknown shorthand character class \\{letter}"),
+                })
+        }
+        "ref" => {
+            let name = node.name.clone().unwrap_or_default();
+            match builtin_ranges(&name) {
+                Some(ranges) => Ok(class_pattern(&ranges)),
+                None => Err(CompileError {
+                    message: format!(
+                        "lookbehind body must be a literal or character class (got rule {name:?})"
+                    ),
+                }),
+            }
+        }
+        "alt" => {
+            let branches = node
+                .branches
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(lookbehind_source)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(format!("(?:{})", branches.join("|")))
+        }
+        "seq" => {
+            let items = node
+                .items
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(lookbehind_source)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(items.join(""))
+        }
+        _ => Err(CompileError {
+            message: "lookbehind body must be a literal or character class".to_string(),
+        }),
+    }
+}
+
 /// The Ruby `class_pattern`: singletons escape as one codepoint, short
 /// ranges spell each codepoint, long ranges use the `-` operator.
 fn class_pattern(ranges: &[(u32, u32)]) -> String {
@@ -238,6 +362,11 @@ enum INode {
         look: LookSpec,
         positive: bool,
     },
+    /// PARG word-boundary predicate (`\b` / `\B`, parsanol-ruby#642):
+    /// zero-width, yields nil on success.
+    WordBoundary {
+        positive: bool,
+    },
     Named {
         name: String,
         child: Box<INode>,
@@ -261,6 +390,7 @@ impl INode {
         match self {
             INode::Str(text) => text.is_empty(),
             INode::Re(_) | INode::Lookbehind { .. } => false,
+            INode::WordBoundary { .. } => true,
             INode::Seq(items) => items.iter().all(INode::nullable),
             INode::Alt(branches) => branches.iter().any(INode::nullable),
             INode::Rep { min, .. } => *min == 0,
@@ -875,6 +1005,7 @@ impl<'a> Compiler<'a> {
             INode::SkipWrap(_)
             | INode::Lookahead { .. }
             | INode::Lookbehind { .. }
+            | INode::WordBoundary { .. }
             | INode::Entity { .. } => node,
             INode::Seq(items) => {
                 // parsanol-ruby#134: an optional skip before every
@@ -890,7 +1021,13 @@ impl<'a> Compiler<'a> {
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut out = Vec::new();
                 for child in kids {
-                    if !matches!(child, INode::SkipWrap(_) | INode::Lookahead { .. }) {
+                    if !matches!(
+                        child,
+                        INode::SkipWrap(_)
+                            | INode::Lookahead { .. }
+                            | INode::Lookbehind { .. }
+                            | INode::WordBoundary { .. }
+                    ) {
                         out.push(self.skip_maybe()?);
                     }
                     out.push(child);
@@ -974,13 +1111,35 @@ impl<'a> Compiler<'a> {
                     Ok(INode::Str(text))
                 }
             }
-            "class" => Ok(INode::Re(class_pattern(
-                node.ranges.as_deref().unwrap_or_default(),
+            "class" => Ok(INode::Re(fold_pattern(
+                class_pattern(node.ranges.as_deref().unwrap_or_default()),
+                node.fold,
             ))),
-            "category" => Ok(INode::Re(format!(
-                "[\\p{{{}}}]",
-                node.code.clone().unwrap_or_default()
+            "category" => Ok(INode::Re(fold_pattern(
+                format!("[\\p{{{}}}]", node.code.clone().unwrap_or_default()),
+                node.fold,
             ))),
+            "named_class" => {
+                let name = node.code.clone().unwrap_or_default();
+                match named_class_pattern(&name) {
+                    Some(pattern) => Ok(INode::Re(fold_pattern(pattern.to_string(), node.fold))),
+                    None => Err(CompileError {
+                        message: format!("unknown named character class %c{{{name}}}"),
+                    }),
+                }
+            }
+            "shorthand" => {
+                let letter = node.code.clone().unwrap_or_default();
+                match shorthand_pattern(&letter) {
+                    Some(pattern) => Ok(INode::Re(fold_pattern(pattern.to_string(), node.fold))),
+                    None => Err(CompileError {
+                        message: format!("unknown shorthand character class \\{letter}"),
+                    }),
+                }
+            }
+            "boundary" => Ok(INode::WordBoundary {
+                positive: node.positive.unwrap_or(false),
+            }),
             "seq" => {
                 let items = node
                     .items
@@ -1044,43 +1203,15 @@ impl<'a> Compiler<'a> {
                         positive,
                     })
                 } else {
-                    let look = match child.kind.as_str() {
-                        "lit" => {
-                            let text = child.text.clone().unwrap_or_default();
-                            if child.fold == Some(true) {
-                                LookSpec::Regex {
-                                    source: format!("(?i:{})", regexp_escape(&text)),
-                                }
-                            } else {
-                                LookSpec::Literal {
-                                    count: text.len() as u64,
-                                    pattern: text,
-                                }
-                            }
+                    let look = if child.kind == "lit" && child.fold != Some(true) {
+                        let text = child.text.clone().unwrap_or_default();
+                        LookSpec::Literal {
+                            count: text.len() as u64,
+                            pattern: text,
                         }
-                        "class" => LookSpec::Regex {
-                            source: class_pattern(child.ranges.as_deref().unwrap_or_default()),
-                        },
-                        "ref" => {
-                            let name = child.name.clone().unwrap_or_default();
-                            match builtin_ranges(&name) {
-                                Some(ranges) => LookSpec::Regex {
-                                    source: class_pattern(&ranges),
-                                },
-                                None => {
-                                    return Err(CompileError {
-                                        message: format!(
-                                            "lookbehind body must be a literal or character class (got rule {name:?})"
-                                        ),
-                                    })
-                                }
-                            }
-                        }
-                        _ => {
-                            return Err(CompileError {
-                                message: "lookbehind body must be a literal or character class"
-                                    .to_string(),
-                            })
+                    } else {
+                        LookSpec::Regex {
+                            source: lookbehind_source(child)?,
                         }
                     };
                     Ok(INode::Lookbehind { look, positive })
@@ -1669,6 +1800,9 @@ impl<'a> Compiler<'a> {
             }
             INode::Lookbehind { look, positive } => self.push(Atom::Lookbehind {
                 look: look.clone(),
+                positive: *positive,
+            }),
+            INode::WordBoundary { positive } => self.push(Atom::WordBoundary {
                 positive: *positive,
             }),
             INode::Named { name, child } => {

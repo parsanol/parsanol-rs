@@ -371,6 +371,7 @@ impl<'a> Lowering<'a> {
             "Trivia" => Err(self.unsupported("skip trivia (an injected skip body)")),
             "TriviaCapture" => Err(self.unsupported("captured skip trivia (comment recording)")),
             "Lookbehind" => Err(self.unsupported("lookbehind (a behind-window test)")),
+            "WordBoundary" => Err(self.unsupported("word boundary (\\b / \\B)")),
             "Custom" => Err(self.unsupported("custom atom")),
             "Constant" => Err(self.unsupported("constant atom")),
             other => Err(self.unsupported(&format!("atom {other}"))),

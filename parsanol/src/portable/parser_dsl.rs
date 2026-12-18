@@ -372,6 +372,9 @@ fn remap_atom(atom: &Atom, offset: usize) -> Atom {
             look: look.clone(),
             positive: *positive,
         },
+        Atom::WordBoundary { positive } => Atom::WordBoundary {
+            positive: *positive,
+        },
         Atom::Capture { name, atom } => Atom::Capture {
             name: name.clone(),
             atom: atom + offset,
