@@ -293,6 +293,14 @@ fn ranges_lead_bits(ranges: &[(u32, u32)]) -> [bool; 256] {
 
 /// The class symbol for a decoded pattern: ASCII members stay in the
 /// byte bitmap; anything beyond 0x7F rides the codepoint ranges.
+/// Whether decoded codepoint ranges admit U+0000: byte 0 is the LR
+/// table's EOF sentinel column, so a class that matches NUL cannot be
+/// lowered to an LR terminal (the classic per-char instructions own
+/// it). Valid UTF-8 input may contain a NUL byte.
+fn ranges_contain_nul(ranges: &[(u32, u32)]) -> bool {
+    ranges.iter().any(|&(lo, _)| lo == 0)
+}
+
 fn class_symbol(ranges: &[(u32, u32)]) -> Symbol {
     if ranges.iter().all(|&(lo, _)| lo <= 0x7F) && ranges.iter().all(|&(_, hi)| hi <= 0x7F) {
         let mut bits = [false; 256];
@@ -638,10 +646,11 @@ impl Lowering {
                 let Some(ranges) = CharRanges::from_pattern(pattern) else {
                     return Err(self.refuse(idx, "class"));
                 };
-                Ok(vec![(
-                    vec![class_symbol(&ranges.codepoint_ranges())],
-                    ProductionKind::Span,
-                )])
+                let ranges = ranges.codepoint_ranges();
+                if ranges_contain_nul(&ranges) {
+                    return Err(self.refuse(idx, "nul-class"));
+                }
+                Ok(vec![(vec![class_symbol(&ranges)], ProductionKind::Span)])
             }
             _ => Err(self.refuse(idx, "atom")),
         }
@@ -674,7 +683,11 @@ impl Lowering {
                 let Some(ranges) = CharRanges::from_pattern(pattern) else {
                     return Err(self.refuse(idx, "class"));
                 };
-                Ok(vec![class_symbol(&ranges.codepoint_ranges())])
+                let ranges = ranges.codepoint_ranges();
+                if ranges_contain_nul(&ranges) {
+                    return Err(self.refuse(idx, "nul-class"));
+                }
+                Ok(vec![class_symbol(&ranges)])
             }
             Some(Atom::Named { .. }) | Some(Atom::Entity { .. }) => {
                 let nt = self.lower_rule(grammar, idx, depth)?;
@@ -1249,6 +1262,12 @@ pub fn lr_run(table: &LrTable, input: &[u8]) -> Result<(LrValue, usize), LrRunEr
                 // and takes its whole UTF-8 length (the member check
                 // is exact — a lead byte without a full valid member
                 // encoding fails, like the classic's class check).
+                if pos >= input.len() {
+                    return Err(LrRunError {
+                        pos,
+                        msg: format!("unexpected end of input at byte {pos}"),
+                    });
+                }
                 let len = match table.symbols.get(*symbol as usize) {
                     Some(Symbol::Ranges(ranges)) => {
                         let b = input[pos];

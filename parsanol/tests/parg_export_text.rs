@@ -314,7 +314,7 @@ fn every_conformance_grammar_exports_cleanly_or_names_the_construct() {
     // whose rejections name them): the non-subtraction lookaheads and
     // behind-guard, the Unicode categories, the table-driven
     // alternatives, and the non-ASCII folds.
-    const EXPECTED_REJECTIONS: [&str; 12] = [
+    const EXPECTED_REJECTIONS: [&str; 15] = [
         "adoc_monospace",
         "casefold_nonascii",
         "guard_capture",
@@ -326,7 +326,10 @@ fn every_conformance_grammar_exports_cleanly_or_names_the_construct() {
         "table_overlap",
         "trivia_capture",
         "unicode_categories",
+        "unicode_classes",
         "unicode_fold",
+        "unicode_lookbehind",
+        "unicode_word_boundary",
     ];
     let expected: std::collections::BTreeSet<&str> = EXPECTED_REJECTIONS.into_iter().collect();
     let mut clean = 0usize;

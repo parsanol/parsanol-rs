@@ -94,6 +94,7 @@ impl TokenCert {
                 Atom::StateSwitch { .. } => (SlotCert::Unsafe, Some("StateSwitch")),
                 Atom::Lookahead { .. } => (SlotCert::Unsafe, Some("Lookahead")),
                 Atom::Lookbehind { .. } => (SlotCert::Unsafe, Some("Lookbehind")),
+                Atom::WordBoundary { .. } => (SlotCert::Unsafe, Some("WordBoundary")),
                 Atom::Trivia { .. } => (SlotCert::Unsafe, Some("Trivia")),
                 Atom::TriviaCapture { .. } => (SlotCert::Unsafe, Some("TriviaCapture")),
                 _ => (SlotCert::Unsafe, None),

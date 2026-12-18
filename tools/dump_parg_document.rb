@@ -16,8 +16,15 @@ require "json"
 def node_to_h(node)
   case node.kind
   when :lit then { "kind" => "lit", "text" => node.a, "fold" => node.b == true }
-  when :class then { "kind" => "class", "ranges" => node.a }
-  when :category then { "kind" => "category", "code" => node.a }
+  when :class
+    hash = { "kind" => "class", "ranges" => node.a }
+    hash["fold"] = true if node.b
+    hash
+  when :category, :named_class, :shorthand
+    hash = { "kind" => node.kind.to_s, "code" => node.a }
+    hash["fold"] = true if node.b
+    hash
+  when :boundary then { "kind" => "boundary", "positive" => node.a }
   when :seq then { "kind" => "seq", "items" => node.a.map { |c| node_to_h(c) } }
   when :alt then { "kind" => "alt", "branches" => node.a.map { |c| node_to_h(c) } }
   when :rep then { "kind" => "rep", "min" => node.b, "max" => node.c, "child" => node_to_h(node.a) }

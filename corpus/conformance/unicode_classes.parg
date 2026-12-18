@@ -1,0 +1,41 @@
+## Semantics: T7, T2 (parsanol-ruby#642) — Unicode-native shorthand
+## classes (\w \W \d \D \s \S), named character classes (%c{...}), and
+## explicit %i / %s case-fold controls on classes. \w is the documented
+## UTS#18 word set (Alphabetic + M + Nd + Pc + Join_Control), so
+## combining marks stay in the word run.
+grammar ConformanceUnicodeClasses version "1.0.0" edition "v2" {
+  ## A word run, a space, then a decimal-digit run.
+  word_line = 1*\w %x20 1*\d
+  ## A non-word run delimited by a letter.
+  nonword = 1*\W %x61
+  ## A letter run ending in ':'.
+  named_letter = 1*%c{letter} %x3A
+  ## %i folds the x-z class (case-insensitive).
+  folded = 1*%i%x78-7A %x21
+  ## %s keeps the x-z class case-sensitive.
+  exact = 1*%s%x78-7A %x3F
+  ## \s matches Unicode White_Space.
+  space = 1*\s %x21
+  ## \D matches anything but a decimal digit, delimited by a digit.
+  nondigit = 1*\D %x30
+  main = word_line / nonword / named_letter / folded / exact / space / nondigit
+
+  entry main: main
+
+  test main {
+    accept "café ٠١٢"
+    accept "日本語 012"
+    accept "é́_9 5"
+    accept "😀—a"
+    accept "ÉД:"
+    accept "xYz!"
+    accept "xyz?"
+    accept " 	!"
+    accept "abc0"
+    reject "café x"
+    reject "😀"
+    reject "XYZ?"
+    reject "d"
+    reject "A"
+  }
+}

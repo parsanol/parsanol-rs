@@ -265,6 +265,13 @@ impl<'a> GrammarVisualizer<'a> {
             Atom::Lookbehind { look, positive } => {
                 format!("lookbehind({:?}, +{})", look, positive)
             }
+            Atom::WordBoundary { positive } => {
+                if *positive {
+                    "word_boundary(\\b)".to_string()
+                } else {
+                    "word_boundary(\\B)".to_string()
+                }
+            }
             Atom::Capture { name, .. } => format!("capture({:?})", name),
             Atom::Scope { .. } => "scope".to_string(),
             Atom::Dynamic { callback_id } => format!("dynamic({})", callback_id),

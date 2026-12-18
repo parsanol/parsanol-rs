@@ -11,6 +11,7 @@ use crate::portable::arena::AstArena;
 use crate::portable::ast::{AstNode, ParseError, ParseResult};
 use crate::portable::capture_state::CaptureState;
 use crate::portable::char_class::utf8_char_len;
+use crate::portable::grammar::LookSpec;
 use crate::portable::regex_cache;
 use std::time::Instant;
 
@@ -2105,6 +2106,47 @@ impl<'a> BytecodeVM<'a> {
                 Err(ParseError::Internal {
                     message: "DfaRun dispatched inside execute_instruction".to_string(),
                 })
+            }
+            Instruction::WordBoundary { positive } => {
+                // parsanol-ruby#642: zero-width word-boundary predicate.
+                // The same documented `\w` set and neighbour test as the
+                // walker's Atom::WordBoundary; success pushes nil.
+                let matched =
+                    crate::portable::char_class::parg_word_boundary(self.input_str, self.position);
+                if matched == *positive {
+                    self.value_stack.push(AstNode::Nil);
+                    Ok(ExecutionResult::Continue)
+                } else {
+                    self.track_failure_with_context();
+                    Ok(ExecutionResult::Fail)
+                }
+            }
+            Instruction::Lookbehind { look, positive } => {
+                // The walker's Atom::Lookbehind parity: Literal compares
+                // the fixed byte window; Regex end-anchors the pattern
+                // against the preceding text. Success pushes nil.
+                let matched = match look {
+                    LookSpec::Literal { count, pattern } => {
+                        let count = *count as usize;
+                        self.position >= count
+                            && &self.input[self.position - count..self.position]
+                                == pattern.as_bytes()
+                    }
+                    LookSpec::Regex { source } => {
+                        let anchored = format!("(?:{})\\z", source);
+                        match regex_cache::get_or_compile(&anchored) {
+                            Some(re) => re.is_match(&self.input_str[..self.position]),
+                            None => false,
+                        }
+                    }
+                };
+                if matched == *positive {
+                    self.value_stack.push(AstNode::Nil);
+                    Ok(ExecutionResult::Continue)
+                } else {
+                    self.track_failure_with_context();
+                    Ok(ExecutionResult::Fail)
+                }
             }
             Instruction::NoOp => Ok(ExecutionResult::Continue),
 

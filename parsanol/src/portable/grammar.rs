@@ -192,6 +192,18 @@ pub enum Atom {
         positive: bool,
     },
 
+    /// PARG word-boundary predicate (`\b` / `\B`, parsanol-ruby#642):
+    /// zero-width, consumes nothing, yields nil. Succeeds iff exactly
+    /// one of the neighbouring code points (the one ending at the
+    /// position, the one starting at it; out-of-input is non-word) is a
+    /// PARG word character — the documented `\w` set
+    /// (`\p{Alphabetic}` + `\p{M}` + `\p{Nd}` + `\p{Pc}` +
+    /// `\p{Join_Control}`). Every engine implements the same predicate.
+    WordBoundary {
+        /// True for `\b` (a boundary must be present), false for `\B`
+        positive: bool,
+    },
+
     /// Capture matched text with a name
     ///
     /// Stores the matched text in the capture state with the given name.
@@ -559,6 +571,7 @@ impl Grammar {
                 Atom::TriviaCapture { .. } => "trivia_capture",
                 Atom::Constant { .. } => "constant",
                 Atom::Lookbehind { .. } => "lookbehind",
+                Atom::WordBoundary { .. } => "word_boundary",
                 Atom::Capture { .. } => "capture",
                 Atom::Scope { .. } => "scope",
                 Atom::Dynamic { .. } => "dynamic",
@@ -1265,7 +1278,7 @@ impl Grammar {
                     self.visit_atom(*atom, visitor);
                     visitor.visit_ignore_post(*atom);
                 }
-                Atom::Constant { .. } | Atom::Lookbehind { .. } => {
+                Atom::Constant { .. } | Atom::Lookbehind { .. } | Atom::WordBoundary { .. } => {
                     // Leaves: no children to visit.
                 }
                 Atom::Capture { name, atom } => {

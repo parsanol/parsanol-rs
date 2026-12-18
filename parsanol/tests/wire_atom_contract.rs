@@ -93,6 +93,14 @@ fn atom_wire_tags_are_pinned() {
             json!({"Lookbehind": {"look": {"Literal": {"count": 2, "pattern": "ab"}},
                      "positive": false}}),
         ),
+        (
+            Atom::WordBoundary { positive: true },
+            json!({"WordBoundary": {"positive": true}}),
+        ),
+        (
+            Atom::WordBoundary { positive: false },
+            json!({"WordBoundary": {"positive": false}}),
+        ),
     ];
 
     for (atom, expected) in cases {

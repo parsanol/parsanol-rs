@@ -525,7 +525,8 @@ impl CharEquiv {
                 | Atom::StateEq { .. }
                 | Atom::StateMatch { .. }
                 | Atom::StateSwitch { .. }
-                | Atom::Lookbehind { .. } => {
+                | Atom::Lookbehind { .. }
+                | Atom::WordBoundary { .. } => {
                     identity = true;
                     break;
                 }

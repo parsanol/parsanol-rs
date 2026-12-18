@@ -138,6 +138,39 @@ fn category(code: String) -> Node {
     Node::leaf("category").with(|n| n.code = Some(code))
 }
 
+fn shorthand(letter: String) -> Node {
+    Node::leaf("shorthand").with(|n| n.code = Some(letter))
+}
+
+fn named_class(name: String) -> Node {
+    Node::leaf("named_class").with(|n| n.code = Some(name))
+}
+
+fn word_boundary(positive: bool) -> Node {
+    Node::leaf("boundary").with(|n| n.positive = Some(positive))
+}
+
+/// Apply a `%i` / `%s` case-fold prefix to a primary (parsanol-ruby#642).
+fn fold_node(inner: Node, fold: bool) -> Result<Node, ParseError> {
+    match inner.kind.as_str() {
+        "lit" => {
+            let mut node = inner;
+            node.fold = Some(fold);
+            Ok(node)
+        }
+        "class" | "category" | "named_class" | "shorthand" => {
+            let mut node = inner;
+            node.fold = if fold { Some(true) } else { None };
+            Ok(node)
+        }
+        other => Err(ParseError {
+            message: format!(
+                "case-fold prefix applies to a literal or character class, got {other:?}"
+            ),
+        }),
+    }
+}
+
 fn hex_node(spec: &str) -> Result<Node, ParseError> {
     // `%x` was stripped by the lexer: `30-39` | `30` | `30.31.32`.
     let parse = |text: &str| u32::from_str_radix(text, 16).ok();
@@ -250,8 +283,19 @@ impl Serialize for Node {
                 map.serialize_entry("text", &self.text)?;
                 map.serialize_entry("fold", &self.fold)?;
             }
-            "class" => map.serialize_entry("ranges", &self.ranges)?,
-            "category" => map.serialize_entry("code", &self.code)?,
+            "class" => {
+                map.serialize_entry("ranges", &self.ranges)?;
+                if self.fold == Some(true) {
+                    map.serialize_entry("fold", &true)?;
+                }
+            }
+            "category" | "named_class" | "shorthand" => {
+                map.serialize_entry("code", &self.code)?;
+                if self.fold == Some(true) {
+                    map.serialize_entry("fold", &true)?;
+                }
+            }
+            "boundary" => map.serialize_entry("positive", &self.positive)?,
             "seq" => map.serialize_entry("items", &self.items)?,
             "alt" => map.serialize_entry("branches", &self.branches)?,
             "rep" => {
@@ -1432,12 +1476,39 @@ impl Parser {
             }
             TokenKind::Category => {
                 self.pos += 1;
-                Ok(Some(category(
-                    token
-                        .value
-                        .trim_matches(|c| c == '{' || c == '}')
-                        .to_string(),
-                )))
+                let code = token
+                    .value
+                    .strip_prefix("%p{")
+                    .and_then(|rest| rest.strip_suffix('}'))
+                    .unwrap_or_default()
+                    .to_string();
+                Ok(Some(category(code)))
+            }
+            TokenKind::NamedClass => {
+                self.pos += 1;
+                let name = token
+                    .value
+                    .strip_prefix("%c{")
+                    .and_then(|rest| rest.strip_suffix('}'))
+                    .unwrap_or_default()
+                    .to_string();
+                Ok(Some(named_class(name)))
+            }
+            TokenKind::Shorthand => {
+                self.pos += 1;
+                Ok(Some(shorthand(token.value[1..].to_string())))
+            }
+            TokenKind::Boundary => {
+                self.pos += 1;
+                Ok(Some(word_boundary(&token.value[1..] == "b")))
+            }
+            TokenKind::Fold | TokenKind::Unfold => {
+                let fold = token.kind == TokenKind::Fold;
+                self.pos += 1;
+                let inner = self.brace_primary()?.ok_or_else(|| ParseError {
+                    message: "case-fold prefix needs a target".to_string(),
+                })?;
+                Ok(Some(fold_node(inner, fold)?))
             }
             TokenKind::Ident
                 if token.value == "alt"
@@ -1646,12 +1717,39 @@ impl Parser {
             }
             TokenKind::Category => {
                 self.pos += 1;
-                Ok(Some(category(
-                    token
-                        .value
-                        .trim_matches(|c| c == '{' || c == '}')
-                        .to_string(),
-                )))
+                let code = token
+                    .value
+                    .strip_prefix("%p{")
+                    .and_then(|rest| rest.strip_suffix('}'))
+                    .unwrap_or_default()
+                    .to_string();
+                Ok(Some(category(code)))
+            }
+            TokenKind::NamedClass => {
+                self.pos += 1;
+                let name = token
+                    .value
+                    .strip_prefix("%c{")
+                    .and_then(|rest| rest.strip_suffix('}'))
+                    .unwrap_or_default()
+                    .to_string();
+                Ok(Some(named_class(name)))
+            }
+            TokenKind::Shorthand => {
+                self.pos += 1;
+                Ok(Some(shorthand(token.value[1..].to_string())))
+            }
+            TokenKind::Boundary => {
+                self.pos += 1;
+                Ok(Some(word_boundary(&token.value[1..] == "b")))
+            }
+            TokenKind::Fold | TokenKind::Unfold => {
+                let fold = token.kind == TokenKind::Fold;
+                self.pos += 1;
+                let inner = self.line_primary()?.ok_or_else(|| ParseError {
+                    message: "case-fold prefix needs a target".to_string(),
+                })?;
+                Ok(Some(fold_node(inner, fold)?))
             }
             TokenKind::Ident
                 if token.value == "alt"

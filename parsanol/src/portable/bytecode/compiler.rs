@@ -402,6 +402,7 @@ impl Compiler {
             Atom::Cut => Ok(0),
             Atom::Lookahead { .. } => Err("a lookahead predicate"),
             Atom::Lookbehind { .. } => Err("a lookbehind predicate"),
+            Atom::WordBoundary { .. } => Err("a word-boundary predicate"),
             Atom::Constant { .. } => Err("a constant-output atom"),
             Atom::Dynamic { .. } | Atom::Custom { .. } | Atom::CustomRef { .. } => {
                 Err("a host-computed atom")
@@ -882,15 +883,28 @@ impl Compiler {
             Atom::Scope { atom } => self.compile_scope(atom),
             Atom::Dynamic { callback_id } => self.compile_dynamic(callback_id),
             Atom::Custom { id } => self.compile_custom(id),
-            Atom::Constant { .. } | Atom::Lookbehind { .. } => {
-                Err(CompileError::UnsupportedFeature {
-                    feature: "constant-yield / lookbehind atoms \
-                              (parsanol-ruby#137 follow-up); this program tier \
-                              declines and the caller runs the tree-walking \
-                              interpreter"
-                        .to_string(),
-                })
+            Atom::WordBoundary { positive } => {
+                // Zero-width predicate: the instruction tests the
+                // neighbours and pushes nil on success (parity with the
+                // walker's Atom::WordBoundary).
+                self.program
+                    .add_instruction(Instruction::WordBoundary { positive });
+                Ok(entry)
             }
+            Atom::Lookbehind { look, positive } => {
+                // Zero-width behind-window test (parsanol-ruby#642): the
+                // VM instruction runs the same literal/regex tests as
+                // the walker's Lookbehind arm and pushes nil.
+                self.program
+                    .add_instruction(Instruction::Lookbehind { look, positive });
+                Ok(entry)
+            }
+            Atom::Constant { .. } => Err(CompileError::UnsupportedFeature {
+                feature: "constant-yield atoms (parsanol-ruby#137 follow-up); \
+                          this program tier declines and the caller runs the \
+                          tree-walking interpreter"
+                    .to_string(),
+            }),
             Atom::StateSet { .. }
             | Atom::StatePush { .. }
             | Atom::StatePop { .. }
@@ -1050,7 +1064,7 @@ impl Compiler {
             | Atom::Capture { atom, .. }
             | Atom::Scope { atom } => self.provable_first_set(*atom, visited),
             Atom::Lookahead { .. } | Atom::Cut | Atom::Dynamic { .. } | Atom::Custom { .. } => None,
-            Atom::Constant { .. } | Atom::Lookbehind { .. } => None,
+            Atom::Constant { .. } | Atom::Lookbehind { .. } | Atom::WordBoundary { .. } => None,
             // Ruby-tier state atoms: unprovable (state-dependent or
             // foreign). An inline-expression set COULD recurse into the
             // expr's first set, but the state write itself is a side

@@ -54,8 +54,18 @@ pub enum TokenKind {
     Doc,
     /// `%x…` — value strips the `%x`.
     Hex,
-    /// `%p{…}` — value keeps the braces.
+    /// `%p{…}` — value keeps the token text (`%p{L}`).
     Category,
+    /// `%c{…}` — value keeps the token text (`%c{word}`).
+    NamedClass,
+    /// `\\w` / `\\W` / `\\d` / `\\D` / `\\s` / `\\S`.
+    Shorthand,
+    /// `\\b` / `\\B`.
+    Boundary,
+    /// A bare `%i` fold prefix (not followed by a quote).
+    Fold,
+    /// A bare `%s` case-sensitive prefix (not followed by a quote).
+    Unfold,
     /// `%i"…"` — value strips the `%i`.
     Istring,
     /// `%s"…"` — value strips the `%s`.
@@ -80,6 +90,11 @@ impl TokenKind {
             TokenKind::Doc => "doc",
             TokenKind::Hex => "hex",
             TokenKind::Category => "category",
+            TokenKind::NamedClass => "named_class",
+            TokenKind::Shorthand => "shorthand",
+            TokenKind::Boundary => "boundary",
+            TokenKind::Fold => "fold",
+            TokenKind::Unfold => "unfold",
             TokenKind::Istring => "istr",
             TokenKind::Sstring => "sstr",
             TokenKind::Str => "str",
@@ -245,11 +260,46 @@ pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
                         });
                     }
                     j += 1;
-                    let value: String = chars[i + 2..j].iter().collect();
+                    let value: String = chars[i..j].iter().collect();
                     offset += j - i;
                     i = j;
                     tokens.push(Token {
                         kind: TokenKind::Category,
+                        value,
+                        offset: start_offset,
+                    });
+                    continue;
+                }
+                'c' if chars.get(i + 2) == Some(&'{') => {
+                    let mut j = i + 3;
+                    if !chars
+                        .get(j)
+                        .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+                    {
+                        return Err(LexError {
+                            offset: start_offset,
+                            found: "%".to_string(),
+                        });
+                    }
+                    j += 1;
+                    while chars
+                        .get(j)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    {
+                        j += 1;
+                    }
+                    if chars.get(j) != Some(&'}') {
+                        return Err(LexError {
+                            offset: start_offset,
+                            found: "%".to_string(),
+                        });
+                    }
+                    j += 1;
+                    let value: String = chars[i..j].iter().collect();
+                    offset += j - i;
+                    i = j;
+                    tokens.push(Token {
+                        kind: TokenKind::NamedClass,
                         value,
                         offset: start_offset,
                     });
@@ -270,6 +320,26 @@ pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
                     tokens.push(Token {
                         kind,
                         value,
+                        offset: start_offset,
+                    });
+                    continue;
+                }
+                'i' => {
+                    i += 2;
+                    offset += 2;
+                    tokens.push(Token {
+                        kind: TokenKind::Fold,
+                        value: "%i".to_string(),
+                        offset: start_offset,
+                    });
+                    continue;
+                }
+                's' => {
+                    i += 2;
+                    offset += 2;
+                    tokens.push(Token {
+                        kind: TokenKind::Unfold,
+                        value: "%s".to_string(),
                         offset: start_offset,
                     });
                     continue;
@@ -338,6 +408,34 @@ pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
             i = j;
             tokens.push(Token {
                 kind: TokenKind::Ident,
+                value,
+                offset: start_offset,
+            });
+            continue;
+        }
+        // 12b. backslash shorthands and the word boundary
+        if ch == '\\' {
+            let Some(&next) = chars.get(i + 1) else {
+                return Err(LexError {
+                    offset: start_offset,
+                    found: "\\".to_string(),
+                });
+            };
+            let kind = match next {
+                'w' | 'W' | 'd' | 'D' | 's' | 'S' => TokenKind::Shorthand,
+                'b' | 'B' => TokenKind::Boundary,
+                _ => {
+                    return Err(LexError {
+                        offset: start_offset,
+                        found: "\\".to_string(),
+                    });
+                }
+            };
+            let value: String = chars[i..i + 2].iter().collect();
+            i += 2;
+            offset += 2;
+            tokens.push(Token {
+                kind,
                 value,
                 offset: start_offset,
             });

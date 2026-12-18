@@ -228,6 +228,7 @@ fn thompson(
         // provability verdict refuses these; the builder agrees.
         Atom::Lookahead { .. }
         | Atom::Lookbehind { .. }
+        | Atom::WordBoundary { .. }
         | Atom::Constant { .. }
         | Atom::Dynamic { .. }
         | Atom::Custom { .. }

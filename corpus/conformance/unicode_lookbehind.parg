@@ -1,0 +1,31 @@
+## Semantics: C6, X5, T3, T7 (parsanol-ruby#642) — behind-guard bodies
+## over Unicode general categories and multi-class sets (a union of
+## classes, or a fixed class sequence), with explicit fold on a class
+## behind the position.
+grammar ConformanceUnicodeLookbehind version "1.0.0" edition "v2" {
+  ## Preceded by a letter.
+  letter = (%x61 / %x31) &< %p{L} %x21
+  ## Preceded by a number.
+  many = (%x61 / %x31) &< %p{N} %x21
+  ## Preceded by a letter or an ASCII digit (multi-class union).
+  union = (%x61 / %x31 / %x20) &< (%p{L} / %x30-39) %x21
+  ## Not preceded by a letter.
+  neg = (%x61 / %x20) !< %p{L} %x21
+  ## Preceded by a folded class (%i on a class behind).
+  folded = %x61 &< %i%x41-5A %x21
+  ## Preceded by a fixed class sequence (CR LF shape).
+  seq = %x61 %x62 &< %x61.62 %x21
+  main = letter / many / union / neg / folded / seq
+
+  entry main: main
+
+  test main {
+    accept "a!"
+    accept "1!"
+    accept " !"
+    accept "ab!"
+    reject "ac!"
+    reject "a?"
+    reject "é!"
+  }
+}
