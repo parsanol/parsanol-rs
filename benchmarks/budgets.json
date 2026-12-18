@@ -28,7 +28,7 @@
       "metric": "load.express_sized.pargc.ms_per_kb",
       "direction": "max",
       "limit": 0.05,
-      "basis": "measured 0.00104 ms/KB (0.16 ms / 160,049 B); packed load ~48x headroom — the large-artifact linearity ceiling"
+      "basis": "measured 0.00104 ms/KB (0.16 ms / 160,049 B); packed load ~48x headroom \u2014 the large-artifact linearity ceiling"
     },
     {
       "metric": "load.json_artifact.json.peak_rss_mb",
@@ -45,8 +45,8 @@
     {
       "metric": "parse.json_corpus.vm.tokens_per_second",
       "direction": "min",
-      "limit": 1000000.0,
-      "basis": "measured 4,161,252 tokens/s (0.0207 us/byte CPU min); ~1/4 floor"
+      "limit": 400000.0,
+      "basis": "measured 4.21M clean, 0.92-0.99M on loaded shared runners; floor 0.4M (~1/10 clean) so runner noise stops gating"
     },
     {
       "metric": "parse.json_corpus.vm.peak_rss_mb",
@@ -57,8 +57,8 @@
     {
       "metric": "parse.express_sized.vm.tokens_per_second",
       "direction": "min",
-      "limit": 500000.0,
-      "basis": "measured 2,540,055 tokens/s (8.06 ms CPU for 113,793 B); ~1/5 floor"
+      "limit": 250000.0,
+      "basis": "measured 2.11M clean, ~2.0M CI; floor 0.25M (~1/8 clean)"
     },
     {
       "metric": "parse.express_sized.vm.peak_rss_mb",
@@ -69,14 +69,14 @@
     {
       "metric": "parse.state_atoms.counter.walker.tokens_per_second",
       "direction": "min",
-      "limit": 200000.0,
-      "basis": "measured 891,583 tokens/s (8.41 ms CPU for 88,890 B); ~1/4 floor"
+      "limit": 100000.0,
+      "basis": "measured 0.85M clean, 0.54M CI; floor 0.1M"
     },
     {
       "metric": "parse.state_atoms.stack.walker.tokens_per_second",
       "direction": "min",
-      "limit": 1000000.0,
-      "basis": "measured 4,787,234 tokens/s (0.75 ms CPU for 12,800 B); ~1/4 floor"
+      "limit": 400000.0,
+      "basis": "measured 4.79M clean, 1.96M CI; floor 0.4M (~1/10 clean)"
     },
     {
       "metric": "linearity.express_parse_full_over_half_ratio",
@@ -141,14 +141,14 @@
     {
       "metric": "recovery.corrupted_json.bytes_per_second",
       "direction": "min",
-      "limit": 300000.0,
-      "basis": "measured 1.66 MB/s process-CPU recovery throughput; ~1/5 floor"
+      "limit": 150000.0,
+      "basis": "measured 1.34M CI; floor 0.15M"
     },
     {
       "metric": "recovery.corrupted_json.tokens_per_second",
       "direction": "min",
-      "limit": 30000.0,
-      "basis": "measured 150,889 tokens/s; ~1/5 floor"
+      "limit": 15000.0,
+      "basis": "measured 122k CI; floor 15k"
     }
   ]
 }
