@@ -65,6 +65,7 @@ use super::{
     ast::{AstNode, ParseError},
     cache::{DenseCache, FrameEdit, NodeTag},
     grammar::{Atom, Grammar, RepetitionTag},
+    parser::StackDispatch,
 };
 
 /// Represents a change to the input
@@ -2261,6 +2262,15 @@ impl<'a> IncrementalParser<'a> {
             &self.analysis,
         );
         parser.read_marks = self.read_marks.take();
+        // The snapshot tier is a walker entry point with no VM route
+        // (#1008): a deep grammar (the 408 KB EXPRESS schema) overflows
+        // the caller's default stack — the Ruby main thread's 8 MiB on
+        // macOS, a spawned thread's 2 MiB anywhere. Route the derivation
+        // through the engine's parser stack worker, as the plain
+        // PortableParser entry points do (#905); a grammar with a
+        // dynamic callback stays on the caller's stack (host_callback_free
+        // is false), which the policy already enforces.
+        parser.set_stack_dispatch(StackDispatch::Worker);
         let result = parser.parse();
         self.read_marks = parser.read_marks.take();
         self.cache = parser.into_cache();

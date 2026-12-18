@@ -4,9 +4,11 @@
 //! outcome — tree or failure — equals a full cold reparse of the same
 //! input.
 
+use parsanol::portable::dynamic::{register_dynamic_callback, DynamicCallback, DynamicContext};
 use parsanol::portable::incremental::{Edit, IncrementalParser};
+use parsanol::portable::parser::{PortableParser, StackDispatch};
 use parsanol::portable::parser_dsl::{self, GrammarBuilder, ParsletExt as _};
-use parsanol::portable::{AstArena, AstNode, Grammar};
+use parsanol::portable::{AstArena, AstNode, Atom, Grammar};
 
 /// Deep structural equality of two trees that live in DIFFERENT
 /// arenas: pool indices are resolved through their own arena, and
@@ -673,4 +675,228 @@ fn the_leaf_recording_covers_the_spine_items() {
     let (_, leaves2, contained2) = session.leaf_run_stats();
     assert!(contained2, "the recording stays contained after an edit");
     assert!(leaves2 > 0, "the recording survives the edit");
+}
+
+/// Right-recursive `x` chain (`expression = x expression | x`), the
+/// deep named-dispatch shape of the #905 stack regression —
+/// host-callback free, so a derivation may leave the caller's thread.
+fn deep_right_recursive_grammar() -> Grammar {
+    let mut grammar = Grammar::new();
+    let rule = grammar.add_atom(Atom::Entity { atom: 0 });
+    let letter = grammar.add_atom(Atom::Str {
+        pattern: "x".into(),
+    });
+    let leaf = grammar.add_atom(Atom::Named {
+        name: "text".into(),
+        atom: letter,
+    });
+    let tail = grammar.add_atom(Atom::Named {
+        name: "expression".into(),
+        atom: rule,
+    });
+    let recursive = grammar.add_atom(Atom::Sequence {
+        atoms: vec![leaf, tail],
+    });
+    let body = grammar.add_atom(Atom::Alternative {
+        atoms: vec![recursive, leaf],
+    });
+    grammar.atoms[rule] = Atom::Entity { atom: body };
+    grammar.root = rule;
+    grammar
+}
+
+/// Preorder digest of a tree, walked iteratively so the comparison
+/// measures the tree, not its own recursion. Arena pool indices are
+/// resolved to content; two different arenas holding equal trees
+/// produce equal digests.
+fn tree_digest(root: AstNode, arena: &AstArena) -> Vec<String> {
+    enum Work {
+        Node(AstNode),
+        Text(String),
+    }
+    let mut out = Vec::new();
+    let mut work = vec![Work::Node(root)];
+    while let Some(item) = work.pop() {
+        match item {
+            Work::Text(text) => out.push(text),
+            Work::Node(node) => match node {
+                AstNode::InputRef { offset, length } => {
+                    out.push(format!("i@{offset}+{length}"));
+                }
+                AstNode::Nil => out.push("nil".into()),
+                AstNode::Bool(v) => out.push(format!("bool:{v}")),
+                AstNode::Int(v) => out.push(format!("int:{v}")),
+                AstNode::Float(v) => out.push(format!("float:{v}")),
+                AstNode::StringRef { pool_index } => {
+                    out.push(format!("s:{}", arena.get_string(pool_index as usize)));
+                }
+                AstNode::Array { pool_index, length } => {
+                    out.push(format!("array:{length}"));
+                    work.push(Work::Text("]".into()));
+                    for child in arena
+                        .get_array(pool_index as usize, length as usize)
+                        .into_iter()
+                        .rev()
+                    {
+                        work.push(Work::Node(child));
+                    }
+                }
+                AstNode::Hash { pool_index, length } => {
+                    out.push(format!("hash:{length}"));
+                    work.push(Work::Text("}".into()));
+                    for (key, value) in arena
+                        .get_hash_items(pool_index as usize, length as usize)
+                        .into_iter()
+                        .rev()
+                    {
+                        work.push(Work::Node(value));
+                        work.push(Work::Text(format!("k:{key}")));
+                    }
+                }
+                other => out.push(format!("other:{other:?}")),
+            },
+        }
+    }
+    out
+}
+
+/// #1008: the incremental snapshot tier (`IncrementalParser::parse` /
+/// `parse_with_edit` -> `parse_and_snapshot`) is a walker entry point
+/// with no VM route. On a deep derivation it overflows a small caller
+/// stack — the Ruby main thread's 8 MiB raised `SystemStackError` on a
+/// 408 KB EXPRESS schema. The derivation must run on the engine's
+/// parser stack worker (as `PortableParser::parse` does when its
+/// policy asks for it) and produce the same tree as a fresh parse.
+#[test]
+fn incremental_snapshot_parse_runs_a_deep_derivation_on_the_parser_stack() {
+    // The #905 regression's caller stack: 1 MiB overflows partway
+    // through this derivation unless it is dispatched.
+    const DEPTH: usize = 400;
+    let (session_digest, fresh_digest, edited_digest, edit_fresh_digest) =
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let grammar = deep_right_recursive_grammar();
+                let input = "x".repeat(DEPTH);
+
+                // Fresh reference on the parser stack: the plain
+                // PortableParser policy is Auto -> caller stack off
+                // Windows, which is the overflow under test.
+                let mut fresh_arena = AstArena::new();
+                let mut fresh = PortableParser::new(&grammar, &input, &mut fresh_arena);
+                fresh.set_stack_dispatch(StackDispatch::Worker);
+                let fresh_tree = fresh.parse().expect("fresh parse");
+                drop(fresh);
+                let fresh_digest = tree_digest(fresh_tree, &fresh_arena);
+
+                // Snapshot tier (#1008): parse.
+                let mut session = IncrementalParser::new(&grammar);
+                let mut session_arena = AstArena::new();
+                let session_tree = session
+                    .parse(&input, &mut session_arena)
+                    .expect("incremental snapshot parse must not overflow the caller stack");
+                let session_digest = tree_digest(session_tree, &session_arena);
+
+                // Snapshot tier (#1008): parse_with_edit.
+                let mut next = input.clone();
+                next.push('x');
+                let edit = Edit::insert(input.len(), 1);
+                let mut edited_arena = AstArena::new();
+                let edited = session
+                    .parse_with_edit(&next, &mut edited_arena, edit)
+                    .expect("incremental snapshot edit parse must not overflow the caller stack");
+                let edited_digest = tree_digest(edited.ast, &edited_arena);
+
+                let mut edit_fresh_arena = AstArena::new();
+                let mut edit_fresh = PortableParser::new(&grammar, &next, &mut edit_fresh_arena);
+                edit_fresh.set_stack_dispatch(StackDispatch::Worker);
+                let edit_fresh_tree = edit_fresh.parse().expect("fresh parse of edited input");
+                drop(edit_fresh);
+                let edit_fresh_digest = tree_digest(edit_fresh_tree, &edit_fresh_arena);
+
+                (
+                    session_digest,
+                    fresh_digest,
+                    edited_digest,
+                    edit_fresh_digest,
+                )
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+    let text_captures = |digest: &[String]| digest.iter().filter(|t| *t == "k:text").count();
+    assert_eq!(
+        text_captures(&session_digest),
+        DEPTH,
+        "the deep tree carries one text capture per level"
+    );
+    assert_eq!(
+        session_digest, fresh_digest,
+        "the incremental snapshot tree diverged from a fresh parse"
+    );
+    assert_eq!(
+        text_captures(&edited_digest),
+        DEPTH + 1,
+        "the edited tree carries the appended level"
+    );
+    assert_eq!(
+        edited_digest, edit_fresh_digest,
+        "the incremental snapshot edit tree diverged from a fresh parse"
+    );
+}
+
+struct RecordDerivingThread {
+    seen: std::sync::Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+}
+
+impl DynamicCallback for RecordDerivingThread {
+    fn resolve(&self, _context: &DynamicContext) -> Option<Atom> {
+        *self.seen.lock().unwrap() = Some(std::thread::current().id());
+        Some(Atom::Str {
+            pattern: "y".into(),
+        })
+    }
+
+    fn description(&self) -> &str {
+        "records the deriving thread"
+    }
+}
+
+/// The #1008 dispatch must not move a host-affine dynamic callback off
+/// the caller's thread: a grammar carrying a `Dynamic` atom keeps the
+/// caller's stack under any policy (`host_callback_free` is false).
+#[test]
+fn incremental_snapshot_parse_keeps_a_dynamic_callback_on_the_caller_thread() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mut grammar = Grammar::new();
+    let x = grammar.add_atom(Atom::Str {
+        pattern: "x".into(),
+    });
+    let dynamic = grammar.add_atom(Atom::Dynamic {
+        callback_id: register_dynamic_callback(Box::new(RecordDerivingThread {
+            seen: seen.clone(),
+        })),
+    });
+    let seq = grammar.add_atom(Atom::Sequence {
+        atoms: vec![x, dynamic],
+    });
+    grammar.root = grammar.add_atom(Atom::Entity { atom: seq });
+
+    let caller = std::thread::current().id();
+    let mut session = IncrementalParser::new(&grammar);
+    let mut arena = AstArena::new();
+    let node = session
+        .parse("xy", &mut arena)
+        .expect("the dynamic incremental parse succeeds");
+    let digest = tree_digest(node, &arena);
+    assert!(
+        digest.iter().any(|t| t == "i@0+1"),
+        "the literal matched: {digest:?}"
+    );
+    let deriving = seen.lock().unwrap().expect("the dynamic callback ran");
+    assert_eq!(
+        deriving, caller,
+        "a dynamic callback must stay on the caller's thread, not the parser stack worker"
+    );
 }
