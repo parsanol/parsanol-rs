@@ -146,6 +146,11 @@ pub enum PargError {
     Cast(String, String),
     /// The artifact declares a shape contract this engine does not support.
     UnsupportedShape(String),
+    /// rs#1007: the envelope's explicit `schema_version` is not a
+    /// version this runtime supports, or is malformed (not the
+    /// `major.minor.patch` string form). The payload is the offending
+    /// value's text.
+    UnsupportedSchemaVersion(String),
     /// A render spec references a variant the artifact does not declare.
     UnknownRenderVariant(String),
     /// A render segment type the engine does not implement.
@@ -278,6 +283,19 @@ impl fmt::Display for PargError {
             PargError::UnsupportedShape(shape) => {
                 write!(f, "unsupported artifact shape {shape:?} (engine supports {SUPPORTED_SHAPE:?})")
             }
+            PargError::UnsupportedSchemaVersion(version) => match parse_schema_version(version) {
+                Some(_) => write!(
+                    f,
+                    "artifact schema_version {version:?} is not supported by this runtime \
+                     (supports {SUPPORTED_SCHEMA_VERSION_MAJOR}.x.y) — upgrade parsanol or \
+                     recompile the grammar"
+                ),
+                None => write!(
+                    f,
+                    "artifact schema_version {version:?} is malformed \
+                     (expected a major.minor.patch string)"
+                ),
+            },
             PargError::ParseFailed(detail) => write!(f, "{detail}"),
             PargError::RecursionLimitExceeded { depth, max_depth } => write!(f,
                 "PARG parse failed: {}", crate::portable::ast::ParseError::RecursionLimitExceeded { depth: *depth, max_depth: *max_depth }),
@@ -305,6 +323,15 @@ impl std::error::Error for PargError {}
 /// The parsanol-shape contract this engine supports (F8). A mismatching
 /// artifact is refused loudly at load, never parsed with wrong semantics.
 pub const SUPPORTED_SHAPE: &str = "parsanol-tree/v2";
+
+/// The explicit artifact schema version this compiler emits (rs#1007).
+/// `major.minor.patch`: breaking envelope-schema changes bump the major,
+/// additive fields the minor, corrections the patch.
+pub const SCHEMA_VERSION: &str = "1.0.0";
+
+/// The schema-version major this engine loads (rs#1007): any `1.x.y`
+/// artifact loads; a different major refuses at load.
+pub const SUPPORTED_SCHEMA_VERSION_MAJOR: u64 = 1;
 
 /// The highest binding_version this engine executes (grow-with-minor,
 /// rs#147): 1 = the v1 preprocess vocabulary (`table_lookup`); 2 adds
@@ -609,6 +636,12 @@ impl PargArtifact {
     /// The parsanol-shape contract the artifact was compiled against.
     pub fn shape(&self) -> Option<&str> {
         self.envelope.get("shape").and_then(Value::as_str)
+    }
+
+    /// The explicit envelope schema version (`1.0.0`); `None` on a
+    /// legacy artifact that predates the field (or carries null).
+    pub fn schema_version(&self) -> Option<&str> {
+        self.envelope.get("schema_version").and_then(Value::as_str)
     }
 
     /// The envelope without the entry grammar bodies on a packed load
@@ -1258,8 +1291,31 @@ fn envelope_checksum_hex(envelope: &Value, exclude: &[&str]) -> Result<String, P
     Ok(hex_digest(hasher))
 }
 
+/// Parse a `schema_version` string: exactly three numeric components
+/// (`major.minor.patch`), returning the major number. Anything else —
+/// missing components, extra components, signs, whitespace, non-digit
+/// characters — is malformed (`None`).
+fn parse_schema_version(version: &str) -> Option<u64> {
+    let mut parts = version.split('.');
+    let major = numeric_component(parts.next()?)?;
+    numeric_component(parts.next()?)?;
+    numeric_component(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(major)
+}
+
+fn numeric_component(component: &str) -> Option<u64> {
+    if component.is_empty() || !component.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    component.parse().ok()
+}
+
 /// The envelope checks every load runs, JSON or packed: the shape
-/// contract, the binding-version window and the edition.
+/// contract, the binding-version window, the edition, and the explicit
+/// schema version.
 fn check_envelope(envelope: &Value) -> Result<(), PargError> {
     let shape = envelope
         .get("shape")
@@ -1288,6 +1344,20 @@ fn check_envelope(envelope: &Value) -> Result<(), PargError> {
         "artifact edition is not supported -- edition 1 was removed; \
              recompile the grammar with edition \"v2\" (named trees + spans)",
     ))?;
+    // rs#1007: the explicit schema version. Absent or null is a legacy
+    // artifact (accepted); present must be a major.minor.patch string
+    // whose major this runtime loads.
+    match envelope.get("schema_version") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(version)) => {
+            if parse_schema_version(version) != Some(SUPPORTED_SCHEMA_VERSION_MAJOR) {
+                return Err(PargError::UnsupportedSchemaVersion(version.clone()));
+            }
+        }
+        Some(other) => {
+            return Err(PargError::UnsupportedSchemaVersion(other.to_string()));
+        }
+    }
     Ok(())
 }
 
@@ -1774,5 +1844,18 @@ mod packed_tests {
             PargArtifact::pack(&tampered).is_err(),
             "an artifact that fails the JSON load never packs"
         );
+    }
+
+    /// rs#1007: the schema_version gate runs on the packed load too
+    /// (check_envelope is shared by both carriers).
+    #[test]
+    fn a_packed_artifact_with_an_unsupported_schema_version_refuses() {
+        let mut value: Value = serde_json::from_str(&loadable_text()).expect("json");
+        value["schema_version"] = Value::String("2.0.0".to_string());
+        let bytes = packed::pack(&value);
+        match PargArtifact::from_bytes(&bytes) {
+            Err(PargError::UnsupportedSchemaVersion(version)) => assert_eq!(version, "2.0.0"),
+            other => panic!("expected UnsupportedSchemaVersion, got {other:?}"),
+        }
     }
 }
