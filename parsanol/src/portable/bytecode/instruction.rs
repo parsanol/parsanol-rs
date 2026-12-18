@@ -308,6 +308,19 @@ pub enum Opcode {
     /// Lookbehind behind-window test (the VM parity of the walker's
     /// `Atom::Lookbehind`, parsanol-ruby#642)
     Lookbehind = 48,
+
+    /// Lazy repetition frame init (parsanol-ruby#641)
+    LazyRepInit = 49,
+    /// Lazy repetition minimal-first choice head
+    LazyRepChoice = 50,
+    /// Count one lazy repetition body value into the frame
+    LazyRepCount = 51,
+    /// Build the lazy repetition envelope (frame stays alive)
+    LazyRepExit = 52,
+    /// Open a lazy sequence epoch (cleanup marker)
+    LazyEpochBegin = 53,
+    /// Close a lazy sequence epoch (drop frames up to the marker)
+    LazyEpochEnd = 54,
 }
 
 /// Capture kind for capture instructions
@@ -700,6 +713,44 @@ pub enum Instruction {
         /// Positive (assert) or negative (refute) lookbehind
         positive: bool,
     },
+
+    /// Lazy repetition frame init (parsanol-ruby#641): pushes a frame
+    /// holding the iteration values and bounds.
+    LazyRepInit {
+        /// Maximum iterations (None = unlimited)
+        max: Option<usize>,
+        /// Minimum iterations (zero-width guard)
+        min: usize,
+    },
+
+    /// Lazy repetition loop head: pushes a Choice frame to the body
+    /// block unless the frame is maxed or blocked by a zero-width
+    /// iteration; falls through to the exit build.
+    LazyRepChoice {
+        /// Jump offset to the body block
+        offset: i32,
+    },
+
+    /// Pop the body's value into the top lazy frame; zero-width
+    /// iterations block further expansion.
+    LazyRepCount,
+
+    /// Build the tagged repetition envelope from the top lazy frame
+    /// (the frame stays alive for backtracking expansion).
+    LazyRepExit {
+        /// Maybe-tag result shape
+        maybe: bool,
+        /// Check full consumption at exit (last sequence element)
+        check_full: bool,
+    },
+
+    /// Open a lazy sequence epoch (cleanup marker on the backtrack
+    /// stack).
+    LazyEpochBegin,
+
+    /// Close the lazy sequence epoch: drop frames up to the marker and
+    /// truncate the lazy-frame stack.
+    LazyEpochEnd,
 }
 
 impl Instruction {
@@ -756,6 +807,12 @@ impl Instruction {
             Instruction::ScopeEnd => Opcode::ScopeEnd,
             Instruction::PushNil => Opcode::PushNil,
             Instruction::ByteDispatch { .. } => Opcode::ByteDispatch,
+            Instruction::LazyRepInit { .. } => Opcode::LazyRepInit,
+            Instruction::LazyRepChoice { .. } => Opcode::LazyRepChoice,
+            Instruction::LazyRepCount => Opcode::LazyRepCount,
+            Instruction::LazyRepExit { .. } => Opcode::LazyRepExit,
+            Instruction::LazyEpochBegin => Opcode::LazyEpochBegin,
+            Instruction::LazyEpochEnd => Opcode::LazyEpochEnd,
         }
     }
 
@@ -810,6 +867,7 @@ impl Instruction {
             | Instruction::PartialCommit { offset }
             | Instruction::BackCommit { offset }
             | Instruction::PredChoice { offset }
+            | Instruction::LazyRepChoice { offset }
             | Instruction::ThrowRec {
                 recovery_offset: offset,
                 ..
@@ -1046,6 +1104,42 @@ impl Instruction {
         Instruction::Lookbehind { look, positive }
     }
 
+    /// Create a LazyRepInit instruction
+    #[inline]
+    pub fn lazy_rep_init(max: Option<usize>, min: usize) -> Self {
+        Instruction::LazyRepInit { max, min }
+    }
+
+    /// Create a LazyRepChoice instruction
+    #[inline]
+    pub fn lazy_rep_choice(offset: i32) -> Self {
+        Instruction::LazyRepChoice { offset }
+    }
+
+    /// Create a LazyRepCount instruction
+    #[inline]
+    pub fn lazy_rep_count() -> Self {
+        Instruction::LazyRepCount
+    }
+
+    /// Create a LazyRepExit instruction
+    #[inline]
+    pub fn lazy_rep_exit(maybe: bool, check_full: bool) -> Self {
+        Instruction::LazyRepExit { maybe, check_full }
+    }
+
+    /// Create a LazyEpochBegin instruction
+    #[inline]
+    pub fn lazy_epoch_begin() -> Self {
+        Instruction::LazyEpochBegin
+    }
+
+    /// Create a LazyEpochEnd instruction
+    #[inline]
+    pub fn lazy_epoch_end() -> Self {
+        Instruction::LazyEpochEnd
+    }
+
     /// Create a Custom instruction
     #[inline]
     pub fn custom(id: u64) -> Self {
@@ -1160,6 +1254,20 @@ impl fmt::Display for Instruction {
             Instruction::Lookbehind { look, positive } => {
                 write!(f, "Lookbehind {:?} +{}", look, positive)
             }
+
+            Instruction::LazyRepInit { max, min } => {
+                write!(f, "LazyRepInit min={} max={:?}", min, max)
+            }
+            Instruction::LazyRepChoice { offset } => write!(f, "LazyRepChoice -> +{}", offset),
+            Instruction::LazyRepCount => write!(f, "LazyRepCount"),
+            Instruction::LazyRepExit { maybe, check_full } => write!(
+                f,
+                "LazyRepExit {} check_full={}",
+                if *maybe { ":maybe" } else { ":repetition" },
+                check_full
+            ),
+            Instruction::LazyEpochBegin => write!(f, "LazyEpochBegin"),
+            Instruction::LazyEpochEnd => write!(f, "LazyEpochEnd"),
         }
     }
 }

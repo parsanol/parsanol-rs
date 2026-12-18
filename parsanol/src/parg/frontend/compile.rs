@@ -353,6 +353,9 @@ enum INode {
         /// `opt` spelling: the wire tag is `Maybe`, plain repetitions
         /// carry `Repetition`.
         maybe: bool,
+        /// Lazy (minimal) repetition (parsanol-ruby#641): compiles to the
+        /// wire `LazyRepetition` variant.
+        lazy: bool,
     },
     Lookahead {
         child: Box<INode>,
@@ -693,7 +696,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
-            "rep" | "opt" => {
+            "rep" | "opt" | "lazy_rep" | "lazy_opt" => {
                 if let Some(child) = &node.child {
                     Self::collect_refs_under_captures(child, out, in_capture);
                 }
@@ -728,7 +731,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
-            "rep" | "opt" => {
+            "rep" | "opt" | "lazy_rep" | "lazy_opt" => {
                 if let Some(child) = &node.child {
                     Self::collect_all_refs(child, out);
                 }
@@ -790,11 +793,13 @@ impl<'a> Compiler<'a> {
                 min,
                 max,
                 maybe,
+                lazy,
             } => INode::Rep {
                 child: Box::new(self.wrap_uncaptured(*child)?),
                 min,
                 max,
                 maybe,
+                lazy,
             },
             other => other,
         })
@@ -946,7 +951,7 @@ impl<'a> Compiler<'a> {
                         .flatten()
                         .rev(),
                 ),
-                "rep" | "opt" | "cap" | "pred" => {
+                "rep" | "opt" | "lazy_rep" | "lazy_opt" | "cap" | "pred" => {
                     if let Some(child) = node.child.as_deref() {
                         stack.push(child);
                     }
@@ -988,6 +993,7 @@ impl<'a> Compiler<'a> {
             min: 0,
             max: Some(1),
             maybe: false,
+            lazy: false,
         }));
         self.skip_wrap = Some(wrap.clone());
         Ok(wrap)
@@ -1050,6 +1056,7 @@ impl<'a> Compiler<'a> {
                 min,
                 max,
                 maybe,
+                lazy,
             } => {
                 if let INode::Seq(items) = child.as_ref() {
                     if items.iter().any(|c| matches!(c, INode::Entity { .. })) {
@@ -1070,6 +1077,7 @@ impl<'a> Compiler<'a> {
                             min,
                             max,
                             maybe,
+                            lazy,
                         });
                     }
                 }
@@ -1078,6 +1086,7 @@ impl<'a> Compiler<'a> {
                     min,
                     max,
                     maybe,
+                    lazy,
                 }
             }
             INode::Named { name, child } => {
@@ -1168,7 +1177,7 @@ impl<'a> Compiler<'a> {
                     INode::Alt(branches)
                 })
             }
-            "rep" => {
+            "rep" | "lazy_rep" => {
                 let child = self.build(node.child.as_deref().ok_or_else(|| CompileError {
                     message: "rep without a child".to_string(),
                 })?)?;
@@ -1177,9 +1186,10 @@ impl<'a> Compiler<'a> {
                     min: node.min.unwrap_or(0),
                     max: node.max,
                     maybe: false,
+                    lazy: node.kind == "lazy_rep",
                 })
             }
-            "opt" => {
+            "opt" | "lazy_opt" => {
                 let child = self.build(node.child.as_deref().ok_or_else(|| CompileError {
                     message: "opt without a child".to_string(),
                 })?)?;
@@ -1188,6 +1198,7 @@ impl<'a> Compiler<'a> {
                     min: 0,
                     max: Some(1),
                     maybe: true,
+                    lazy: node.kind == "lazy_opt",
                 })
             }
             "pred" => {
@@ -1543,8 +1554,8 @@ impl<'a> Compiler<'a> {
                 .unwrap_or_default()
                 .iter()
                 .any(|child| self.node_first_epsp(child, stack)),
-            "rep" => node.min.unwrap_or(0) == 0,
-            "opt" => true,
+            "rep" | "lazy_rep" => node.min.unwrap_or(0) == 0,
+            "opt" | "lazy_opt" => true,
             // A positive pred can start with its body's first set; a
             // negative one constrains nothing (ANY). Behind-guards are
             // ANY either way.
@@ -1633,7 +1644,7 @@ impl<'a> Compiler<'a> {
                     self.leftmost_walk(branch, foldable, refs);
                 }
             }
-            "rep" | "opt" => {
+            "rep" | "opt" | "lazy_rep" | "lazy_opt" => {
                 if let Some(child) = node.child.as_deref() {
                     self.leftmost_walk(child, foldable, refs);
                 }
@@ -1774,20 +1785,31 @@ impl<'a> Compiler<'a> {
                 min,
                 max,
                 maybe,
+                lazy,
             } => {
                 path.push(0);
                 let child = self.walk(child, owner, path)?;
                 path.pop();
-                self.push(Atom::Repetition {
-                    atom: child,
-                    min: *min as usize,
-                    max: max.map(|value| value as usize),
-                    tag: if *maybe {
-                        RepetitionTag::Maybe
-                    } else {
-                        RepetitionTag::Repetition
-                    },
-                })
+                let tag = if *maybe {
+                    RepetitionTag::Maybe
+                } else {
+                    RepetitionTag::Repetition
+                };
+                if *lazy {
+                    self.push(Atom::LazyRepetition {
+                        atom: child,
+                        min: *min as usize,
+                        max: max.map(|value| value as usize),
+                        tag,
+                    })
+                } else {
+                    self.push(Atom::Repetition {
+                        atom: child,
+                        min: *min as usize,
+                        max: max.map(|value| value as usize),
+                        tag,
+                    })
+                }
             }
             INode::Lookahead { child, positive } => {
                 path.push(0);
@@ -1947,7 +1969,7 @@ impl<'a> Compiler<'a> {
                 }
                 set
             }
-            "rep" => {
+            "rep" | "lazy_rep" => {
                 let mut set = node
                     .child
                     .as_deref()
@@ -1958,7 +1980,7 @@ impl<'a> Compiler<'a> {
                 }
                 set
             }
-            "opt" => {
+            "opt" | "lazy_opt" => {
                 let mut set = node
                     .child
                     .as_deref()
@@ -2206,7 +2228,7 @@ fn collect_node_refs(node: &Node, names: &mut Vec<String>) {
                 collect_node_refs(child, names);
             }
         }
-        "rep" | "opt" | "cap" | "pred" => {
+        "rep" | "opt" | "lazy_rep" | "lazy_opt" | "cap" | "pred" => {
             if let Some(child) = node.child.as_deref() {
                 collect_node_refs(child, names);
             }
@@ -2226,7 +2248,9 @@ fn leading_literal(node: &Node) -> Option<String> {
             .chain(node.branches.iter())
             .flatten()
             .find_map(leading_literal),
-        "rep" | "opt" | "cap" | "pred" => node.child.as_deref().and_then(leading_literal),
+        "rep" | "opt" | "lazy_rep" | "lazy_opt" | "cap" | "pred" => {
+            node.child.as_deref().and_then(leading_literal)
+        }
         _ => None,
     }
 }
@@ -2267,8 +2291,8 @@ fn substitute_refs(node: &Node, from: &str, to: &str) -> Node {
             ),
             ..Node::default()
         },
-        "rep" => Node {
-            kind: "rep".to_string(),
+        "rep" | "lazy_rep" => Node {
+            kind: node.kind.clone(),
             child: Some(Box::new(substitute_refs(
                 node.child.as_deref().expect("rep child"),
                 from,
@@ -2278,8 +2302,8 @@ fn substitute_refs(node: &Node, from: &str, to: &str) -> Node {
             max: node.max,
             ..Node::default()
         },
-        "opt" => Node {
-            kind: "opt".to_string(),
+        "opt" | "lazy_opt" => Node {
+            kind: node.kind.clone(),
             child: Some(Box::new(substitute_refs(
                 node.child.as_deref().expect("opt child"),
                 from,

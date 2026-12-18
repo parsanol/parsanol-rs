@@ -78,7 +78,7 @@ pub enum TokenKind {
     Num,
     /// `[A-Za-z_][A-Za-z0-9_]*`
     Ident,
-    /// One of `= / ( ) [ ] { } * ! & : , . < -`
+    /// One of `= / ( ) [ ] { } * ! & : , . < - ?`
     Punct,
 }
 
@@ -459,6 +459,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
                 | '.'
                 | '<'
                 | '-'
+                | '?'
         ) {
             i += 1;
             offset += 1;

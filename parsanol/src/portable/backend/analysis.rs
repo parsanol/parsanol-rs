@@ -15,10 +15,13 @@ pub fn has_nested_repetition(grammar: &Grammar) -> bool {
     for atom in &grammar.atoms {
         if let Atom::Repetition {
             atom: inner_idx, ..
+        }
+        | Atom::LazyRepetition {
+            atom: inner_idx, ..
         } = atom
         {
             if let Some(inner) = grammar.get_atom(*inner_idx) {
-                if matches!(inner, Atom::Repetition { .. }) {
+                if matches!(inner, Atom::Repetition { .. } | Atom::LazyRepetition { .. }) {
                     return true;
                 }
             }

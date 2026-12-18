@@ -364,6 +364,7 @@ impl<'a> Lowering<'a> {
                 Ok(format!("( {} )", self.lower(atoms, child)?))
             }
             "Lookahead" => Err(self.unsupported("lookahead (!x / &x)")),
+            "LazyRepetition" => Err(self.unsupported("lazy repetition (*? / +? / ?? / [? x ])")),
             "BehindGuard" => Err(self.unsupported("behind-guard (!<x / &<x)")),
             // The remaining wire atoms no dialect spells, named for what
             // they are: a decoder grammar has no lexer to inject skip

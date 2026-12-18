@@ -94,8 +94,23 @@ fn rep(child: Node, min: u32, max: Option<u32>) -> Node {
     })
 }
 
+/// A lazy (minimal) repetition node (parsanol-ruby#641): `*?`, `1*?`,
+/// `n*m?`, `n?`.
+fn lazy_rep(child: Node, min: u32, max: Option<u32>) -> Node {
+    Node::leaf("lazy_rep").with(|n| {
+        n.min = Some(min);
+        n.max = max;
+        n.child = Some(Box::new(child));
+    })
+}
+
 fn opt(child: Node) -> Node {
     Node::leaf("opt").with(|n| n.child = Some(Box::new(child)))
+}
+
+/// A lazy optional node: `[? x ]`.
+fn lazy_opt(child: Node) -> Node {
+    Node::leaf("lazy_opt").with(|n| n.child = Some(Box::new(child)))
 }
 
 fn pred(positive: bool, behind: bool, child: Node) -> Node {
@@ -298,12 +313,12 @@ impl Serialize for Node {
             "boundary" => map.serialize_entry("positive", &self.positive)?,
             "seq" => map.serialize_entry("items", &self.items)?,
             "alt" => map.serialize_entry("branches", &self.branches)?,
-            "rep" => {
+            "rep" | "lazy_rep" => {
                 map.serialize_entry("min", &self.min)?;
                 map.serialize_entry("max", &self.max)?;
                 map.serialize_entry("child", &self.child)?;
             }
-            "opt" => map.serialize_entry("child", &self.child)?,
+            "opt" | "lazy_opt" => map.serialize_entry("child", &self.child)?,
             "pred" => {
                 map.serialize_entry("positive", &self.positive)?;
                 if self.behind == Some(true) {
@@ -1381,13 +1396,18 @@ impl Parser {
             })?;
             return Ok(Some(pred(positive, behind, child)));
         }
-        if let Some((min, max)) = self.repetition_prefix()? {
+        if let Some((min, max, lazy)) = self.repetition_prefix()? {
             // `1*X as n` captures the WHOLE repetition (cap outside the
             // rep) — the Ruby wire's shape.
             let child = self.brace_primary()?.ok_or_else(|| ParseError {
                 message: "repetition needs a target".to_string(),
             })?;
-            return Ok(Some(self.postfix_capture(rep(child, min, max), true)?));
+            let node = if lazy {
+                lazy_rep(child, min, max)
+            } else {
+                rep(child, min, max)
+            };
+            return Ok(Some(self.postfix_capture(node, true)?));
         }
         match self.brace_primary()? {
             Some(primary) => Ok(Some(self.postfix_capture(primary, true)?)),
@@ -1395,7 +1415,7 @@ impl Parser {
         }
     }
 
-    fn repetition_prefix(&mut self) -> Result<Option<(u32, Option<u32>)>, ParseError> {
+    fn repetition_prefix(&mut self) -> Result<Option<(u32, Option<u32>, bool)>, ParseError> {
         if self.peek().map(|t| t.kind) == Some(TokenKind::Num) {
             let min = self
                 .peek()
@@ -1412,16 +1432,29 @@ impl Parser {
             if self.is_punct("*") {
                 self.pos += 1;
                 let max = self.optional_number()?;
-                return Ok(Some((min, max)));
+                let lazy = self.take_lazy_marker();
+                return Ok(Some((min, max, lazy)));
             }
-            return Ok(Some((min, Some(min))));
+            let lazy = self.take_lazy_marker();
+            return Ok(Some((min, Some(min), lazy)));
         }
         if self.is_punct("*") {
             self.pos += 1;
             let max = self.optional_number()?;
-            return Ok(Some((0, max)));
+            let lazy = self.take_lazy_marker();
+            return Ok(Some((0, max, lazy)));
         }
         Ok(None)
+    }
+
+    /// Consume a trailing `?` on a repetition prefix (lazy marker).
+    fn take_lazy_marker(&mut self) -> bool {
+        if self.is_punct("?") {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
     }
 
     fn optional_number(&mut self) -> Result<Option<u32>, ParseError> {
@@ -1454,9 +1487,10 @@ impl Parser {
             }
             TokenKind::Punct if token.value == "[" => {
                 self.pos += 1;
+                let lazy = self.take_lazy_marker();
                 let node = self.brace_choice()?;
                 self.expect_punct("]")?;
-                Ok(Some(opt(node)))
+                Ok(Some(if lazy { lazy_opt(node) } else { opt(node) }))
             }
             TokenKind::Str => {
                 self.pos += 1;
@@ -1650,25 +1684,37 @@ impl Parser {
                 self.pos += 1;
                 // A bare `<n>` prefix is the RFC 5234 exact form: `2digit`
                 // is exactly two (the ABNF importer emits it).
-                let max = if self.is_punct("*") {
+                let (max, lazy) = if self.is_punct("*") {
                     self.pos += 1;
-                    self.optional_number()?
+                    let max = self.optional_number()?;
+                    (max, self.take_lazy_marker())
                 } else {
-                    Some(min)
+                    (Some(min), self.take_lazy_marker())
                 };
                 // `1*X as n` captures the WHOLE repetition.
                 let child = self.line_primary()?.ok_or_else(|| ParseError {
                     message: "repetition needs a target".to_string(),
                 })?;
-                Ok(Some(self.postfix_capture(rep(child, min, max), false)?))
+                let node = if lazy {
+                    lazy_rep(child, min, max)
+                } else {
+                    rep(child, min, max)
+                };
+                Ok(Some(self.postfix_capture(node, false)?))
             }
             TokenKind::Punct if token.value == "*" => {
                 self.pos += 1;
                 let max = self.optional_number()?;
+                let lazy = self.take_lazy_marker();
                 let child = self.line_primary()?.ok_or_else(|| ParseError {
                     message: "repetition needs a target".to_string(),
                 })?;
-                Ok(Some(self.postfix_capture(rep(child, 0, max), false)?))
+                let node = if lazy {
+                    lazy_rep(child, 0, max)
+                } else {
+                    rep(child, 0, max)
+                };
+                Ok(Some(self.postfix_capture(node, false)?))
             }
             _ => {
                 let Some(primary) = self.line_primary()? else {
@@ -1693,11 +1739,13 @@ impl Parser {
             }
             TokenKind::Punct if token.value == "[" => {
                 self.pos += 1;
+                let lazy = self.take_lazy_marker();
                 let node = self.line_expression()?;
                 self.expect_punct("]")?;
-                Ok(Some(opt(node.ok_or_else(|| ParseError {
+                let inner = node.ok_or_else(|| ParseError {
                     message: "empty optional".to_string(),
-                })?)))
+                })?;
+                Ok(Some(if lazy { lazy_opt(inner) } else { opt(inner) }))
             }
             TokenKind::Str => {
                 self.pos += 1;

@@ -410,6 +410,9 @@ enum FrameKind {
     /// Region marker (capture start / scope): skip during unwinding,
     /// truncating the marked region's side effects
     Mark,
+    /// Lazy-sequence epoch marker (parsanol-ruby#641): skip during
+    /// unwinding, truncating the lazy-frame stack.
+    Epoch,
 }
 
 #[derive(Debug, Clone)]
@@ -426,11 +429,30 @@ struct BacktrackFrame {
     reg_height: usize,
     /// Recorded capture height to restore
     caps_height: usize,
+    /// Lazy repetition frame height to restore (parsanol-ruby#641)
+    lazy_height: usize,
     /// What this frame is
     kind: FrameKind,
     /// For Return frames: the memo key's rule pc, recorded on return
     /// (success) or on unwinding past the frame (failure).
     memo_rule: Option<usize>,
+}
+
+/// One in-flight lazy repetition (parsanol-ruby#641): the iteration
+/// values accumulated so far, the end position of the last iteration,
+/// the max bound, and the zero-width block flag.
+#[derive(Debug, Clone)]
+struct LazyFrame {
+    /// Values produced by the successful body iterations
+    values: Vec<AstNode>,
+    /// Position after the last successful iteration
+    end: usize,
+    /// Maximum iterations (None = unlimited)
+    max: Option<usize>,
+    /// Minimum iterations (zero-width failure guard)
+    min: usize,
+    /// A zero-width iteration occurred: no further expansion
+    blocked: bool,
 }
 
 /// A `Regex` instruction's once-per-parse resolution: validity plus the
@@ -527,6 +549,9 @@ pub struct BytecodeVM<'a> {
     /// Repetition registers: iteration counts anchoring BuildRep
     rep_registers: Vec<RepRegister>,
 
+    /// Lazy repetition frames (parsanol-ruby#641)
+    lazy_frames: Vec<LazyFrame>,
+
     /// Recorded captures: (name table index, start, length)
     recorded_captures: Vec<(u32, u32, u32)>,
 
@@ -605,6 +630,7 @@ impl<'a> BytecodeVM<'a> {
             capture_state: CaptureState::new(),
             value_stack: Vec::with_capacity(64),
             rep_registers: Vec::with_capacity(16),
+            lazy_frames: Vec::new(),
             recorded_captures: Vec::new(),
             backtracks: 0,
             backtrack_budget: None,
@@ -1121,6 +1147,7 @@ impl<'a> BytecodeVM<'a> {
         self.value_stack.truncate(frame.value_height);
         self.rep_registers.truncate(frame.reg_height);
         self.recorded_captures.truncate(frame.caps_height);
+        self.lazy_frames.truncate(frame.lazy_height);
     }
 
     /// Capture a snapshot frame of the current state
@@ -1133,6 +1160,7 @@ impl<'a> BytecodeVM<'a> {
             value_height: self.value_stack.len(),
             reg_height: self.rep_registers.len(),
             caps_height: self.recorded_captures.len(),
+            lazy_height: self.lazy_frames.len(),
             kind,
             memo_rule: None,
         }
@@ -1146,6 +1174,7 @@ impl<'a> BytecodeVM<'a> {
             value_height: self.value_stack.len(),
             reg_height: self.rep_registers.len(),
             caps_height: self.recorded_captures.len(),
+            lazy_height: self.lazy_frames.len(),
             kind: FrameKind::Return,
             memo_rule: Some(memo_rule),
         }
@@ -2666,6 +2695,124 @@ impl<'a> BytecodeVM<'a> {
                 }
                 Ok(ExecutionResult::Continue)
             }
+
+            // ========================================================================
+            // Lazy repetition (parsanol-ruby#641)
+            // ========================================================================
+            Instruction::LazyRepInit { max, min } => {
+                self.lazy_frames.push(LazyFrame {
+                    values: Vec::new(),
+                    end: self.position,
+                    max: *max,
+                    min: *min,
+                    blocked: false,
+                });
+                Ok(ExecutionResult::Continue)
+            }
+
+            Instruction::LazyRepChoice { offset } => {
+                let allowed = match self.lazy_frames.last() {
+                    Some(frame) => {
+                        !frame.blocked && !frame.max.is_some_and(|m| frame.values.len() >= m)
+                    }
+                    None => false,
+                };
+                if allowed {
+                    let alt = (self.ip as i32 + 1 + offset) as usize;
+                    self.backtrack_stack
+                        .push(self.frame_snapshot(alt, FrameKind::Choice));
+                }
+                Ok(ExecutionResult::Continue)
+            }
+
+            Instruction::LazyRepCount => {
+                let pos = self.position;
+                let value = self.value_stack.pop().ok_or_else(|| ParseError::Internal {
+                    message: "LazyRepCount underflow".to_string(),
+                })?;
+                let frame = self
+                    .lazy_frames
+                    .last_mut()
+                    .ok_or_else(|| ParseError::Internal {
+                        message: "LazyRepCount without LazyRepInit".to_string(),
+                    })?;
+                let progressed = pos != frame.end;
+                frame.values.push(value);
+                if progressed {
+                    frame.end = pos;
+                } else {
+                    frame.blocked = true;
+                    if frame.values.len() < frame.min {
+                        return Ok(ExecutionResult::Fail);
+                    }
+                }
+                Ok(ExecutionResult::Continue)
+            }
+
+            Instruction::LazyRepExit { maybe, check_full } => {
+                if *check_full && self.position != self.input.len() {
+                    return Ok(ExecutionResult::Fail);
+                }
+                let (values, min_ok) = match self.lazy_frames.last() {
+                    Some(frame) => (frame.values.clone(), frame.values.len() >= frame.min),
+                    None => (Vec::new(), false),
+                };
+                if !min_ok {
+                    return Ok(ExecutionResult::Fail);
+                }
+                let node = if *maybe && values.len() == 1 {
+                    values[0].clone()
+                } else {
+                    let cache = if *maybe {
+                        &mut self.tag_maybe
+                    } else {
+                        &mut self.tag_rep
+                    };
+                    let tag = match *cache {
+                        Some(idx) => idx,
+                        None => {
+                            let name = if *maybe { ":maybe" } else { ":repetition" };
+                            let idx = self.arena.intern_string_index(name);
+                            *cache = Some(idx);
+                            idx
+                        }
+                    };
+                    let (pool_idx, len) = self.arena.store_tagged_array_indexed(tag, &values);
+                    AstNode::Array {
+                        pool_index: pool_idx,
+                        length: len,
+                    }
+                };
+                self.value_stack.push(node);
+                Ok(ExecutionResult::Continue)
+            }
+
+            Instruction::LazyEpochBegin => {
+                self.backtrack_stack
+                    .push(self.frame_snapshot(0, FrameKind::Epoch));
+                Ok(ExecutionResult::Continue)
+            }
+
+            Instruction::LazyEpochEnd => {
+                let mut epoch_lazy_height = None;
+                while let Some(frame) = self.backtrack_stack.last() {
+                    match frame.kind {
+                        FrameKind::Epoch => {
+                            epoch_lazy_height = Some(frame.lazy_height);
+                            self.backtrack_stack.pop();
+                            break;
+                        }
+                        FrameKind::Choice => {
+                            self.backtrack_stack.pop();
+                        }
+                        _ => break,
+                    }
+                }
+                if let Some(height) = epoch_lazy_height {
+                    self.lazy_frames.truncate(height);
+                }
+                Ok(ExecutionResult::Continue)
+            }
         }
     }
 
@@ -2721,7 +2868,9 @@ impl<'a> BytecodeVM<'a> {
                 // Predicate/mark frames only bound a region whose side
                 // effects are already truncated; Return frames had their
                 // failure memoized above.
-                FrameKind::Return | FrameKind::Predicate | FrameKind::Mark => continue,
+                FrameKind::Return | FrameKind::Predicate | FrameKind::Mark | FrameKind::Epoch => {
+                    continue
+                }
                 FrameKind::Choice => {
                     if vm_choice_traced() {
                         eprintln!(

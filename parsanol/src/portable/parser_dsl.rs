@@ -338,6 +338,17 @@ fn remap_atom(atom: &Atom, offset: usize) -> Atom {
             max: *max,
             tag: *tag,
         },
+        Atom::LazyRepetition {
+            atom,
+            min,
+            max,
+            tag,
+        } => Atom::LazyRepetition {
+            atom: atom + offset,
+            min: *min,
+            max: *max,
+            tag: *tag,
+        },
         Atom::Named { name, atom } => Atom::Named {
             name: name.clone(),
             atom: atom + offset,

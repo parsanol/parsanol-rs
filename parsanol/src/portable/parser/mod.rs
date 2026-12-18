@@ -402,6 +402,17 @@ impl FailureFrame {
 /// item bounds)` — mirrors `incremental::SpineRun`.
 pub(crate) type SpineRecord = (usize, u32, usize, Vec<(u32, u32)>);
 
+/// A sequence element's lazy-repetition spine (parsanol-ruby#641): the
+/// resolved LazyRepetition body/bounds/tag plus the Named wrapper names
+/// (outermost first) that wrap its value.
+struct LazySpine {
+    body: usize,
+    min: usize,
+    max: Option<usize>,
+    tag: RepetitionTag,
+    names: Vec<String>,
+}
+
 /// The recursive-descent packrat engine: one grammar + one input,
 /// memoized per (position, atom), producing arena-backed trees.
 pub struct PortableParser<'a> {
@@ -674,6 +685,10 @@ pub struct PortableParser<'a> {
     /// makes it an independent differential path. Off by default; when
     /// off it costs one predictable branch per atom dispatch.
     reference: bool,
+
+    /// The grammar contains an `Atom::LazyRepetition` (parsanol-ruby#641):
+    /// gates the per-sequence lazy-spine scan on the hot path.
+    has_lazy_rep: bool,
 
     /// Event counters (feature `perf-counters`; absent otherwise).
     #[cfg(feature = "perf-counters")]
@@ -1069,6 +1084,10 @@ impl<'a> PortableParser<'a> {
             prof_calls: 0,
             prof_on: false,
             reference: false,
+            has_lazy_rep: grammar
+                .atoms
+                .iter()
+                .any(|a| matches!(a, Atom::LazyRepetition { .. })),
             #[cfg(feature = "perf-counters")]
             perf: PerfCounters::default(),
         }
@@ -1187,6 +1206,10 @@ impl<'a> PortableParser<'a> {
             prof_calls: 0,
             prof_on: false,
             reference: false,
+            has_lazy_rep: grammar
+                .atoms
+                .iter()
+                .any(|a| matches!(a, Atom::LazyRepetition { .. })),
             #[cfg(feature = "perf-counters")]
             perf: PerfCounters::default(),
         }
@@ -2705,6 +2728,18 @@ impl<'a> PortableParser<'a> {
                     }
                     result
                 }
+                Atom::LazyRepetition {
+                    atom,
+                    min,
+                    max,
+                    tag,
+                } => {
+                    // Standalone minimal match: exactly `min` iterations
+                    // (parsanol-ruby#641). Continuation-aware expansion is
+                    // driven by the enclosing Sequence.
+                    let _ = max;
+                    self.parse_repetition(*atom, *min, Some(*min), *tag, pos, consume_all, false)
+                }
                 Atom::Named { name, atom } => {
                     self.parse_named(atom_id, name, *atom, pos, consume_all)
                 }
@@ -3416,6 +3451,9 @@ impl<'a> PortableParser<'a> {
         pos: usize,
         consume_all: bool,
     ) -> Result<AtomResult, ParseError> {
+        if self.has_lazy_rep && atoms.iter().any(|&a| self.lazy_spine(a).is_some()) {
+            return self.parse_sequence_lazy(atoms, pos, consume_all);
+        }
         let mut current_pos = pos;
         // Lazy: sequences that fail at their first element — the common
         // case under alternative exploration — never touch the heap.
@@ -3450,6 +3488,247 @@ impl<'a> PortableParser<'a> {
             end_pos: current_pos,
             capture_state: None,
         })
+    }
+
+    /// Resolve an element's lazy-repetition spine (parsanol-ruby#641):
+    /// walk Entity/Named wrappers to an `Atom::LazyRepetition`. Returns
+    /// the body atom id, bounds, tag, and the Named wrapper names
+    /// (outermost first). `None` when the element holds no lazy spine.
+    fn lazy_spine(&self, atom_id: usize) -> Option<LazySpine> {
+        let mut id = atom_id;
+        let mut names: Vec<String> = Vec::new();
+        for _ in 0..64 {
+            match self.grammar.get_atom(id)? {
+                Atom::Entity { atom } => id = *atom,
+                Atom::Named { name, atom } => {
+                    names.push(name.clone());
+                    id = *atom;
+                }
+                Atom::LazyRepetition {
+                    atom,
+                    min,
+                    max,
+                    tag,
+                } => {
+                    return Some(LazySpine {
+                        body: *atom,
+                        min: *min,
+                        max: *max,
+                        tag: *tag,
+                        names,
+                    });
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Build the repetition value node for a lazy candidate's iteration
+    /// values (matching parse_repetition's value law, without consuming
+    /// the values — expansion still needs them).
+    fn build_lazy_rep_value(&mut self, tag: RepetitionTag, items: &[AstNode]) -> AstNode {
+        if tag == RepetitionTag::Maybe && items.len() == 1 {
+            return items[0].clone();
+        }
+        let (pool_idx, len) = match tag {
+            RepetitionTag::Maybe => self.store_tagged_cached(TagKind::Maybe, items),
+            RepetitionTag::Repetition => self.store_tagged_cached(TagKind::Repetition, items),
+        };
+        AstNode::Array {
+            pool_index: pool_idx,
+            length: len,
+        }
+    }
+
+    /// Wrap a lazy repetition's value through its Named spine arms
+    /// (inner-to-outer), mirroring parse_named's `{name: value}` node.
+    fn wrap_lazy_named(&mut self, names: &[String], mut value: AstNode) -> AstNode {
+        for name in names.iter().rev() {
+            let (pool_idx, len) = self.arena.store_hash(&[(name.as_str(), value)]);
+            value = AstNode::Hash {
+                pool_index: pool_idx,
+                length: len,
+            };
+        }
+        value
+    }
+
+    /// Continuation-aware lazy sequence execution (parsanol-ruby#641):
+    /// each lazy element matches minimal-first (k = min, min+1, …) and
+    /// expands when the remainder fails.
+    fn parse_sequence_lazy(
+        &mut self,
+        atoms: &[usize],
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<AtomResult, ParseError> {
+        self.capture_state.try_push_scope()?;
+        match self.parse_lazy_range(atoms, 0, pos, consume_all) {
+            Ok((values, end_pos)) => {
+                self.capture_state.commit_scope();
+                let (pool_idx, len) = self.store_tagged_cached(TagKind::Sequence, &values);
+                Ok(AtomResult {
+                    value: AstNode::Array {
+                        pool_index: pool_idx,
+                        length: len,
+                    },
+                    end_pos,
+                    capture_state: None,
+                })
+            }
+            Err(e) => {
+                self.capture_state.pop_scope();
+                Err(e)
+            }
+        }
+    }
+
+    /// Parse atoms[idx..], returning `(values, end_pos)`.
+    fn parse_lazy_range(
+        &mut self,
+        atoms: &[usize],
+        idx: usize,
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<(Vec<AstNode>, usize), ParseError> {
+        if idx >= atoms.len() {
+            if consume_all && pos != self.input.len() {
+                return Err(ParseError::Failed { position: pos });
+            }
+            return Ok((Vec::new(), pos));
+        }
+        if let Some(spine) = self.lazy_spine(atoms[idx]) {
+            return self.parse_lazy_element(atoms, idx, &spine, pos, consume_all);
+        }
+        let last = idx + 1 == atoms.len();
+        let result = self.try_atom_impl(atoms[idx], pos, consume_all && last)?;
+        let (mut rest, end_pos) =
+            self.parse_lazy_range(atoms, idx + 1, result.end_pos, consume_all)?;
+        let mut values = Vec::with_capacity(rest.len() + 1);
+        values.push(result.value);
+        values.append(&mut rest);
+        Ok((values, end_pos))
+    }
+
+    #[allow(clippy::too_many_arguments, unused_assignments)]
+    fn parse_lazy_element(
+        &mut self,
+        atoms: &[usize],
+        idx: usize,
+        spine: &LazySpine,
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<(Vec<AstNode>, usize), ParseError> {
+        let body = spine.body;
+        let min = spine.min;
+        let max = spine.max;
+        let start_pos = pos;
+        let mut values: Vec<AstNode> = Vec::new();
+        let mut positions: Vec<usize> = vec![pos];
+        let mut zero_width_stopped = false;
+        let mut body_error: Option<ParseError> = None;
+
+        while values.len() < min {
+            let iteration_start = *positions.last().unwrap_or(&pos);
+            self.capture_state.try_push_scope()?;
+            match self.try_repetition_body(body, iteration_start) {
+                Ok(result) => {
+                    self.capture_state.commit_scope();
+                    let progressed = result.end_pos != iteration_start;
+                    values.push(result.value);
+                    positions.push(result.end_pos);
+                    if !progressed {
+                        zero_width_stopped = true;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    self.capture_state.pop_scope();
+                    return Err(e);
+                }
+            }
+        }
+        if values.len() < min {
+            return Err(body_error.unwrap_or(ParseError::Failed {
+                position: start_pos,
+            }));
+        }
+
+        let mut k = values.len();
+        let mut last_error: Option<ParseError> = None;
+        loop {
+            let rep_value = self.build_lazy_rep_value(spine.tag, &values);
+            let wrapped = self.wrap_lazy_named(&spine.names, rep_value);
+            let attempt_pos = positions[k];
+            self.capture_state.try_push_scope()?;
+            match self.parse_lazy_range(atoms, idx + 1, attempt_pos, consume_all) {
+                Ok((mut rest_values, end_pos)) => {
+                    self.capture_state.commit_scope();
+                    let mut out = Vec::with_capacity(rest_values.len() + 1);
+                    out.push(wrapped);
+                    out.append(&mut rest_values);
+                    return Ok((out, end_pos));
+                }
+                Err(e)
+                    if matches!(
+                        e,
+                        ParseError::InvalidGrammar { .. }
+                            | ParseError::RecursionLimitExceeded { .. }
+                    ) || (self.compatibility == ParserCompatibility::Parslet
+                        && e.is_abort()) =>
+                {
+                    self.capture_state.pop_scope();
+                    return Err(e);
+                }
+                Err(e) => {
+                    self.capture_state.pop_scope();
+                    last_error = Some(e);
+                }
+            }
+
+            if max.is_some_and(|m| k >= m) {
+                break;
+            }
+            if zero_width_stopped {
+                break;
+            }
+
+            let prev = positions[k];
+            self.capture_state.try_push_scope()?;
+            match self.try_repetition_body(body, prev) {
+                Ok(result) => {
+                    self.capture_state.commit_scope();
+                    let progressed = result.end_pos != prev;
+                    values.push(result.value);
+                    positions.push(result.end_pos);
+                    k += 1;
+                    if !progressed {
+                        zero_width_stopped = true;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e,
+                        ParseError::InvalidGrammar { .. }
+                            | ParseError::RecursionLimitExceeded { .. }
+                    ) || (self.compatibility == ParserCompatibility::Parslet
+                        && e.is_abort()) =>
+                {
+                    self.capture_state.pop_scope();
+                    return Err(e);
+                }
+                Err(e) => {
+                    self.capture_state.pop_scope();
+                    body_error = Some(e);
+                    break;
+                }
+            }
+        }
+
+        Err(last_error.or(body_error).unwrap_or(ParseError::Failed {
+            position: start_pos,
+        }))
     }
 
     #[inline]

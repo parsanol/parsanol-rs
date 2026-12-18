@@ -355,7 +355,7 @@ impl<'a> GrammarAnalyzer<'a> {
                     None
                 }
             }
-            Atom::Repetition { atom, min, .. } => {
+            Atom::Repetition { atom, min, .. } | Atom::LazyRepetition { atom, min, .. } => {
                 if *min > 0 {
                     if *atom == target_atom {
                         return Some(vec![start_atom, *atom]);
@@ -459,7 +459,7 @@ impl<'a> GrammarAnalyzer<'a> {
             Atom::Re { .. } => false, // Assume regex requires at least one char
             Atom::Sequence { atoms } => atoms.iter().all(|&a| self.is_nullable(a)),
             Atom::Alternative { atoms } => atoms.iter().any(|&a| self.is_nullable(a)),
-            Atom::Repetition { min, .. } => *min == 0,
+            Atom::Repetition { min, .. } | Atom::LazyRepetition { min, .. } => *min == 0,
             Atom::Constant { .. } | Atom::Lookbehind { .. } | Atom::WordBoundary { .. } => true,
             Atom::Named { atom, .. }
             | Atom::Entity { atom }
@@ -565,6 +565,7 @@ impl<'a> GrammarAnalyzer<'a> {
             }
             Atom::Constant { .. } | Atom::Lookbehind { .. } | Atom::WordBoundary { .. } => {}
             Atom::Repetition { atom, .. }
+            | Atom::LazyRepetition { atom, .. }
             | Atom::Named { atom, .. }
             | Atom::Entity { atom }
             | Atom::Ignore { atom }

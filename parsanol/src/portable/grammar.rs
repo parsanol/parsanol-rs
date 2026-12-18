@@ -105,6 +105,27 @@ pub enum Atom {
         tag: RepetitionTag,
     },
 
+    /// Lazy (minimal) repetition (parsanol-ruby#641).
+    ///
+    /// Standalone, the atom matches exactly `min` iterations. As a
+    /// Sequence element (directly or through an Entity/Named spine) it
+    /// matches `min` iterations first and expands one iteration at a time
+    /// when the rest of the sequence fails — regex's `*?` / `+?` / `??`.
+    /// A distinct variant so engines predating it reject the artifact
+    /// loudly (unknown variant) instead of silently running greedy
+    /// semantics.
+    LazyRepetition {
+        /// Index into atoms array
+        atom: usize,
+        /// Minimum number of repetitions
+        min: usize,
+        /// Maximum number of repetitions (None = unlimited)
+        max: Option<usize>,
+        /// Result tag (same shape as Repetition)
+        #[serde(default)]
+        tag: RepetitionTag,
+    },
+
     /// Name the result
     Named {
         /// The name to give the result
@@ -561,7 +582,7 @@ impl Grammar {
                 Atom::Re { .. } => "re",
                 Atom::Sequence { .. } => "sequence",
                 Atom::Alternative { .. } => "alternative",
-                Atom::Repetition { .. } => "repetition",
+                Atom::Repetition { .. } | Atom::LazyRepetition { .. } => "repetition",
                 Atom::Named { .. } => "named",
                 Atom::Entity { .. } => "entity",
                 Atom::Lookahead { .. } => "lookahead",
@@ -599,7 +620,7 @@ impl Grammar {
             has_repetitions: self
                 .atoms
                 .iter()
-                .any(|a| matches!(a, Atom::Repetition { .. })),
+                .any(|a| matches!(a, Atom::Repetition { .. } | Atom::LazyRepetition { .. })),
             has_lookaheads: self
                 .atoms
                 .iter()
@@ -963,7 +984,7 @@ impl Grammar {
             let children: Vec<usize> = match &self.atoms[idx] {
                 Atom::Sequence { atoms } => atoms.clone(),
                 Atom::Alternative { atoms } => atoms.clone(),
-                Atom::Repetition { atom, .. } => vec![*atom],
+                Atom::Repetition { atom, .. } | Atom::LazyRepetition { atom, .. } => vec![*atom],
                 Atom::Named { atom, .. } => vec![*atom],
                 Atom::Entity { atom } => vec![*atom],
                 Atom::Lookahead { atom, .. } => vec![*atom],
@@ -1029,7 +1050,7 @@ impl Grammar {
                         *idx = remap[*idx];
                     }
                 }
-                Atom::Repetition { atom, .. } => {
+                Atom::Repetition { atom, .. } | Atom::LazyRepetition { atom, .. } => {
                     *atom = remap[*atom];
                 }
                 Atom::Named { atom, .. } => {
@@ -1248,7 +1269,8 @@ impl Grammar {
                     }
                     visitor.visit_alternative_post(atoms);
                 }
-                Atom::Repetition { atom, min, max, .. } => {
+                Atom::Repetition { atom, min, max, .. }
+                | Atom::LazyRepetition { atom, min, max, .. } => {
                     visitor.visit_repetition_pre(*atom, *min, *max);
                     self.visit_atom(*atom, visitor);
                     visitor.visit_repetition_post(*atom, *min, *max);
