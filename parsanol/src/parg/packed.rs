@@ -12,26 +12,30 @@
 //! sha256             32 bytes, over everything after it
 //! index length       4 bytes, little-endian
 //! index              MessagePack: the format version, the SMALL envelope
-//!                    (every member but the entries' grammar bodies), the
-//!                    body blocks (entry, member, offset, length) and each
-//!                    touched entry's original member order
-//! body               the entry grammar bodies, MessagePack, concatenated
+//!                    (every member but the entries' grammar bodies and the
+//!                    compile-time metadata), the body blocks (entry, member,
+//!                    offset, length), each touched entry's original member
+//!                    order, and -- index format 2 (#1009) -- the top-level
+//!                    metadata blocks (`lint`, `source`, `docs`, `tests`)
+//!                    and the envelope's original top-level member order
+//! body               the entry grammar bodies and metadata, MessagePack,
+//!                    concatenated
 //! ```
 //!
 //! A load verifies the digest and decodes the small envelope -- scalars,
-//! bindings, preprocess, tables, tests -- and an entry's grammar decodes
-//! from its block on FIRST USE. The digest is the byte-exact superset
-//! proof (the sealed-bake model): only an artifact that passed the JSON
-//! load's own verification is ever packed, so the canonical `checksum`
-//! inside the envelope stays as provenance and is not re-walked.
+//! bindings, preprocess, tables -- and an entry's grammar (or a skipped
+//! compile-time metadata field) decodes from its block on FIRST USE. The
+//! digest is the byte-exact superset proof (the sealed-bake model): only
+//! an artifact that passed the JSON load's own verification is ever
+//! packed, so the canonical `checksum` inside the envelope stays as
+//! provenance and is not re-walked.
 //! [`PargArtifact::envelope_value`](super::PargArtifact::envelope_value)
 //! reassembles the whole tree, in the original member order, for the pure
 //! functions that take it (export, schema).
 //!
-//! The encoding is MessagePack through serde (`rmp-serde`): a standard
-//! self-describing format, so the envelope's `Value` round-trips exactly
-//! and the same bytes decode to the same tree on every runtime that loads
-//! through this engine.
+//! Index format 1 (engine 1.7.x-1.8.14) kept the metadata inline in the
+//! small envelope; format 2 (rs#1009) moves it into lazy blocks. A loader
+//! accepts both, and emits format 2.
 
 use std::sync::{Arc, OnceLock};
 
@@ -39,13 +43,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::metadata;
 use super::PargError;
 
 /// The packed artifact's magic: `PARGBIN` plus the container version.
 pub const MAGIC: [u8; 8] = *b"PARGBIN1";
 
-/// The index's format version; a loader refuses any other.
-pub const FORMAT_VERSION: u32 = 1;
+/// The index format this engine emits: 2 adds lazy top-level metadata
+/// blocks (rs#1009). A loader accepts formats 1 and 2 and refuses any
+/// other.
+pub const FORMAT_VERSION: u32 = 2;
+
+/// The index formats a loader accepts: 1 (metadata inline in the small
+/// envelope) and 2 (metadata in lazy blocks).
+pub const SUPPORTED_FORMAT_VERSIONS: [u32; 2] = [1, 2];
 
 const DIGEST_LEN: usize = 32;
 const INDEX_LEN_BYTES: usize = 4;
@@ -77,6 +88,14 @@ struct Index {
     /// The original member order of every entry that lost a body, so the
     /// whole tree reassembles exactly as the JSON loaded it.
     order: Vec<(String, Vec<String>)>,
+    /// Index format 2 (#1009): the compile-time metadata fields moved out
+    /// of the small envelope, one block each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    meta_blocks: Vec<MetaBlock>,
+    /// Index format 2: the envelope's original top-level member order
+    /// (metadata fields included), so reassembly keeps the JSON's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    top_order: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,11 +106,24 @@ struct Block {
     length: u64,
 }
 
+/// A top-level compile-time metadata block (index format 2).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct MetaBlock {
+    field: String,
+    offset: u64,
+    length: u64,
+}
+
 /// Pack a VERIFIED envelope.
 pub(crate) fn pack(envelope: &Value) -> Vec<u8> {
     let mut small = envelope.clone();
     let mut blocks = Vec::new();
     let mut order = Vec::new();
+    let mut meta_blocks = Vec::new();
+    let mut top_order: Vec<String> = small
+        .as_object()
+        .map(|top| top.keys().cloned().collect())
+        .unwrap_or_default();
     let mut body: Vec<u8> = Vec::new();
     if let Some(entries) = small.get_mut("entries").and_then(Value::as_object_mut) {
         let names: Vec<String> = entries.keys().cloned().collect();
@@ -120,11 +152,37 @@ pub(crate) fn pack(envelope: &Value) -> Vec<u8> {
             }
         }
     }
+    // Index format 2 (#1009): the compile-time metadata fields move to
+    // body blocks too, so a packed load never decodes them. The small
+    // envelope keeps every runtime member in its original relative order.
+    if let Some(top) = small.as_object_mut() {
+        let names: Vec<String> = top.keys().cloned().collect();
+        for name in names {
+            if !metadata::is_metadata_field(&name) {
+                continue;
+            }
+            let Some(value) = top.remove(&name) else {
+                continue;
+            };
+            let offset = body.len() as u64;
+            rmp_serde::encode::write_named(&mut body, &value).expect("a Value encodes");
+            meta_blocks.push(MetaBlock {
+                field: name,
+                offset,
+                length: body.len() as u64 - offset,
+            });
+        }
+    }
+    if meta_blocks.is_empty() {
+        top_order.clear();
+    }
     let index = Index {
         format: FORMAT_VERSION,
         small,
         blocks,
         order,
+        meta_blocks,
+        top_order,
     };
     let mut index_bytes = Vec::new();
     rmp_serde::encode::write_named(&mut index_bytes, &index).expect("the index encodes");
@@ -147,6 +205,8 @@ pub(crate) struct Unpacked {
     body: Arc<[u8]>,
     blocks: Vec<Block>,
     order: Vec<(String, Vec<String>)>,
+    meta_blocks: Vec<MetaBlock>,
+    top_order: Vec<String>,
 }
 
 impl Unpacked {
@@ -166,7 +226,17 @@ impl Unpacked {
                         decoded: OnceLock::new(),
                     })
                     .collect(),
+                meta_slots: self
+                    .meta_blocks
+                    .into_iter()
+                    .map(|block| MetaSlot {
+                        field: block.field,
+                        range: (block.offset, block.length),
+                        decoded: OnceLock::new(),
+                    })
+                    .collect(),
                 order: self.order,
+                top_order: self.top_order,
             },
         )
     }
@@ -201,16 +271,21 @@ pub(crate) fn unpack(bytes: &[u8]) -> Result<Unpacked, PargError> {
     }
     let index: Index = rmp_serde::from_slice(&bytes[HEADER_LEN..index_end])
         .map_err(|_| PargError::InvalidEnvelope("packed artifact: the index does not decode"))?;
-    if index.format != FORMAT_VERSION {
+    if !SUPPORTED_FORMAT_VERSIONS.contains(&index.format) {
         return Err(PargError::InvalidEnvelope(
             "packed artifact: unsupported format version",
         ));
     }
     let body = &bytes[index_end..];
+    let overruns = |offset: u64, length: u64| offset.saturating_add(length) > body.len() as u64;
     if index
         .blocks
         .iter()
-        .any(|block| block.offset.saturating_add(block.length) > body.len() as u64)
+        .any(|block| overruns(block.offset, block.length))
+        || index
+            .meta_blocks
+            .iter()
+            .any(|block| overruns(block.offset, block.length))
     {
         return Err(PargError::InvalidEnvelope(
             "packed artifact: a block overruns the body",
@@ -221,6 +296,8 @@ pub(crate) fn unpack(bytes: &[u8]) -> Result<Unpacked, PargError> {
         body: Arc::from(body),
         blocks: index.blocks,
         order: index.order,
+        meta_blocks: index.meta_blocks,
+        top_order: index.top_order,
     })
 }
 
@@ -240,7 +317,9 @@ fn digest_hex(digest: &[u8]) -> String {
 pub(crate) struct PackedBodies {
     body: Arc<[u8]>,
     slots: Vec<Slot>,
+    meta_slots: Vec<MetaSlot>,
     order: Vec<(String, Vec<String>)>,
+    top_order: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -251,6 +330,25 @@ struct Slot {
     decoded: OnceLock<Arc<Value>>,
 }
 
+/// A top-level compile-time metadata block (index format 2, rs#1009).
+#[derive(Clone, Debug)]
+struct MetaSlot {
+    field: String,
+    range: (u64, u64),
+    decoded: OnceLock<Arc<Value>>,
+}
+
+/// Decode one MessagePack body block. A digest-valid block this engine
+/// packed always decodes; a damaged block surfaces as `Null`.
+fn decode_block(body: &[u8], range: (u64, u64)) -> Arc<Value> {
+    let start = range.0 as usize;
+    let end = start + range.1 as usize;
+    match rmp_serde::from_slice::<Value>(&body[start..end]) {
+        Ok(value) => Arc::new(value),
+        Err(_) => Arc::new(Value::Null),
+    }
+}
+
 impl PackedBodies {
     /// A member that lives in the body, decoded on first use.
     pub(crate) fn field(&self, entry: &str, field: &str) -> Option<&Value> {
@@ -258,17 +356,53 @@ impl PackedBodies {
             .slots
             .iter()
             .find(|slot| slot.entry == entry && slot.field == field)?;
-        let decoded = slot.decoded.get_or_init(|| {
-            let start = slot.range.0 as usize;
-            let end = start + slot.range.1 as usize;
-            match rmp_serde::from_slice::<Value>(&self.body[start..end]) {
-                Ok(value) => Arc::new(value),
-                // Unreachable for a digest-valid artifact this engine
-                // packed; a damaged block surfaces as an absent member.
-                Err(_) => Arc::new(Value::Null),
-            }
-        });
+        let decoded = slot
+            .decoded
+            .get_or_init(|| decode_block(&self.body, slot.range));
         Some(decoded.as_ref())
+    }
+
+    /// Whether this packed artifact carries lazily-blocked top-level
+    /// compile-time metadata (index format 2).
+    pub(crate) fn has_metadata(&self) -> bool {
+        !self.meta_slots.is_empty()
+    }
+
+    /// A top-level compile-time metadata field, decoded on first use.
+    pub(crate) fn metadata(&self, field: &str) -> Option<&Value> {
+        let slot = self.meta_slots.iter().find(|slot| slot.field == field)?;
+        let decoded = slot
+            .decoded
+            .get_or_init(|| decode_block(&self.body, slot.range));
+        Some(decoded.as_ref())
+    }
+
+    /// Put every top-level metadata block back into `base` (the small
+    /// envelope, expanded or not), in the envelope's original member
+    /// order. A packed artifact with no metadata blocks hands `base`
+    /// back unchanged.
+    pub(crate) fn assemble_top(&self, base: Value) -> Value {
+        if !self.has_metadata() {
+            return base;
+        }
+        let Value::Object(mut map) = base else {
+            return base;
+        };
+        let mut out = serde_json::Map::with_capacity(map.len() + self.meta_slots.len());
+        for name in &self.top_order {
+            if let Some(value) = map.remove(name) {
+                out.insert(name.clone(), value);
+            } else if let Some(value) = self.metadata(name) {
+                out.insert(name.clone(), value.clone());
+            }
+        }
+        // Defensive: any member the recorded order did not name.
+        for (key, value) in map {
+            if !out.contains_key(&key) {
+                out.insert(key, value);
+            }
+        }
+        Value::Object(out)
     }
 
     /// Put every body back into `entries`, at its original member
@@ -321,7 +455,66 @@ mod tests {
         if let Some(entries) = whole.get_mut("entries").and_then(Value::as_object_mut) {
             bodies.reassemble_into(entries);
         }
-        whole
+        bodies.assemble_top(whole)
+    }
+
+    /// The index format 1 this engine emitted before rs#1009: the
+    /// compile-time metadata stayed inline in the small envelope. The
+    /// exact old layout, for the compatibility test.
+    fn pack_format_1(envelope: &Value) -> Vec<u8> {
+        let mut small = envelope.clone();
+        let mut blocks = Vec::new();
+        let mut order = Vec::new();
+        let mut body: Vec<u8> = Vec::new();
+        if let Some(entries) = small.get_mut("entries").and_then(Value::as_object_mut) {
+            let names: Vec<String> = entries.keys().cloned().collect();
+            for name in names {
+                let Some(entry) = entries.get_mut(&name).and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                let members: Vec<String> = entry.keys().cloned().collect();
+                let mut touched = false;
+                for field in BODY_FIELDS {
+                    let Some(value) = entry.remove(field) else {
+                        continue;
+                    };
+                    touched = true;
+                    let offset = body.len() as u64;
+                    rmp_serde::encode::write_named(&mut body, &value).expect("a Value encodes");
+                    blocks.push(Block {
+                        entry: name.clone(),
+                        field: field.to_string(),
+                        offset,
+                        length: body.len() as u64 - offset,
+                    });
+                }
+                if touched {
+                    order.push((name, members));
+                }
+            }
+        }
+        let index = Index {
+            format: 1,
+            small,
+            blocks,
+            order,
+            meta_blocks: Vec::new(),
+            top_order: Vec::new(),
+        };
+        let mut index_bytes = Vec::new();
+        rmp_serde::encode::write_named(&mut index_bytes, &index).expect("the index encodes");
+        let index_len = (index_bytes.len() as u32).to_le_bytes();
+        let mut hasher = Sha256::new();
+        hasher.update(index_len);
+        hasher.update(&index_bytes);
+        hasher.update(&body);
+        let mut out = Vec::with_capacity(HEADER_LEN + index_bytes.len() + body.len());
+        out.extend_from_slice(&MAGIC);
+        out.extend_from_slice(&hasher.finalize());
+        out.extend_from_slice(&index_len);
+        out.extend_from_slice(&index_bytes);
+        out.extend_from_slice(&body);
+        out
     }
 
     #[test]
@@ -340,6 +533,75 @@ mod tests {
             "a"
         );
         assert_eq!(whole(&bytes), envelope);
+    }
+
+    /// rs#1009: compile-time metadata is a lazy block too, so a packed
+    /// load of a metadata-bearing artifact never decodes it.
+    #[test]
+    fn compile_time_metadata_rides_the_body_and_decodes_on_demand() {
+        let mut envelope = envelope();
+        envelope["lint"] = serde_json::json!({"order_warnings": ["w1", "w2"]});
+        envelope["source"] = Value::String("grammar T { main = \"a\" }".to_string());
+        let bytes = pack(&envelope);
+        let (small, bodies) = load(&bytes);
+        for field in metadata::METADATA_FIELDS {
+            assert!(
+                small.get(field).is_none(),
+                "{field} stays out of the small envelope"
+            );
+        }
+        assert!(bodies.has_metadata());
+        assert!(
+            bodies
+                .meta_slots
+                .iter()
+                .all(|slot| slot.decoded.get().is_none()),
+            "no metadata block decodes at load"
+        );
+        assert_eq!(bodies.metadata("lint").unwrap()["order_warnings"][1], "w2");
+        assert_eq!(bodies.metadata("missing"), None);
+        let restored = whole(&bytes);
+        assert_eq!(restored, envelope, "the whole tree is the JSON's");
+        let original: Vec<&String> = envelope.as_object().unwrap().keys().collect();
+        let restored_keys: Vec<&String> = restored.as_object().unwrap().keys().collect();
+        assert_eq!(restored_keys, original, "top-level order is preserved");
+    }
+
+    /// Index format 1 files (engine <= 1.8.14) stay loadable: their
+    /// metadata is inline in the small envelope.
+    #[test]
+    fn a_format_1_index_still_loads() {
+        let envelope = envelope();
+        let bytes = pack_format_1(&envelope);
+        let (small, bodies) = load(&bytes);
+        assert!(small.get("tests").is_some(), "v1 metadata stays inline");
+        assert!(!bodies.has_metadata());
+        assert_eq!(whole(&bytes), envelope);
+    }
+
+    #[test]
+    fn an_unsupported_index_format_refuses() {
+        let envelope = envelope();
+        let index = Index {
+            format: 99,
+            small: envelope,
+            blocks: Vec::new(),
+            order: Vec::new(),
+            meta_blocks: Vec::new(),
+            top_order: Vec::new(),
+        };
+        let mut index_bytes = Vec::new();
+        rmp_serde::encode::write_named(&mut index_bytes, &index).expect("encodes");
+        let index_len = (index_bytes.len() as u32).to_le_bytes();
+        let mut hasher = Sha256::new();
+        hasher.update(index_len);
+        hasher.update(&index_bytes);
+        let mut out = Vec::new();
+        out.extend_from_slice(&MAGIC);
+        out.extend_from_slice(&hasher.finalize());
+        out.extend_from_slice(&index_len);
+        out.extend_from_slice(&index_bytes);
+        assert!(matches!(unpack(&out), Err(PargError::InvalidEnvelope(_))));
     }
 
     #[test]

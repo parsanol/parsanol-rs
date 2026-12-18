@@ -1203,12 +1203,7 @@ impl PargArtifact {
 
     /// Run the artifact's embedded tests; empty result means green.
     pub fn run_tests(&self) -> Vec<String> {
-        let tests: Vec<Value> = self
-            .envelope
-            .get("tests")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let tests: Vec<Value> = self.tests().to_vec();
         self.run_test_list(&tests)
     }
 
@@ -1424,9 +1419,7 @@ mod tests {
         let artifact =
             PargArtifact::from_json(include_str!("../../tests/fixtures/parg_capture.json"))
                 .expect("ruby-compiled fixture must verify");
-        let mut tests: Vec<Value> =
-            serde_json::from_str(artifact.envelope.get("tests").unwrap().to_string().as_str())
-                .unwrap();
+        let mut tests: Vec<Value> = artifact.tests().to_vec();
         // Corrupt the capture expectation: "AB" -> "ZZ" (same shape).
         for test in tests.iter_mut() {
             if test["kind"] == "capture" {
