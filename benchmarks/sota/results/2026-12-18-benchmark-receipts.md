@@ -14,7 +14,7 @@
 | express_sized artifact | 224,043 | `bcbf5dc918039490…` |
 | express_sized input | 113,793 | `546b0d375a19670c…` |
 | express_sized half input | 56,003 | `cba9cefa8621579f…` |
-| state_atoms artifact | 1,547 | `15a258b9eb2daa23…` |
+| state_atoms artifact | 1,547 | `15a258b9eb2d…` |
 
 Full hashes and the JSON corpus/corrupted corpus aggregates are in the JSON receipt.
 
