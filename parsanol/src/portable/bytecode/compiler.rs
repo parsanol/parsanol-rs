@@ -428,7 +428,12 @@ impl Compiler {
             | Atom::StateCopy { .. }
             | Atom::StateEq { .. }
             | Atom::StateMatch { .. }
-            | Atom::StateSwitch { .. } => Err("a stateful atom"),
+            | Atom::StateSwitch { .. }
+            | Atom::StateMapSet { .. }
+            | Atom::StateMapMatch { .. }
+            | Atom::StateMapEq { .. }
+            | Atom::StateSwitchCond { .. }
+            | Atom::StateSeed { .. } => Err("a stateful atom"),
         };
         in_progress.pop();
         verdict
@@ -942,6 +947,11 @@ impl Compiler {
             | Atom::StateEq { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
+            | Atom::StateMapSet { .. }
+            | Atom::StateMapMatch { .. }
+            | Atom::StateMapEq { .. }
+            | Atom::StateSwitchCond { .. }
+            | Atom::StateSeed { .. }
             | Atom::CustomRef { .. } => Err(CompileError::UnsupportedFeature {
                 feature: "ruby-tier state/custom atom (parsanol-ruby#129)".to_string(),
             }),
@@ -1216,6 +1226,11 @@ impl Compiler {
             | Atom::StateEq { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
+            | Atom::StateMapSet { .. }
+            | Atom::StateMapMatch { .. }
+            | Atom::StateMapEq { .. }
+            | Atom::StateSwitchCond { .. }
+            | Atom::StateSeed { .. }
             | Atom::CustomRef { .. } => None,
         };
         visited.remove(&atom_idx);
@@ -3744,6 +3759,11 @@ mod tests {
                 Some(Atom::StateEq { .. }) => "state-eq",
                 Some(Atom::StateMatch { .. }) => "state-match",
                 Some(Atom::StateSwitch { .. }) => "state-switch",
+                Some(Atom::StateMapSet { .. }) => "state-map-set",
+                Some(Atom::StateMapMatch { .. }) => "state-map-match",
+                Some(Atom::StateMapEq { .. }) => "state-map-eq",
+                Some(Atom::StateSwitchCond { .. }) => "state-switch-cond",
+                Some(Atom::StateSeed { .. }) => "state-seed",
                 _ => "unknown",
             }
         }
@@ -3770,9 +3790,9 @@ mod tests {
                 | Some(Atom::TriviaCapture { atom, .. })
                 | Some(Atom::Capture { atom, .. })
                 | Some(Atom::Scope { atom }) => vec![*atom],
-                Some(Atom::StateSet { expr, .. }) | Some(Atom::StatePush { expr, .. }) => {
-                    expr.iter().copied().collect()
-                }
+                Some(Atom::StateSet { expr, .. })
+                | Some(Atom::StatePush { expr, .. })
+                | Some(Atom::StateMapSet { expr, .. }) => expr.iter().copied().collect(),
                 Some(Atom::StateSwitch {
                     arm_targets,
                     default_target,
@@ -3782,6 +3802,16 @@ mod tests {
                     .copied()
                     .chain(default_target.iter().copied())
                     .collect(),
+                Some(Atom::StateSwitchCond {
+                    arms,
+                    default_target,
+                    ..
+                }) => arms
+                    .iter()
+                    .filter_map(|arm| arm.target)
+                    .chain(default_target.iter().copied())
+                    .collect(),
+                Some(Atom::StateSeed { atom, .. }) => vec![*atom],
                 _ => Vec::new(),
             };
             for child in children {

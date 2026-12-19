@@ -92,7 +92,7 @@ fn rust_compiler_matches_the_ruby_atom_streams() {
             continue;
         }
         let source = std::fs::read_to_string(&source_path).expect("source readable");
-        let (mut parsed, mode) = parser::parse_grammar_with_mode(&source)
+        let (mut parsed, mode, glue_rules, state_decls) = parser::parse_grammar_with_state(&source)
             .unwrap_or_else(|err| panic!("{name}: rust parse failed: {err}"));
         parsed.docs.extend(
             imports::merge_with_atomic(
@@ -119,12 +119,14 @@ fn rust_compiler_matches_the_ruby_atom_streams() {
         };
         let tables = artifact_tables(&artifact);
         for entry in &entries {
-            let grammar = compile::compile_entry_mode(
+            let grammar = compile::compile_entry_mode_glue_state(
                 &parsed.document,
                 entry,
                 &tables,
                 &parsed.atomic_rules,
                 mode.as_deref(),
+                &glue_rules,
+                &state_decls,
             )
             .unwrap_or_else(|err| panic!("{name}/{entry}: rust compile failed: {err}"));
             let got = serde_json::to_value(&grammar).expect("grammar serializes");
@@ -178,7 +180,7 @@ fn rust_envelope_matches_the_ruby_artifacts() {
         let source = std::fs::read_to_string(dir.join(format!("{name}.parg")))
             .expect("source")
             .replace("\r\n", "\n");
-        let (mut parsed, mode) = parser::parse_grammar_with_mode(&source)
+        let (mut parsed, mode, glue_rules, state_decls) = parser::parse_grammar_with_state(&source)
             .unwrap_or_else(|err| panic!("{name}: rust parse failed: {err}"));
         parsed.docs.extend(
             imports::merge_with_atomic(
@@ -189,8 +191,15 @@ fn rust_envelope_matches_the_ruby_artifacts() {
             .unwrap_or_else(|err| panic!("{name}: import merge failed: {err}")),
         );
         let tables = artifact_tables(&artifact);
-        let got = envelope::build_mode(&parsed, &tables, None, mode.as_deref())
-            .unwrap_or_else(|err| panic!("{name}: rust envelope failed: {err}"));
+        let got = envelope::build_mode_glue_state(
+            &parsed,
+            &tables,
+            None,
+            mode.as_deref(),
+            &glue_rules,
+            &state_decls,
+        )
+        .unwrap_or_else(|err| panic!("{name}: rust envelope failed: {err}"));
 
         let engine_stamps = ["checksum", "compiler_version", "unicode_tables"];
         // The bake receipt (ruby#443): `byte_checksum` attests the

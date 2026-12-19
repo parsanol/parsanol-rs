@@ -62,7 +62,17 @@ fn dependence_closure_until(
             | Atom::Lookahead { atom, .. }
             | Atom::Ignore { atom }
             | Atom::Capture { atom, .. }
-            | Atom::Scope { atom } => children.push(*atom),
+            | Atom::Scope { atom }
+            | Atom::StateSeed { atom, .. } => children.push(*atom),
+            Atom::StateSet {
+                expr: Some(expr), ..
+            }
+            | Atom::StatePush {
+                expr: Some(expr), ..
+            }
+            | Atom::StateMapSet {
+                expr: Some(expr), ..
+            } => children.push(*expr),
             _ => {}
         }
         for c in children {
@@ -110,6 +120,9 @@ impl ParserAnalysis {
                         | Atom::StateCount { .. }
                         | Atom::StateCopy { .. }
                         | Atom::StateEq { .. }
+                        | Atom::StateMapMatch { .. }
+                        | Atom::StateMapEq { .. }
+                        | Atom::StateSwitchCond { .. }
                 )
             },
             |_| false,
@@ -129,6 +142,8 @@ impl ParserAnalysis {
                         | Atom::StateInc { .. }
                         | Atom::StateDec { .. }
                         | Atom::StateCopy { .. }
+                        | Atom::StateMapSet { .. }
+                        | Atom::StateSeed { .. }
                 )
             },
             |_| false,

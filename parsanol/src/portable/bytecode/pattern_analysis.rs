@@ -87,6 +87,11 @@ impl FixedLenAnalysis {
             | Atom::StateEq { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
+            | Atom::StateMapSet { .. }
+            | Atom::StateMapMatch { .. }
+            | Atom::StateMapEq { .. }
+            | Atom::StateSwitchCond { .. }
+            | Atom::StateSeed { .. }
             | Atom::CustomRef { .. } => PatternLength::Variable,
         }
     }
@@ -161,6 +166,11 @@ impl NullableAnalysis {
             | Atom::StateEq { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
+            | Atom::StateMapSet { .. }
+            | Atom::StateMapMatch { .. }
+            | Atom::StateMapEq { .. }
+            | Atom::StateSwitchCond { .. }
+            | Atom::StateSeed { .. }
             | Atom::CustomRef { .. } => PatternNullability::NotNullable,
         }
     }
@@ -288,6 +298,11 @@ impl FirstSetAnalysis {
             | Atom::StateEq { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
+            | Atom::StateMapSet { .. }
+            | Atom::StateMapMatch { .. }
+            | Atom::StateMapEq { .. }
+            | Atom::StateSwitchCond { .. }
+            | Atom::StateSeed { .. }
             | Atom::CustomRef { .. } => FirstSetAnalysis {
                 charset: vec![],
                 nullable: false,

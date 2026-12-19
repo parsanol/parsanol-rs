@@ -136,6 +136,8 @@ pub enum CaptureValue {
     /// A PARG state counter slot (#994): the integer maintained by
     /// `StateInc`/`StateDec` and tested by `StateCount`.
     Counter(i64),
+    /// A PARG state map slot (#644): string keys to string values.
+    Map(std::collections::BTreeMap<String, String>),
 }
 
 impl CaptureValue {
@@ -172,6 +174,7 @@ impl CaptureValue {
             }
             Self::Stack(_) => std::borrow::Cow::Borrowed(""),
             Self::Counter(n) => std::borrow::Cow::Owned(n.to_string()),
+            Self::Map(_) => std::borrow::Cow::Borrowed(""),
         }
     }
 
@@ -183,7 +186,7 @@ impl CaptureValue {
         match self {
             Self::Span { offset, length } => Some(input[*offset..*offset + *length].into()),
             Self::Text(t) => Some(std::borrow::Cow::Owned(t.to_string())),
-            Self::Opaque { .. } | Self::Stack(_) | Self::Counter(_) => None,
+            Self::Opaque { .. } | Self::Stack(_) | Self::Counter(_) | Self::Map(_) => None,
         }
     }
 
@@ -205,12 +208,25 @@ impl CaptureValue {
         }
     }
 
+    /// The map entries, when this value is a map slot.
+    #[inline]
+    pub fn as_map(&self) -> Option<&std::collections::BTreeMap<String, String>> {
+        match self {
+            Self::Map(map) => Some(map),
+            _ => None,
+        }
+    }
+
     /// The span, when this value is input-backed.
     #[inline]
     pub fn span(&self) -> Option<(usize, usize)> {
         match self {
             Self::Span { offset, length } => Some((*offset, *length)),
-            Self::Text(_) | Self::Opaque { .. } | Self::Stack(_) | Self::Counter(_) => None,
+            Self::Text(_)
+            | Self::Opaque { .. }
+            | Self::Stack(_)
+            | Self::Counter(_)
+            | Self::Map(_) => None,
         }
     }
 
@@ -219,7 +235,11 @@ impl CaptureValue {
     pub fn end(&self) -> usize {
         match self {
             Self::Span { offset, length } => offset + length,
-            Self::Text(_) | Self::Opaque { .. } | Self::Stack(_) | Self::Counter(_) => 0,
+            Self::Text(_)
+            | Self::Opaque { .. }
+            | Self::Stack(_)
+            | Self::Counter(_)
+            | Self::Map(_) => 0,
         }
     }
 
@@ -232,6 +252,7 @@ impl CaptureValue {
             Self::Opaque { .. } => false,
             Self::Stack(items) => items.is_empty(),
             Self::Counter(_) => false,
+            Self::Map(map) => map.is_empty(),
         }
     }
 }
@@ -498,6 +519,24 @@ impl CaptureState {
             CaptureValue::Counter(n) => {
                 h ^= *n as u64;
                 h = h.wrapping_mul(0x1000_0000_01B3);
+            }
+            CaptureValue::Map(map) => {
+                h ^= map.len() as u64;
+                h = h.wrapping_mul(0x1000_0000_01B3);
+                for (key, value) in map {
+                    for b in key.as_bytes() {
+                        h ^= *b as u64;
+                        h = h.wrapping_mul(0x1000_0000_01B3);
+                    }
+                    h ^= 0xfe;
+                    h = h.wrapping_mul(0x1000_0000_01B3);
+                    for b in value.as_bytes() {
+                        h ^= *b as u64;
+                        h = h.wrapping_mul(0x1000_0000_01B3);
+                    }
+                    h ^= 0xff;
+                    h = h.wrapping_mul(0x1000_0000_01B3);
+                }
             }
         }
         h ^= node_fp;

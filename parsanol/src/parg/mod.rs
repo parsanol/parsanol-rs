@@ -498,8 +498,8 @@ impl PargArtifact {
                 let Some(source) = self.source() else {
                     return identities;
                 };
-                let Ok((mut parsed, mode, glue)) =
-                    frontend::parser::parse_grammar_mode_glue(source)
+                let Ok((mut parsed, mode, glue, state_decls)) =
+                    frontend::parser::parse_grammar_mode_glue_state(source)
                 else {
                     return identities;
                 };
@@ -528,12 +528,13 @@ impl PargArtifact {
                     }
                 }
                 let tables = frontend::compile::Tables::default();
-                let Ok(mut compiler) = frontend::compile::compiler_for_legacy_identity(
+                let Ok(mut compiler) = frontend::compile::compiler_for_legacy_identity_state(
                     &parsed.document,
                     &tables,
                     &parsed.atomic_rules,
                     mode.as_deref(),
                     &glue,
+                    &state_decls,
                 ) else {
                     return identities;
                 };
@@ -570,8 +571,8 @@ impl PargArtifact {
                 let Some(source) = self.source() else {
                     return tables;
                 };
-                let Ok((mut parsed, mode, glue)) =
-                    frontend::parser::parse_grammar_mode_glue(source)
+                let Ok((mut parsed, mode, glue, state_decls)) =
+                    frontend::parser::parse_grammar_mode_glue_state(source)
                 else {
                     return tables;
                 };
@@ -597,12 +598,13 @@ impl PargArtifact {
                     }
                 }
                 let tables_default = frontend::compile::Tables::default();
-                let Ok(mut compiler) = frontend::compile::compiler_for_legacy_identity(
+                let Ok(mut compiler) = frontend::compile::compiler_for_legacy_identity_state(
                     &parsed.document,
                     &tables_default,
                     &parsed.atomic_rules,
                     mode.as_deref(),
                     &glue,
+                    &state_decls,
                 ) else {
                     return tables;
                 };

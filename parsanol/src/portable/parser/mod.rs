@@ -832,7 +832,10 @@ fn atom_recursion_facts(grammar: &Grammar) -> (bool, bool) {
             | Atom::StatePeek { .. }
             | Atom::StateShift { .. }
             | Atom::StateCount { .. }
-            | Atom::StateEq { .. } => deferrable = false,
+            | Atom::StateEq { .. }
+            | Atom::StateMapMatch { .. }
+            | Atom::StateMapEq { .. }
+            | Atom::StateSwitchCond { .. } => deferrable = false,
             _ => {}
         }
     }
@@ -849,6 +852,26 @@ enum StackOp {
     Peek,
     /// Match and remove the oldest pushed value (FIFO queue front).
     Shift,
+}
+
+/// The value a conditional switch evaluates against (#644).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StateCondBase {
+    /// Slot absent / map key absent
+    Absent,
+    /// Scalar text or map entry text
+    Text(String),
+    /// Counter value
+    Int(i64),
+}
+
+/// One side of a condition comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StateCondValue {
+    /// Text value
+    Text(String),
+    /// Integer value
+    Int(i64),
 }
 
 impl<'a> PortableParser<'a> {
@@ -3052,6 +3075,34 @@ impl<'a> PortableParser<'a> {
                     pos,
                     consume_all,
                 ),
+                Atom::StateMapSet {
+                    slot,
+                    key,
+                    value,
+                    expr,
+                } => self.parse_state_map_set(slot, key, value, expr, pos, consume_all),
+                Atom::StateMapMatch { slot, key } => self.parse_state_map_match(slot, key, pos),
+                Atom::StateMapEq { slot, key, value } => {
+                    self.parse_state_map_eq(slot, key, value, pos)
+                }
+                Atom::StateSwitchCond {
+                    slot,
+                    key,
+                    arms,
+                    default,
+                    default_target,
+                } => self.parse_state_switch_cond(
+                    slot,
+                    key,
+                    arms,
+                    default,
+                    default_target,
+                    pos,
+                    consume_all,
+                ),
+                Atom::StateSeed { defaults, atom } => {
+                    self.parse_state_seed(defaults, *atom, pos, consume_all)
+                }
                 Atom::CustomRef { .. } => Err(ParseError::InvalidGrammar {
                     reason: "PARG custom atoms are Ruby-tier: this artifact \
                              carries a `dynamic` flag and parses on a \
@@ -5292,6 +5343,311 @@ impl<'a> PortableParser<'a> {
                 reason: format!("StateSwitch references unknown rule {rule_name:?}"),
             }),
         }
+    }
+
+    /// PARG map-slot write (#644): stores a literal or an inline
+    /// expression's consumed text under `key` (absent reads as the empty
+    /// map). A slot of another kind fails the atom without mutating.
+    #[inline]
+    fn parse_state_map_set(
+        &mut self,
+        slot: &str,
+        key: &str,
+        value: &Option<String>,
+        expr: &Option<usize>,
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<AtomResult, ParseError> {
+        let mut map = match self.capture_state.get(slot) {
+            None => std::collections::BTreeMap::new(),
+            Some(current) => match current.as_map() {
+                Some(map) => map.clone(),
+                None => {
+                    self.note_failure(pos, format!("set({slot}.{key})"));
+                    return Err(ParseError::Failed { position: pos });
+                }
+            },
+        };
+        if let Some(literal) = value {
+            map.insert(key.to_string(), literal.clone());
+            self.capture_state
+                .store(slot, super::capture_state::CaptureValue::Map(map));
+            return Ok(AtomResult {
+                value: AstNode::Nil,
+                end_pos: pos,
+                capture_state: Some(Box::new(self.capture_state.clone())),
+            });
+        }
+        let expr_id = expr.ok_or_else(|| ParseError::InvalidGrammar {
+            reason: "StateMapSet carries neither a literal value nor an expression".to_string(),
+        })?;
+        let result = self.try_atom_impl(expr_id, pos, consume_all)?;
+        let span = &self.input[pos..result.end_pos];
+        map.insert(key.to_string(), span.to_string());
+        self.capture_state
+            .store(slot, super::capture_state::CaptureValue::Map(map));
+        Ok(AtomResult {
+            value: result.value,
+            end_pos: result.end_pos,
+            capture_state: None,
+        })
+    }
+
+    /// PARG map-slot entry match (#644): matches the stored value for
+    /// `key` verbatim at the position and consumes it.
+    #[inline]
+    fn parse_state_map_match(
+        &mut self,
+        slot: &str,
+        key: &str,
+        pos: usize,
+    ) -> Result<AtomResult, ParseError> {
+        if let Some(p) = &mut self.probe {
+            p.mark_eof_all();
+        }
+        let expected = match self.capture_state.get(slot) {
+            None => None,
+            Some(current) => match current.as_map() {
+                Some(map) => map.get(key).cloned(),
+                None => {
+                    self.note_failure(pos, format!("state({slot}.{key})"));
+                    return Err(ParseError::Failed { position: pos });
+                }
+            },
+        };
+        let Some(expected) = expected else {
+            self.note_failure(pos, format!("state({slot}.{key})"));
+            return Err(ParseError::Failed { position: pos });
+        };
+        if !self.input_bytes[pos..].starts_with(expected.as_bytes()) {
+            self.note_failure(pos, format!("state({slot}.{key})"));
+            return Err(ParseError::Failed { position: pos });
+        }
+        let len = expected.len();
+        Ok(AtomResult {
+            value: self.arena.input_ref(pos, len),
+            end_pos: pos + len,
+            capture_state: None,
+        })
+    }
+
+    /// PARG map-slot entry equality (#644): zero-width assertion that
+    /// `slot.key` holds the literal text value.
+    #[inline]
+    fn parse_state_map_eq(
+        &mut self,
+        slot: &str,
+        key: &str,
+        value: &str,
+        pos: usize,
+    ) -> Result<AtomResult, ParseError> {
+        if let Some(p) = &mut self.probe {
+            p.mark_eof_all();
+        }
+        let current = self.capture_state.get(slot);
+        let actual = match current.as_ref().and_then(|v| v.as_map()) {
+            Some(map) => map.get(key),
+            None => {
+                self.note_failure(pos, format!("eq({slot}.{key})"));
+                return Err(ParseError::Failed { position: pos });
+            }
+        };
+        match actual {
+            Some(text) if text == value => Ok(AtomResult {
+                value: AstNode::Nil,
+                end_pos: pos,
+                capture_state: None,
+            }),
+            _ => {
+                self.note_failure(pos, format!("eq({slot}.{key})={value:?}"));
+                Err(ParseError::Failed { position: pos })
+            }
+        }
+    }
+
+    /// The base value a conditional switch evaluates against (#644):
+    /// the slot's scalar text/counter, or the map entry for a keyed
+    /// switch.
+    fn state_cond_base(
+        &mut self,
+        slot: &str,
+        key: Option<&str>,
+        pos: usize,
+    ) -> Result<StateCondBase, ParseError> {
+        if let Some(key) = key {
+            return match self.capture_state.get(slot) {
+                None => Ok(StateCondBase::Absent),
+                Some(current) => match current.as_map() {
+                    Some(map) => match map.get(key) {
+                        Some(text) => Ok(StateCondBase::Text(text.clone())),
+                        None => Ok(StateCondBase::Absent),
+                    },
+                    None => {
+                        self.note_failure(pos, format!("switch({slot}.{key})"));
+                        Err(ParseError::Failed { position: pos })
+                    }
+                },
+            };
+        }
+        match self.capture_state.get(slot) {
+            None => Ok(StateCondBase::Absent),
+            Some(current) => {
+                if let Some(text) = current.state_text(self.input) {
+                    Ok(StateCondBase::Text(text.into_owned()))
+                } else if let Some(n) = current.as_counter() {
+                    Ok(StateCondBase::Int(n))
+                } else {
+                    self.note_failure(pos, format!("switch({slot})"));
+                    Err(ParseError::Failed { position: pos })
+                }
+            }
+        }
+    }
+
+    /// Whether one condition arm matches the switched value (#644).
+    fn state_cond_matches(
+        &self,
+        base: &StateCondBase,
+        arm: &crate::portable::grammar::StateConditionArm,
+    ) -> bool {
+        let (left, right) = if let Some(text) = &arm.text {
+            match base {
+                StateCondBase::Text(current) => (
+                    StateCondValue::Text(current.clone()),
+                    StateCondValue::Text(text.clone()),
+                ),
+                _ => return false,
+            }
+        } else if let Some(int) = arm.int {
+            let current = match base {
+                StateCondBase::Int(n) => *n,
+                StateCondBase::Absent => 0,
+                StateCondBase::Text(_) => return false,
+            };
+            (StateCondValue::Int(current), StateCondValue::Int(int))
+        } else if let Some(other) = &arm.slot {
+            let other_base = match self.capture_state.get(other) {
+                None => return false,
+                Some(value) => {
+                    if let Some(text) = value.state_text(self.input) {
+                        StateCondBase::Text(text.into_owned())
+                    } else if let Some(n) = value.as_counter() {
+                        StateCondBase::Int(n)
+                    } else {
+                        return false;
+                    }
+                }
+            };
+            match (base, &other_base) {
+                (StateCondBase::Text(l), StateCondBase::Text(r)) => (
+                    StateCondValue::Text(l.clone()),
+                    StateCondValue::Text(r.clone()),
+                ),
+                (StateCondBase::Int(l), StateCondBase::Int(r)) => {
+                    (StateCondValue::Int(*l), StateCondValue::Int(*r))
+                }
+                (StateCondBase::Absent, StateCondBase::Int(r)) => {
+                    (StateCondValue::Int(0), StateCondValue::Int(*r))
+                }
+                _ => return false,
+            }
+        } else {
+            return false;
+        };
+        match arm.op.as_str() {
+            "eq" => left == right,
+            "ne" => left != right,
+            "lt" => matches!(
+                (&left, &right),
+                (StateCondValue::Int(a), StateCondValue::Int(b)) if a < b
+            ),
+            "le" => matches!(
+                (&left, &right),
+                (StateCondValue::Int(a), StateCondValue::Int(b)) if a <= b
+            ),
+            "gt" => matches!(
+                (&left, &right),
+                (StateCondValue::Int(a), StateCondValue::Int(b)) if a > b
+            ),
+            "ge" => matches!(
+                (&left, &right),
+                (StateCondValue::Int(a), StateCondValue::Int(b)) if a >= b
+            ),
+            _ => false,
+        }
+    }
+
+    /// PARG conditional state switch (#644): the first matching arm
+    /// dispatches to its rule; `default` when none matches.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn parse_state_switch_cond(
+        &mut self,
+        slot: &str,
+        key: &Option<String>,
+        arms: &[crate::portable::grammar::StateConditionArm],
+        default: &Option<String>,
+        default_target: &Option<usize>,
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<AtomResult, ParseError> {
+        let base = self.state_cond_base(slot, key.as_deref(), pos)?;
+        let mut chosen: Option<(String, Option<usize>)> = None;
+        for arm in arms {
+            if self.state_cond_matches(&base, arm) {
+                chosen = Some((arm.rule.clone(), arm.target));
+                break;
+            }
+        }
+        let (rule_name, arm_target) = match chosen {
+            Some(found) => found,
+            None => match default {
+                Some(rule) => (rule.clone(), *default_target),
+                None => {
+                    let label = match key {
+                        Some(k) => format!("switch({slot}.{k})"),
+                        None => format!("switch({slot})"),
+                    };
+                    self.note_failure(pos, label);
+                    return Err(ParseError::Failed { position: pos });
+                }
+            },
+        };
+        let target = arm_target.or_else(|| self.named_atoms.get(rule_name.as_str()).copied());
+        match target {
+            Some(atom_id) => self.try_atom_impl(atom_id, pos, consume_all),
+            None => Err(ParseError::InvalidGrammar {
+                reason: format!("StateSwitchCond references unknown rule {rule_name:?}"),
+            }),
+        }
+    }
+
+    /// PARG state-slot defaults seed (#644): installs the declared
+    /// initial values into the fresh parse's capture state, then
+    /// delegates to the entry root atom.
+    #[inline]
+    fn parse_state_seed(
+        &mut self,
+        defaults: &std::collections::BTreeMap<String, crate::portable::grammar::StateDefaultValue>,
+        atom: usize,
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<AtomResult, ParseError> {
+        use crate::portable::grammar::StateDefaultValue;
+        for (slot, value) in defaults {
+            let stored = match value {
+                StateDefaultValue::Text(text) => {
+                    super::capture_state::CaptureValue::text(text.as_str())
+                }
+                StateDefaultValue::Counter(n) => super::capture_state::CaptureValue::Counter(*n),
+                StateDefaultValue::Stack(items) => {
+                    super::capture_state::CaptureValue::Stack(items.clone())
+                }
+                StateDefaultValue::Map(map) => super::capture_state::CaptureValue::Map(map.clone()),
+            };
+            self.capture_state.store(slot, stored);
+        }
+        self.try_atom_impl(atom, pos, consume_all)
     }
 
     #[inline]

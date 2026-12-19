@@ -313,8 +313,10 @@ fn every_conformance_grammar_exports_cleanly_or_names_the_construct() {
     // The grammars whose constructs no normative text can carry (and
     // whose rejections name them): the non-subtraction lookaheads and
     // behind-guard, the Unicode categories, the table-driven
-    // alternatives, and the non-ASCII folds.
-    const EXPECTED_REJECTIONS: [&str; 15] = [
+    // alternatives, the non-ASCII folds, and the runtime state machine
+    // (#644: state atoms/declarations have no context-free ABNF/EBNF
+    // equivalent).
+    const EXPECTED_REJECTIONS: [&str; 16] = [
         "adoc_monospace",
         "casefold_nonascii",
         "guard_capture",
@@ -323,6 +325,7 @@ fn every_conformance_grammar_exports_cleanly_or_names_the_construct() {
         "lookbehind",
         "preprocess_ops",
         "preprocess_table",
+        "state_dsl_644",
         "table_overlap",
         "trivia_capture",
         "unicode_categories",

@@ -36,6 +36,39 @@ def node_to_h(node)
   when :cap then { "kind" => "cap", "name" => node.a, "child" => node_to_h(node.b) }
   when :ref then { "kind" => "ref", "name" => node.a }
   when :table then { "kind" => "table", "table" => node.a, "column" => node.b }
+  when :state_scope then { "kind" => "state_scope", "child" => node_to_h(node.a) }
+  when :set
+    { "kind" => "set", "slot" => node.a, "key" => node.c,
+      "value" => node.b.is_a?(String) ? node.b : nil,
+      "child" => node.b.is_a?(Parsanol::PARG::Node) ? node_to_h(node.b) : nil }
+  when :state_push
+    { "kind" => "state_push", "slot" => node.a,
+      "value" => node.b.is_a?(String) ? node.b : nil,
+      "child" => node.b.is_a?(Parsanol::PARG::Node) ? node_to_h(node.b) : nil }
+  when :state_pop, :state_peek, :state_shift, :state_inc, :state_dec
+    { "kind" => node.kind.to_s, "slot" => node.a }
+  when :state_count then { "kind" => "state_count", "slot" => node.a, "value" => node.b }
+  when :state_copy then { "kind" => "state_copy", "src" => node.a, "dst" => node.b }
+  when :state_eq then { "kind" => "state_eq", "slot" => node.a, "key" => node.c, "value" => node.b }
+  when :state_match then { "kind" => "state_match", "slot" => node.a, "key" => node.b }
+  when :switch
+    arms = node.b.map do |matcher, rule|
+      if matcher == :default
+        { "type" => "default", "value" => nil, "op" => nil, "operand" => nil,
+          "text" => nil, "int" => nil, "slot" => nil, "rule" => rule }
+      elsif matcher.is_a?(Array)
+        _tag, op, kind, value = matcher
+        { "type" => "cond", "value" => nil, "op" => op, "operand" => kind.to_s,
+          "text" => kind == :text ? value : nil,
+          "int" => kind == :int ? value : nil,
+          "slot" => kind == :slot ? value : nil,
+          "rule" => rule }
+      else
+        { "type" => "literal", "value" => matcher, "op" => nil, "operand" => nil,
+          "text" => nil, "int" => nil, "slot" => nil, "rule" => rule }
+      end
+    end
+    { "kind" => "switch", "slot" => node.a, "key" => node.c, "arms" => arms }
   else raise "unknown node kind #{node.kind}"
   end
 end

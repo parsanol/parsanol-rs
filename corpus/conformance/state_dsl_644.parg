@@ -1,0 +1,32 @@
+## Semantics: M0, C1, V1
+## The state-machine DSL (#644): typed slot defaults (string, counter,
+## stack, map), scoped state block restore, map slot operations, and
+## conditional switch arms.
+grammar StateDsl644 version "1.0.0" edition "v2" {
+  entry main: main
+  state mode: string = "a"
+  state count: counter = 2
+  state q: stack = ["z"]
+  state env: map = {"k": "v"}
+
+  a = "A"
+  b = "B"
+  low = "L"
+  high = "H"
+  mid = "M"
+
+  pick = switch mode { "a" -> a _ -> b }
+  cond = switch count {
+    < 0 -> low
+    >= 5 -> high
+    == 2 -> mid
+    _ -> low
+  }
+  main = ( pick cond (peek q) (pop q) (eq env.k = "v") (set env.k = "w") (state env.k) (count count = 2) (state { (set mode = "b") "S" }) (eq mode = "a") ) as main
+
+  test main {
+    accept "AMzzwS"
+    reject "BMzzwS"
+    reject "AMzz1S"
+  }
+}

@@ -402,13 +402,26 @@ impl<'a> GrammarAnalyzer<'a> {
             | Atom::StateEq { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
+            | Atom::StateMapMatch { .. }
+            | Atom::StateMapEq { .. }
+            | Atom::StateSwitchCond { .. }
+            | Atom::StateMapSet { value: Some(_), .. }
+            | Atom::StateMapSet {
+                value: None,
+                expr: None,
+                ..
+            }
             | Atom::CustomRef { .. } => None,
             Atom::StateSet {
                 expr: Some(atom), ..
             }
             | Atom::StatePush {
                 expr: Some(atom), ..
-            } => {
+            }
+            | Atom::StateMapSet {
+                expr: Some(atom), ..
+            }
+            | Atom::StateSeed { atom, .. } => {
                 if *atom == target_atom {
                     Some(vec![start_atom, *atom])
                 } else if !visited.contains(atom) {
@@ -470,6 +483,7 @@ impl<'a> GrammarAnalyzer<'a> {
             Atom::Cut => false,
             Atom::Custom { .. } => false, // Custom atoms are not nullable by default
             Atom::Capture { atom, .. } | Atom::Scope { atom } => self.is_nullable(*atom),
+            Atom::StateSeed { atom, .. } => self.is_nullable(*atom),
             Atom::Dynamic { .. }
             | Atom::StateSet { expr: Some(_), .. }
             | Atom::StatePush { expr: Some(_), .. }
@@ -481,6 +495,10 @@ impl<'a> GrammarAnalyzer<'a> {
             | Atom::StateEq { .. }
             | Atom::StateMatch { .. }
             | Atom::StateSwitch { .. }
+            | Atom::StateMapMatch { .. }
+            | Atom::StateMapEq { .. }
+            | Atom::StateSwitchCond { .. }
+            | Atom::StateMapSet { expr: Some(_), .. }
             | Atom::CustomRef { .. } => false, // Ruby-tier state atoms are not nullable
             Atom::StateSet { value: Some(_), .. }
             | Atom::StateSet {
@@ -490,6 +508,12 @@ impl<'a> GrammarAnalyzer<'a> {
             }
             | Atom::StatePush { value: Some(_), .. }
             | Atom::StatePush {
+                value: None,
+                expr: None,
+                ..
+            }
+            | Atom::StateMapSet { value: Some(_), .. }
+            | Atom::StateMapSet {
                 value: None,
                 expr: None,
                 ..
@@ -543,6 +567,8 @@ impl<'a> GrammarAnalyzer<'a> {
             | Atom::StateCopy { .. }
             | Atom::StateEq { .. }
             | Atom::StateMatch { .. }
+            | Atom::StateMapMatch { .. }
+            | Atom::StateMapEq { .. }
             | Atom::CustomRef { .. } => {}
             // #1001: switch arm targets are referenced through the
             // StateSwitch atom's id maps.
@@ -557,6 +583,28 @@ impl<'a> GrammarAnalyzer<'a> {
                 if let Some(child) = default_target {
                     self.collect_reachable(*child, reachable);
                 }
+            }
+            Atom::StateSwitchCond {
+                arms,
+                default_target,
+                ..
+            } => {
+                for arm in arms {
+                    if let Some(child) = arm.target {
+                        self.collect_reachable(child, reachable);
+                    }
+                }
+                if let Some(child) = default_target {
+                    self.collect_reachable(*child, reachable);
+                }
+            }
+            Atom::StateMapSet { expr, .. } => {
+                if let Some(child) = expr {
+                    self.collect_reachable(*child, reachable);
+                }
+            }
+            Atom::StateSeed { atom, .. } => {
+                self.collect_reachable(*atom, reachable);
             }
             Atom::Sequence { atoms } | Atom::Alternative { atoms } => {
                 for &child in atoms {
