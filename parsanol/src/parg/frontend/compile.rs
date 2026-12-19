@@ -2129,8 +2129,10 @@ impl<'a> Compiler<'a> {
         errors
     }
 
-    /// The Alternatives lint's envelope warnings: every ordered pair
-    /// whose order decides the match, in rule/pair order.
+    /// The Alternatives lint's envelope warnings (#639): order-dependent
+    /// branch pairs are grouped one finding per (rule, reason), and pairs
+    /// that a word-boundary guard proves disjoint are suppressed. Mirrors
+    /// the Ruby Lints::Alternatives grouping byte-for-byte.
     fn alternatives_order_warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         for (name, node) in &self.rules {
@@ -2138,18 +2140,48 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             let branches = node.branches.as_deref().unwrap_or_default();
+            let mut unknown_pairs: Vec<(usize, usize)> = Vec::new();
+            let mut shared_pairs: Vec<(usize, usize)> = Vec::new();
             for (index, branch) in branches.iter().enumerate() {
                 for (offset, later_branch) in branches[index + 1..].iter().enumerate() {
-                    if let Some(warning) = self.order_warning(
-                        name,
-                        branch,
-                        index + 1,
-                        later_branch,
-                        index + offset + 2,
-                    ) {
-                        warnings.push(warning);
+                    let earlier_number = index + 1;
+                    let later_number = index + offset + 2;
+                    if self
+                        .compare_branches(name, branch, earlier_number, later_branch, later_number)
+                        .is_some()
+                    {
+                        // The pair is claimed by an error (identical,
+                        // shadowed, or case-shadowed).
+                        continue;
+                    }
+                    if self.guarded_pair_safe(branch, later_branch) {
+                        continue;
+                    }
+                    let mut stack = Vec::new();
+                    let first_earlier = self.first_set(branch, &mut stack);
+                    let first_later = self.first_set(later_branch, &mut stack);
+                    let reason = if first_earlier.any || first_later.any {
+                        ORDER_UNKNOWN_REASON
+                    } else if !first_earlier.intersects(&first_later) {
+                        continue;
+                    } else {
+                        ORDER_SHARED_REASON
+                    };
+                    if reason == ORDER_UNKNOWN_REASON {
+                        unknown_pairs.push((earlier_number, later_number));
+                    } else {
+                        shared_pairs.push((earlier_number, later_number));
                     }
                 }
+            }
+            for (reason, pairs) in [
+                (ORDER_UNKNOWN_REASON, &unknown_pairs),
+                (ORDER_SHARED_REASON, &shared_pairs),
+            ] {
+                if pairs.is_empty() {
+                    continue;
+                }
+                warnings.push(order_diagnostic(name, pairs, reason, branches.len()));
             }
         }
         warnings
@@ -2188,36 +2220,270 @@ impl<'a> Compiler<'a> {
         None
     }
 
-    fn order_warning(
-        &self,
-        name: &str,
-        earlier: &Node,
-        earlier_number: usize,
-        later: &Node,
-        later_number: usize,
-    ) -> Option<String> {
-        if self
-            .compare_branches(name, earlier, earlier_number, later, later_number)
-            .is_some()
-        {
-            // The pair is claimed by an error (identical, shadowed, or
-            // case-shadowed) — the envelope carries no warning for it.
+    // ---- word-boundary guarded literal tokens (#639) ------------------
+    //
+    // A branch of the shape `... token !guard` where `token` is a fixed
+    // sequence of one-character sets and `!guard` rejects a character
+    // class is a "guarded word" (EXPRESS's keyword rules). Ordering
+    // between two such branches is irrelevant when their first token
+    // character sets are disjoint, when both are guarded and diverge
+    // anywhere, or when the shorter word is a prefix of the longer and
+    // its guard rejects the longer word's next character set. Leading
+    // nullable items (the shared whitespace skip) are peeled first.
+    fn guarded_pair_safe(&self, earlier: &Node, later: &Node) -> bool {
+        let Some(w1) = self.guarded_word(earlier) else {
+            return false;
+        };
+        let Some(w2) = self.guarded_word(later) else {
+            return false;
+        };
+        let p1 = &w1.positions;
+        let p2 = &w2.positions;
+        if p1[0].is_disjoint(&p2[0]) {
+            return true;
+        }
+        if w1.guard.is_some() && w2.guard.is_some() {
+            let shared = p1.len().min(p2.len());
+            for i in 0..shared {
+                if p1[i].is_disjoint(&p2[i]) {
+                    return true;
+                }
+            }
+        }
+        if p1.len() == p2.len() {
+            false
+        } else if p1.len() < p2.len() {
+            p1[..] == p2[..p1.len()]
+                && w1
+                    .guard
+                    .as_ref()
+                    .is_some_and(|guard| p2[p1.len()].is_subset(guard))
+        } else {
+            p2[..] == p1[..p2.len()]
+                && w2
+                    .guard
+                    .as_ref()
+                    .is_some_and(|guard| p1[p2.len()].is_subset(guard))
+        }
+    }
+
+    fn guarded_word(&self, node: &Node) -> Option<GuardedWord> {
+        let mut seen: Vec<String> = Vec::new();
+        let node = self.unwrap_analysis_node(node, &mut seen)?;
+        let units = if node.kind == "seq" {
+            let items = node.items.as_deref().unwrap_or_default();
+            if items.is_empty() {
+                return None;
+            }
+            let mut index = 0usize;
+            while index < items.len().saturating_sub(1) && self.node_eps(&items[index]) {
+                index += 1;
+            }
+            let mut acc: Vec<TokenUnit> = Vec::new();
+            for item in &items[index..] {
+                let parsed = self.token_units(item, &mut seen)?;
+                acc.extend(parsed);
+            }
+            acc
+        } else {
+            self.token_units(node, &mut seen)?
+        };
+        if units.is_empty() {
             return None;
         }
-        let mut stack = Vec::new();
-        let first_earlier = self.first_set(earlier, &mut stack);
-        let first_later = self.first_set(later, &mut stack);
-        if first_earlier.any || first_later.any {
-            return Some(format!(
-                "rule {name}: branches {earlier_number} and {later_number} are order-dependent (first set not statically known)"
-            ));
+        let unit_count = units.len();
+        let mut positions: Vec<BTreeSet<u32>> = Vec::new();
+        let mut guard: Option<BTreeSet<u32>> = None;
+        for (position, unit) in units.into_iter().enumerate() {
+            match unit {
+                TokenUnit::Chars(set) => {
+                    if guard.is_some() {
+                        return None;
+                    }
+                    positions.push(set);
+                }
+                TokenUnit::Guard(set) => {
+                    if position != unit_count - 1 || guard.is_some() {
+                        return None;
+                    }
+                    guard = Some(set);
+                }
+            }
         }
-        if !first_earlier.intersects(&first_later) {
+        if positions.is_empty() {
             return None;
         }
-        Some(format!(
-            "rule {name}: branches {earlier_number} and {later_number} are order-dependent (shared first bytes; ordered choice is decisive)"
-        ))
+        Some(GuardedWord { positions, guard })
+    }
+
+    fn token_units(&self, node: &Node, seen: &mut Vec<String>) -> Option<Vec<TokenUnit>> {
+        let node = self.unwrap_analysis_node(node, seen)?;
+        match node.kind.as_str() {
+            "lit" => {
+                let text = node.text.as_deref().unwrap_or_default();
+                let fold = node.fold == Some(true);
+                Some(
+                    text.chars()
+                        .map(|ch| TokenUnit::Chars(literal_char_set(ch, fold)))
+                        .collect(),
+                )
+            }
+            "class" => {
+                let set = self.range_set(node.ranges.as_deref().unwrap_or_default())?;
+                Some(vec![TokenUnit::Chars(set)])
+            }
+            "alt" => {
+                let mut union = BTreeSet::new();
+                for branch in node.branches.as_deref().unwrap_or_default() {
+                    let units = self.token_units(branch, seen)?;
+                    if units.len() != 1 {
+                        return None;
+                    }
+                    match &units[0] {
+                        TokenUnit::Chars(set) => {
+                            union.extend(set.iter().copied());
+                        }
+                        TokenUnit::Guard(_) => return None,
+                    }
+                }
+                Some(vec![TokenUnit::Chars(union)])
+            }
+            "seq" => {
+                let mut acc: Vec<TokenUnit> = Vec::new();
+                for item in node.items.as_deref().unwrap_or_default() {
+                    let units = self.token_units(item, seen)?;
+                    acc.extend(units);
+                }
+                Some(acc)
+            }
+            "pred" => {
+                if node.positive != Some(false) || node.behind == Some(true) {
+                    return None;
+                }
+                let child = node.child.as_deref()?;
+                let guard = self.char_class_set(child, seen)?;
+                Some(vec![TokenUnit::Guard(guard)])
+            }
+            _ => None,
+        }
+    }
+
+    fn unwrap_analysis_node<'n>(
+        &'n self,
+        mut node: &'n Node,
+        seen: &mut Vec<String>,
+    ) -> Option<&'n Node> {
+        while node.kind == "cap" || node.kind == "ref" {
+            if node.kind == "cap" {
+                node = node.child.as_deref()?;
+            } else {
+                let name = node.name.clone()?;
+                if seen.iter().any(|existing| existing == &name) {
+                    return None;
+                }
+                seen.push(name.clone());
+                node = self
+                    .rules
+                    .iter()
+                    .find(|(rule_name, _)| rule_name == &name)
+                    .map(|(_, body)| body)?;
+            }
+        }
+        Some(node)
+    }
+
+    fn char_class_set(&self, node: &Node, seen: &mut Vec<String>) -> Option<BTreeSet<u32>> {
+        let node = self.unwrap_analysis_node(node, seen)?;
+        match node.kind.as_str() {
+            "class" => self.range_set(node.ranges.as_deref().unwrap_or_default()),
+            "lit" => {
+                let text = node.text.as_deref().unwrap_or_default();
+                if text.chars().count() != 1 {
+                    return None;
+                }
+                let ch = text.chars().next()?;
+                Some(literal_char_set(ch, node.fold == Some(true)))
+            }
+            "alt" => {
+                let mut set = BTreeSet::new();
+                for branch in node.branches.as_deref().unwrap_or_default() {
+                    let branch_set = self.char_class_set(branch, seen)?;
+                    set.extend(branch_set);
+                }
+                Some(set)
+            }
+            _ => None,
+        }
+    }
+
+    fn range_set(&self, ranges: &[(u32, u32)]) -> Option<BTreeSet<u32>> {
+        let total: u64 = ranges
+            .iter()
+            .map(|(lo, hi)| (*hi as u64).saturating_sub(*lo as u64) + 1)
+            .sum();
+        if total > ORDER_MAX_TOKEN_CLASS as u64 {
+            return None;
+        }
+        let mut set = BTreeSet::new();
+        for (lo, hi) in ranges {
+            for point in *lo..=*hi {
+                set.insert(point);
+            }
+        }
+        Some(set)
+    }
+}
+
+const ORDER_UNKNOWN_REASON: &str = "first set not statically known";
+const ORDER_SHARED_REASON: &str = "shared first bytes; ordered choice is decisive";
+const ORDER_REPRESENTATIVE_PAIRS: usize = 3;
+const ORDER_MAX_TOKEN_CLASS: u32 = 256;
+
+/// A single position or guard unit of a guarded word token.
+enum TokenUnit {
+    Chars(BTreeSet<u32>),
+    Guard(BTreeSet<u32>),
+}
+
+struct GuardedWord {
+    positions: Vec<BTreeSet<u32>>,
+    guard: Option<BTreeSet<u32>>,
+}
+
+fn literal_char_set(ch: char, fold: bool) -> BTreeSet<u32> {
+    let mut set = BTreeSet::new();
+    set.insert(ch as u32);
+    if fold {
+        for upper in ch.to_uppercase() {
+            set.insert(upper as u32);
+        }
+        for lower in ch.to_lowercase() {
+            set.insert(lower as u32);
+        }
+    }
+    set
+}
+
+fn order_diagnostic(
+    name: &str,
+    pairs: &[(usize, usize)],
+    reason: &str,
+    branch_count: usize,
+) -> String {
+    if pairs.len() == 1 {
+        let (earlier, later) = pairs[0];
+        format!("rule {name}: branches {earlier} and {later} are order-dependent ({reason})")
+    } else {
+        let reps = pairs
+            .iter()
+            .take(ORDER_REPRESENTATIVE_PAIRS)
+            .map(|(a, b)| format!("branches {a} and {b}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "rule {name}: {} branch pairs are order-dependent ({reason}) among {branch_count} branches; e.g. {reps}",
+            pairs.len()
+        )
     }
 }
 
@@ -2596,5 +2862,64 @@ mod nullable_root_cache_tests {
         );
         assert!(compiler.nullable_contexts.lock().unwrap().is_empty());
         assert!(!compiler.node_first_epsp(&a, &mut vec!["b".into()]));
+    }
+}
+
+#[cfg(test)]
+mod order_lint_639_tests {
+    use super::*;
+
+    fn order_warnings(source: &str) -> Vec<String> {
+        let (parsed, mode, glue) =
+            crate::parg::frontend::parser::parse_grammar_mode_glue(source).unwrap();
+        let tables = Tables::default();
+        let compiler = compiler_for_mode_glue(
+            &parsed.document,
+            &tables,
+            &parsed.atomic_rules,
+            mode.as_deref(),
+            &glue,
+        )
+        .unwrap();
+        compiler.order_warnings().to_vec()
+    }
+
+    #[test]
+    fn groups_n_branch_literal_alternation_into_one_finding() {
+        let branches: Vec<String> = (0..100).map(|i| format!("\"key{i:03}\"")).collect();
+        let source = format!(
+            "grammar Grouped version \"1.0.0\" {{\n p = {}\n entry e: p\n}}",
+            branches.join(" / ")
+        );
+        let warnings = order_warnings(&source);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(
+            warnings[0],
+            "rule p: 4950 branch pairs are order-dependent (shared first bytes; ordered choice is decisive) among 100 branches; e.g. branches 1 and 2, branches 1 and 3, branches 1 and 4"
+        );
+    }
+
+    #[test]
+    fn keeps_single_pair_message_and_unguarded_warning() {
+        let source = "grammar Single version \"1.0.0\" {\n p = \"iso\" / \"ism\"\n entry e: p\n}";
+        assert_eq!(
+            order_warnings(source),
+            vec!["rule p: branches 1 and 2 are order-dependent (shared first bytes; ordered choice is decisive)".to_string()]
+        );
+    }
+
+    #[test]
+    fn suppresses_word_boundary_guarded_keyword_alternation() {
+        let source = r#"grammar Keywords version "1.0.0" {
+ ws = 1*(%x20 / %x09)
+ pq = *ws
+ atomic tAB = (pq ((%x41 / %x61) (%x42 / %x62) !((%x61-7A / %x41-5A / %x30-39 / %x5F))) as str) as tAB
+ atomic tABS = (pq ((%x41 / %x61) (%x42 / %x62) (%x53 / %x73) !((%x61-7A / %x41-5A / %x30-39 / %x5F))) as str) as tABS
+ atomic tAC = (pq ((%x41 / %x61) (%x43 / %x63) !((%x61-7A / %x41-5A / %x30-39 / %x5F))) as str) as tAC
+ atomic tAD = (pq ((%x41 / %x61) (%x44 / %x64) !((%x61-7A / %x41-5A / %x30-39 / %x5F))) as str) as tAD
+ k = tAB / tABS / tAC / tAD
+ entry e: k
+}"#;
+        assert!(order_warnings(source).is_empty());
     }
 }
