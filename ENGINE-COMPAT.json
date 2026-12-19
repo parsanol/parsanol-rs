@@ -1,10 +1,10 @@
 {
- "engine_commit": "8276626fcf114c259c9887f3ab82b3064cd8c763",
- "crates": "1.8.16",
- "wasm": "1.8.160",
- "npm": "1.8.160",
- "rubygems": "1.8.16.0",
- "pypi": "1.8.16.0",
- "released_at": "2026-12-18T19:14:45Z",
- "_comment": "The 1.8.16 train: parsanol-rs#1010 (structured parse diagnostics \u2014 ParseDiagnostic wire, rule_path tracking in the walker and VM, rule_names side table, cross-runtime parity), #1011 (operational benchmark receipts + large-grammar linearity budgets), #1009 (lazy/skip compile-time metadata on the artifact load path, packed index format 2, strip_metadata_json + parg.lint-meta sidecar), #1022 (Unicode classes, word boundary, and lookbehind categories in the engine), #1021 (lazy repetition in the frontend + portable engine), #1025 (widen shared-runner throughput floors). Ruby 1.8.16.0 (ruby#663 ride carrying ruby#642 Unicode + ruby#646 structured diagnostics), PyPI 1.8.16.0 (py#142), npm 1.8.160 (ts#162), @parsanol/wasm 1.8.160."
+ "engine_commit": "5dab103bc7fa9f707c00ed0ee3b1caad3391ac60",
+ "crates": "1.8.17",
+ "wasm": "1.8.170",
+ "npm": "1.8.170",
+ "rubygems": "1.8.17.0",
+ "pypi": "1.8.17.0",
+ "released_at": "2026-12-19T03:13:37Z",
+ "_comment": "The 1.8.17 train: parsanol-rs#1024 (state DSL in the engine: typed state slots, scoped frames, conditional switch, state seeds/defaults), #1019 (lint parity for grouped order warnings + conformance corpus re-bake + merge_laws X7 rewrite). Ruby 1.8.17.0 (ruby#661 ride carrying ruby#644 state DSL), PyPI 1.8.17.0 (py#144), npm 1.8.170 (ts#164), @parsanol/wasm 1.8.170."
 }
