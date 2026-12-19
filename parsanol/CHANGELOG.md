@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.18 ([#1034](https://github.com/parsanol/parsanol-rs/pull/1034))
+- Keep the frontend compile under a 1 MiB stack ([#1032](https://github.com/parsanol/parsanol-rs/pull/1032)) ([#1033](https://github.com/parsanol/parsanol-rs/pull/1033))
 - Keep the frontend compile under a 1 MiB stack ([#1032](https://github.com/parsanol/parsanol-rs/pull/1032)) ([#1033](https://github.com/parsanol/parsanol-rs/pull/1033))
 - Typed state slots, scoped frames, and conditional switch in the engine ([#644](https://github.com/parsanol/parsanol-rs/pull/644)) ([#1024](https://github.com/parsanol/parsanol-rs/pull/1024))
 - Lint parity for grouped order warnings + corpus re-bake ([#639](https://github.com/parsanol/parsanol-rs/pull/639)) ([#1019](https://github.com/parsanol/parsanol-rs/pull/1019))
