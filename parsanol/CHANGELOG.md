@@ -109,6 +109,9 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.17 ([#1028](https://github.com/parsanol/parsanol-rs/pull/1028))
+- Typed state slots, scoped frames, and conditional switch in the engine ([#644](https://github.com/parsanol/parsanol-rs/pull/644)) ([#1024](https://github.com/parsanol/parsanol-rs/pull/1024))
+- Lint parity for grouped order warnings + corpus re-bake ([#639](https://github.com/parsanol/parsanol-rs/pull/639)) ([#1019](https://github.com/parsanol/parsanol-rs/pull/1019))
 - Typed state slots, scoped frames, and conditional switch in the engine ([#644](https://github.com/parsanol/parsanol-rs/pull/644)) ([#1024](https://github.com/parsanol/parsanol-rs/pull/1024))
 - Lint parity for grouped order warnings + corpus re-bake ([#639](https://github.com/parsanol/parsanol-rs/pull/639)) ([#1019](https://github.com/parsanol/parsanol-rs/pull/1019))
 - Structured parse diagnostics, rule paths, and cross-runtime parity ([#1010](https://github.com/parsanol/parsanol-rs/pull/1010)) ([#1023](https://github.com/parsanol/parsanol-rs/pull/1023))
