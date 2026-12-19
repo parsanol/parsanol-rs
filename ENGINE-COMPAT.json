@@ -1,10 +1,10 @@
 {
- "engine_commit": "0940b4e6968ade0561cdc23a20ad006fc805a94d",
- "crates": "1.8.15",
- "wasm": "1.8.150",
- "npm": "1.8.150",
- "rubygems": "1.8.15.0",
- "pypi": "1.8.15.0",
- "released_at": "2026-12-18T11:31:00Z",
- "_comment": "The 1.8.15 train: parsanol-rs#1007 (explicit envelope schema_version + loader validation \u2014 legacy artifacts without the field still load \u2014 and the conformance corpus re-bake), #1008 (incremental session snapshot-tier derivation routed through the parser stack worker \u2014 fixes the 408 KB EXPRESS SystemStackError), #1009 (lazy/skip compile-time metadata on the artifact load path: lint/source/docs/tests kept as raw JSON slices on sealed JSON loads, packed index format 2, strip_metadata_json + parg.lint-meta sidecar), #1011 (operational benchmark receipts + large-grammar linearity budgets). Ruby 1.8.15.0 (ruby#656 ride carrying ruby#650: envelope schema_version + lint sidecar), PyPI 1.8.15.0 (py#141), npm 1.8.150 (ts#161), @parsanol/wasm 1.8.150."
+ "engine_commit": "8276626fcf114c259c9887f3ab82b3064cd8c763",
+ "crates": "1.8.16",
+ "wasm": "1.8.160",
+ "npm": "1.8.160",
+ "rubygems": "1.8.16.0",
+ "pypi": "1.8.16.0",
+ "released_at": "2026-12-18T19:14:45Z",
+ "_comment": "The 1.8.16 train: parsanol-rs#1010 (structured parse diagnostics \u2014 ParseDiagnostic wire, rule_path tracking in the walker and VM, rule_names side table, cross-runtime parity), #1011 (operational benchmark receipts + large-grammar linearity budgets), #1009 (lazy/skip compile-time metadata on the artifact load path, packed index format 2, strip_metadata_json + parg.lint-meta sidecar), #1022 (Unicode classes, word boundary, and lookbehind categories in the engine), #1021 (lazy repetition in the frontend + portable engine), #1025 (widen shared-runner throughput floors). Ruby 1.8.16.0 (ruby#663 ride carrying ruby#642 Unicode + ruby#646 structured diagnostics), PyPI 1.8.16.0 (py#142), npm 1.8.160 (ts#162), @parsanol/wasm 1.8.160."
 }
