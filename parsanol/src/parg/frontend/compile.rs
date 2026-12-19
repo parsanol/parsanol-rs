@@ -2104,297 +2104,405 @@ impl<'a> Compiler<'a> {
         path: &mut Vec<u32>,
         key: &(String, Vec<u32>),
     ) -> Result<usize, CompileError> {
-        Ok(match node {
-            INode::Str(text) => self.push(Atom::Str {
+        match node {
+            INode::Str(text) => Ok(self.push(Atom::Str {
                 pattern: text.clone(),
-            }),
-            INode::Re(pattern) => self.push(Atom::Re {
+            })),
+            INode::Re(pattern) => Ok(self.push(Atom::Re {
                 pattern: pattern.clone(),
-            }),
-            INode::Seq(items) => {
-                let mut indices = Vec::with_capacity(items.len());
-                for (position, child) in items.iter().enumerate() {
-                    path.push(position as u32);
-                    indices.push(self.walk(child, owner, path)?);
-                    path.pop();
-                }
-                self.push(Atom::Sequence { atoms: indices })
-            }
-            INode::Alt(branches) => {
-                let mut indices = Vec::with_capacity(branches.len());
-                for (position, child) in branches.iter().enumerate() {
-                    path.push(position as u32);
-                    indices.push(self.walk(child, owner, path)?);
-                    path.pop();
-                }
-                self.push(Atom::Alternative { atoms: indices })
-            }
+            })),
+            INode::Seq(items) => self.walk_sequence(items, owner, path),
+            INode::Alt(branches) => self.walk_alternative(branches, owner, path),
             INode::Rep {
                 child,
                 min,
                 max,
                 maybe,
                 lazy,
-            } => {
-                path.push(0);
-                let child = self.walk(child, owner, path)?;
-                path.pop();
-                let tag = if *maybe {
-                    RepetitionTag::Maybe
-                } else {
-                    RepetitionTag::Repetition
-                };
-                if *lazy {
-                    self.push(Atom::LazyRepetition {
-                        atom: child,
-                        min: *min as usize,
-                        max: max.map(|value| value as usize),
-                        tag,
-                    })
-                } else {
-                    self.push(Atom::Repetition {
-                        atom: child,
-                        min: *min as usize,
-                        max: max.map(|value| value as usize),
-                        tag,
-                    })
-                }
-            }
+            } => self.walk_repetition(child, *min, *max, *maybe, *lazy, owner, path),
             INode::Lookahead { child, positive } => {
-                path.push(0);
-                let child = self.walk(child, owner, path)?;
-                path.pop();
-                self.push(Atom::Lookahead {
-                    atom: child,
-                    positive: *positive,
-                })
+                self.walk_lookahead(child, *positive, owner, path)
             }
-            INode::Lookbehind { look, positive } => self.push(Atom::Lookbehind {
+            INode::Lookbehind { look, positive } => Ok(self.push(Atom::Lookbehind {
                 look: look.clone(),
                 positive: *positive,
-            }),
-            INode::WordBoundary { positive } => self.push(Atom::WordBoundary {
+            })),
+            INode::WordBoundary { positive } => Ok(self.push(Atom::WordBoundary {
                 positive: *positive,
-            }),
-            INode::Named { name, child } => {
-                path.push(0);
-                let child = self.walk(child, owner, path)?;
-                path.pop();
-                self.push(Atom::Named {
-                    name: name.clone(),
-                    atom: child,
-                })
-            }
-            INode::Entity { rule } => {
-                // The Ruby serializer reserves the Entity atom BEFORE
-                // resolving the rule, so a cycle closes on the reserved
-                // slot instead of recursing forever.
-                let slot = self.push(Atom::Entity { atom: usize::MAX });
-                self.atom_ids.insert(key.clone(), slot);
-                let target = self.walk_rule(rule)?;
-                self.atoms[slot] = Atom::Entity { atom: target };
-                slot
-            }
-            INode::SkipWrap(inner) => {
-                if let Some(index) = self.skip_wrap_index {
-                    return Ok(index);
-                }
-                path.push(0);
-                let inner = self.walk(inner, owner, path)?;
-                path.pop();
-                let index = if self.document.skip_capture.is_some() {
-                    self.push(Atom::TriviaCapture {
-                        atom: inner,
-                        rules: self.skip_markers.clone(),
-                        whitespace: None,
-                    })
-                } else {
-                    self.push(Atom::Trivia { atom: inner })
-                };
-                self.skip_wrap_index = Some(index);
-                index
-            }
-            INode::Scope(child) => {
-                path.push(0);
-                let inner = self.walk(child, owner, path)?;
-                path.pop();
-                self.push(Atom::Scope { atom: inner })
-            }
+            })),
+            INode::Named { name, child } => self.walk_named(name, child, owner, path),
+            INode::Entity { rule } => self.walk_entity(rule, key),
+            INode::SkipWrap(inner) => self.walk_skip_wrap(inner, owner, path),
+            INode::Scope(child) => self.walk_scope(child, owner, path),
             INode::StateSet {
                 slot,
                 key: map_key,
                 value,
                 child,
-            } => {
-                let expr = match child {
-                    Some(expr) => {
-                        path.push(0);
-                        let id = self.walk(expr, owner, path)?;
-                        path.pop();
-                        Some(id)
-                    }
-                    None => None,
-                };
-                if let Some(map_key) = map_key {
-                    self.push(Atom::StateMapSet {
-                        slot: slot.clone(),
-                        key: map_key.clone(),
-                        value: value.clone(),
-                        expr,
-                    })
-                } else {
-                    self.push(Atom::StateSet {
-                        slot: slot.clone(),
-                        value: value.clone(),
-                        expr,
-                    })
-                }
-            }
+            } => self.walk_state_set(slot, map_key, value, child, owner, path),
             INode::StatePush { slot, value, child } => {
-                let expr = match child {
-                    Some(expr) => {
-                        path.push(0);
-                        let id = self.walk(expr, owner, path)?;
-                        path.pop();
-                        Some(id)
-                    }
-                    None => None,
-                };
-                self.push(Atom::StatePush {
-                    slot: slot.clone(),
-                    value: value.clone(),
-                    expr,
-                })
+                self.walk_state_push(slot, value, child, owner, path)
             }
-            INode::StatePop { slot } => self.push(Atom::StatePop { slot: slot.clone() }),
-            INode::StatePeek { slot } => self.push(Atom::StatePeek { slot: slot.clone() }),
-            INode::StateShift { slot } => self.push(Atom::StateShift { slot: slot.clone() }),
-            INode::StateInc { slot } => self.push(Atom::StateInc { slot: slot.clone() }),
-            INode::StateDec { slot } => self.push(Atom::StateDec { slot: slot.clone() }),
-            INode::StateCount { slot, value } => self.push(Atom::StateCount {
+            INode::StatePop { slot } => Ok(self.push(Atom::StatePop { slot: slot.clone() })),
+            INode::StatePeek { slot } => Ok(self.push(Atom::StatePeek { slot: slot.clone() })),
+            INode::StateShift { slot } => Ok(self.push(Atom::StateShift { slot: slot.clone() })),
+            INode::StateInc { slot } => Ok(self.push(Atom::StateInc { slot: slot.clone() })),
+            INode::StateDec { slot } => Ok(self.push(Atom::StateDec { slot: slot.clone() })),
+            INode::StateCount { slot, value } => Ok(self.push(Atom::StateCount {
                 slot: slot.clone(),
                 value: *value,
-            }),
-            INode::StateCopy { src, dst } => self.push(Atom::StateCopy {
+            })),
+            INode::StateCopy { src, dst } => Ok(self.push(Atom::StateCopy {
                 src: src.clone(),
                 dst: dst.clone(),
-            }),
+            })),
             INode::StateEq {
                 slot,
                 key: map_key,
                 value,
-            } => {
-                if let Some(map_key) = map_key {
-                    self.push(Atom::StateMapEq {
-                        slot: slot.clone(),
-                        key: map_key.clone(),
-                        value: value.clone(),
-                    })
-                } else {
-                    self.push(Atom::StateEq {
-                        slot: slot.clone(),
-                        value: value.clone(),
-                    })
-                }
-            }
-            INode::StateMatch { slot, key: map_key } => {
-                if let Some(map_key) = map_key {
-                    self.push(Atom::StateMapMatch {
-                        slot: slot.clone(),
-                        key: map_key.clone(),
-                    })
-                } else {
-                    self.push(Atom::StateMatch { slot: slot.clone() })
-                }
-            }
+            } => self.walk_state_eq(slot, map_key, value),
+            INode::StateMatch { slot, key: map_key } => self.walk_state_match(slot, map_key),
             INode::StateSwitch {
                 slot,
                 key: map_key,
                 arms,
                 default,
                 cond,
-            } => {
-                let is_cond = *cond || map_key.is_some();
-                let reserved = if is_cond {
-                    self.push(Atom::StateSwitchCond {
-                        slot: slot.clone(),
-                        key: map_key.clone(),
-                        arms: Vec::new(),
-                        default: default.clone(),
-                        default_target: None,
-                    })
-                } else {
-                    self.push(Atom::StateSwitch {
-                        slot: slot.clone(),
-                        arms: BTreeMap::new(),
-                        default: default.clone(),
-                        arm_targets: BTreeMap::new(),
-                        default_target: None,
-                    })
-                };
-                self.atom_ids.insert(key.clone(), reserved);
-                if is_cond {
-                    let mut out_arms = Vec::with_capacity(arms.len());
-                    for arm in arms {
-                        let target = self.walk_rule(&arm.rule)?;
-                        let (text, int, slot_operand) = match &arm.operand {
-                            INodeOperand::Text(text) => (Some(text.clone()), None, None),
-                            INodeOperand::Int(value) => (None, Some(*value), None),
-                            INodeOperand::Slot(name) => (None, None, Some(name.clone())),
-                        };
-                        out_arms.push(StateConditionArm {
-                            op: arm.op.clone(),
-                            text,
-                            int,
-                            slot: slot_operand,
-                            rule: arm.rule.clone(),
-                            target: Some(target),
-                        });
-                    }
-                    let default_target = match default {
-                        Some(rule) => Some(self.walk_rule(rule)?),
-                        None => None,
-                    };
-                    self.atoms[reserved] = Atom::StateSwitchCond {
-                        slot: slot.clone(),
-                        key: map_key.clone(),
-                        arms: out_arms,
-                        default: default.clone(),
-                        default_target,
-                    };
-                } else {
-                    let mut arm_map = BTreeMap::new();
-                    let mut ordered_rules: Vec<String> = Vec::new();
-                    for arm in arms {
-                        let literal = match &arm.operand {
-                            INodeOperand::Text(text) => text.clone(),
-                            _ => String::new(),
-                        };
-                        arm_map.insert(literal, arm.rule.clone());
-                        if !ordered_rules.contains(&arm.rule) {
-                            ordered_rules.push(arm.rule.clone());
-                        }
-                    }
-                    let mut arm_targets = BTreeMap::new();
-                    for rule in &ordered_rules {
-                        let target = self.walk_rule(rule)?;
-                        arm_targets.insert(rule.clone(), target);
-                    }
-                    let default_target = match default {
-                        Some(rule) => Some(self.walk_rule(rule)?),
-                        None => None,
-                    };
-                    self.atoms[reserved] = Atom::StateSwitch {
-                        slot: slot.clone(),
-                        arms: arm_map,
-                        default: default.clone(),
-                        arm_targets,
-                        default_target,
-                    };
-                }
-                reserved
+            } => self.walk_state_switch(slot, map_key, arms, default, *cond, key),
+        }
+    }
+
+    fn walk_sequence(
+        &mut self,
+        items: &[INode],
+        owner: &str,
+        path: &mut Vec<u32>,
+    ) -> Result<usize, CompileError> {
+        let mut indices = Vec::with_capacity(items.len());
+        for (position, child) in items.iter().enumerate() {
+            path.push(position as u32);
+            indices.push(self.walk(child, owner, path)?);
+            path.pop();
+        }
+        Ok(self.push(Atom::Sequence { atoms: indices }))
+    }
+
+    fn walk_alternative(
+        &mut self,
+        branches: &[INode],
+        owner: &str,
+        path: &mut Vec<u32>,
+    ) -> Result<usize, CompileError> {
+        let mut indices = Vec::with_capacity(branches.len());
+        for (position, child) in branches.iter().enumerate() {
+            path.push(position as u32);
+            indices.push(self.walk(child, owner, path)?);
+            path.pop();
+        }
+        Ok(self.push(Atom::Alternative { atoms: indices }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_repetition(
+        &mut self,
+        child: &INode,
+        min: u32,
+        max: Option<u32>,
+        maybe: bool,
+        lazy: bool,
+        owner: &str,
+        path: &mut Vec<u32>,
+    ) -> Result<usize, CompileError> {
+        path.push(0);
+        let child = self.walk(child, owner, path)?;
+        path.pop();
+        let tag = if maybe {
+            RepetitionTag::Maybe
+        } else {
+            RepetitionTag::Repetition
+        };
+        if lazy {
+            Ok(self.push(Atom::LazyRepetition {
+                atom: child,
+                min: min as usize,
+                max: max.map(|value| value as usize),
+                tag,
+            }))
+        } else {
+            Ok(self.push(Atom::Repetition {
+                atom: child,
+                min: min as usize,
+                max: max.map(|value| value as usize),
+                tag,
+            }))
+        }
+    }
+
+    fn walk_lookahead(
+        &mut self,
+        child: &INode,
+        positive: bool,
+        owner: &str,
+        path: &mut Vec<u32>,
+    ) -> Result<usize, CompileError> {
+        path.push(0);
+        let child = self.walk(child, owner, path)?;
+        path.pop();
+        Ok(self.push(Atom::Lookahead {
+            atom: child,
+            positive,
+        }))
+    }
+
+    fn walk_named(
+        &mut self,
+        name: &str,
+        child: &INode,
+        owner: &str,
+        path: &mut Vec<u32>,
+    ) -> Result<usize, CompileError> {
+        path.push(0);
+        let child = self.walk(child, owner, path)?;
+        path.pop();
+        Ok(self.push(Atom::Named {
+            name: name.to_string(),
+            atom: child,
+        }))
+    }
+
+    fn walk_entity(&mut self, rule: &str, key: &(String, Vec<u32>)) -> Result<usize, CompileError> {
+        // The Ruby serializer reserves the Entity atom BEFORE resolving
+        // the rule, so a cycle closes on the reserved slot instead of
+        // recursing forever.
+        let slot = self.push(Atom::Entity { atom: usize::MAX });
+        self.atom_ids.insert(key.clone(), slot);
+        let target = self.walk_rule(rule)?;
+        self.atoms[slot] = Atom::Entity { atom: target };
+        Ok(slot)
+    }
+
+    fn walk_skip_wrap(
+        &mut self,
+        inner: &INode,
+        owner: &str,
+        path: &mut Vec<u32>,
+    ) -> Result<usize, CompileError> {
+        if let Some(index) = self.skip_wrap_index {
+            return Ok(index);
+        }
+        path.push(0);
+        let inner = self.walk(inner, owner, path)?;
+        path.pop();
+        let index = if self.document.skip_capture.is_some() {
+            self.push(Atom::TriviaCapture {
+                atom: inner,
+                rules: self.skip_markers.clone(),
+                whitespace: None,
+            })
+        } else {
+            self.push(Atom::Trivia { atom: inner })
+        };
+        self.skip_wrap_index = Some(index);
+        Ok(index)
+    }
+
+    fn walk_scope(
+        &mut self,
+        child: &INode,
+        owner: &str,
+        path: &mut Vec<u32>,
+    ) -> Result<usize, CompileError> {
+        path.push(0);
+        let inner = self.walk(child, owner, path)?;
+        path.pop();
+        Ok(self.push(Atom::Scope { atom: inner }))
+    }
+
+    fn walk_child_expr(
+        &mut self,
+        child: &Option<Box<INode>>,
+        owner: &str,
+        path: &mut Vec<u32>,
+    ) -> Result<Option<usize>, CompileError> {
+        match child {
+            Some(expr) => {
+                path.push(0);
+                let id = self.walk(expr, owner, path)?;
+                path.pop();
+                Ok(Some(id))
             }
-        })
+            None => Ok(None),
+        }
+    }
+
+    fn walk_state_set(
+        &mut self,
+        slot: &str,
+        map_key: &Option<String>,
+        value: &Option<String>,
+        child: &Option<Box<INode>>,
+        owner: &str,
+        path: &mut Vec<u32>,
+    ) -> Result<usize, CompileError> {
+        let expr = self.walk_child_expr(child, owner, path)?;
+        if let Some(map_key) = map_key {
+            Ok(self.push(Atom::StateMapSet {
+                slot: slot.to_string(),
+                key: map_key.clone(),
+                value: value.clone(),
+                expr,
+            }))
+        } else {
+            Ok(self.push(Atom::StateSet {
+                slot: slot.to_string(),
+                value: value.clone(),
+                expr,
+            }))
+        }
+    }
+
+    fn walk_state_push(
+        &mut self,
+        slot: &str,
+        value: &Option<String>,
+        child: &Option<Box<INode>>,
+        owner: &str,
+        path: &mut Vec<u32>,
+    ) -> Result<usize, CompileError> {
+        let expr = self.walk_child_expr(child, owner, path)?;
+        Ok(self.push(Atom::StatePush {
+            slot: slot.to_string(),
+            value: value.clone(),
+            expr,
+        }))
+    }
+
+    fn walk_state_eq(
+        &mut self,
+        slot: &str,
+        map_key: &Option<String>,
+        value: &str,
+    ) -> Result<usize, CompileError> {
+        if let Some(map_key) = map_key {
+            Ok(self.push(Atom::StateMapEq {
+                slot: slot.to_string(),
+                key: map_key.clone(),
+                value: value.to_string(),
+            }))
+        } else {
+            Ok(self.push(Atom::StateEq {
+                slot: slot.to_string(),
+                value: value.to_string(),
+            }))
+        }
+    }
+
+    fn walk_state_match(
+        &mut self,
+        slot: &str,
+        map_key: &Option<String>,
+    ) -> Result<usize, CompileError> {
+        if let Some(map_key) = map_key {
+            Ok(self.push(Atom::StateMapMatch {
+                slot: slot.to_string(),
+                key: map_key.clone(),
+            }))
+        } else {
+            Ok(self.push(Atom::StateMatch {
+                slot: slot.to_string(),
+            }))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_state_switch(
+        &mut self,
+        slot: &str,
+        map_key: &Option<String>,
+        arms: &[INodeStateArm],
+        default: &Option<String>,
+        cond: bool,
+        key: &(String, Vec<u32>),
+    ) -> Result<usize, CompileError> {
+        let is_cond = cond || map_key.is_some();
+        let reserved = if is_cond {
+            self.push(Atom::StateSwitchCond {
+                slot: slot.to_string(),
+                key: map_key.clone(),
+                arms: Vec::new(),
+                default: default.clone(),
+                default_target: None,
+            })
+        } else {
+            self.push(Atom::StateSwitch {
+                slot: slot.to_string(),
+                arms: BTreeMap::new(),
+                default: default.clone(),
+                arm_targets: BTreeMap::new(),
+                default_target: None,
+            })
+        };
+        self.atom_ids.insert(key.clone(), reserved);
+        if is_cond {
+            let mut out_arms = Vec::with_capacity(arms.len());
+            for arm in arms {
+                let target = self.walk_rule(&arm.rule)?;
+                let (text, int, slot_operand) = match &arm.operand {
+                    INodeOperand::Text(text) => (Some(text.clone()), None, None),
+                    INodeOperand::Int(value) => (None, Some(*value), None),
+                    INodeOperand::Slot(name) => (None, None, Some(name.clone())),
+                };
+                out_arms.push(StateConditionArm {
+                    op: arm.op.clone(),
+                    text,
+                    int,
+                    slot: slot_operand,
+                    rule: arm.rule.clone(),
+                    target: Some(target),
+                });
+            }
+            let default_target = match default {
+                Some(rule) => Some(self.walk_rule(rule)?),
+                None => None,
+            };
+            self.atoms[reserved] = Atom::StateSwitchCond {
+                slot: slot.to_string(),
+                key: map_key.clone(),
+                arms: out_arms,
+                default: default.clone(),
+                default_target,
+            };
+        } else {
+            let mut arm_map = BTreeMap::new();
+            let mut ordered_rules: Vec<String> = Vec::new();
+            for arm in arms {
+                let literal = match &arm.operand {
+                    INodeOperand::Text(text) => text.clone(),
+                    _ => String::new(),
+                };
+                arm_map.insert(literal, arm.rule.clone());
+                if !ordered_rules.contains(&arm.rule) {
+                    ordered_rules.push(arm.rule.clone());
+                }
+            }
+            let mut arm_targets = BTreeMap::new();
+            for rule in &ordered_rules {
+                let target = self.walk_rule(rule)?;
+                arm_targets.insert(rule.clone(), target);
+            }
+            let default_target = match default {
+                Some(rule) => Some(self.walk_rule(rule)?),
+                None => None,
+            };
+            self.atoms[reserved] = Atom::StateSwitch {
+                slot: slot.to_string(),
+                arms: arm_map,
+                default: default.clone(),
+                arm_targets,
+                default_target,
+            };
+        }
+        Ok(reserved)
     }
 }
 
