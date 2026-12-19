@@ -3,8 +3,8 @@
  "crates": "1.8.17",
  "wasm": "1.8.170",
  "npm": "1.8.170",
- "rubygems": "1.8.17.0",
+ "rubygems": "1.8.17.1",
  "pypi": "1.8.17.0",
  "released_at": "2026-12-19T03:13:37Z",
- "_comment": "The 1.8.17 train: parsanol-rs#1024 (state DSL in the engine: typed state slots, scoped frames, conditional switch, state seeds/defaults), #1019 (lint parity for grouped order warnings + conformance corpus re-bake + merge_laws X7 rewrite). Ruby 1.8.17.0 (ruby#661 ride carrying ruby#644 state DSL), PyPI 1.8.17.0 (py#144), npm 1.8.170 (ts#164), @parsanol/wasm 1.8.170."
+ "_comment": "The 1.8.17 train: parsanol-rs#1024 (state DSL in the engine: typed state slots, scoped frames, conditional switch, state seeds/defaults), #1019 (lint parity for grouped order warnings + conformance corpus re-bake + merge_laws X7 rewrite). Ruby 1.8.17.1 (runtime revision 1: 1.8.17.0 = ruby#661 ride carrying ruby#644 state DSL; 1.8.17.1 carries ruby#657 metadata sidecar, ruby#659 lazy repetition, ruby#655 capture ergonomics), PyPI 1.8.17.0 (py#144), npm 1.8.170 (ts#164), @parsanol/wasm 1.8.170."
 }
