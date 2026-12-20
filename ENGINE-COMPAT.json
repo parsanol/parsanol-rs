@@ -3,8 +3,8 @@
  "crates": "1.8.18",
  "wasm": "1.8.180",
  "npm": "1.8.180",
- "rubygems": "1.8.18.0",
+ "rubygems": "1.8.18.1",
  "pypi": "1.8.18.0",
  "released_at": "2026-12-19T10:13:29Z",
- "_comment": "The 1.8.18 train: parsanol-rs#1032/#1033 (frontend compile stack fix: walk_new split into per-kind helper frames; the EXPRESS grammar compile fits a 1 MiB stack again, with the frontend_compile_stack regression test). Ruby 1.8.18.0 (ruby#666), PyPI 1.8.18.0 (py#145), npm 1.8.180 (ts#165), @parsanol/wasm 1.8.180."
+ "_comment": "The 1.8.18 train: parsanol-rs#1032/#1033 (frontend compile stack fix: walk_new split into per-kind helper frames; the EXPRESS grammar compile fits a 1 MiB stack again, with the frontend_compile_stack regression test). Ruby 1.8.18.0 (ruby#666), runtime revision 1.8.18.1 (ruby#667/#669: exact nullability for the empty-match checks), PyPI 1.8.18.0 (py#145), npm 1.8.180 (ts#165), @parsanol/wasm 1.8.180."
 }
