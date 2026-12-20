@@ -105,7 +105,7 @@ fn class_fragment(nfa: &mut Nfa, ranges: &CharRanges) -> (u32, u32) {
 pub fn build_rule_dfa(grammar: &Grammar, rule_idx: usize) -> Option<DfaTable> {
     let mut nfa = Nfa::default();
     let (start, accept) = thompson(grammar, rule_idx, &mut nfa, &mut Vec::new())?;
-    Some(determinize(&nfa, start, accept))
+    determinize(&nfa, start, accept)
 }
 
 /// The Thompson fragment for one atom: `(start, accept)` node ids.
@@ -312,7 +312,7 @@ fn fragment_states(
 }
 
 /// Subset determinization over epsilon closures into the dense table.
-fn determinize(nfa: &Nfa, start: u32, accept: u32) -> DfaTable {
+fn determinize(nfa: &Nfa, start: u32, accept: u32) -> Option<DfaTable> {
     determinize_marked(
         nfa,
         start,
@@ -321,7 +321,7 @@ fn determinize(nfa: &Nfa, start: u32, accept: u32) -> DfaTable {
         &std::collections::HashMap::new(),
         None,
     )
-    .0
+    .map(|tables| tables.0)
 }
 
 /// The deterministic table for the UNBOUNDED LOOP of one body atom:
@@ -439,7 +439,7 @@ pub fn build_loop_dfa(
     let mut marked = std::collections::HashSet::new();
     marked.insert(body_accept);
     let (table, iteration_accepts, element_accepts, _inner) =
-        determinize_marked(&nfa, entry, exit, &marked, &element_accepts_of_node, None);
+        determinize_marked(&nfa, entry, exit, &marked, &element_accepts_of_node, None)?;
     Some((table, iteration_accepts, element_accepts))
 }
 
@@ -1125,7 +1125,7 @@ pub fn build_loop_dfa_envelopes(grammar: &Grammar, body_idx: usize) -> Option<Lo
         &marked,
         &element_accepts_of_node,
         Some(&inner_accepts_of_node),
-    );
+    )?;
     Some(LoopDfa {
         table,
         iteration_accepts,
@@ -1175,6 +1175,13 @@ fn consumes_min_one(grammar: &Grammar, idx: usize, depth: usize, seen: &mut Vec<
 /// accepts, the leaf-boundary markers, the inner-boundary markers.
 type MarkedTables = (DfaTable, Vec<bool>, Vec<Option<u8>>, Vec<Option<u8>>);
 
+/// Refuse a determinization whose subset set grows past this many states:
+/// a bounded repetition nested in the loop body can make the product
+/// construction exponential (a 5-copy bounded repeat inside an unbounded
+/// repeat — parsanol-ruby#668). The loop keeps the classic bytecode path
+/// instead of spinning.
+const MAX_DFA_STATES: usize = 1024;
+
 fn determinize_marked(
     nfa: &Nfa,
     start: u32,
@@ -1182,7 +1189,7 @@ fn determinize_marked(
     marked: &std::collections::HashSet<u32>,
     elements: &std::collections::HashMap<u32, u8>,
     inner_elements: Option<&std::collections::HashMap<u32, u8>>,
-) -> MarkedTables {
+) -> Option<MarkedTables> {
     // Epsilon closures per NFA node.
     let mut closures: Vec<Vec<u32>> = vec![Vec::new(); nfa.nodes as usize];
     for node in 0..nfa.nodes {
@@ -1213,6 +1220,18 @@ fn determinize_marked(
     let empty_map: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
     let inner = inner_elements.unwrap_or(&empty_map);
 
+    // (from, byte) -> to lookup built once: the per-byte scan over all
+    // byte_edges per state made the determinizer O(states * 256 * edges).
+    // First matching edge wins, as the previous in-order `.next()` did.
+    let mut trans: std::collections::HashMap<(u32, u8), u32> = std::collections::HashMap::new();
+    for (from, bits, to) in &nfa.byte_edges {
+        for byte in 0..256u16 {
+            if bits[byte as usize] {
+                trans.entry((*from, byte as u8)).or_insert(*to);
+            }
+        }
+    }
+
     let mut ids: HashMap<Vec<u32>, u32> = HashMap::new();
     let mut subsets: Vec<Vec<u32>> = Vec::new();
     let mut transitions: Vec<u32> = Vec::new();
@@ -1237,13 +1256,7 @@ fn determinize_marked(
         for byte in 0u32..256 {
             let moved: Vec<u32> = subset
                 .iter()
-                .filter_map(|n| {
-                    nfa.byte_edges
-                        .iter()
-                        .filter(|(from, bits, _)| *from == *n && bits[byte as usize])
-                        .map(|(_, _, to)| *to)
-                        .next()
-                })
+                .filter_map(|n| trans.get(&(*n, byte as u8)).copied())
                 .collect();
             if moved.is_empty() {
                 continue;
@@ -1268,6 +1281,9 @@ fn determinize_marked(
                             .find_map(|n| inner.get(n).copied()),
                     );
                     transitions.extend(std::iter::repeat_n(u32::MAX, 256));
+                    if subsets.len() > MAX_DFA_STATES {
+                        return None;
+                    }
                     id
                 }
             };
@@ -1281,7 +1297,14 @@ fn determinize_marked(
         start: 0,
         state_count: subsets.len() as u32,
     };
-    (table, iteration_accepts, element_accepts, inner_accepts)
+    if std::env::var("PARG_DFA_DIAG").is_ok() {
+        eprintln!(
+            "determinize_marked: states={} nfa_nodes={}",
+            subsets.len(),
+            nfa.nodes
+        );
+    }
+    Some((table, iteration_accepts, element_accepts, inner_accepts))
 }
 
 use std::collections::HashMap;
