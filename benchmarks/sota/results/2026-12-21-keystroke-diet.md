@@ -1,4 +1,4 @@
-# The keystroke-step diet: sorted shift index, in-place input patch, deferred bounds (2026-12-21)
+# The keystroke-step diet: sorted shift index, in-place input patch, deferred bounds (2026-12-21, #1052)
 
 The 2026-12-16 boundary-edit fast path put all 200/200 trace steps on the
 fast path, but the dominant single-leaf step was still at tree-sitter's
