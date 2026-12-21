@@ -78,10 +78,7 @@ fn cyclic_or_runaway(root: &AstNode, arena: &AstArena) -> bool {
                     return true;
                 }
                 match n {
-                    AstNode::Array {
-                        pool_index,
-                        length,
-                    } if length > 0 => {
+                    AstNode::Array { pool_index, length } if length > 0 => {
                         let k = (1u8, pool_index, length);
                         if ancestors.contains(&k) {
                             return true;
@@ -96,10 +93,7 @@ fn cyclic_or_runaway(root: &AstNode, arena: &AstArena) -> bool {
                             work.push(Ev::Enter(c));
                         }
                     }
-                    AstNode::Hash {
-                        pool_index,
-                        length,
-                    } if length > 0 => {
+                    AstNode::Hash { pool_index, length } if length > 0 => {
                         let k = (2u8, pool_index, length);
                         if ancestors.contains(&k) {
                             return true;
@@ -138,10 +132,7 @@ fn digest(root: &AstNode, arena: &AstArena) -> Vec<String> {
                 AstNode::StringRef { pool_index } => {
                     out.push(format!("s:{}", arena.get_string(pool_index as usize)))
                 }
-                AstNode::Array {
-                    pool_index,
-                    length,
-                } => {
+                AstNode::Array { pool_index, length } => {
                     out.push(format!("a:{length}"));
                     work.push(Work::Text("]".into()));
                     for c in arena
@@ -152,10 +143,7 @@ fn digest(root: &AstNode, arena: &AstArena) -> Vec<String> {
                         work.push(Work::Node(c));
                     }
                 }
-                AstNode::Hash {
-                    pool_index,
-                    length,
-                } => {
+                AstNode::Hash { pool_index, length } => {
                     out.push(format!("h:{length}"));
                     work.push(Work::Text("}".into()));
                     for (k, v) in arena
@@ -205,9 +193,7 @@ fn incremental_first_parse_after_nested_rollback_matches_fresh_parse() {
 
     let mut inc_arena = AstArena::for_input(input.len());
     let mut inc = IncrementalParser::owned(g.clone());
-    let inc_tree = inc
-        .parse(input, &mut inc_arena)
-        .expect("incremental parse");
+    let inc_tree = inc.parse(input, &mut inc_arena).expect("incremental parse");
 
     assert!(
         !cyclic_or_runaway(&inc_tree, &inc_arena),

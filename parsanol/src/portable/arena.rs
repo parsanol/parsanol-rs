@@ -13,7 +13,6 @@ use std::mem;
 pub struct ArenaCheckpoint {
     array_pool_len: usize,
     hash_pool_len: usize,
-    generation: u32,
 }
 
 /// String pool entry
@@ -393,7 +392,6 @@ impl AstArena {
         ArenaCheckpoint {
             array_pool_len: self.array_pool.len(),
             hash_pool_len: self.hash_pool.len(),
-            generation: self.generation,
         }
     }
 
