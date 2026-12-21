@@ -109,6 +109,11 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Keystroke-step diet - sorted shift index, in-place input patch, deferred bounds ([#1052](https://github.com/parsanol/parsanol-rs/pull/1052))
+- Value-free session parse and parser-construction diet ([#1040](https://github.com/parsanol/parsanol-rs/pull/1040)) ([#1051](https://github.com/parsanol/parsanol-rs/pull/1051))
+- Release v1.8.19 ([#1042](https://github.com/parsanol/parsanol-rs/pull/1042))
+- Monotonic arena generation across nested rollbacks ([#1037](https://github.com/parsanol/parsanol-rs/pull/1037)) ([#1046](https://github.com/parsanol/parsanol-rs/pull/1046))
+- O(1) byte-transition lookup and a state cap in the loop-DFA determinizer ([#1041](https://github.com/parsanol/parsanol-rs/pull/1041))
 - Monotonic arena generation across nested rollbacks ([#1037](https://github.com/parsanol/parsanol-rs/pull/1037)) ([#1046](https://github.com/parsanol/parsanol-rs/pull/1046))
 - O(1) byte-transition lookup and a state cap in the loop-DFA determinizer ([#1041](https://github.com/parsanol/parsanol-rs/pull/1041))
 - Keep the frontend compile under a 1 MiB stack ([#1032](https://github.com/parsanol/parsanol-rs/pull/1032)) ([#1033](https://github.com/parsanol/parsanol-rs/pull/1033))
