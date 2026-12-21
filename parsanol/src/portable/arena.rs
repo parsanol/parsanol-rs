@@ -423,8 +423,13 @@ impl AstArena {
             self.hash_rec.truncate(cp.hash_pool_len);
             self.container_epoch = self.container_epoch.wrapping_add(1);
         }
-        // Increment generation to invalidate cache entries referencing old arena data
-        self.generation = cp.generation.wrapping_add(1);
+        // Increment generation to invalidate cache entries referencing old
+        // arena data. Monotonic, NOT `cp.generation + 1`: nested rollbacks
+        // (an inner alternative rolls back, then its enclosing alternative
+        // rolls back to an older checkpoint) would rewind the counter to a
+        // value stale entries still carry, re-validating entries whose pool
+        // slots were truncated and reused (#1037).
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Get the current generation counter
