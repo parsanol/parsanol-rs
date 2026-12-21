@@ -323,6 +323,22 @@ pub(crate) fn plan(
     if !grammar_ok {
         return None;
     }
+    let row = table.effective_row_at(edit.start as u32)?;
+    plan_row(grammar, row, marks, input, edit, span_specs)
+}
+
+/// The predicate over an already-looked-up row: the step resolves the
+/// edited row once and hands it here instead of binary-searching the
+/// table a second time.
+#[allow(dead_code)] // called by the step (stage 4b, part 2)
+pub(crate) fn plan_row(
+    grammar: &Grammar,
+    row: crate::portable::token_leaf::LeafRow,
+    marks: Option<&ReadMarks>,
+    input: &str,
+    edit: FastEdit,
+    span_specs: &SpanSpecs,
+) -> Option<FastPlan> {
     let FastEdit {
         start: es,
         old_length: ol,
@@ -331,7 +347,6 @@ pub(crate) fn plan(
     let ee = es + ol;
     // L: strictly inside one row. An insertion (`es == ee`) is inside
     // when it is not the row's own start.
-    let row = table.effective_row_at(es as u32)?;
     let ls = row.offset as usize;
     let le = ls + row.length as usize;
     if !(ls < es && ee < le) {
