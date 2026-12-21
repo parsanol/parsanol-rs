@@ -97,8 +97,11 @@ for runtime in RUNTIMES:
 # legacy-line versions can sort ABOVE the new scheme forever (e.g.
 # rubygems 1.3.151 > 1.6.0.0), so a max/latest comparison is wrong here:
 # what the train guarantees is that the manifest's version is published.
+# @parsanol/wasm was retired (parsanol-ts#166): since the 1.8.19 train the
+# wasm tier ships inside the `parsanol` npm package (parsanol/browser), so
+# the manifest's wasm entry is verified against that package's versions.
 expect_in("wasm", MANIFEST["wasm"],
-          list(get("https://registry.npmjs.org/@parsanol%2Fwasm")["versions"]))
+          list(get("https://registry.npmjs.org/parsanol")["versions"]))
 expect_in("npm", MANIFEST["npm"],
           list(get("https://registry.npmjs.org/parsanol")["versions"]))
 expect_in("rubygems", MANIFEST["rubygems"],
