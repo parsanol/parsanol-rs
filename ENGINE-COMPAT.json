@@ -1,10 +1,10 @@
 {
- "engine_commit": "2e7c76e0a51faff80d30e91398a47f2be3e8fd0d",
- "crates": "1.8.18",
- "wasm": "1.8.180",
- "npm": "1.8.180",
- "rubygems": "1.8.18.4",
- "pypi": "1.8.18.0",
- "released_at": "2026-12-19T10:13:29Z",
- "_comment": "The 1.8.18 train: parsanol-rs#1032/#1033 (frontend compile stack fix: walk_new split into per-kind helper frames; the EXPRESS grammar compile fits a 1 MiB stack again, with the frontend_compile_stack regression test). Ruby 1.8.18.0 (ruby#666), runtime revisions 1.8.18.1 (ruby#667/#669: exact nullability), 1.8.18.2 (ruby#671/#672: predicates are guards in nullable?) 1.8.18.3 (ruby#670/#673/#674: file-level opt-out for the DuplicateCaptures lint) and 1.8.18.4 (ruby#675: opted-out duplicate captures reported as advisory warnings, parsanol-rs#1048), PyPI 1.8.18.0 (py#145), npm 1.8.180 (ts#165), @parsanol/wasm 1.8.180."
+ "engine_commit": "08fee51c74823681e00c32898be3d25fabf5050a",
+ "crates": "1.8.19",
+ "wasm": "1.8.190",
+ "npm": "1.8.190",
+ "rubygems": "1.8.19.0",
+ "pypi": "1.8.19.0",
+ "released_at": "2026-12-21T09:42:50Z",
+ "_comment": "The 1.8.19 train: parsanol-rs#1046 (#1037: monotonic arena generation across nested rollbacks - the incremental first parse equals a fresh parse), #1041 (O(1) byte-transition lookup and a state cap in the loop-DFA determinizer), #1051 (#1040: constrained-decoding value-free session parse + construction diet), #1052 (incremental keystroke-step diet). Ruby 1.8.19.0 (ruby#678), PyPI 1.8.19.0 (py#147), npm 1.8.190 (ts#169; the wasm tier ships in parsanol/browser - @parsanol/wasm retired by parsanol-ts#166, so the wasm field now names the parsanol npm package version)."
 }
