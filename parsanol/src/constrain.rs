@@ -887,6 +887,9 @@ pub struct SessionOracle {
     /// per-step words are zero-filled and computed in place, and the wire
     /// bytes are copied out once.
     mask_scratch: Vec<u32>,
+    /// Per-grammar parser-construction facts (rs#1040): computed once at
+    /// open time so each per-step parser skips the two atom-list scans.
+    grammar_facts: crate::portable::parser::GrammarFacts,
 }
 
 impl SessionOracle {
@@ -935,6 +938,7 @@ impl SessionOracle {
                 })
                 .collect(),
         );
+        let grammar_facts = crate::portable::parser::GrammarFacts::compute(&decoded.grammar);
         Ok(Self {
             artifact,
             entry: entry.to_string(),
@@ -950,6 +954,7 @@ impl SessionOracle {
             leaf_certificate,
             retained_below: 0,
             mask_scratch: Vec::new(),
+            grammar_facts,
         })
     }
 
@@ -1075,16 +1080,18 @@ impl SessionOracle {
             self.arena.reset();
         }
         let mut parser =
-            crate::portable::parser::PortableParser::new_with_cache_in_place_and_analysis(
+            crate::portable::parser::PortableParser::new_with_cache_in_place_and_analysis_and_facts(
                 &self.decoded.grammar,
                 text,
                 &mut self.arena,
                 self.cache.take().expect("session cache present"),
                 &self.decoded.analysis,
+                self.grammar_facts,
             );
         parser.share_string_span_rules(self.string_span_rules.clone());
         parser.share_probe_fixed(self.probe_fixed.clone());
         parser.disable_arena_rollback();
+        parser.set_value_free(self.leaf_certificate);
         if parser
             .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
             .is_err()
@@ -1136,16 +1143,18 @@ impl SessionOracle {
             self.arena.reset();
         }
         let mut parser =
-            crate::portable::parser::PortableParser::new_with_cache_in_place_and_analysis(
+            crate::portable::parser::PortableParser::new_with_cache_in_place_and_analysis_and_facts(
                 &self.decoded.grammar,
                 self.scratch.as_str(),
                 &mut self.arena,
                 self.cache.take().expect("session cache present"),
                 &self.decoded.analysis,
+                self.grammar_facts,
             );
         parser.share_string_span_rules(self.string_span_rules.clone());
         parser.share_probe_fixed(self.probe_fixed.clone());
         parser.disable_arena_rollback();
+        parser.set_value_free(self.leaf_certificate);
         if parser
             .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
             .is_err()
@@ -1319,16 +1328,18 @@ impl SessionOracle {
             self.arena.reset();
         }
         let mut parser =
-            crate::portable::parser::PortableParser::new_with_cache_in_place_and_analysis(
+            crate::portable::parser::PortableParser::new_with_cache_in_place_and_analysis_and_facts(
                 &self.decoded.grammar,
                 prefix,
                 &mut self.arena,
                 self.cache.take().expect("session cache present"),
                 &self.decoded.analysis,
+                self.grammar_facts,
             );
         parser.share_string_span_rules(self.string_span_rules.clone());
         parser.share_probe_fixed(self.probe_fixed.clone());
         parser.disable_arena_rollback();
+        parser.set_value_free(self.leaf_certificate);
         let state_ok = parser
             .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
             .is_ok();
@@ -2093,19 +2104,22 @@ mod tests {
         let structural = session
             .cache_ref()
             .entries()
-            .filter(|e| {
-                e.success
-                    && e.is_retained_persistent()
-                    && matches!(
-                        e.node_tag,
-                        crate::portable::cache::NodeTag::Array
-                            | crate::portable::cache::NodeTag::Hash
-                    )
-            })
+            .filter(|e| e.success && e.is_retained_persistent())
             .count();
         assert!(
             structural > 0,
-            "pool-backed structural entries are retained below the boundary"
+            "prefix successes are retained below the boundary"
+        );
+        // The pure-combinator session runs value-free (rs#1040): no AST
+        // node is built, so the retained memo entries are node-less and
+        // probes still replay the prefix skeleton from their end
+        // positions alone.
+        assert!(
+            session.cache_ref().entries().all(|e| !matches!(
+                e.node_tag,
+                crate::portable::cache::NodeTag::Array | crate::portable::cache::NodeTag::Hash
+            )),
+            "the value-free session caches no AST nodes"
         );
 
         // A lookahead grammar keeps the conservative arena-free retention.
