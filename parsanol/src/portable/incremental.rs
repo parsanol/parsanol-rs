@@ -452,6 +452,15 @@ pub struct IncrementalParser<'a> {
     /// confirms the wrong leaf.
     leaf_stash: Vec<crate::portable::parser::LeafRecord>,
 
+    /// The fast-path steps' bound edits (es, edit-end-old, delta),
+    /// applied lazily: a fast-path step moves every spine item bound at
+    /// or above the edit (and drops the frame of the straddling item),
+    /// but only a consulting step reads the bounds and frames — so the
+    /// walk defers here, in edit order, and flushes before any step
+    /// that consults the memo or the recorded frames. Bounded; a full
+    /// log flushes immediately.
+    pending_bound_edits: Vec<(usize, usize, i64)>,
+
     /// The applied single edit (cutoff = edit start, edit end in OLD
     /// coordinates, delta), stashed by the shift retention for the
     /// splice's chain derivation. None when no shift applied.
@@ -1776,6 +1785,9 @@ const OUTPUT_ARENA_BUDGET: usize = 64 * 1024 * 1024;
 /// them on the fast-path step itself (the memo's frame keeps at most 32
 /// edits before it re-keys, so a longer log buys nothing).
 const DEFERRED_FRAME_EDITS_MAX: usize = 32;
+/// The fast-path bound edits held before an eager flush (each lookup
+/// replays the log; a flush is one walk of the recorded items).
+const PENDING_BOUND_EDITS_MAX: usize = 64;
 
 /// Walk the previous tree through `steps`, collecting each container
 /// node before descending — the surgery's backward map. Named checks
@@ -1915,6 +1927,7 @@ impl<'a> IncrementalParser<'a> {
             applied_suffix_floor: usize::MAX,
             path_chain: Vec::new(),
             leaf_stash: Vec::new(),
+            pending_bound_edits: Vec::new(),
             last_edit: None,
             analysis,
             pool_live_estimate: 0,
@@ -1999,6 +2012,7 @@ impl<'a> IncrementalParser<'a> {
             applied_suffix_floor: usize::MAX,
             path_chain: Vec::new(),
             leaf_stash: Vec::new(),
+            pending_bound_edits: Vec::new(),
             last_edit: None,
             analysis,
             pool_live_estimate: 0,
@@ -2021,6 +2035,7 @@ impl<'a> IncrementalParser<'a> {
         // retained).
         self.cache = DenseCache::for_input(input.len(), self.grammar.atom_count());
         self.deferred_frame_edits.clear();
+        self.pending_bound_edits.clear();
         self.snapshot_arena = AstArena::new();
         self.dirty_tracker.clear();
         self.prev_input_len = 0;
@@ -2228,6 +2243,7 @@ impl<'a> IncrementalParser<'a> {
         input: &str,
         arena: &mut AstArena,
     ) -> (Result<AstNode, ParseError>, usize, usize) {
+        self.flush_bound_edits();
         let before = self.cache.len();
         let cutoff = earliest_dirty_offset(&self.dirty_tracker);
         let root_atom = self.grammar.root as u16;
@@ -2482,11 +2498,30 @@ impl<'a> IncrementalParser<'a> {
         let mut contained = true;
         for (run, (_, frames)) in self.spine_runs.iter().zip(self.leaf_stash.iter()) {
             for (&(istart, iend), leaves_in_item) in run.3.iter().zip(frames.iter()) {
+                // The fast path's bound edits may still be deferred:
+                // replay them over this item's bounds (and drop the
+                // frame an edit straddles) without touching the session.
+                let mut bound = (istart, iend);
+                let mut cleared = false;
+                for &(es, ee, delta) in &self.pending_bound_edits {
+                    if !cleared && (bound.0 as usize) < ee && (bound.1 as usize) > es {
+                        cleared = true;
+                    }
+                    if bound.0 as usize >= ee {
+                        bound.0 = ((bound.0 as i64) + delta).max(0) as u32;
+                    }
+                    if bound.1 as usize >= ee {
+                        bound.1 = ((bound.1 as i64) + delta).max(0) as u32;
+                    }
+                }
+                if cleared {
+                    continue;
+                }
                 if !leaves_in_item.is_empty() {
                     items += 1;
                 }
                 leaves += leaves_in_item.len();
-                let ilen = iend.saturating_sub(istart);
+                let ilen = bound.1.saturating_sub(bound.0);
                 for &(_, ls, le) in leaves_in_item {
                     if ls > ilen || le > ilen || le < ls {
                         contained = false;
@@ -2624,8 +2659,8 @@ impl<'a> IncrementalParser<'a> {
         // here, for this one leaf, with the certified kernel atom whose
         // scan reproduces its exact span -- the re-lex is that same scan
         // (obligation O1 for Span). Lazy, so no step pays for every leaf.
+        let mut row = self.leaf_table.row_at_index(index);
         {
-            let row = self.leaf_table.row_at_index(index);
             if row.producer == usize::MAX && !self.span_specs.is_empty() {
                 let (ls, le) = (
                     row.offset as usize,
@@ -2640,6 +2675,7 @@ impl<'a> IncrementalParser<'a> {
                     {
                         let cert = self.cert.slot(atom);
                         self.leaf_table.set_producer_at(index, atom, cert);
+                        row = self.leaf_table.row_at_index(index);
                     }
                 }
             }
@@ -2653,10 +2689,9 @@ impl<'a> IncrementalParser<'a> {
             FpSub::add(&mut sub.lookup, __t.elapsed());
         }
         let __pred_t = sub.as_ref().map(|_| std::time::Instant::now());
-        let plan_opt = crate::portable::token_fastpath::plan(
+        let plan_opt = crate::portable::token_fastpath::plan_row(
             &self.grammar,
-            true,
-            &self.leaf_table,
+            row,
             self.read_marks.as_ref(),
             input,
             edit,
@@ -2790,7 +2825,6 @@ impl<'a> IncrementalParser<'a> {
         // N: the edited row's slot and the next row's each hold a leaf
         // at the offset the table names (a stale slot after a
         // compaction, or a diverged table, refuses here).
-        let row = self.leaf_table.row_at_index(index);
         let next = self.leaf_table.effective_row_after(index);
         let coherent = |row: crate::portable::token_leaf::LeafRow| {
             self.output_arena.leaf_offset(row.slot) == Some(row.offset)
@@ -2813,7 +2847,9 @@ impl<'a> IncrementalParser<'a> {
         if !self.output_arena.set_leaf_length(plan.slot, plan.length) {
             return None;
         }
-        self.output_arena.set_input(input.to_owned());
+        if !self.output_arena.patch_input(es, ee, delta, input) {
+            self.output_arena.update_input(input);
+        }
         if let (Some(sub), Some(__t)) = (sub.as_deref_mut(), __patch_t) {
             FpSub::add(&mut sub.patch, __t.elapsed());
         }
@@ -2981,7 +3017,12 @@ impl<'a> IncrementalParser<'a> {
                 length: nlen,
             },
         );
-        self.output_arena.set_input(input.to_owned());
+        if !self
+            .output_arena
+            .patch_input(es, es + ol as usize, delta, input)
+        {
+            self.output_arena.update_input(input);
+        }
         self.shift_item_bounds(es, es + ol as usize, delta);
         self.spliced_fastpath += 1;
         self.dirty_tracker.clear();
@@ -3116,7 +3157,9 @@ impl<'a> IncrementalParser<'a> {
                 length: nlen,
             },
         );
-        self.output_arena.set_input(input.to_owned());
+        if !self.output_arena.patch_input(es, es, ins_len as i64, input) {
+            self.output_arena.update_input(input);
+        }
         self.shift_item_bounds(es, es, ins_len as i64);
         self.spliced_fastpath += 1;
         self.dirty_tracker.clear();
@@ -3126,24 +3169,58 @@ impl<'a> IncrementalParser<'a> {
     /// The fast path's bookkeeping: the items' bounds at or above an
     /// edit's old end move by its delta (no parse ran, nothing is
     /// re-recorded). An item containing the edit keeps its start and
-    /// grows; items below stay.
+    /// grows; items below stay. Deferred: only a consulting step reads
+    /// the bounds, so the edit is logged here and applied (in order)
+    /// before any step that consults the memo or the recorded frames.
     fn shift_item_bounds(&mut self, es: usize, ee: usize, delta: i64) {
+        self.pending_bound_edits.push((es, ee, delta));
+        if self.pending_bound_edits.len() >= PENDING_BOUND_EDITS_MAX {
+            self.flush_bound_edits();
+        }
+    }
+
+    /// Apply the deferred fast-path bound edits in edit order (a no-op
+    /// when the log is empty). Called before any step that reads the
+    /// recorded spine bounds/frames.
+    fn flush_bound_edits(&mut self) {
+        if self.pending_bound_edits.is_empty() {
+            return;
+        }
+        let edits = std::mem::take(&mut self.pending_bound_edits);
+        for (es, ee, delta) in edits {
+            self.apply_bound_edit(es, ee, delta);
+        }
+    }
+
+    /// One bound edit applied to the session's recorded runs: clear the
+    /// straddling item's frame and shift the bounds at or above `ee`.
+    fn apply_bound_edit(&mut self, es: usize, ee: usize, delta: i64) {
         let shifted = |value: u32| ((value as i64) + delta).max(0) as u32;
-        edit_recorded_items(
-            &mut self.spine_runs,
-            &mut self.leaf_stash,
-            es,
-            ee,
-            None,
-            |bound| {
-                if bound.0 as usize >= ee {
+        for (run, (_, frames)) in self.spine_runs.iter_mut().zip(self.leaf_stash.iter_mut()) {
+            let items = &mut run.3;
+            // Item bounds are sequential (an edit lies inside one item,
+            // or on an item boundary), so the ends are non-decreasing
+            // and an item ending strictly before `es` is untouched by
+            // both the frame drop and the shift. Gallop over that
+            // prefix instead of walking every item of the run.
+            debug_assert!(items.windows(2).all(|w| w[0].1 <= w[1].1));
+            let start = items.partition_point(|b| (b.1 as usize) < es);
+            for (idx, bound) in items[start..].iter_mut().enumerate() {
+                let pre0 = bound.0 as usize;
+                let pre1 = bound.1 as usize;
+                if pre0 < ee && pre1 > es {
+                    if let Some(frame) = frames.get_mut(start + idx) {
+                        *frame = Vec::new();
+                    }
+                }
+                if pre0 >= ee {
                     bound.0 = shifted(bound.0);
                 }
-                if bound.1 as usize >= ee {
+                if pre1 >= ee {
                     bound.1 = shifted(bound.1);
                 }
-            },
-        );
+            }
+        }
         for pair in self.path_chain.iter_mut().chain(self.body_chain.iter_mut()) {
             if pair.0 as usize >= ee {
                 pair.0 = shifted(pair.0);
@@ -3571,6 +3648,7 @@ impl<'a> IncrementalParser<'a> {
             // The cache the deferred registrations were for is gone with
             // its frame: the new history starts clean.
             self.deferred_frame_edits.clear();
+            self.pending_bound_edits.clear();
             self.dirty_tracker.clear();
             self.prev_input_len = 0;
             self.read_marks = Some(crate::portable::read_marks::ReadMarks::new(input.len()));
@@ -3813,8 +3891,10 @@ impl<'a> IncrementalParser<'a> {
             // is never consulted.
             self.leaf_table_exact = false;
         }
-        // The incumbent consults the memo from here on: the edits the
-        // fast path took register now, in order, before the first lookup.
+        // The incumbent consults the memo and the recorded spine frames
+        // from here on: apply the fast path's deferred bound edits first
+        // (in edit order), then register its deferred memo edits.
+        self.flush_bound_edits();
         self.register_deferred_frame_edits();
         let __invalidate_us = __p0.elapsed().as_micros();
         let __p1 = std::time::Instant::now();
@@ -4012,7 +4092,7 @@ impl<'a> IncrementalParser<'a> {
             _ => None,
         };
 
-        self.output_arena.set_input(input.to_owned());
+        self.output_arena.update_input(input);
 
         // Graft source: the previous root's items (same persistent arena
         // — resolving them is a Vec copy of small nodes).
@@ -6080,6 +6160,7 @@ impl<'a> IncrementalParser<'a> {
     pub fn clear(&mut self) {
         self.cache.clear();
         self.deferred_frame_edits.clear();
+        self.pending_bound_edits.clear();
         self.leaf_table_exact = false;
         self.snapshot_arena = AstArena::new();
         self.output_arena = AstArena::new();
@@ -6764,6 +6845,62 @@ mod edit_sequence_tests {
         assert_eq!(
             table_sorted, sorted,
             "the fast-path steps kept the table exact"
+        );
+    }
+
+    /// The fast path's item-bound bookkeeping defers: the step logs its
+    /// edit instead of walking every recorded item, the diagnostic view
+    /// replays the log on the fly, and the flush applies the pending
+    /// edits in order (shifting the bounds at/above each edit and
+    /// dropping the straddling item's frame).
+    #[test]
+    fn the_fast_paths_bound_edits_defer_and_flush_in_order() {
+        let grammar = string_list_grammar();
+        let mut input: String = (0..40).map(|i| format!("\"s{}\",", i)).collect();
+        let open = input.find('"').expect("the opening quote") + 1;
+        let es = open + 1; // strictly inside the first string kernel
+        let mut inc = IncrementalParser::owned(grammar.clone());
+        inc.parse_retained(&input).expect("initial parse");
+        let before_bounds = inc.spine_runs[0].3.clone();
+        input.insert(es, 'X');
+        inc.parse_with_edit_retained(&input, Edit::insert(es, 1))
+            .expect("fast step");
+        assert_eq!(
+            inc.spliced_fastpath(),
+            1,
+            "the in-leaf insert is a fast step"
+        );
+        assert_eq!(
+            inc.pending_bound_edits,
+            vec![(es, es, 1)],
+            "the bound edit waits in the log"
+        );
+        assert_eq!(
+            inc.spine_runs[0].3, before_bounds,
+            "the raw bounds are untouched until the flush"
+        );
+        let (items, leaves, contained) = inc.leaf_run_stats();
+        assert!(
+            items > 0 && leaves > 0 && contained,
+            "the diagnostic view replays the deferred edit"
+        );
+        inc.flush_bound_edits();
+        assert!(inc.pending_bound_edits.is_empty());
+        let after_bounds = &inc.spine_runs[0].3;
+        for (j, &(p, e)) in before_bounds.iter().enumerate() {
+            let expect = (
+                if p as usize >= es { p + 1 } else { p },
+                if e as usize >= es { e + 1 } else { e },
+            );
+            assert_eq!(after_bounds[j], expect, "item {j} bound");
+        }
+        let k = after_bounds
+            .iter()
+            .position(|&(p, e)| (p as usize) <= es && (e as usize) > es)
+            .expect("the straddling item");
+        assert!(
+            inc.leaf_stash[0].1[k].is_empty(),
+            "the straddling item's frame is dropped"
         );
     }
 

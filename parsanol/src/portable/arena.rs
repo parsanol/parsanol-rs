@@ -128,6 +128,15 @@ pub struct AstArena {
     /// doc0's shift measured 13 us over ~13k pool entries of which
     /// ~40% are leaves. Rebuilt at compaction (dead leaves drop out).
     input_ref_index: Vec<(u32, u32)>,
+    /// The length of the PREFIX of `input_ref_index` that is sorted by
+    /// offset (0 when the order is unknown). Primed by sorting once
+    /// outside the per-edit budget; monotone suffix shifts preserve the
+    /// order, appends extend it only when they keep it, and any
+    /// in-place/removal mutation (or a shift that inverts the order at
+    /// the split) demotes to 0 — the full-scan fallback. Lets the
+    /// shift walk only the suffix at or past its cutoff instead of
+    /// scanning every leaf.
+    ref_index_sorted: usize,
     /// For every array-pool slot that holds a leaf, its position in
     /// `input_ref_index` — so a slot overwritten in place (the splice's
     /// spine patch) can move its entry in O(1). Hash-pool leaves need no
@@ -173,6 +182,26 @@ pub struct AstArena {
 
 static ARENA_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
+/// Move one indexed leaf's pool node by `delta` (the pool side of
+/// `AstArena::shift_input_refs`).
+#[inline]
+fn shift_pool_leaf(
+    array_pool: &mut [ArrayPoolEntry],
+    hash_pool: &mut [HashPoolEntry],
+    slot: u32,
+    delta: i64,
+) {
+    let shifted = |offset: u32| ((offset as i64) + delta).max(0) as u32;
+    let node = if slot & AstArena::INDEX_HASH != 0 {
+        &mut hash_pool[(slot & !AstArena::INDEX_HASH) as usize].value
+    } else {
+        &mut array_pool[slot as usize].value
+    };
+    if let AstNode::InputRef { offset, .. } = node {
+        *offset = shifted(*offset);
+    }
+}
+
 impl AstArena {
     /// Process-unique identity for this arena (stable across clones
     /// and rollbacks; never reused by a later arena).
@@ -204,6 +233,7 @@ impl AstArena {
             string_hash: HashMap::new(),
             array_pool: Vec::with_capacity(capacity * 2),
             input_ref_index: Vec::new(),
+            ref_index_sorted: 0,
             leaf_pos: HashMap::new(),
             leaf_pos_exact: true,
             leaf_pos_tracked: false,
@@ -260,6 +290,7 @@ impl AstArena {
             string_hash: HashMap::with_capacity(string_capacity),
             array_pool: Vec::with_capacity(array_capacity),
             input_ref_index: Vec::new(),
+            ref_index_sorted: 0,
             leaf_pos: HashMap::new(),
             leaf_pos_exact: true,
             leaf_pos_tracked: false,
@@ -281,6 +312,63 @@ impl AstArena {
     #[inline]
     pub fn set_input(&mut self, input: String) {
         self.input = Some(input);
+    }
+
+    /// Replace the stored input with `input`, reusing the existing
+    /// buffer's allocation when there is one (the retained session's
+    /// fast path calls this per keystroke: `set_input(input.to_owned())`
+    /// reallocates and copies the whole document every step).
+    #[inline]
+    pub(crate) fn update_input(&mut self, input: &str) {
+        match self.input.as_mut() {
+            Some(buf) => {
+                buf.clear();
+                buf.push_str(input);
+            }
+            None => self.input = Some(input.to_owned()),
+        }
+    }
+
+    /// Apply one edit to the stored input in place. The stored buffer
+    /// is the pre-edit document (the retained session keeps it current
+    /// step by step), so only the edited span is written and the tail
+    /// is moved: the fast path's patch costs the edit, not the
+    /// document. Returns `false` when the stored buffer does not fit
+    /// the edit's shape (no buffer yet, a length mismatch, or a
+    /// non-char-boundary span) — the caller falls back to a full
+    /// replacement.
+    pub(crate) fn patch_input(
+        &mut self,
+        edit_start: usize,
+        edit_end_old: usize,
+        delta: i64,
+        input: &str,
+    ) -> bool {
+        let Some(buf) = self.input.as_mut() else {
+            return false;
+        };
+        let Some(old_span) = edit_end_old.checked_sub(edit_start) else {
+            return false;
+        };
+        let new_len = old_span as i64 + delta;
+        if new_len < 0 {
+            return false;
+        }
+        let Some(new_end) = edit_start.checked_add(new_len as usize) else {
+            return false;
+        };
+        if edit_end_old > buf.len()
+            || new_end > input.len()
+            || (buf.len() as i64 + delta) != input.len() as i64
+            || !buf.is_char_boundary(edit_start)
+            || !buf.is_char_boundary(edit_end_old)
+            || !input.is_char_boundary(edit_start)
+            || !input.is_char_boundary(new_end)
+        {
+            return false;
+        }
+        buf.replace_range(edit_start..edit_end_old, &input[edit_start..new_end]);
+        true
     }
 
     /// Get the original input string
@@ -362,6 +450,7 @@ impl AstArena {
         // Always clear the pools that grow per-parse
         self.array_pool.clear();
         self.hash_pool.clear();
+        self.ref_index_sorted = 0;
 
         // Optionally clear string pools
         if clear_strings {
@@ -616,20 +705,43 @@ impl AstArena {
     /// references them.
     pub fn shift_input_refs(&mut self, stale_start: u32, delta: i64) {
         let shifted = |offset: u32| ((offset as i64) + delta).max(0) as u32;
-        for ie in &mut self.input_ref_index {
+        let sorted = self.ref_index_sorted.min(self.input_ref_index.len());
+        if sorted == 0 {
+            for ie in self.input_ref_index.iter_mut() {
+                if ie.0 < stale_start {
+                    continue;
+                }
+                ie.0 = shifted(ie.0);
+                shift_pool_leaf(&mut self.array_pool, &mut self.hash_pool, ie.1, delta);
+            }
+            return;
+        }
+        // The sorted prefix: binary-search the cutoff, walk only the
+        // suffix that moves (the prefix entries are below `stale_start`
+        // and stay put).
+        let split = self.input_ref_index[..sorted].partition_point(|ie| ie.0 < stale_start);
+        for ie in self.input_ref_index[split..sorted].iter_mut() {
+            ie.0 = shifted(ie.0);
+            shift_pool_leaf(&mut self.array_pool, &mut self.hash_pool, ie.1, delta);
+        }
+        // The unordered tail (appends the sorted order did not absorb):
+        // linear scan.
+        for ie in self.input_ref_index[sorted..].iter_mut() {
             if ie.0 < stale_start {
                 continue;
             }
             ie.0 = shifted(ie.0);
-            let slot = ie.1;
-            let node = if slot & Self::INDEX_HASH != 0 {
-                &mut self.hash_pool[(slot & !Self::INDEX_HASH) as usize].value
-            } else {
-                &mut self.array_pool[slot as usize].value
-            };
-            if let AstNode::InputRef { offset, .. } = node {
-                *offset = shifted(*offset);
-            }
+            shift_pool_leaf(&mut self.array_pool, &mut self.hash_pool, ie.1, delta);
+        }
+        if delta < 0
+            && split > 0
+            && split < sorted
+            && self.input_ref_index[split].0 < self.input_ref_index[split - 1].0
+        {
+            // The moving suffix's first offset landed below the prefix's
+            // last one: the sorted-order claim is gone (the full scan
+            // decides until a re-seed restores it).
+            self.ref_index_sorted = 0;
         }
     }
 
@@ -641,8 +753,6 @@ impl AstArena {
         self.leaf_pos_exact = true;
         for (i, entry) in self.array_pool.iter().enumerate() {
             if let AstNode::InputRef { offset, .. } = &entry.value {
-                self.leaf_pos
-                    .insert(i as u32, self.input_ref_index.len() as u32);
                 self.input_ref_index.push((*offset, i as u32));
             }
         }
@@ -652,6 +762,23 @@ impl AstArena {
                     .push((*offset, i as u32 | Self::INDEX_HASH));
             }
         }
+        self.sort_input_ref_index();
+    }
+
+    /// Sort the leaf index by offset and rebuild the slot→position map
+    /// with it. Called once at priming (outside the per-edit budget)
+    /// and after a compaction's index rebuild: every later shift then
+    /// binary-searches its cutoff instead of scanning the whole index.
+    fn sort_input_ref_index(&mut self) {
+        self.input_ref_index.sort_unstable_by_key(|ie| ie.0);
+        self.leaf_pos.clear();
+        for (pos, &(_, slot)) in self.input_ref_index.iter().enumerate() {
+            if slot & Self::INDEX_HASH == 0 {
+                self.leaf_pos.insert(slot, pos as u32);
+            }
+        }
+        self.leaf_pos_exact = true;
+        self.ref_index_sorted = self.input_ref_index.len();
     }
 
     /// (leaves indexed, pool entries) — the shift-walk instrument.
@@ -886,7 +1013,15 @@ impl AstArena {
                     self.leaf_pos_exact = false;
                 }
             }
+            // An append that keeps the order extends the sorted prefix;
+            // anything else lands in the unordered tail.
+            let extend = self.ref_index_sorted == self.input_ref_index.len()
+                && (self.input_ref_index.is_empty()
+                    || self.input_ref_index[self.ref_index_sorted - 1].0 <= *offset);
             self.input_ref_index.push((*offset, slot));
+            if extend {
+                self.ref_index_sorted = self.input_ref_index.len();
+            }
         }
     }
 
@@ -906,10 +1041,12 @@ impl AstArena {
     }
 
     /// Prime the leaf-position map (the incremental session calls this
-    /// once after its initial parse, outside the per-edit budget).
+    /// once after its initial parse, outside the per-edit budget). The
+    /// index is sorted here too so the span shift can binary-search its
+    /// cutoff on every later step.
     pub fn prime_leaf_pos(&mut self) {
         self.leaf_pos_tracked = true;
-        self.ensure_leaf_pos();
+        self.sort_input_ref_index();
     }
 
     /// Overwrite one array slot in place — the splice's spine patch.
@@ -938,7 +1075,16 @@ impl AstArena {
             return;
         }
         match (self.leaf_pos.get(&(slot as u32)).copied(), new_offset) {
-            (Some(pos), Some(offset)) => self.input_ref_index[pos as usize].0 = offset,
+            (Some(pos), Some(offset)) => {
+                // An in-place offset change can break the sorted-order
+                // claim at that position.
+                if (pos as usize) < self.ref_index_sorted
+                    && self.input_ref_index[pos as usize].0 != offset
+                {
+                    self.ref_index_sorted = 0;
+                }
+                self.input_ref_index[pos as usize].0 = offset;
+            }
             (Some(pos), None) => {
                 self.leaf_pos.remove(&(slot as u32));
                 self.remove_leaf_index_entry(pos);
@@ -946,7 +1092,13 @@ impl AstArena {
             (None, Some(offset)) => {
                 self.leaf_pos
                     .insert(slot as u32, self.input_ref_index.len() as u32);
+                let extend = self.ref_index_sorted == self.input_ref_index.len()
+                    && (self.input_ref_index.is_empty()
+                        || self.input_ref_index[self.ref_index_sorted - 1].0 <= offset);
                 self.input_ref_index.push((offset, slot as u32));
+                if extend {
+                    self.ref_index_sorted = self.input_ref_index.len();
+                }
             }
             (None, None) => {}
         }
@@ -991,6 +1143,9 @@ impl AstArena {
     /// position current for array slots.
     fn remove_leaf_index_entry(&mut self, pos: u32) {
         let last = self.input_ref_index.len() - 1;
+        // The swap moves the tail entry's position (and its offset may
+        // not fit the sorted prefix there): drop the order claim.
+        self.ref_index_sorted = 0;
         if pos as usize != last {
             let moved = self.input_ref_index[last];
             self.input_ref_index[pos as usize] = moved;
@@ -2040,6 +2195,69 @@ mod tests {
             items_now[2]
         );
         assert_eq!(arena.input_ref_index_len(), 2);
+    }
+
+    #[test]
+    fn patch_input_rewrites_the_edit_span_in_place() {
+        let mut arena = AstArena::new();
+        arena.update_input("abcdef");
+        assert!(arena.patch_input(2, 2, 1, "abXcdef"));
+        assert_eq!(arena.get_input(), "abXcdef");
+        assert!(arena.patch_input(2, 3, 0, "abYcdef"));
+        assert_eq!(arena.get_input(), "abYcdef");
+        assert!(arena.patch_input(2, 3, -1, "abcdef"));
+        assert_eq!(arena.get_input(), "abcdef");
+        assert!(
+            !arena.patch_input(0, 5, 0, "other"),
+            "a length mismatch refuses"
+        );
+        assert_eq!(
+            arena.get_input(),
+            "abcdef",
+            "a refused patch writes nothing"
+        );
+        arena.update_input("aé");
+        assert_eq!(arena.get_input(), "aé");
+        assert!(
+            !arena.patch_input(1, 2, 0, "aé"),
+            "a span splitting a multi-byte char refuses"
+        );
+        assert_eq!(arena.get_input(), "aé");
+    }
+
+    #[test]
+    fn the_sorted_index_shift_equals_the_full_scan_and_demotes_on_inversion() {
+        let mut arena = AstArena::new();
+        let leaves: Vec<AstNode> = [5u32, 10, 20, 30, 40]
+            .iter()
+            .map(|&o| arena.input_ref(o as usize, 1))
+            .collect();
+        let (start, len) = arena.store_array(&leaves);
+        arena.prime_leaf_pos();
+        assert_eq!(arena.ref_index_sorted, 5);
+        let offsets = |a: &AstArena| -> Vec<u32> {
+            a.get_array(start as usize, len as usize)
+                .iter()
+                .map(|n| match n {
+                    AstNode::InputRef { offset, .. } => *offset,
+                    other => panic!("not a leaf: {other:?}"),
+                })
+                .collect()
+        };
+        arena.shift_input_refs(20, 3);
+        assert_eq!(offsets(&arena), vec![5, 10, 23, 33, 43]);
+        assert_eq!(
+            arena.ref_index_sorted, 5,
+            "a monotone suffix shift keeps the order"
+        );
+        // A deletion at 10 by 6 moves the leaf at 10 to 4, below the
+        // untouched prefix leaf at 5: the order claim is dropped.
+        arena.shift_input_refs(10, -6);
+        assert_eq!(offsets(&arena), vec![5, 4, 17, 27, 37]);
+        assert_eq!(arena.ref_index_sorted, 0);
+        // The full-scan fallback shifts every entry exactly once.
+        arena.shift_input_refs(17, 2);
+        assert_eq!(offsets(&arena), vec![5, 4, 19, 29, 39]);
     }
 
     #[test]

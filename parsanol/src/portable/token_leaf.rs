@@ -111,7 +111,7 @@ impl Default for LeafTable {
 
 /// Pending shifts kept before a materialization (each lookup applies
 /// them per probe; a materialization is one O(rows) pass).
-const PENDING_MAX: usize = 4;
+const PENDING_MAX: usize = 8;
 /// A stretch of rows, `[lo, hi)`, and how far it moves.
 type Stretch = (usize, usize, usize);
 /// The most pieces a composed batch of [`PENDING_MAX`] shifts can split

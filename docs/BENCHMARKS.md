@@ -162,7 +162,23 @@ former-incumbent steps read p50 **99 → 25 µs** (doc0) and **291 → 104 µs**
 (doc3); all-step sums −8.2% (doc0) and −11.3% (doc3). Receipt:
 [the boundary-edit fast-path receipt](../benchmarks/sota/results/2026-12-16-boundary-edit-fast-path.md).
 
+The 2026-12-21 keystroke-step diet trims four per-step maintenance
+passes under the fast path: the arena's leaf index is sorted at priming
+(and after compaction) so `shift_input_refs` binary-searches its cutoff
+instead of scanning all 47k entries, the stored input is patched in
+place instead of cloned every step, the spine item-bound edits defer to
+a bounded log flushed only before a consulting step, the leaf table's
+pending shifts batch at 8, and the predicate reuses the resolved row.
+Interleaved process-CPU A/B (identity 0 in all 12 runs): doc0 p50
+**17.0 → 14.5 µs** (−15%, all-step sum −8%), doc3 p50 **106 → 77 µs**
+(−27%, sum −18%); on the same host tree-sitter read 13.9–15.4 µs
+(doc0) / 110.8–113.5 µs (doc3) — doc3 is **1.38–1.41× below
+tree-sitter**, doc0 at parity. The remaining step cost is the arena
+span shift's ~half-document offset rewrite. Receipt:
+[the keystroke-step diet](../benchmarks/sota/results/2026-12-21-keystroke-diet.md).
+
 Receipts: [the fast-path band](../benchmarks/sota/results/2026-12-14-deferred-frame-band.md),
+[the keystroke-step diet](../benchmarks/sota/results/2026-12-21-keystroke-diet.md),
 [the token-width fast path](../benchmarks/sota/results/2026-12-08-token-width-fast-path.md),
 [the lazy edit frame](../benchmarks/sota/results/2026-12-03-lazy-frame.md),
 [the L3 measured-out closure](../benchmarks/sota/results/2026-12-14-l3-identity.md),
