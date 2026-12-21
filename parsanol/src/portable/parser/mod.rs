@@ -172,6 +172,40 @@ impl LegacyFailure {
     }
 }
 
+/// A shared empty labels vector (rs#1040): a parser's default
+/// `expected_labels` / `ranked_failures` / `empty_legacy_failure` are
+/// `Arc<Vec<…>>`, and `Arc::default()` heap-allocates per construction.
+/// The constrained-decoding session builds a parser per step, so the
+/// four empty Arcs were four malloc/free pairs each. Cloning one
+/// process-wide empty Arc is a refcount bump; the failure paths still
+/// replace it with a fresh Arc when a label is actually recorded.
+fn empty_labels_arc() -> std::sync::Arc<Vec<String>> {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<Vec<String>>> = std::sync::OnceLock::new();
+    EMPTY
+        .get_or_init(|| std::sync::Arc::new(Vec::new()))
+        .clone()
+}
+
+/// The ranks twin of [`empty_labels_arc`].
+type LabelRanks = Vec<(usize, Vec<String>)>;
+
+fn empty_ranks_arc() -> std::sync::Arc<LabelRanks> {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<LabelRanks>> = std::sync::OnceLock::new();
+    EMPTY
+        .get_or_init(|| std::sync::Arc::new(Vec::new()))
+        .clone()
+}
+
+/// The empty legacy failure frame with shared empty Arcs.
+fn empty_legacy_failure() -> LegacyFailure {
+    LegacyFailure {
+        position: 0,
+        present: false,
+        labels: empty_labels_arc(),
+        ranks: empty_ranks_arc(),
+    }
+}
+
 struct LegacyCacheEntry {
     outcome: CacheEntry,
     // Failures must replay their selected causes as well as acceptance.
@@ -445,6 +479,13 @@ pub struct PortableParser<'a> {
     track_max_end: bool,
     max_end_pos: usize,
     probe: Option<Box<ProbeState>>,
+    /// Outcome-only derivation (rs#1040): the parser runs the same
+    /// derivation, memo and probe observations but builds no AST
+    /// values — no tagged arrays, no named hash nodes, no capture
+    /// scopes. Enabled only by the constrained-decoding session oracle
+    /// for the pure-combinator grammars it certifies
+    /// (`SessionOracle::leaf_certificate`): no value is read there.
+    value_free: bool,
     /// Partial-tree recovery (TODO.sota/1 R1.5): the deepest repetition
     /// prefix matched before a failure, stashed ONLY while
     /// `collect_partial` is on (recovery passes). `(end_pos, items,
@@ -842,6 +883,33 @@ fn atom_recursion_facts(grammar: &Grammar) -> (bool, bool) {
     (deferrable, host_callback_free)
 }
 
+/// Per-grammar constructor facts (rs#1040): pure functions of the atom
+/// list that a long-lived owner (the constrained-decoding session
+/// oracle) computes once and hands to
+/// [`PortableParser::new_with_cache_in_place_and_analysis_and_facts`],
+/// saving two O(atoms) scans from every per-step parse.
+#[derive(Clone, Copy)]
+pub(crate) struct GrammarFacts {
+    pub has_lazy_rep: bool,
+    pub defer_safe: bool,
+    pub host_callback_free: bool,
+}
+
+impl GrammarFacts {
+    pub(crate) fn compute(grammar: &Grammar) -> Self {
+        let (defer_safe, host_callback_free) = atom_recursion_facts(grammar);
+        let has_lazy_rep = grammar
+            .atoms
+            .iter()
+            .any(|a| matches!(a, Atom::LazyRepetition { .. }));
+        Self {
+            has_lazy_rep,
+            defer_safe,
+            host_callback_free,
+        }
+    }
+}
+
 /// The stack/queue operation a `StatePop`/`StatePeek`/`StateShift`
 /// atom performs (#994).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -904,8 +972,16 @@ impl<'a> PortableParser<'a> {
         // returns before the cache), but `is_empty` sets the arena
         // rollback flag, which keeps failed branches from leaking
         // arena data.
-        let mut parser =
-            Self::with_cache_impl(grammar, input, arena, DenseCache::new(1), None, false, None);
+        let mut parser = Self::with_cache_impl(
+            grammar,
+            input,
+            arena,
+            DenseCache::new(1),
+            None,
+            false,
+            None,
+            None,
+        );
         parser.reference = true;
         parser
     }
@@ -933,7 +1009,16 @@ impl<'a> PortableParser<'a> {
         cache: DenseCache,
         snapshot_arena: Option<&'a AstArena>,
     ) -> Self {
-        Self::with_cache_impl(grammar, input, arena, cache, snapshot_arena, false, None)
+        Self::with_cache_impl(
+            grammar,
+            input,
+            arena,
+            cache,
+            snapshot_arena,
+            false,
+            None,
+            None,
+        )
     }
 
     /// The session-owned variant with the precomputed analysis (see
@@ -955,6 +1040,7 @@ impl<'a> PortableParser<'a> {
             snapshot_arena,
             false,
             Some(analysis),
+            None,
         )
     }
 
@@ -972,7 +1058,7 @@ impl<'a> PortableParser<'a> {
         arena: &'a mut AstArena,
         cache: DenseCache,
     ) -> Self {
-        Self::with_cache_impl(grammar, input, arena, cache, None, true, None)
+        Self::with_cache_impl(grammar, input, arena, cache, None, true, None, None)
     }
 
     /// The session-owned variant (rs#528's splice diet): the caller
@@ -988,7 +1074,41 @@ impl<'a> PortableParser<'a> {
         cache: DenseCache,
         analysis: &std::sync::Arc<ParserAnalysis>,
     ) -> Self {
-        Self::with_cache_impl(grammar, input, arena, cache, None, true, Some(analysis))
+        Self::with_cache_impl(
+            grammar,
+            input,
+            arena,
+            cache,
+            None,
+            true,
+            Some(analysis),
+            None,
+        )
+    }
+
+    /// The session-owned constructor with precomputed grammar facts
+    /// (rs#1040): identical to `new_with_cache_in_place_and_analysis`
+    /// but reuses the caller's one-time [`GrammarFacts`] instead of
+    /// rescanning the atom list on every construction.
+    #[inline]
+    pub(crate) fn new_with_cache_in_place_and_analysis_and_facts(
+        grammar: &'a Grammar,
+        input: &'a str,
+        arena: &'a mut AstArena,
+        cache: DenseCache,
+        analysis: &std::sync::Arc<ParserAnalysis>,
+        facts: GrammarFacts,
+    ) -> Self {
+        Self::with_cache_impl(
+            grammar,
+            input,
+            arena,
+            cache,
+            None,
+            true,
+            Some(analysis),
+            Some(facts),
+        )
     }
 
     /// Create a parser that reads precomputed analyses instead of
@@ -1014,6 +1134,7 @@ impl<'a> PortableParser<'a> {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)] // mirrors the construction inputs
     fn with_cache_impl(
         grammar: &'a Grammar,
         input: &'a str,
@@ -1022,6 +1143,7 @@ impl<'a> PortableParser<'a> {
         snapshot_arena: Option<&'a AstArena>,
         snapshots_in_live: bool,
         analysis: Option<&std::sync::Arc<ParserAnalysis>>,
+        facts: Option<GrammarFacts>,
     ) -> Self {
         let owned;
         let analysis = match analysis {
@@ -1043,7 +1165,21 @@ impl<'a> PortableParser<'a> {
         // would have to re-explore (the constrained-decoding oracle's
         // pruned-cache parses), and the session's splice attempts never
         // materialize a root error anyway.
-        let (defer_safe, host_callback_free) = atom_recursion_facts(grammar);
+        let (defer_safe, host_callback_free, has_lazy_rep) = match facts {
+            Some(facts) => (
+                facts.defer_safe,
+                facts.host_callback_free,
+                facts.has_lazy_rep,
+            ),
+            None => {
+                let (defer_safe, host_callback_free) = atom_recursion_facts(grammar);
+                let has_lazy_rep = grammar
+                    .atoms
+                    .iter()
+                    .any(|a| matches!(a, Atom::LazyRepetition { .. }));
+                (defer_safe, host_callback_free, has_lazy_rep)
+            }
+        };
         let deferrable = !snapshots_in_live && defer_safe;
 
         Self {
@@ -1054,10 +1190,11 @@ impl<'a> PortableParser<'a> {
             track_max_end: false,
             max_end_pos: 0,
             probe: None,
+            value_free: false,
             collect_partial: false,
             partial_stash: None,
-            ranked_failures: Default::default(),
-            empty_legacy_failure: LegacyFailure::default(),
+            ranked_failures: empty_ranks_arc(),
+            empty_legacy_failure: empty_legacy_failure(),
             label_buf: String::new(),
             pending_failure: pending::PendingFailure::default(),
             rule_names: None,
@@ -1065,7 +1202,7 @@ impl<'a> PortableParser<'a> {
             deepest_rule_path: Vec::new(),
             reporter_rule_path: Vec::new(),
             has_failure: false,
-            expected_labels: Default::default(),
+            expected_labels: empty_labels_arc(),
             expected_label_hashes: None,
             arena,
             cache,
@@ -1122,10 +1259,7 @@ impl<'a> PortableParser<'a> {
             prof_calls: 0,
             prof_on: false,
             reference: false,
-            has_lazy_rep: grammar
-                .atoms
-                .iter()
-                .any(|a| matches!(a, Atom::LazyRepetition { .. })),
+            has_lazy_rep,
             #[cfg(feature = "perf-counters")]
             perf: PerfCounters::default(),
         }
@@ -1171,6 +1305,10 @@ impl<'a> PortableParser<'a> {
         // note: their derivations feed recovery surfaces the deferral
         // would have to reproduce cold.
         let (deferrable, host_callback_free) = atom_recursion_facts(grammar);
+        let has_lazy_rep = grammar
+            .atoms
+            .iter()
+            .any(|a| matches!(a, Atom::LazyRepetition { .. }));
 
         Self {
             grammar,
@@ -1180,10 +1318,11 @@ impl<'a> PortableParser<'a> {
             track_max_end: false,
             max_end_pos: 0,
             probe: None,
+            value_free: false,
             collect_partial: false,
             partial_stash: None,
-            ranked_failures: Default::default(),
-            empty_legacy_failure: LegacyFailure::default(),
+            ranked_failures: empty_ranks_arc(),
+            empty_legacy_failure: empty_legacy_failure(),
             label_buf: String::new(),
             pending_failure: pending::PendingFailure::default(),
             rule_names: None,
@@ -1191,7 +1330,7 @@ impl<'a> PortableParser<'a> {
             deepest_rule_path: Vec::new(),
             reporter_rule_path: Vec::new(),
             has_failure: false,
-            expected_labels: Default::default(),
+            expected_labels: empty_labels_arc(),
             expected_label_hashes: None,
             arena,
             cache,
@@ -1248,10 +1387,7 @@ impl<'a> PortableParser<'a> {
             prof_calls: 0,
             prof_on: false,
             reference: false,
-            has_lazy_rep: grammar
-                .atoms
-                .iter()
-                .any(|a| matches!(a, Atom::LazyRepetition { .. })),
+            has_lazy_rep,
             #[cfg(feature = "perf-counters")]
             perf: PerfCounters::default(),
         }
@@ -2325,6 +2461,11 @@ impl<'a> PortableParser<'a> {
                     if !self.trivia_drained
                         && !self.probe.as_ref().is_some_and(|p| p.early_live)
                         && !eof_dependent
+                        // The session's prefix parse retains successes
+                        // strictly below the boundary only, so an entry
+                        // ending at the input end would be inserted and
+                        // dropped by the post-parse retention (rs#1040).
+                        && !(probe_eof_start.is_some() && result.end_pos == self.input.len())
                     {
                         // Cache successful result with inlined node data
                         let mut entry = CacheEntry::from_node(
@@ -2980,7 +3121,11 @@ impl<'a> PortableParser<'a> {
                 Atom::Constant { value } => {
                     // coradoc-markdown Output parity: empty match that
                     // yields the wire constant.
-                    let node = self.store_constant(value);
+                    let node = if self.value_free {
+                        AstNode::Nil
+                    } else {
+                        self.store_constant(value)
+                    };
                     Ok(AtomResult {
                         value: node,
                         end_pos: pos,
@@ -3202,6 +3347,28 @@ impl<'a> PortableParser<'a> {
     pub(crate) fn disable_arena_rollback(&mut self) {
         self.rollback_on_failure = false;
         self.strict_rollback_on_failure = false;
+    }
+
+    /// Switch to outcome-only derivation (rs#1040). The parser keeps
+    /// every success/failure, end position and probe observation the
+    /// same, but composites return `AstNode::Nil` without storing tag
+    /// arrays, named hashes or capture scopes. Only for pure-combinator
+    /// grammars whose result value the caller ignores (`leaf_certificate`
+    /// in the constrained-decoding session oracle).
+    #[inline]
+    pub(crate) fn set_value_free(&mut self, on: bool) {
+        self.value_free = on;
+    }
+
+    /// Capture-scope push, skipped in value-free mode (the pure
+    /// combinators that enable it carry no capture/state atom).
+    #[inline]
+    fn push_value_scope(&mut self) -> Result<(), ParseError> {
+        if self.value_free {
+            Ok(())
+        } else {
+            self.capture_state.try_push_scope()
+        }
     }
 
     pub(crate) fn take_probe_state(&mut self) -> Option<ProbeState> {
@@ -3662,19 +3829,32 @@ impl<'a> PortableParser<'a> {
         // A failed element discards the captures of every earlier
         // element: the sequence never matched (GH-76 follow-up —
         // capture writes must not leak across failed branches).
-        self.capture_state.try_push_scope()?;
+        if !self.value_free {
+            self.capture_state.try_push_scope()?;
+        }
         let last = atoms.len().saturating_sub(1);
         for (idx, &atom_id) in atoms.iter().enumerate() {
             let result = match self.try_atom_impl(atom_id, current_pos, consume_all && idx == last)
             {
                 Ok(r) => r,
                 Err(e) => {
-                    self.capture_state.pop_scope();
+                    if !self.value_free {
+                        self.capture_state.pop_scope();
+                    }
                     return Err(e);
                 }
             };
-            items.push(result.value);
+            if !self.value_free {
+                items.push(result.value);
+            }
             current_pos = result.end_pos;
+        }
+        if self.value_free {
+            return Ok(AtomResult {
+                value: AstNode::Nil,
+                end_pos: current_pos,
+                capture_state: None,
+            });
         }
         self.capture_state.commit_scope();
 
@@ -3948,10 +4128,14 @@ impl<'a> PortableParser<'a> {
         if self.rollback_on_failure {
             for &atom_id in atoms {
                 let cp = self.arena.checkpoint();
-                self.capture_state.try_push_scope()?;
+                if !self.value_free {
+                    self.capture_state.try_push_scope()?;
+                }
                 match self.try_atom_impl(atom_id, pos, consume_all) {
                     Ok(result) => {
-                        self.capture_state.commit_scope();
+                        if !self.value_free {
+                            self.capture_state.commit_scope();
+                        }
                         return Ok(result);
                     }
                     Err(e)
@@ -3966,12 +4150,16 @@ impl<'a> PortableParser<'a> {
                         // outcome. Propagating keeps the native pass
                         // from silently skipping a custom atom the Ruby
                         // interpreter would evaluate.
-                        self.capture_state.pop_scope();
+                        if !self.value_free {
+                            self.capture_state.pop_scope();
+                        }
                         self.arena.rollback(cp);
                         return Err(e);
                     }
                     Err(_) => {
-                        self.capture_state.pop_scope();
+                        if !self.value_free {
+                            self.capture_state.pop_scope();
+                        }
                         self.arena.rollback(cp);
                     }
                 }
@@ -3983,10 +4171,14 @@ impl<'a> PortableParser<'a> {
         // corruption), but captures made in a failed branch are still
         // discarded — they belong to a branch that never matched.
         for &atom_id in atoms {
-            self.capture_state.try_push_scope()?;
+            if !self.value_free {
+                self.capture_state.try_push_scope()?;
+            }
             match self.try_atom_impl(atom_id, pos, consume_all) {
                 Ok(result) => {
-                    self.capture_state.commit_scope();
+                    if !self.value_free {
+                        self.capture_state.commit_scope();
+                    }
                     return Ok(result);
                 }
                 Err(e)
@@ -3997,11 +4189,15 @@ impl<'a> PortableParser<'a> {
                     ) || (self.compatibility == ParserCompatibility::Parslet
                         && e.is_abort()) =>
                 {
-                    self.capture_state.pop_scope();
+                    if !self.value_free {
+                        self.capture_state.pop_scope();
+                    }
                     return Err(e);
                 }
                 Err(_) => {
-                    self.capture_state.pop_scope();
+                    if !self.value_free {
+                        self.capture_state.pop_scope();
+                    }
                 }
             }
         }
@@ -4137,16 +4333,22 @@ impl<'a> PortableParser<'a> {
         // discards them, and each optional iteration that fails to
         // match discards only its own (the successful prefix keeps
         // its captures — a partial run is a successful repetition).
-        self.capture_state.try_push_scope()?;
+        if !self.value_free {
+            self.capture_state.try_push_scope()?;
+        }
         if let Some(max_count) = max {
             while count < max_count {
-                if let Err(error) = self.capture_state.try_push_scope() {
-                    self.capture_state.pop_scope();
+                if let Err(error) = self.push_value_scope() {
+                    if !self.value_free {
+                        self.capture_state.pop_scope();
+                    }
                     return Err(error);
                 }
                 match self.try_repetition_body(atom_id, current_pos) {
                     Ok(result) => {
-                        self.capture_state.commit_scope();
+                        if !self.value_free {
+                            self.capture_state.commit_scope();
+                        }
                         let progressed = result.end_pos != current_pos;
                         if spine_watched {
                             self.spine_trace
@@ -4166,7 +4368,9 @@ impl<'a> PortableParser<'a> {
                                 }
                             }
                         }
-                        items.push(result.value);
+                        if !self.value_free {
+                            items.push(result.value);
+                        }
                         current_pos = result.end_pos;
                         count += 1;
                         if !progressed {
@@ -4178,12 +4382,16 @@ impl<'a> PortableParser<'a> {
                             || (self.compatibility == ParserCompatibility::Parslet
                                 && error.is_abort()) =>
                     {
-                        self.capture_state.pop_scope();
-                        self.capture_state.pop_scope();
+                        if !self.value_free {
+                            self.capture_state.pop_scope();
+                            self.capture_state.pop_scope();
+                        }
                         return Err(error);
                     }
                     Err(_) => {
-                        self.capture_state.pop_scope();
+                        if !self.value_free {
+                            self.capture_state.pop_scope();
+                        }
                         self.stash_partial(pos, current_pos, &items, tag);
                         break;
                     }
@@ -4191,13 +4399,17 @@ impl<'a> PortableParser<'a> {
             }
         } else {
             loop {
-                if let Err(error) = self.capture_state.try_push_scope() {
-                    self.capture_state.pop_scope();
+                if let Err(error) = self.push_value_scope() {
+                    if !self.value_free {
+                        self.capture_state.pop_scope();
+                    }
                     return Err(error);
                 }
                 match self.try_repetition_body(atom_id, current_pos) {
                     Ok(result) => {
-                        self.capture_state.commit_scope();
+                        if !self.value_free {
+                            self.capture_state.commit_scope();
+                        }
                         // A body match that consumes nothing can never
                         // make progress: stop instead of allocating
                         // forever. Invalid grammars (empty-matchable
@@ -4222,7 +4434,9 @@ impl<'a> PortableParser<'a> {
                                 }
                             }
                         }
-                        items.push(result.value);
+                        if !self.value_free {
+                            items.push(result.value);
+                        }
                         current_pos = result.end_pos;
                         count += 1;
                         if !progressed {
@@ -4234,12 +4448,16 @@ impl<'a> PortableParser<'a> {
                             || (self.compatibility == ParserCompatibility::Parslet
                                 && error.is_abort()) =>
                     {
-                        self.capture_state.pop_scope();
-                        self.capture_state.pop_scope();
+                        if !self.value_free {
+                            self.capture_state.pop_scope();
+                            self.capture_state.pop_scope();
+                        }
                         return Err(error);
                     }
                     Err(_) => {
-                        self.capture_state.pop_scope();
+                        if !self.value_free {
+                            self.capture_state.pop_scope();
+                        }
                         self.stash_partial(pos, current_pos, &items, tag);
                         break;
                     }
@@ -4248,11 +4466,15 @@ impl<'a> PortableParser<'a> {
         }
 
         if count < min {
-            self.capture_state.pop_scope();
+            if !self.value_free {
+                self.capture_state.pop_scope();
+            }
             self.stash_partial(pos, current_pos, &items, tag);
             return Err(ParseError::Failed { position: pos });
         }
-        self.capture_state.commit_scope();
+        if !self.value_free {
+            self.capture_state.commit_scope();
+        }
 
         // consume_all mirrors Repetition#try_general: a repetition that
         // leaves input unparsed fails entirely (so root-level
@@ -4266,6 +4488,13 @@ impl<'a> PortableParser<'a> {
 
         // A PRESENT optional flattens to its value in every context
         // ([:maybe, v] -> v), so only the absent case needs the tag
+        if self.value_free {
+            return Ok(AtomResult {
+                value: AstNode::Nil,
+                end_pos: current_pos,
+                capture_state: None,
+            });
+        }
         if tag == RepetitionTag::Maybe && items.len() == 1 {
             let value = items.pop().unwrap_or(AstNode::Nil);
             return Ok(AtomResult {
@@ -4383,7 +4612,9 @@ impl<'a> PortableParser<'a> {
         if consume_all && actual_end != self.input.len() {
             return Err(ParseError::Failed { position: pos });
         }
-        let value = if tag == RepetitionTag::Maybe {
+        let value = if self.value_free {
+            AstNode::Nil
+        } else if tag == RepetitionTag::Maybe {
             if actual_count == 1 {
                 // Present optional flattens to its value: no tag needed
                 self.arena.input_ref(pos, actual_count)
@@ -4688,6 +4919,13 @@ impl<'a> PortableParser<'a> {
                 return Err(e);
             }
         };
+        if self.value_free {
+            return Ok(AtomResult {
+                value: AstNode::Nil,
+                end_pos: result.end_pos,
+                capture_state: None,
+            });
+        }
         if !self.pending_trivia.is_empty() {
             // take_pending_trivia parity (parsanol-ruby#152): ALL
             // pending units attach to the next successful Named
@@ -4835,6 +5073,13 @@ impl<'a> PortableParser<'a> {
         let pending_snapshot = self.pending_trivia.clone();
         match spec.scan(self.input_bytes, pos) {
             Ok(end) => {
+                if self.value_free {
+                    return Ok(AtomResult {
+                        value: AstNode::Nil,
+                        end_pos: end,
+                        capture_state: None,
+                    });
+                }
                 let value = self.arena.input_ref(pos, end - pos);
                 // The kernel emits the whole-string leaf inside the
                 // capture, bypassing the dispatch tail: record it keyed
