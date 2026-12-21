@@ -1,4 +1,10 @@
-# @parsanol/wasm
+# parsanol/browser (was `@parsanol/wasm`)
+
+The standalone `@parsanol/wasm` npm package is retired: the wasm tier ships
+in the **`parsanol`** npm package (parsanol-ts), whose `parsanol/browser`
+entry is this web build — `initialize` (default export), `PargArtifactJs`,
+`compileSource`, and `PargRuntime`. `parsanol` is the single npm package for
+both the Node runtime and the browser build.
 
 Parsanol PEG parser — WebAssembly bindings (checksummed
 parsanol-tree/v2 artifacts; parse, shape, recovery, bindings,
@@ -7,24 +13,18 @@ schema types).
 ## Browser
 
 ```js
-import init, { PargArtifactJs } from "@parsanol/wasm";
-await init(); // fetches parsanol_bg.wasm next to the module
+import initialize, { PargArtifactJs } from "parsanol/browser";
+await initialize(); // fetches parsanol_bg.wasm next to the module
 const parg = new PargArtifactJs(artifactJson);
 const bound = parg.parseAndBind("identifier", "iso 12345");
 ```
 
 ## Node
 
-The default init fetches relative to the module, which Node's fetch
-does not serve; read the bytes and hand them to `initSync` (plain
-`initSync(bytes)` works but warns as deprecated):
-
 ```js
-import { initSync, PargArtifactJs } from "@parsanol/wasm";
-import { readFileSync } from "node:fs";
-
-initSync({ module: readFileSync("node_modules/@parsanol/wasm/parsanol_bg.wasm") });
-const parg = new PargArtifactJs(artifactJson);
+import { PargRuntime } from "parsanol";
+const rt = PargRuntime.load("identifier", undefined, artifactDir);
+const bound = rt.parseAndBind("iso 12345");
 ```
 
 ## Notes
@@ -35,5 +35,5 @@ const parg = new PargArtifactJs(artifactJson);
 - `parseAndBind` returns `{}` when the entry declares no
   `bindings` block — the parse succeeded, nothing was bound.
 - The async bootstrap is the package DEFAULT export
-  (`__wbg_init(module_or_path?)`); `setPanicHook` installs the panic
+  (`initialize(module_or_path?)`); `setPanicHook` installs the panic
   hook directly and is called by the bootstrap.
