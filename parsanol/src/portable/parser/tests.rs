@@ -1976,6 +1976,130 @@ mod state_tests {
         let mut p = PortableParser::new(&g, "b", &mut arena);
         assert!(p.parse().is_ok());
     }
+
+    // grammars#6 / PR #57: a StateSwitch's arms are resolved by rule NAME,
+    // not a structural child edge, so the dependence closure missed that
+    // the dispatcher can reach a StateSet. A lookahead that evaluates the
+    // dispatcher and rolls its capture state back left a dyn-cache entry
+    // keyed by the pre-write capture signature; the real parse at the same
+    // position replayed the success WITHOUT the arm helper's `set`, leaving
+    // the mode stale and the trailing state check failing.
+    //
+    // Minimal repro: `t = LCB 1*( !( RCB ) piece ) RCB cond`,
+    // `RCB = switch __m { "W" -> rcb_w }`, `rcb_w = ("}") (set __m = "S")`.
+    #[test]
+    fn state_switch_dyn_cache_does_not_skip_arm_state_write() {
+        use crate::portable::grammar::{RepetitionTag, StateConditionArm};
+
+        // "name": arm resolved through the named-atom table (pre-#1001
+        // artifacts); "target": arm resolved through the wire's
+        // arm_targets id; "cond": the conditional-switch variant.
+        for mode in ["name", "target", "cond"] {
+            let mut g = Grammar::new();
+            let init = g.add_atom(Atom::StateSet {
+                slot: "__m".to_string(),
+                value: Some("W".to_string()),
+                expr: None,
+            });
+            let lcb = g.add_atom(Atom::Str {
+                pattern: "{".to_string(),
+            });
+            // rcb_w = ("}") (set __m = "S")
+            let close = g.add_atom(Atom::Str {
+                pattern: "}".to_string(),
+            });
+            let set_s = g.add_atom(Atom::StateSet {
+                slot: "__m".to_string(),
+                value: Some("S".to_string()),
+                expr: None,
+            });
+            let rcb_w_seq = g.add_atom(Atom::Sequence {
+                atoms: vec![close, set_s],
+            });
+            // RCB = switch __m { "W" -> rcb_w }
+            let switch = match mode {
+                "target" => g.add_atom(Atom::StateSwitch {
+                    slot: "__m".to_string(),
+                    arms: [("W".to_string(), "rcb_w".to_string())]
+                        .into_iter()
+                        .collect(),
+                    default: None,
+                    arm_targets: [("rcb_w".to_string(), rcb_w_seq)].into_iter().collect(),
+                    default_target: None,
+                }),
+                "cond" => {
+                    let _named = g.add_atom(Atom::Named {
+                        name: "rcb_w".to_string(),
+                        atom: rcb_w_seq,
+                    });
+                    g.add_atom(Atom::StateSwitchCond {
+                        slot: "__m".to_string(),
+                        key: None,
+                        arms: vec![StateConditionArm {
+                            op: "eq".to_string(),
+                            text: Some("W".to_string()),
+                            rule: "rcb_w".to_string(),
+                            ..Default::default()
+                        }],
+                        default: None,
+                        default_target: None,
+                    })
+                }
+                _ => {
+                    let _named = g.add_atom(Atom::Named {
+                        name: "rcb_w".to_string(),
+                        atom: rcb_w_seq,
+                    });
+                    g.add_atom(Atom::StateSwitch {
+                        slot: "__m".to_string(),
+                        arms: [("W".to_string(), "rcb_w".to_string())]
+                            .into_iter()
+                            .collect(),
+                        default: None,
+                        arm_targets: Default::default(),
+                        default_target: None,
+                    })
+                }
+            };
+            let rcb = g.add_atom(Atom::Named {
+                name: "RCB".to_string(),
+                atom: switch,
+            });
+            // 1*( !( RCB ) piece )
+            let lookahead = g.add_atom(Atom::Lookahead {
+                atom: rcb,
+                positive: false,
+            });
+            let piece = g.add_atom(Atom::Str {
+                pattern: "x".to_string(),
+            });
+            let body = g.add_atom(Atom::Sequence {
+                atoms: vec![lookahead, piece],
+            });
+            let rep = g.add_atom(Atom::Repetition {
+                atom: body,
+                min: 0,
+                max: None,
+                tag: RepetitionTag::Repetition,
+            });
+            // cond = (state __m == "S")
+            let cond = g.add_atom(Atom::StateEq {
+                slot: "__m".to_string(),
+                value: "S".to_string(),
+            });
+            let root = g.add_atom(Atom::Sequence {
+                atoms: vec![init, lcb, rep, rcb, cond],
+            });
+            g.root = root;
+
+            let mut arena = AstArena::new();
+            let mut p = PortableParser::new(&g, "{x}", &mut arena);
+            assert!(
+                p.parse().is_ok(),
+                "{mode}: the real close must run the arm helper's set after the lookahead rolls back"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
