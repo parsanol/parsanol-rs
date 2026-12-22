@@ -4,7 +4,7 @@
  "wasm": "1.8.190",
  "npm": "1.8.190",
  "rubygems": "1.8.19.0",
- "pypi": "1.8.19.0",
+ "pypi": "1.8.19.1",
  "released_at": "2026-12-21T09:42:50Z",
- "_comment": "The 1.8.19 train: parsanol-rs#1046 (#1037: monotonic arena generation across nested rollbacks - the incremental first parse equals a fresh parse), #1041 (O(1) byte-transition lookup and a state cap in the loop-DFA determinizer), #1051 (#1040: constrained-decoding value-free session parse + construction diet), #1052 (incremental keystroke-step diet). Ruby 1.8.19.0 (ruby#678), PyPI 1.8.19.0 (py#147), npm 1.8.190 (ts#169; the wasm tier ships in parsanol/browser - @parsanol/wasm retired by parsanol-ts#166, so the wasm field now names the parsanol npm package version)."
+ "_comment": "The 1.8.19 train: parsanol-rs#1046 (#1037: monotonic arena generation across nested rollbacks - the incremental first parse equals a fresh parse), #1041 (O(1) byte-transition lookup and a state cap in the loop-DFA determinizer), #1051 (#1040: constrained-decoding value-free session parse + construction diet), #1052 (incremental keystroke-step diet). Ruby 1.8.19.0 (ruby#678), PyPI 1.8.19.0 (py#147), runtime revision 1.8.19.1 (py#149/#150: the semalume-matching 14-wheel matrix - manylinux2014 x6 incl. i686/armv7l, musllinux_1_2 x4 incl. x86_64/i686, macOS universal2, win32/amd64/arm64), npm 1.8.190 (ts#169; the wasm tier ships in parsanol/browser - @parsanol/wasm retired by parsanol-ts#166, so the wasm field now names the parsanol npm package version)."
 }
