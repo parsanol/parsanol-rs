@@ -26,8 +26,9 @@ pub struct ParserAnalysis {
     /// A pure terminal (literal, or regex on the direct class path)
     /// Strict mode evaluates without the memo.
     pub terminal_direct: Arc<Vec<bool>>,
-    /// StateSet writers and ancestors: dyn-cache replay re-derives the
-    /// value but skips the slot write, so these bypass the dyn cache.
+    /// StateSet writers and ancestors (including state-switch dispatchers
+    /// whose arms reach one): dyn-cache replay re-derives the value but
+    /// skips the slot write, so these bypass the dyn cache.
     pub state_write_dependent: Arc<Vec<bool>>,
     /// Capture writers and ancestors whose writes escape their boundary;
     /// scope/lookahead isolate the propagation.
@@ -38,6 +39,7 @@ pub struct ParserAnalysis {
 
 fn dependence_closure_until(
     grammar: &Grammar,
+    named_atoms: &HashMap<String, usize>,
     is_seed: impl Fn(&Atom) -> bool,
     is_barrier: impl Fn(&Atom) -> bool,
 ) -> Vec<bool> {
@@ -75,6 +77,61 @@ fn dependence_closure_until(
             } => children.push(*expr),
             _ => {}
         }
+        // State switches resolve their arms by rule NAME (or a resolved
+        // target id) — there is no structural child edge from the
+        // dispatcher to the arm body. Link the same targets the parser's
+        // dispatch resolves (grammars#6): a state writer reachable only
+        // through a switch arm must mark the dispatcher and its ancestors
+        // state-write-dependent, or a dyn-cache replay replays the
+        // dispatcher's success without running the arm's `set`.
+        match atom {
+            Atom::StateSwitch {
+                arms,
+                default,
+                arm_targets,
+                default_target,
+                ..
+            } => {
+                for rule in arms.values() {
+                    if let Some(&target) = arm_targets.get(rule) {
+                        children.push(target);
+                    } else if let Some(&idx) = named_atoms.get(rule) {
+                        children.push(idx);
+                    }
+                }
+                if let Some(rule) = default {
+                    if let Some(target) = default_target {
+                        children.push(*target);
+                    } else if let Some(&target) = arm_targets.get(rule) {
+                        children.push(target);
+                    } else if let Some(&idx) = named_atoms.get(rule) {
+                        children.push(idx);
+                    }
+                }
+            }
+            Atom::StateSwitchCond {
+                arms,
+                default,
+                default_target,
+                ..
+            } => {
+                for arm in arms {
+                    if let Some(target) = arm.target {
+                        children.push(target);
+                    } else if let Some(&idx) = named_atoms.get(&arm.rule) {
+                        children.push(idx);
+                    }
+                }
+                if let Some(rule) = default {
+                    if let Some(target) = default_target {
+                        children.push(*target);
+                    } else if let Some(&idx) = named_atoms.get(rule) {
+                        children.push(idx);
+                    }
+                }
+            }
+            _ => {}
+        }
         for c in children {
             if c < n {
                 parents[c].push(i);
@@ -103,8 +160,21 @@ impl ParserAnalysis {
     /// Compute all five analyses over a grammar. O(atoms); the result
     /// is deterministic and shareable.
     pub fn compute(grammar: &Grammar) -> Self {
+        // Rule-name → Named-atom index for StateSwitch dispatch: the wire
+        // inlines rule bodies, so a rule name resolves to the Named atom
+        // that carries it (first occurrence wins — inlined copies are
+        // equivalent). #1001: newer artifacts also carry the resolved
+        // target atom ids on the StateSwitch itself; this map stays as
+        // the fallback for artifacts that predate those fields.
+        let mut named_atoms = HashMap::new();
+        for (i, atom) in grammar.atoms.iter().enumerate() {
+            if let Atom::Named { name, .. } = atom {
+                named_atoms.entry(name.clone()).or_insert(i);
+            }
+        }
         let dynamic_dependent = dependence_closure_until(
             grammar,
+            &named_atoms,
             |a| {
                 matches!(
                     a,
@@ -132,6 +202,7 @@ impl ParserAnalysis {
         // reader sees a stale slot. These atoms bypass the dyn cache.
         let state_write_dependent = dependence_closure_until(
             grammar,
+            &named_atoms,
             |a| {
                 matches!(
                     a,
@@ -155,6 +226,7 @@ impl ParserAnalysis {
         // remain eligible for memoization themselves.
         let capture_write_dependent = dependence_closure_until(
             grammar,
+            &named_atoms,
             |a| matches!(a, Atom::Capture { .. }),
             |a| matches!(a, Atom::Scope { .. } | Atom::Lookahead { .. }),
         );
@@ -170,18 +242,6 @@ impl ParserAnalysis {
                 _ => false,
             })
             .collect();
-        // Rule-name → Named-atom index for StateSwitch dispatch: the wire
-        // inlines rule bodies, so a rule name resolves to the Named atom
-        // that carries it (first occurrence wins — inlined copies are
-        // equivalent). #1001: newer artifacts also carry the resolved
-        // target atom ids on the StateSwitch itself; this map stays as
-        // the fallback for artifacts that predate those fields.
-        let mut named_atoms = HashMap::new();
-        for (i, atom) in grammar.atoms.iter().enumerate() {
-            if let Atom::Named { name, .. } = atom {
-                named_atoms.entry(name.clone()).or_insert(i);
-            }
-        }
         Self {
             dynamic_dependent: Arc::new(dynamic_dependent),
             terminal_direct: Arc::new(terminal_direct),
