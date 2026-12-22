@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Release v1.8.20 ([#1057](https://github.com/parsanol/parsanol-rs/pull/1057))
 - Structured parse diagnostics, rule paths, and cross-runtime parity ([#1010](https://github.com/parsanol/parsanol-rs/pull/1010)) ([#1023](https://github.com/parsanol/parsanol-rs/pull/1023))
 - The LSP consumes the recovery envelope (R3): the tree preview renders the recovered partial and diagnostics carry the coverage
 - Release v1.5.13
