@@ -1,5 +1,11 @@
 # Migration Guide: 0.1.6 to 0.2.0
 
+> **Historical (2026-12-23).** This guide covers the 0.1.6 → 0.2.0 break
+> only; the current engine line is 1.8.x. Its FFI module names still
+> exist (`parsanol::portable::backend::{PackratBackend, BytecodeBackend}`
+> and the `Backend` enum are unchanged). For the current surface see
+> `README.md` and `docs/QUICKSTART.md`.
+
 Version 0.2.0 includes breaking changes to the FFI module organization and removes deprecated components. This guide helps you migrate your code.
 
 ## Summary of Changes
