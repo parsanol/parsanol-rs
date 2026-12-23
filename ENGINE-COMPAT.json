@@ -1,10 +1,10 @@
 {
- "engine_commit": "08fee51c74823681e00c32898be3d25fabf5050a",
- "crates": "1.8.19",
- "wasm": "1.8.190",
- "npm": "1.8.190",
- "rubygems": "1.8.19.0",
- "pypi": "1.8.19.1",
- "released_at": "2026-12-21T09:42:50Z",
- "_comment": "The 1.8.19 train: parsanol-rs#1046 (#1037: monotonic arena generation across nested rollbacks - the incremental first parse equals a fresh parse), #1041 (O(1) byte-transition lookup and a state cap in the loop-DFA determinizer), #1051 (#1040: constrained-decoding value-free session parse + construction diet), #1052 (incremental keystroke-step diet). Ruby 1.8.19.0 (ruby#678), PyPI 1.8.19.0 (py#147), runtime revision 1.8.19.1 (py#149/#150: the semalume-matching 14-wheel matrix - manylinux2014 x6 incl. i686/armv7l, musllinux_1_2 x4 incl. x86_64/i686, macOS universal2, win32/amd64/arm64), npm 1.8.190 (ts#169; the wasm tier ships in parsanol/browser - @parsanol/wasm retired by parsanol-ts#166, so the wasm field now names the parsanol npm package version)."
+ "engine_commit": "bc29ec68ca4b729d87e3c64ec887cc933eeab0f2",
+ "crates": "1.8.20",
+ "wasm": "1.8.200",
+ "npm": "1.8.200",
+ "rubygems": "1.8.20.7",
+ "pypi": "1.8.20.0",
+ "released_at": "2026-12-22T07:11:02Z",
+ "_comment": "The 1.8.20 train: parsanol-rs#1056 (StateSwitch dyn-cache fix: StateSwitch/StateSwitchCond resolve arms by rule name or resolved target id rather than a structural child edge, so the dependence closure missed that a dispatcher can reach a StateSet; a lookahead or backtracked re-parse that evaluated the dispatcher and rolled its capture state back left a dyn-cache entry keyed by the pre-write capture signature, and the real parse replayed the success without the arm helper's state write. Dispatch targets are now linked into the closure's child edges, so state writers reachable through a switch arm mark the dispatcher and its ancestors state-write-dependent). Ruby 1.8.20.0 (ruby#680), npm 1.8.200 (ts#170; the wasm tier ships in parsanol/browser - @parsanol/wasm retired by parsanol-ts#166, so the wasm field now names the parsanol npm package version), PyPI 1.8.20.0 (py#153). Runtime revisions 1.8.20.5/.6/.7 (ruby#693/#697: Ruby 4.1 precompiled platform gems via the rbsys docker-rake-compiler-dock-1.13 image + RUBY_CC_VERSION, and the rb-sys abec4877 Ruby 4.1 fix; 1.8.20.7 adds the ruby#699/#691/#700 Ractor-safety fixes). Caveat (ruby#701): the 4.1 binaries built in 1.8.20.5-.7 embed 4.1.0-preview1 and do not load on 4.1.0-preview2 (preview ABI change); to be rebuilt against preview2 or dropped."
 }
