@@ -497,7 +497,9 @@ jobs:
   engine-compat:
     # ruby#421: the manifest must match what the registries actually
     # serve -- a train that rides without updating ENGINE-COMPAT.json
-    # fails here, and the weekly run catches registry-side drift.
+    # fails here. The Release workflow publishes AFTER this push-triggered
+    # run, so the weekly engine-compat.yml workflow catches the
+    # registry-side drift (rs#1059).
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
