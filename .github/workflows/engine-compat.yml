@@ -1,0 +1,33 @@
+name: Engine compat
+
+# rs#1059: the drift gate that ci.yml runs on push to main (`engine-compat`)
+# only sees the registry state at push time -- the Release workflow
+# publishes the crates after that push-triggered CI has already finished,
+# so a freshly published train is never checked until the next push. This
+# workflow runs the same check after the Release workflow completes (the
+# publish has happened by then), on a weekly schedule (the "weekly run"
+# the ci.yml comment promised) and on demand.
+
+on:
+  schedule:
+    - cron: "0 5 * * 1" # Mondays 05:00 UTC
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  engine-compat:
+    name: Engine compat
+    # workflow_run fires for failed/cancelled Release runs too; only check
+    # a train the Release workflow actually completed.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/check_engine_compat.py
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
