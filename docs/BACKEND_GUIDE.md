@@ -1,5 +1,12 @@
 # Backend Selection Guide
 
+> **Note (2026-12-23).** This guide covers the library API's two parsing
+> backends (packrat and the bytecode VM). On the PARG artifact lane the
+> backend is an engine fact, not a user choice: a compiled artifact's
+> entries run on the VM while the packrat interpreter stays the reference
+> semantics path — both byte-identical. See `docs/BENCHMARKS.md` and the
+> website's Parsing Backends page for the artifact-lane numbers.
+
 This guide helps you choose the best parsing backend for your grammar.
 
 ## Quick Reference

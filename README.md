@@ -1,11 +1,24 @@
 # Parsanol-rs
 
-A high-performance PEG (Parsing Expression Grammar) parser library for Rust with packrat memoization and arena allocation.
+A high-performance PEG (Parsing Expression Grammar) parser library for Rust with packrat memoization and arena allocation — and the Rust runtime of **PARG**: one grammar, compiled to a checksummed portable artifact, parsed byte-identically on every runtime.
 
 [![Crates.io](https://img.shields.io/crates/v/parsanol.svg)](https://crates.io/crates/parsanol)
 [![Documentation](https://docs.rs/parsanol/badge.svg)](https://docs.rs/parsanol)
 [![License](https://img.shields.io/github/license/parsanol/parsanol-rs.svg)](https://github.com/parsanol/parsanol-rs/blob/main/LICENSE)
 [![CI](https://github.com/parsanol/parsanol-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/parsanol/parsanol-rs/actions/workflows/ci.yml)
+
+## PARG and the runtimes
+
+[PARG](https://www.parsanol.org/parg) is Parsanol's grammar language and artifact format: write a grammar once, compile it to a sealed `parsanol-tree/v2` envelope, and parse it identically from Rust, Ruby, Python, TypeScript and wasm. The Rust runtime is this crate (`parsanol`, plus `parsanol-derive` and the `parsanol-lsp` language server); the sibling runtimes are:
+
+| runtime | install |
+|---|---|
+| Ruby | `gem install parsanol` |
+| Python | `pip install parsanol` |
+| TypeScript + wasm | `npm install parsanol` |
+| Rust | `cargo add parsanol` |
+
+The PEG combinator API documented below is the Rust-side grammar DSL and engine.
 
 ## Purpose
 

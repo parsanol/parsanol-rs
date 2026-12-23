@@ -344,6 +344,15 @@ packed `0.5 ms + 0.002 ms/KB` (enforced by
 criterion bench `benches/artifact-load.rs`). Receipt:
 [the artifact-metadata receipt](../benchmarks/sota/results/2026-12-18-artifact-metadata-load.md).
 
+### More receipts (2026-12-16 .. 2026-12-21)
+
+These rounds landed on the 1.8.19/1.8.20 line without a section above; the files carry the measurements:
+
+- [2026-12-16-boundary-edit-fast-path.md](../benchmarks/sota/results/2026-12-16-boundary-edit-fast-path.md) — the item-level splice for boundary edits (200/200 trace steps on the fast path).
+- [2026-12-18-benchmark-receipts.md](../benchmarks/sota/results/2026-12-18-benchmark-receipts.md) — the load/parse/incremental/recovery budget receipt (parsanol 1.8.14).
+- [2026-12-21-constrain-mask-value-free.md](../benchmarks/sota/results/2026-12-21-constrain-mask-value-free.md) — the value-free constrained-decoding session parse and construction diet (rs#1040).
+- [2026-12-21-keystroke-diet.md](../benchmarks/sota/results/2026-12-21-keystroke-diet.md) — the incremental keystroke-step diet (#1052).
+
 ## Reproducing
 
 See [`benchmarks/sota/README.md`](../benchmarks/sota/README.md) — one
