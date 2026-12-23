@@ -1,5 +1,14 @@
 # Parsanol-rs Architecture
 
+> **Status (2026-12-23): legacy view.** This document describes the pre-PARG
+> core library (the `Grammar` / `Backend` / `Streaming` / `Incremental` /
+> `Transform` DSL layers). The PARG surface — the portable grammar, the
+> checksummed artifact envelope, the bytecode VM state atoms, the wasm
+> runtime, and the four runtimes — is documented in
+> [PARSANOL-SHAPE-v2.md](PARSANOL-SHAPE-v2.md), [BENCHMARKS.md](BENCHMARKS.md)
+> and the website (parsanol.github.io/parg). Re-baselining this document is
+> tracked in parsanol-rs#1062.
+
 This document provides a comprehensive overview of the Parsanol-rs architecture,
 including component diagrams, data flow, and extension points.
 
