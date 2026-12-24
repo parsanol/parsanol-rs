@@ -109,6 +109,7 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- README leads with PARG + the four runtimes; ARCHITECTURE marked legacy; missing receipts listed ([#1062](https://github.com/parsanol/parsanol-rs/pull/1062))
 - Link state-switch arms into the dependence graph ([#1056](https://github.com/parsanol/parsanol-rs/pull/1056))
 - Monotonic arena generation across nested rollbacks ([#1037](https://github.com/parsanol/parsanol-rs/pull/1037)) ([#1046](https://github.com/parsanol/parsanol-rs/pull/1046))
 - O(1) byte-transition lookup and a state cap in the loop-DFA determinizer ([#1041](https://github.com/parsanol/parsanol-rs/pull/1041))
