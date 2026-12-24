@@ -1,10 +1,10 @@
 {
- "engine_commit": "bc29ec68ca4b729d87e3c64ec887cc933eeab0f2",
- "crates": "1.8.20",
- "wasm": "1.8.200",
- "npm": "1.8.200",
- "rubygems": "1.8.20.8",
- "pypi": "1.8.20.0",
- "released_at": "2026-12-22T07:11:02Z",
- "_comment": "The 1.8.20 train: parsanol-rs#1056 (StateSwitch dyn-cache fix: StateSwitch/StateSwitchCond resolve arms by rule name or resolved target id rather than a structural child edge, so the dependence closure missed that a dispatcher can reach a StateSet; a lookahead or backtracked re-parse that evaluated the dispatcher and rolled its capture state back left a dyn-cache entry keyed by the pre-write capture signature, and the real parse replayed the success without the arm helper's state write. Dispatch targets are now linked into the closure's child edges, so state writers reachable through a switch arm mark the dispatcher and its ancestors state-write-dependent). Ruby 1.8.20.0 (ruby#680), npm 1.8.200 (ts#170; the wasm tier ships in parsanol/browser - @parsanol/wasm retired by parsanol-ts#166, so the wasm field now names the parsanol npm package version), PyPI 1.8.20.0 (py#153; 1.8.20.0 also carries py#159: the Python 3.15 _json scanner context array_hook). Runtime revisions 1.8.20.5/.6/.7 (ruby#693/#697: Ruby 4.1 precompiled platform gems via the rbsys docker-rake-compiler-dock-1.13 image + RUBY_CC_VERSION, and the rb-sys abec4877 Ruby 4.1 fix; 1.8.20.7 adds the ruby#699/#691/#700 Ractor-safety fixes) and 1.8.20.8 (ruby#706/#707: the 4.1 preview1-ABI binary withheld, the 4.1 ABI smoke job, the FFI dynamic-atom error, the Context architecture - Parsanol::Context, global read-only shared, Context per Ractor/Fiber - the Windows Ractor DSL gate, and the README Context section). Caveat (ruby#701, addressed in 1.8.20.8): the 4.1 binaries built in 1.8.20.5-.7 embed 4.1.0-preview1 and do not load on 4.1.0-preview2 (preview ABI change); 1.8.20.8 withholds the 4.1 binary until a preview2-ABI build exists."
+ "engine_commit": "fe31c03c47d4e9f36bc2f05e3c9c81a6888714f9",
+ "crates": "1.8.21",
+ "wasm": "1.8.210",
+ "npm": "1.8.210",
+ "rubygems": "1.8.21.0",
+ "pypi": "1.8.21.0",
+ "released_at": "2026-12-24T03:37:44Z",
+ "_comment": "The 1.8.21 train (rs#1066): no engine code change since 1.8.20 - the release carries the train housekeeping only. Ruby 1.8.21.0 (ruby#716): the Opal support removed (ruby#713), the glibc Linux platform gems renamed -linux-gnu (ruby#711, fixes ruby#710: a bare -linux gem also matches a musl host, so Alpine resolved the glibc build; 1.8.20.9 was the same -gnu platform change as a 1.8.20.x revision). npm 1.8.210 (ts#171; both wasm tiers rebuilt from the release commit; the wasm field names the parsanol npm package version, per the ts#166 retirement of @parsanol/wasm). PyPI 1.8.21.0 (py#160)."
 }
