@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.21] - 2026-12-24
+
 ### Other
 
 - Bump the production-dependencies group across 1 directory with 2 updates ([#117](https://github.com/parsanol/parsanol-rs/pull/117)) by @[object]

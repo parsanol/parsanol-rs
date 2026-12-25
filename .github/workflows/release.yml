@@ -32,6 +32,11 @@ concurrency:
   group: release-plz
   cancel-in-progress: false
 
+# Merge the release PR with squash or rebase, never a merge commit: a
+# merge commit stays outside the tag release-plz puts on the release
+# commit, so the next run sees an unreleased commit and proposes the same
+# version again (#227, #1061). The Auto Merge workflow already squashes.
+
 jobs:
   release-plz:
     name: Release-plz

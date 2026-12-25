@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+## [1.8.21] - 2026-12-24
+
 - README leads with PARG + the four runtimes; ARCHITECTURE marked legacy; missing receipts listed ([#1062](https://github.com/parsanol/parsanol-rs/pull/1062))
 - Link state-switch arms into the dependence graph ([#1056](https://github.com/parsanol/parsanol-rs/pull/1056))
 - Monotonic arena generation across nested rollbacks ([#1037](https://github.com/parsanol/parsanol-rs/pull/1037)) ([#1046](https://github.com/parsanol/parsanol-rs/pull/1046))
@@ -203,7 +205,6 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 - Typos — the best candidate's anchor flag
 - The nesting walk's depth on a recursive fixture (#796 slice 5)
 - The nesting walk — the deep candidate at the deepest nesting (#796 slice 5)
-- Rustfmt
 - The token-width splice — one leaf re-lexed, the member never re-derived (#796 slices 3+4)
 - The straddling-leaf detection — the token-width splice's plan-time lookup (#796 slice 2)
 - The leaf-recording surface — the token-width splice's data channel (#796 slice 1)
@@ -279,8 +280,6 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 - Release v1.5.13
 - Validate JavaScript budgets before integer conversion
 - Expose a bounded per-call depth budget for WASM artifact parsing
-- Validate JavaScript budgets before integer conversion
-- Expose a bounded per-call depth budget for WASM artifact parsing
 - The mask FFI: the constrained-decoding surface crosses the C ABI (rs#530)
 - Re-pin the export-parity fixture to the re-baked corpus
 - Cargo fmt
@@ -292,11 +291,6 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 - The mask emitter: the llguidance wire, the sampler-gated loops, and the relaxed recovery ([#579](https://github.com/parsanol/parsanol-rs/pull/579))
 - The README: the language server and the constrained decoding
 - Release v1.5.7
-- Release v1.5.7
-- The CI gates: the reserved FFI fn allowed, the unused workspace deps dropped
-- The constrained-decoding oracle: the token-mask sets + the state tracker (rs#530 engine side)
-- The ASCII guard binds only the range end
-- The scan instructions stop taxing the hot dispatch: guard + out-of-line dispatch
 - The CI gates: the reserved FFI fn allowed, the unused workspace deps dropped
 - The constrained-decoding oracle: the token-mask sets + the state tracker (rs#530 engine side)
 - The ASCII guard binds only the range end
@@ -311,23 +305,6 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 - CI hygiene on the window commits: the spell-check reword, identity-op
 - Borrow arena pool items element-wise (array_item, hash_item)
 - Bound the memo to a working window: the recycle keeps the newest half
-- Release v1.5.4
-- The persisted chain: bounds without a per-keystroke drain (rs#542 slice 2b)
-- Close the entries field (no consumer remains)
-- The anchor-byte drain scan + the visibility the splice substrate needs
-- The path splice engages: the tag-slot tree model (rs#542 slice 2b)
-- Rename the nav siblings field so the typos gate passes
-- The path-splice execution scaffold (rs#542 slice 2b) + the atom-to-tree finding
-- The remaining substrate lints
-- Silence the substrate's dead-code lint pending the splice consumer
-- The spine module: the shared list-structure discovery with its structural path
-- The post-parse window: fresh suffix entries survive (rs#542 slice 2a)
-- The suffix shift: memo-window retention across scattered edits (rs#542 slice 1)
-- Fix the parked-wire spec and the changelog spell gate
-- The recovery suffix replay: 14.7% to 92.6% suffix (rs#539 layer 2)
-- Merge pull request #546 from parsanol/fix/legacy-source-identity-current-sdk-20261116
-- Add explicit deepest failure reporting without changing defaults
-- Preserve source rule identity for Parslet compatibility
 - The persisted chain: bounds without a per-keystroke drain (rs#542 slice 2b)
 - Close the entries field (no consumer remains)
 - The anchor-byte drain scan + the visibility the splice substrate needs
@@ -351,7 +328,6 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 - Determinism dispatch round: singleton-class decode, folded-literal first sets, the repetition cost gate (rs#533 TODO.perf/11)
 - VM-local regex predecode + the exact deferred-bookkeeping spec
 - Keep the public API surface: deferred buffer on the VM, tracker untouched
-- Rustfmt
 - VM hot-path round: deferred diagnostics, periodic timeout, Arc regex caches
 - Release v1.5.0
 - Align the internal parsanol-derive requirement to 1.5.0
@@ -360,9 +336,6 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 - Pending diagnostics: the rs#498 v2 surface with hash-first label storage
 - Release v0.20.23 ([#510](https://github.com/parsanol/parsanol-rs/pull/510))
 - The pure-class regex fast path and the clone-free fetch (rs#507) ([#512](https://github.com/parsanol/parsanol-rs/pull/512))
-- Strip the @[object] attributions from the changelog ([#513](https://github.com/parsanol/parsanol-rs/pull/513))
-- Fix the changelog template and curate the 0.20.x sections ([#511](https://github.com/parsanol/parsanol-rs/pull/511))
-- Release v0.20.22
 - Strip the @[object] attributions from the changelog ([#513](https://github.com/parsanol/parsanol-rs/pull/513))
 - Fix the changelog template and curate the 0.20.x sections ([#511](https://github.com/parsanol/parsanol-rs/pull/511))
 - Release v0.20.22
@@ -375,9 +348,6 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ### Other
 
-- Hash-shadow dedup on the deepest failure labels (rs#498 round 1) ([#507](https://github.com/parsanol/parsanol-rs/pull/507))
-- Eval loop: cut the per-parse fixed cost (setup/eval on tiny inputs) ([#492](https://github.com/parsanol/parsanol-rs/pull/492))
-- Release v0.20.21 ([#504](https://github.com/parsanol/parsanol-rs/pull/504))
 
 ### Other
 
@@ -386,7 +356,6 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ### Other
 
-- The express-grammar repro gates (the VM short-parse, packaged) ([#500](https://github.com/parsanol/parsanol-rs/pull/500))
 
 ### Other
 
@@ -397,7 +366,6 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 ### Other
 
 - Rs#459 slice 2: the segment->generator lowering, exposed on every tier
-- Cache the per-parse fixed work: decoded entries and grammar analyses (rs#486)
 - Cache the per-parse fixed work: decoded entries and grammar analyses (rs#486)
 - :negate: iterator form (stable 1.100 clippy needless_range_loop)
 - The iso render expectation follows the #116 spec fix
@@ -477,7 +445,6 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ### Other
 
-- Release v0.20.3
 - The byte-checksum tier + the canonical exclusion
 - Share cached legacy diagnostic snapshots
 - Move legacy diagnostics into empty application frames
@@ -485,10 +452,6 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ### Other
 
-- The byte-checksum tier + the canonical exclusion
-- Share cached legacy diagnostic snapshots
-- Move legacy diagnostics into empty application frames
-- Batch legacy failure-label merges without changing diagnostic order
 
 ### Other
 
@@ -530,8 +493,6 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ### Other
 
-- A zero-instance array binds nothing (rs#370) ([#371](https://github.com/parsanol/parsanol-rs/pull/371))
-- Remove the mode grammar-header keyword (owner ruling 2026-10-31)
 
 ### Other
 
@@ -572,12 +533,10 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ### Other
 
-- Release v0.19.10
 - Reapply capture writes when packrat branches are retried
 
 ### Other
 
-- Reapply capture writes when packrat branches are retried
 
 ### Other
 
@@ -603,7 +562,6 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ### Other
 
-- Fmt
 - The emission stamp: envelopes declare the capture-emission level (ruby#353)
 - Whitespace-glue rules are exempt from the v2 wrap (ruby#352)
 
@@ -635,7 +593,6 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 - Keep the slice-4b API surface (semver), merge returns the docs map
 - PARG frontend slice 4c: lint output + envelope parity (rs#298)
 - Keep atomic rules out of the public Document (semver-clean)
-- Cargo fmt
 - PARG frontend slice 4b: trivia injection, leftrec tiers, imports (rs#298)
 
 ### Other
@@ -661,12 +618,10 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ### Other
 
-- Release v0.18.19
 - C ABI: recovery export, artifact-first dispatch, and the parsanol.h header for C/C++
 
 ### Other
 
-- C ABI: recovery export, artifact-first dispatch, and the parsanol.h header for C/C++
 
 ### Other
 
@@ -737,12 +692,10 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ### Other
 
-- Release v0.18.4
 - Pin the wire-atom vocabulary as a contract test
 
 ### Other
 
-- Pin the wire-atom vocabulary as a contract test
 
 ### Other
 
@@ -808,14 +761,11 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ### Other
 
-- Release v0.11.0
 - Cargo fmt the state-atom round
 - Runtime-state and custom-ref atom variants ([#129](https://github.com/parsanol/parsanol-rs/pull/129))
 
 ### Other
 
-- Cargo fmt the state-atom round
-- Runtime-state and custom-ref atom variants ([#129](https://github.com/parsanol/parsanol-rs/pull/129))
 
 ### Other
 
@@ -824,7 +774,6 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ### Other
 
-- Cargo fmt
 - Fast path for general character-class Re atoms
 
 ### Fixed
@@ -868,7 +817,6 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ### Other
 
-- Cargo fmt
 - Record fresh dispatch profile — JIT revisit condition not met (TODO.perf/3)
 - Incremental retained-tree foundation; two cache-retention bug fixes (TODO.perf/9)
 
@@ -898,7 +846,6 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ### Added
 
-- Binary-safe parsanol_c_parse_len — explicit-length input
 
 ### Other
 
@@ -939,20 +886,15 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 - Release v0.8.0
 - Capture-state example uses the span accessor (doc-test)
-- Rustfmt
 
 ### Added
 
-- Capture writes across the bridge, dispatch caching, dynamic incremental sessions (parsanol-ruby#80)
 
 ### Fixed
 
-- Unwrap the [atom, captures] pair before fragment resolution
 
 ### Other
 
-- Capture-state example uses the span accessor (doc-test)
-- Rustfmt
 
 ### Fixed
 
