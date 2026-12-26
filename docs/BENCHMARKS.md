@@ -37,15 +37,15 @@ Every row below cites its dated receipt.
 - **The honesty clause.** Losses publish with the same prominence as
   wins, with the profile of where the bytes go.
 
-## Raw parse throughput — JSON corpus (447,801 B, 2026-12-14)
+## Raw parse throughput — JSON corpus (447,801 B, 2026-12-26)
 
 | engine | µs/byte | vs parsanol VM |
 |---|---|---|
-| **parsanol 1.8.6 VM (rust)** | **0.020** | 1.0× |
+| **parsanol 1.8.24 VM (rust)** | **0.020** | 1.0× |
 | tree-sitter 0.25 (rust binding, C automaton) | 0.032 | 1.6× slower |
-| parsanol 1.8.6 interpreter (rust) | 0.502 | 25× slower |
-| Lark 1.x LALR (python) | 3.528 | 178× slower |
-| ANTLR 4.13.2 (python3 target) | 1.860 | 91× slower |
+| **parsanol 1.8.24 interpreter (rust, compiled front door)** | **0.023** | 1.15× slower |
+| Lark 1.x LALR (python) | 3.528 | 176× slower |
+| ANTLR 4.13.2 (python3 target) | 1.860 | 93× slower |
 
 The reversal. The first receipt of this corpus (2026-11-15, parsanol
 1.5.1) read the VM at 1.073 µs/B — **37× behind** tree-sitter's 0.029.
@@ -57,16 +57,31 @@ tag-cache rounds, and the LR lane with the shift-preference default.
 Every step interleaved-A/B'd with byte-identical trees. tree-sitter
 itself measured 0.029 → 0.032 across the same period — within its own
 noise; the reversal is parsanol's engine work, not the competitor's
-regression. The interpreter (the tree-walker tier) reads 0.502 — the
-VM beats it on this corpus since the LR/shape rounds.
+regression.
+
+The interpreter row (the tree-walker tier) is **0.023 µs/B** since
+1.8.24's compiled front door ([the front-door
+receipt](../benchmarks/sota/results/2026-12-26-interpreter-front-door.md)):
+a static grammar's first large parse compiles the same bytecode program
+the VM runs and memoizes it by grammar content, so the walker is the
+VM's front door (sub-8 KiB inputs, dynamic/stateful grammars) and its
+fallback (refusals, budget overruns). The walker alone measured
+0.0910 µs/B on this corpus (down from the 0.502 the 1.8.6 receipt
+published), the front door 0.0229 — 3.97× faster than the 1.8.23
+walker and at the VM's number.
 
 Caveats (carried from the first receipt): tree-sitter parses a
 CONCRETE syntax tree (every token a node) while parsanol produces a
 typed AST from the grammar's rule structure — the comparison
-understates parsanol's per-node work. The ANTLR row is carried
-forward from the 2026-11-15 receipt.
+understates parsanol's per-node work. The Lark and ANTLR rows are the
+2026-12-14 receipt's python measurements, carried forward; the
+tree-sitter row is the 2026-12-14 receipt's measurement. The parsanol
+rows are the 2026-12-26 interleaved runs of `run_parsanol` (same host,
+same flags, base 1.8.23 code — the front door ships as 1.8.24; VM
+0.020, interpreter 0.0910 walker / 0.0229 front door).
 
-Receipt: [the 1.8.6 head-to-head](../benchmarks/sota/results/2026-12-14-json-186.md);
+Receipts: [the front-door receipt](../benchmarks/sota/results/2026-12-26-interpreter-front-door.md);
+[the 1.8.6 head-to-head](../benchmarks/sota/results/2026-12-14-json-186.md);
 the climb's history: [the pooled-writes receipt](../benchmarks/sota/results/2026-11-20-memo-pooled-writes.md),
 [the dispatch-depth receipt](../benchmarks/sota/results/2026-11-19-dispatch-depth.md).
 

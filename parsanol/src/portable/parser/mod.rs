@@ -19,6 +19,7 @@ mod governor;
 mod pending;
 mod result;
 pub(crate) mod stack;
+mod vm_front_door;
 
 #[cfg(test)]
 mod compatibility_tests;
@@ -742,6 +743,14 @@ pub struct PortableParser<'a> {
     /// gates the per-sequence lazy-spine scan on the hot path.
     has_lazy_rep: bool,
 
+    /// The compiled front door (rs#1081): true only on the plain
+    /// constructors (`new`/`with_limits` — no shared analysis, cache,
+    /// snapshot or facts), so every entry point that configures the
+    /// walker (the session oracle, the incremental session, the PARG
+    /// artifact lane) stays on the walker. `vm_front_door_eligible`
+    /// additionally checks the policy fields below.
+    vm_front_door: bool,
+
     /// Event counters (feature `perf-counters`; absent otherwise).
     #[cfg(feature = "perf-counters")]
     perf: PerfCounters,
@@ -1260,6 +1269,7 @@ impl<'a> PortableParser<'a> {
             prof_on: false,
             reference: false,
             has_lazy_rep,
+            vm_front_door: false,
             #[cfg(feature = "perf-counters")]
             perf: PerfCounters::default(),
         }
@@ -1388,6 +1398,7 @@ impl<'a> PortableParser<'a> {
             prof_on: false,
             reference: false,
             has_lazy_rep,
+            vm_front_door: shared.is_none(),
             #[cfg(feature = "perf-counters")]
             perf: PerfCounters::default(),
         }
@@ -1940,6 +1951,16 @@ impl<'a> PortableParser<'a> {
     fn parse_inline(&mut self) -> Result<AstNode, ParseError> {
         self.check_input_size()?;
         self.start_timeout_timer();
+        // The interpreter tier's compiled front door (rs#1081): a plain
+        // strict parse of a static grammar at the VM size threshold runs
+        // the memoized bytecode program; a refusal (or a match that
+        // stopped short) falls through to the walker for the error page.
+        if let Some(result) = self.vm_front_door_result() {
+            if result.end_pos == self.input.len() {
+                log_debug!("Parse successful (VM front door)");
+                return Ok(result.value);
+            }
+        }
 
         log_debug!(
             "Starting parse: input_len={}, root_atom={}",
@@ -2001,7 +2022,53 @@ impl<'a> PortableParser<'a> {
     fn parse_with_end_pos_inline(&mut self) -> Result<ParseResult, ParseError> {
         self.check_input_size()?;
         self.start_timeout_timer();
+        // The compiled front door (rs#1081): the VM returns the root's
+        // match and end position, the walker's consume_all=false shape;
+        // a refusal falls through to the walker for its error surface.
+        if let Some(result) = self.vm_front_door_result() {
+            return Ok(result);
+        }
         self.root_outcome(0, false).map(Into::into)
+    }
+
+    /// Whether this parser may take the interpreter tier's compiled front
+    /// door (rs#1081): a plain strict parse of a static grammar at or
+    /// above the VM size threshold, with every walker-configured surface
+    /// (probe, value-free, recovery, limits, policies) at its default.
+    #[inline]
+    fn vm_front_door_eligible(&self) -> bool {
+        self.vm_front_door
+            && self.input.len() >= vm_front_door::VM_FRONT_DOOR_THRESHOLD
+            && self.compatibility == ParserCompatibility::Strict
+            && self.diagnostics_policy == DiagnosticsPolicy::Legacy
+            && self.failure_reporter == FailureReporter::Default
+            && !self.reference
+            && self.probe.is_none()
+            && !self.value_free
+            && !self.collect_partial
+            && !self.track_max_end
+            && self.legacy_cache.is_empty()
+            && self.legacy_memo_identity.is_empty()
+            && !self.ascii_state_match_atoms.iter().any(|&m| m)
+            && self.spine_watch.is_none()
+            && !self.leaf_watch
+            && self.read_marks.is_none()
+            && self.spine_watch_bodies.is_empty()
+            && !self.prof_on
+            && self.max_call_depth == DEFAULT_MAX_CALL_DEPTH as u64
+            && self.stack_dispatch == StackDispatch::Auto
+            && self.governor.max_input_size() == DEFAULT_MAX_INPUT_SIZE
+            && self.governor.max_recursion_depth() == DEFAULT_MAX_RECURSION_DEPTH
+            && self.governor.timeout_ms() == 0
+            && self.governor.max_memory() == 0
+    }
+
+    #[inline]
+    fn vm_front_door_result(&mut self) -> Option<ParseResult> {
+        if !self.vm_front_door_eligible() {
+            return None;
+        }
+        vm_front_door::run_vm_front_door(self.grammar, self.input, &mut *self.arena)
     }
 
     /// The root outcome plus the failure surface: a failed root re-runs

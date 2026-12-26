@@ -55,6 +55,18 @@
       "basis": "measured 75.2 MB peak RSS for the 447 KB corpus; generous cross-platform ceiling"
     },
     {
+      "metric": "parse.json_corpus.walker.tokens_per_second",
+      "direction": "min",
+      "limit": 400000.0,
+      "basis": "measured ~3.7M tokens/s (~0.023 us/B on the 447,801 B corpus, 38,554 JSON tokens) with the static-grammar compiled front door (rs#1081, 2026-12-26 receipt); floor 0.4M (~1/9 clean)"
+    },
+    {
+      "metric": "parse.json_corpus.walker.peak_rss_mb",
+      "direction": "max",
+      "limit": 512.0,
+      "basis": "generous cross-platform ceiling (front-door parses share the VM's memory shape)"
+    },
+    {
       "metric": "parse.express_sized.vm.tokens_per_second",
       "direction": "min",
       "limit": 250000.0,

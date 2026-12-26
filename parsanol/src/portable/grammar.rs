@@ -12,7 +12,7 @@ use std::collections::HashMap;
 /// Parslet distinguishes `.maybe` (tag `:maybe`: nil-or-value) from
 /// `.repeat(0, 1)` (tag `:repetition`: empty-or-single-element array) when
 /// flattening results. The tag controls which one the parser emits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash, Default)]
 pub enum RepetitionTag {
     /// Plain repetition: flattens to an array of matched values
     #[default]
@@ -24,7 +24,7 @@ pub enum RepetitionTag {
 /// Wire-representable constant for [Atom::Constant] (coradoc-markdown
 /// `Output` atoms). Ordered hash pairs keep Eq without ordering
 /// ambiguity; floats are out of scope for constant yields.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub enum ConstantValue {
     /// No value
     Nil,
@@ -45,7 +45,7 @@ pub enum ConstantValue {
 /// shape); `Regex` end-anchors a pattern at the position — the
 /// CommonMark flanking form ("preceded by whitespace/punctuation"),
 /// which is class-based, multibyte and variable-length.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub enum LookSpec {
     /// Fixed byte window comparison
     Literal {
@@ -65,7 +65,7 @@ pub enum LookSpec {
 /// Atom types that make up a grammar
 ///
 /// These correspond to the different parsanol atom types.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub enum Atom {
     /// Match a literal string
     Str {
@@ -515,7 +515,7 @@ pub enum Atom {
 
 /// A declared state-slot default value (#644): the wire form of the
 /// `state slot: type = default` literal. Untagged — plain JSON values.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(untagged)]
 pub enum StateDefaultValue {
     /// Scalar text default
@@ -529,7 +529,7 @@ pub enum StateDefaultValue {
 }
 
 /// One ordered condition arm of a `StateSwitchCond` (#644).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash, Default)]
 pub struct StateConditionArm {
     /// Comparison operator: eq / ne / lt / le / gt / ge
     pub op: String,
@@ -579,7 +579,7 @@ pub fn is_state_atom(atom: &Atom) -> bool {
 /// A complete grammar
 ///
 /// Contains all atoms and the root atom index.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct Grammar {
     /// All atoms in the grammar (referenced by index)
     pub atoms: Vec<Atom>,
