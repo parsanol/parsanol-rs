@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- C ABI: report the deepest failure diagnostics, like the Ruby extension (ruby#752)
+- Roll the CHANGELOGs to 1.8.21; release PRs merge by squash or rebase (#1061, #1062)
 ## [1.8.21] - 2026-12-24
 
 - README leads with PARG + the four runtimes; ARCHITECTURE marked legacy; missing receipts listed ([#1062](https://github.com/parsanol/parsanol-rs/pull/1062))
