@@ -8,7 +8,8 @@
 use parsanol::constrain::{MaskEmitter, Token, TokenOracle};
 use parsanol::ffi::c::{
     parsanol_c_last_error, parsanol_mask_free, parsanol_mask_open, parsanol_mask_step,
-    parsanol_parg_free, ParsanolMask, PARSANOL_OK,
+    parsanol_mask_step_into, parsanol_parg_free, ParsanolMask, PARSANOL_ERROR_BUFFER_TOO_SMALL,
+    PARSANOL_OK,
 };
 use parsanol::parg::PargArtifact;
 use std::ffi::{CStr, CString};
@@ -324,4 +325,77 @@ fn c_mask_loop_generates_valid_isbn() {
 #[test]
 fn c_mask_loop_generates_valid_json() {
     assert_receipt_validity("json", "main", &json_vocab(), 200);
+}
+
+/// rs#1079: `parsanol_mask_step_into` writes the same wire into a caller
+/// buffer with no per-step allocation; a short buffer writes nothing and
+/// reports the needed length.
+#[test]
+fn c_mask_step_into_matches_step_and_reports_short_buffers() {
+    let artifact_raw = CString::new(fixture("json")).expect("no NUL");
+    let entry_c = CString::new("main").expect("no NUL");
+    let vocab = json_vocab();
+    let vocab_c = vocab_wire(&vocab);
+    let handle =
+        unsafe { parsanol_mask_open(artifact_raw.as_ptr(), entry_c.as_ptr(), vocab_c.as_ptr()) };
+    assert!(!handle.is_null(), "mask_open failed: {}", last_error());
+    for prefix in ["", "{", "{\"", "{\"a\"", "{\"a\":1}", "{\"a\"}"] {
+        let wire = c_step(handle, prefix);
+        let mut buf = vec![0u8; wire.len()];
+        let mut len = 0usize;
+        let rc = unsafe {
+            parsanol_mask_step_into(
+                handle,
+                prefix.as_ptr().cast::<c_char>(),
+                prefix.len(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, PARSANOL_OK, "step_into failed: {}", last_error());
+        assert_eq!(len, wire.len());
+        assert_eq!(
+            buf, wire,
+            "the into wire must equal the step wire at {prefix:?}"
+        );
+
+        let mut len2 = 0usize;
+        let rc2 = unsafe {
+            parsanol_mask_step_into(
+                handle,
+                prefix.as_ptr().cast::<c_char>(),
+                prefix.len(),
+                std::ptr::null_mut(),
+                0,
+                &mut len2,
+            )
+        };
+        assert_eq!(rc2, PARSANOL_ERROR_BUFFER_TOO_SMALL);
+        assert_eq!(
+            len2,
+            wire.len(),
+            "the short call reports the required length"
+        );
+
+        let mut short = vec![0xAAu8; wire.len().saturating_sub(1)];
+        let mut len3 = 0usize;
+        let rc3 = unsafe {
+            parsanol_mask_step_into(
+                handle,
+                prefix.as_ptr().cast::<c_char>(),
+                prefix.len(),
+                short.as_mut_ptr(),
+                short.len(),
+                &mut len3,
+            )
+        };
+        assert_eq!(rc3, PARSANOL_ERROR_BUFFER_TOO_SMALL);
+        assert_eq!(len3, wire.len());
+        assert!(
+            short.iter().all(|&b| b == 0xAA),
+            "a short buffer is not touched"
+        );
+    }
+    unsafe { parsanol_mask_free(handle) };
 }

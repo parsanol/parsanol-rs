@@ -89,6 +89,8 @@ pub const PARSANOL_ERROR_PARSE_FAILED: c_int = -3;
 pub const PARSANOL_ERROR_OUT_OF_MEMORY: c_int = -4;
 /// Invalid grammar
 pub const PARSANOL_ERROR_INVALID_GRAMMAR: c_int = -5;
+/// Buffer too small for the requested output (see the `*_into` entries)
+pub const PARSANOL_ERROR_BUFFER_TOO_SMALL: c_int = -6;
 
 // ============================================================================
 // Grammar Functions
@@ -2099,6 +2101,18 @@ pub unsafe extern "C" fn parsanol_mask_open(
     }
 }
 
+/// Decode the `(text, len)` prefix argument shared by the mask step
+/// entries: NULL or 0 is the empty prefix; invalid UTF-8 fails the call.
+unsafe fn mask_prefix<'a>(text: *const c_char, len: usize) -> Result<&'a str, c_int> {
+    if text.is_null() || len == 0 {
+        return Ok("");
+    }
+    std::str::from_utf8(std::slice::from_raw_parts(text.cast::<u8>(), len)).map_err(|_| {
+        c_set_error("prefix text is not valid UTF-8");
+        PARSANOL_ERROR_PARSE_FAILED
+    })
+}
+
 /// The next-step bitmask at `text` (the consumed text so far): the
 /// llguidance wire exactly as `TokenBitmask::to_wire` emits it —
 /// `ceil(vocab_size / 32)` little-endian u32 words, bit i of word i/32 =
@@ -2128,16 +2142,9 @@ pub unsafe extern "C" fn parsanol_mask_step(
         c_set_error("null mask handle or out pointer");
         return PARSANOL_ERROR_NULL_POINTER;
     }
-    let prefix = if text.is_null() || len == 0 {
-        ""
-    } else {
-        match std::str::from_utf8(std::slice::from_raw_parts(text.cast::<u8>(), len)) {
-            Ok(s) => s,
-            Err(_) => {
-                c_set_error("prefix text is not valid UTF-8");
-                return PARSANOL_ERROR_PARSE_FAILED;
-            }
-        }
+    let prefix = match mask_prefix(text, len) {
+        Ok(p) => p,
+        Err(rc) => return rc,
     };
     let handle = &*mask;
     // The session oracle serializes across threads (the mutex); a
@@ -2151,6 +2158,60 @@ pub unsafe extern "C" fn parsanol_mask_step(
     *out_len = buffer.len();
     buffer.push(0); // the NUL terminator the shared free fn expects
     *out_mask = CString::from_vec_unchecked(buffer).into_raw();
+    c_set_error("");
+    PARSANOL_OK
+}
+
+/// The per-step mask into a CALLER buffer (rs#1079): the same bytes
+/// `parsanol_mask_step` returns (little-endian u32 words, interior NULs
+/// are wire content, no terminator), written directly to `out_buf` —
+/// no allocation per step, nothing to free.
+///
+/// Writes at most `out_cap` bytes and reports the wire's full byte
+/// length (a multiple of 4) through `out_len`. When `out_cap` is
+/// smaller than the wire nothing is written and the call returns
+/// `PARSANOL_ERROR_BUFFER_TOO_SMALL`; retry with `out_cap >= *out_len`.
+///
+/// # Safety
+/// - `mask` must come from `parsanol_mask_open` and not be freed
+/// - `text` must be valid for reads of `len` bytes (NULL or 0 = the
+///   empty prefix)
+/// - `out_buf` must be valid for writes of `out_cap` bytes (when
+///   `out_cap` > 0)
+/// - `out_len` must be a valid writable pointer
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_mask_step_into(
+    mask: *const ParsanolMask,
+    text: *const c_char,
+    len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    if mask.is_null() || out_len.is_null() || (out_cap > 0 && out_buf.is_null()) {
+        c_set_error("null mask handle or out pointer");
+        return PARSANOL_ERROR_NULL_POINTER;
+    }
+    let prefix = match mask_prefix(text, len) {
+        Ok(p) => p,
+        Err(rc) => return rc,
+    };
+    let handle = &*mask;
+    let mut oracle = match handle.oracle.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let out: &mut [u8] = if out_cap == 0 {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut(out_buf, out_cap)
+    };
+    let needed = oracle.mask_for_wire_into(prefix, out);
+    *out_len = needed;
+    if out_cap < needed {
+        c_set_error("mask buffer too small");
+        return PARSANOL_ERROR_BUFFER_TOO_SMALL;
+    }
     c_set_error("");
     PARSANOL_OK
 }
