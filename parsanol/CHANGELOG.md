@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.24 ([#1085](https://github.com/parsanol/parsanol-rs/pull/1085))
+- The interpreter tier's compiled front door (rs#1081) ([#1087](https://github.com/parsanol/parsanol-rs/pull/1087))
 - The interpreter tier's compiled front door (rs#1081) ([#1087](https://github.com/parsanol/parsanol-rs/pull/1087))
 - Merge pull request #1083 from parsanol/perf/ruby-release-gvl
 - Release the GVL around the native parse — Thread and Ractor workers scale (parsanol-ruby#773)
