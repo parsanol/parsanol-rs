@@ -109,6 +109,9 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.22
+- C ABI: report the deepest failure diagnostics, like the Ruby extension (ruby#752)
+- Roll the CHANGELOGs to 1.8.21; release PRs merge by squash or rebase (#1061, #1062)
 - C ABI: report the deepest failure diagnostics, like the Ruby extension (ruby#752)
 - Roll the CHANGELOGs to 1.8.21; release PRs merge by squash or rebase (#1061, #1062)
 ## [1.8.21] - 2026-12-24
