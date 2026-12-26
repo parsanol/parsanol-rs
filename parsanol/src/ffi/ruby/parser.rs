@@ -61,6 +61,7 @@ use crate::portable::{
     to_parslet_compatible, AstArena, Atom, DenseCache, DiagnosticsPolicy, Grammar, ParseError,
     ParserCompatibility, PortableParser,
 };
+use crate::AstNode;
 use magnus::{value::ReprValue, Error, RString, Ruby, Value};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -354,8 +355,11 @@ pub fn release_grammar(handle: u64) -> bool {
     get_handle_map().lock().unwrap().remove(&handle).is_some()
 }
 
-/// Parse with a registered grammar handle, borrowing the input string
-/// (zero copy) when the grammar has no Dynamic atoms.
+/// Parse with a registered grammar handle. The input is copied into an
+/// owned buffer so the derivation can run with the GVL released (ruby#773):
+/// without the GVL another thread or Ractor could move the borrowed string
+/// (GC.compact) or mutate it. A grammar with Dynamic atoms keeps the GVL
+/// (their callbacks re-enter Ruby).
 pub fn parse_handle(handle: u64, input: RString) -> Result<Value, Error> {
     let ruby = Ruby::get().unwrap();
     let entry = get_handle_map().lock().unwrap().get(&handle).cloned();
@@ -366,38 +370,23 @@ pub fn parse_handle(handle: u64, input: RString) -> Result<Value, Error> {
         ));
     };
 
-    // SAFETY: the borrowed &str is used for the duration of this call only.
-    // Nothing mutates the input string while we hold the reference: Ruby
-    // code only re-enters via Dynamic atoms (excluded by `has_dynamic`);
-    // object allocation during transform can run the GC but cannot move or
-    // mutate a string (compaction requires an explicit GC.compact that
-    // user code cannot run inside this call).
-    let input_str: &str = unsafe { input.as_str()? };
+    // SAFETY: `as_str` is read while the GVL is held; `to_owned` copies
+    // before the GVL can be released.
+    let owned: String = unsafe { input.as_str()? }.to_owned();
 
     let program = entry
         .program
         .as_deref()
         .filter(|_| !entry.vm_disabled.load(Ordering::Relaxed));
-    if entry.has_dynamic {
-        let owned = input_str.to_string();
-        parse_with_grammar(
-            &ruby,
-            &entry.grammar,
-            program,
-            &owned,
-            &entry.vm_disabled,
-            entry.rule_names.as_ref(),
-        )
-    } else {
-        parse_with_grammar(
-            &ruby,
-            &entry.grammar,
-            program,
-            input_str,
-            &entry.vm_disabled,
-            entry.rule_names.as_ref(),
-        )
-    }
+    parse_with_grammar(
+        &ruby,
+        &entry.grammar,
+        program,
+        &owned,
+        &entry.vm_disabled,
+        entry.rule_names.as_ref(),
+        !entry.has_dynamic,
+    )
 }
 
 /// Parse by registered handle with an explicit compatibility policy
@@ -449,33 +438,20 @@ pub fn parse_handle_with_compatibility(
             format!("unknown grammar handle: {handle}"),
         ));
     };
-    // SAFETY: use the same borrow discipline as parse_handle. Dynamic
-    // callbacks can re-enter Ruby, so their input is copied before parsing.
-    let input_str: &str = unsafe { input.as_str()? };
-    if entry.has_dynamic {
-        let owned = input_str.to_string();
-        parse_with_grammar_compatibility(
-            &ruby,
-            &entry.grammar,
-            None,
-            &owned,
-            &entry.vm_disabled,
-            policy,
-            diagnostics_policy,
-            entry.rule_names.as_ref(),
-        )
-    } else {
-        parse_with_grammar_compatibility(
-            &ruby,
-            &entry.grammar,
-            None,
-            input_str,
-            &entry.vm_disabled,
-            policy,
-            diagnostics_policy,
-            entry.rule_names.as_ref(),
-        )
-    }
+    // SAFETY: `as_str` is read while the GVL is held; `to_owned` copies
+    // before the GVL can be released (see parse_handle).
+    let owned: String = unsafe { input.as_str()? }.to_owned();
+    parse_with_grammar_compatibility(
+        &ruby,
+        &entry.grammar,
+        None,
+        &owned,
+        &entry.vm_disabled,
+        policy,
+        diagnostics_policy,
+        entry.rule_names.as_ref(),
+        !entry.has_dynamic,
+    )
 }
 
 /// Parse with a registered grammar handle through the REFERENCE walker
@@ -680,6 +656,7 @@ fn parse_with_grammar(
     input: &str,
     vm_disabled: &std::sync::atomic::AtomicBool,
     rule_names: Option<&Arc<Vec<Option<String>>>>,
+    release_gvl: bool,
 ) -> Result<Value, Error> {
     parse_with_grammar_compatibility(
         ruby,
@@ -690,11 +667,78 @@ fn parse_with_grammar(
         ParserCompatibility::Strict,
         DiagnosticsPolicy::Legacy,
         rule_names,
+        release_gvl,
     )
 }
 
-fn parse_with_grammar_compatibility(
-    ruby: &Ruby,
+/// The pure-Rust outcome of one derivation: the arena and the collapsed
+/// tree. Built with the GVL released (`without_gvl`), so no Ruby API may
+/// be called inside `derive_tree`.
+struct ParsedTree {
+    arena: AstArena,
+    collapsed: AstNode,
+}
+
+/// Why `derive_tree` produced no tree (the Ruby exception is built on the
+/// GVL side from the message).
+enum DerivationError {
+    /// set_compatibility / set_diagnostics_policy refused the options.
+    Config(String),
+    /// The parse itself failed.
+    Parse(String),
+}
+
+/// Run `work` with the Ruby GVL released (`rb_thread_call_without_gvl`),
+/// so other threads and Ractors parse in parallel (ruby#773). `work` must
+/// not call any Ruby API. A panic is caught at the C boundary and resumed
+/// here on the GVL-holding thread.
+fn without_gvl<F, T>(work: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    struct Ctx<F, T> {
+        work: Option<F>,
+        out: Option<std::thread::Result<T>>,
+    }
+    extern "C" fn trampoline<F: FnOnce() -> T, T>(
+        data: *mut std::os::raw::c_void,
+    ) -> *mut std::os::raw::c_void {
+        // SAFETY: rb_thread_call_without_gvl hands back the &mut Ctx
+        // passed as data1.
+        let ctx = unsafe { &mut *(data as *mut Ctx<F, T>) };
+        if let Some(work) = ctx.work.take() {
+            ctx.out = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)));
+        }
+        std::ptr::null_mut()
+    }
+    let mut ctx: Ctx<F, T> = Ctx {
+        work: Some(work),
+        out: None,
+    };
+    let tramp: extern "C" fn(*mut std::os::raw::c_void) -> *mut std::os::raw::c_void =
+        trampoline::<F, T>;
+    // SAFETY: the trampoline runs `work` with the GVL released and does
+    // not unwind across the C boundary (catch_unwind); the unblock
+    // function is none (a parse is not cancellable).
+    unsafe {
+        rb_sys::rb_thread_call_without_gvl(
+            Some(tramp),
+            (&mut ctx as *mut Ctx<F, T>).cast(),
+            None,
+            std::ptr::null_mut(),
+        );
+    }
+    match ctx.out.expect("the without-GVL trampoline ran") {
+        Ok(value) => value,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+/// The Ruby-free derivation: the VM fast path, the packrat walker and the
+/// collapse — everything up to `transform_ast`. Runs with the GVL released
+/// when the grammar has no Dynamic atoms (no Ruby callbacks can fire), or
+/// on the GVL otherwise.
+fn derive_tree(
     grammar: &Grammar,
     program: Option<&Program>,
     input: &str,
@@ -702,7 +746,7 @@ fn parse_with_grammar_compatibility(
     compatibility: ParserCompatibility,
     diagnostics: DiagnosticsPolicy,
     rule_names: Option<&Arc<Vec<Option<String>>>>,
-) -> Result<Value, Error> {
+) -> Result<ParsedTree, DerivationError> {
     // Large inputs run on the precompiled bytecode VM (TODO.max-perf/4
     // phase 2): byte-identical trees per the differential gate, 2.76x
     // on 64 KB inputs.
@@ -727,7 +771,7 @@ fn parse_with_grammar_compatibility(
                     result: Ok(result), ..
                 } if result.end_pos == input.len() => {
                     let collapsed = crate::ffi::shared::collapse_ast(&result.value, &mut arena);
-                    return transform_ast(&collapsed, &arena, input, ruby);
+                    return Ok(ParsedTree { arena, collapsed });
                 }
                 // A VM failure, or a prefix that stopped short, is the
                 // walker's to decide: its tree, or its error, so failure
@@ -738,16 +782,13 @@ fn parse_with_grammar_compatibility(
     }
 
     let mut arena = AstArena::for_input(input.len());
-    if !crate::portable::dynamic::in_dynamic_dispatch() {
-        crate::ffi::ruby::dynamic::reset_host_atoms();
-    }
     let mut parser = PortableParser::new(grammar, input, &mut arena);
     parser
         .set_compatibility(compatibility)
-        .map_err(|error| Error::new(ruby.exception_arg_error(), error.to_string()))?;
+        .map_err(|error| DerivationError::Config(error.to_string()))?;
     parser
         .set_diagnostics_policy(diagnostics)
-        .map_err(|error| Error::new(ruby.exception_arg_error(), error.to_string()))?;
+        .map_err(|error| DerivationError::Config(error.to_string()))?;
     if let Some(table) = rule_names {
         parser.set_rule_names(table.clone());
     }
@@ -757,8 +798,7 @@ fn parse_with_grammar_compatibility(
         Err(e) => {
             let diagnostics = parser.failure_diagnostics();
             let diagnostic = parser.structured_diagnostic(&e);
-            return Err(Error::new(
-                ruby.exception_runtime_error(),
+            return Err(DerivationError::Parse(
                 native_failure_message_for_compatibility(
                     &e,
                     diagnostics,
@@ -772,15 +812,58 @@ fn parse_with_grammar_compatibility(
     // Collapse adjacent input refs in the arena first: the join happens with
     // zero Ruby object churn, so the flat encoding stays small.
     let collapsed = crate::ffi::shared::collapse_ast(&ast, &mut arena);
+    Ok(ParsedTree { arena, collapsed })
+}
 
-    // Build Ruby objects directly. A batch-encoding detour (u64 cells
-    // boxed into Integers, then re-walked by the Ruby decoder) measured
-    // 1.7x SLOWER than parslet on a real ~90-rule compat grammar
-    // (issue parsanol-ruby#25) versus ~3x faster with this direct
-    // build; the batch path stays in the C-ABI tier where it is the
-    // only option. The transformer heuristics on both paths are kept
-    // in agreement by the shared differential corpus.
-    transform_ast(&collapsed, &arena, input, ruby)
+#[allow(clippy::too_many_arguments)] // mirrors the derivation inputs
+fn parse_with_grammar_compatibility(
+    ruby: &Ruby,
+    grammar: &Grammar,
+    program: Option<&Program>,
+    input: &str,
+    vm_disabled: &std::sync::atomic::AtomicBool,
+    compatibility: ParserCompatibility,
+    diagnostics: DiagnosticsPolicy,
+    rule_names: Option<&Arc<Vec<Option<String>>>>,
+    release_gvl: bool,
+) -> Result<Value, Error> {
+    // A previous dynamic dispatch may have registered host atoms with
+    // Ruby's GC on this thread; they belong to the previous grammar.
+    if !crate::portable::dynamic::in_dynamic_dispatch() {
+        crate::ffi::ruby::dynamic::reset_host_atoms();
+    }
+    let derive = || {
+        derive_tree(
+            grammar,
+            program,
+            input,
+            vm_disabled,
+            compatibility,
+            diagnostics,
+            rule_names,
+        )
+    };
+    let outcome = if release_gvl {
+        without_gvl(derive)
+    } else {
+        derive()
+    };
+    match outcome {
+        // Build Ruby objects directly. A batch-encoding detour (u64 cells
+        // boxed into Integers, then re-walked by the Ruby decoder) measured
+        // 1.7x SLOWER than parslet on a real ~90-rule compat grammar
+        // (issue parsanol-ruby#25) versus ~3x faster with this direct
+        // build; the batch path stays in the C-ABI tier where it is the
+        // only option. The transformer heuristics on both paths are kept
+        // in agreement by the shared differential corpus.
+        Ok(ParsedTree { arena, collapsed }) => transform_ast(&collapsed, &arena, input, ruby),
+        Err(DerivationError::Parse(message)) => {
+            Err(Error::new(ruby.exception_runtime_error(), message))
+        }
+        Err(DerivationError::Config(message)) => {
+            Err(Error::new(ruby.exception_arg_error(), message))
+        }
+    }
 }
 
 /// The reference-walker half of [`parse_with_grammar`]: same shaping
@@ -998,6 +1081,10 @@ pub fn parse(grammar_json: String, input: String) -> Result<Value, Error> {
     static NO_PROGRAM_OFF: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
     let rule_names = load_rule_names_for(&grammar_json);
+    let has_dynamic = grammar
+        .atoms
+        .iter()
+        .any(|a| matches!(a, Atom::Dynamic { .. }));
     parse_with_grammar(
         &ruby,
         &grammar,
@@ -1005,6 +1092,7 @@ pub fn parse(grammar_json: String, input: String) -> Result<Value, Error> {
         &input,
         &NO_PROGRAM_OFF,
         rule_names.as_ref(),
+        !has_dynamic,
     )
 }
 

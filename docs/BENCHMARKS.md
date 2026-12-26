@@ -268,6 +268,22 @@ step): **32k 12.29 → 10.69 µs/token (1.15×)**, 128k 16.21 → 15.40
 (~2× faster than llguidance's 20.58). Receipt:
 [the mask-32k receipt](../benchmarks/sota/results/2026-12-17-constrain-mask-32k.md).
 
+## Ruby Thread and Ractor scaling — the GVL released around the native parse (2026-12-26)
+
+parsanol-ruby#773: the magnus extension held Ruby's GVL for the whole
+native parse, so workers serialized (0.99×/0.99×/0.77× at 2/4/8 Ractors
+on a 10-core Ruby 4.1.0 host). The derivation now runs under
+`rb_thread_call_without_gvl` and the Ruby tree build after it
+(the Nokogiri/json idiom):
+
+| workers, 12 parses of 8 MB through one handle | before (1.8.22.0) | after |
+|---|---|---|
+| 4 Threads × 3 | **0.60×** vs serial | **2.92×** |
+| 2 / 4 / 8 Ractors | 0.99× / 0.99× / 0.77× (the issue's receipt) | **2.57× / 2.64× / 6.07×** |
+
+Identical trees from every worker. Receipt:
+[the GVL release](../benchmarks/sota/results/2026-12-26-ruby-gvl-release.md).
+
 ## Artifact load — the packed carrier (2026-12-15)
 
 The load lane re-baked on the published 1.8.8.0 wheel with the packed
