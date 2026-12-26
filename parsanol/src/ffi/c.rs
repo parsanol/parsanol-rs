@@ -482,10 +482,30 @@ use crate::portable::{AstArena, PortableParser};
 
 static C_NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 thread_local! { static C_LAST_ERROR: std::cell::RefCell<CString> = std::cell::RefCell::new(CString::default()); }
+thread_local! { static C_LAST_FAILURE: std::cell::RefCell<CString> = std::cell::RefCell::new(CString::default()); }
 
 fn c_handle_map() -> &'static Mutex<HashMap<u64, Grammar>> {
     static MAP: std::sync::OnceLock<Mutex<HashMap<u64, Grammar>>> = std::sync::OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record (or clear, with `None`) the native-format failure message of the
+/// last parse on this caller thread — see [`parsanol_c_last_failure`].
+fn c_set_failure(msg: Option<&str>) {
+    C_LAST_FAILURE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match msg {
+            Some(msg) => {
+                let end = msg.find('\0').unwrap_or(msg.len());
+                *slot = CString::new(&msg[..end]).expect("NUL prefix removed");
+            }
+            None => {
+                if !slot.as_bytes().is_empty() {
+                    *slot = CString::new("").expect("empty string");
+                }
+            }
+        }
+    });
 }
 
 fn c_set_error(msg: &str) {
@@ -557,6 +577,20 @@ pub extern "C" fn parsanol_c_release(handle: u64) {
 #[no_mangle]
 pub extern "C" fn parsanol_c_last_error() -> *const c_char {
     C_LAST_ERROR.with(|slot| slot.borrow().as_ptr())
+}
+
+/// Native-format failure message for the last failed parse on this caller
+/// thread (ruby#752): the `Failed to match: expected ...\n@@parsanol_pos:N`
+/// wire the Ruby extension raises, plus the `@@parsanol_diag:{...}` line
+/// — the deepest-failure diagnostics the Ruby ffi tier builds its
+/// `Parsanol::ParseFailed` cause from. Empty when the last call on this
+/// thread did not fail a parse; cleared as soon as a parse succeeds.
+///
+/// The returned pointer stays valid until the next library call on this
+/// thread and must not be freed.
+#[no_mangle]
+pub extern "C" fn parsanol_c_last_failure() -> *const c_char {
+    C_LAST_FAILURE.with(|slot| slot.borrow().as_ptr())
 }
 
 /// Parse `input` (NUL-free UTF-8, NUL-terminated) with a registered handle
@@ -653,9 +687,23 @@ unsafe fn c_parse_input(handle: u64, input_str: &str, out: *mut u64, cap: usize)
     arena.set_input(input_str.to_string());
     let mut parser = PortableParser::new(&grammar, input_str, &mut arena);
     let ast = match parser.parse() {
-        Ok(ast) => ast,
+        Ok(ast) => {
+            c_set_failure(None);
+            ast
+        }
         Err(e) => {
             c_set_error(&format!("{e}"));
+            // The same deepest-failure wire the Ruby extension raises
+            // (position + expected set + structured diagnostic), so the
+            // ffi tier reports what the magnus tier reports (ruby#752).
+            let diagnostics = parser.failure_diagnostics();
+            let diagnostic = parser.structured_diagnostic(&e);
+            let message = crate::ffi::shared::native_failure_message_with_diagnostic(
+                &e,
+                diagnostics,
+                Some(&diagnostic),
+            );
+            c_set_failure(Some(&message));
             return 0;
         }
     };
@@ -2258,6 +2306,51 @@ mod tests {
 
         let n_old = unsafe { parsanol_c_parse(handle, input, out.as_mut_ptr(), out.len()) };
         assert_eq!(n_old, 0, "NUL-terminated parse should see only \"a\"");
+
+        parsanol_c_release(handle);
+    }
+
+    #[test]
+    fn test_last_failure_carries_deepest_diagnostics() {
+        // root = Sequence(Str "a", Alternative(Str "b", Str "c")): "ax"
+        // matches "a" then fails at offset 1 with expected 'b' | 'c' — the
+        // deepest failure, not the root sequence the plain error Display
+        // reports (ruby#752).
+        let json = CString::new(
+            r#"{"root": 3, "atoms": [{"Str": {"pattern": "a"}}, {"Str": {"pattern": "b"}}, {"Str": {"pattern": "c"}}, {"Sequence": {"atoms": [0, 4]}}, {"Alternative": {"atoms": [1, 2]}}]}"#,
+        )
+        .unwrap();
+        let handle = unsafe { parsanol_c_register(json.as_ptr()) };
+        assert_ne!(handle, 0);
+
+        let input = CString::new("ax").unwrap();
+        let mut out = [0u64; 64];
+        let n = unsafe { parsanol_c_parse(handle, input.as_ptr(), out.as_mut_ptr(), out.len()) };
+        assert_eq!(n, 0);
+        let failure = unsafe { CStr::from_ptr(parsanol_c_last_failure()) }
+            .to_str()
+            .unwrap();
+        assert!(
+            failure.contains("@@parsanol_pos:1"),
+            "expected the deepest position marker at 1, got: {failure}"
+        );
+        assert!(
+            failure.contains("@@parsanol_diag:"),
+            "no diagnostic marker: {failure}"
+        );
+        assert!(
+            failure.starts_with("Failed to match: expected one of ['b', 'c']"),
+            "{failure}"
+        );
+
+        // A successful parse clears it.
+        let ok = CString::new("ab").unwrap();
+        let n = unsafe { parsanol_c_parse(handle, ok.as_ptr(), out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        let cleared = unsafe { CStr::from_ptr(parsanol_c_last_failure()) }
+            .to_str()
+            .unwrap();
+        assert!(cleared.is_empty(), "failure message not cleared: {cleared}");
 
         parsanol_c_release(handle);
     }

@@ -55,7 +55,7 @@
 //! | 0x0D | items... | sequence marker |
 
 use crate::ffi::ruby::cache::LruCache;
-use crate::ffi::shared::flatten_ast_to_u64;
+use crate::ffi::shared::{flatten_ast_to_u64, native_failure_message_with_diagnostic};
 use crate::portable::bytecode::{parse_with_vm_capped, Program, VmCappedOutcome};
 use crate::portable::{
     to_parslet_compatible, AstArena, Atom, DenseCache, DiagnosticsPolicy, Grammar, ParseError,
@@ -657,30 +657,6 @@ pub fn parse_handle_prefix(handle: u64, input: RString) -> Result<Value, Error> 
     Ok(pair.as_value())
 }
 
-/// Format a native parse failure for the Ruby tier: a parslet-style
-/// expected-set message plus a machine-readable position marker the
-/// Ruby side strips before raising Parsanol::ParseFailed.
-fn native_failure_message(e: &ParseError, diagnostics: Option<(usize, Vec<String>)>) -> String {
-    if let ParseError::Failed { position } = e {
-        let (position, expected) = match diagnostics {
-            Some((pos, labels)) => (pos, labels),
-            None => (*position, Vec::new()),
-        };
-        let what = if expected.is_empty() {
-            "no further input".to_string()
-        } else {
-            format!("one of [{}]", expected.join(", "))
-        };
-        // Position suffix comes from Cause#to_s on the Ruby side; the
-        // marker line carries the byte offset for cause construction.
-        return format!(
-            "Failed to match: expected {}\n@@parsanol_pos:{}",
-            what, position
-        );
-    }
-    e.to_string()
-}
-
 // Legacy consumers historically match this expected-set category. Keep the
 // existing native wire and byte-offset marker intact for strict/default calls.
 fn native_failure_message_for_compatibility(
@@ -695,23 +671,6 @@ fn native_failure_message_for_compatibility(
     } else {
         message
     }
-}
-
-/// [`native_failure_message`] plus the structured diagnostic marker
-/// (rs#1010): a single-line `@@parsanol_diag:<json>` appended after the
-/// position marker. The Ruby side strips it before building the cause
-/// and attaches the parsed diagnostic to `Parsanol::ParseFailed`.
-fn native_failure_message_with_diagnostic(
-    e: &ParseError,
-    diagnostics: Option<(usize, Vec<String>)>,
-    diagnostic: Option<&crate::portable::diagnostic::ParseDiagnostic>,
-) -> String {
-    let mut message = native_failure_message(e, diagnostics);
-    if let Some(diagnostic) = diagnostic {
-        message.push_str("\n@@parsanol_diag:");
-        message.push_str(&diagnostic.to_json());
-    }
-    message
 }
 
 fn parse_with_grammar(
