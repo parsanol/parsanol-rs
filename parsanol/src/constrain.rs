@@ -1284,6 +1284,37 @@ impl SessionOracle {
         out
     }
 
+    /// The per-step mask written into a CALLER buffer (rs#1079): the
+    /// same little-endian word wire `mask_for_wire` returns, with no
+    /// intermediate allocation. Returns the wire's full byte length; when
+    /// `out` is shorter than that nothing is copied and the caller
+    /// retries with `out.len() >=` the returned length.
+    pub(crate) fn mask_for_wire_into(&mut self, prefix: &str, out: &mut [u8]) -> usize {
+        let mut words = std::mem::take(&mut self.mask_scratch);
+        words.clear();
+        words.resize(self.trie.word_count, 0);
+        self.fill_mask_words(prefix, &mut words);
+        let bytes = words.len() * 4;
+        if out.len() >= bytes {
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: `words` is a live slice of `bytes` bytes; the cast
+                // reinterprets each u32 as its native (wire-order) LE bytes
+                // and `out` has room for all of them.
+                let src = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), bytes) };
+                out[..bytes].copy_from_slice(src);
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for (dst, w) in out[..bytes].chunks_exact_mut(4).zip(&words) {
+                    dst.copy_from_slice(&w.to_le_bytes());
+                }
+            }
+        }
+        self.mask_scratch = words;
+        bytes
+    }
+
     /// Fill `words` (zeroed to `self.trie.word_count` by the caller) with
     /// the per-step mask at `prefix` (the same wire semantics as
     /// `MaskEmitter::mask_for`: id-indexed bits over the largest id).
