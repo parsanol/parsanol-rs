@@ -600,7 +600,7 @@ def render_markdown(receipt: dict) -> str:
             f"{row['alloc_bytes_median']:,} |"
         )
     add("")
-    add("## Full parse (VM, min-of-N process-CPU total per document)")
+    add("## Full parse (min-of-N process-CPU total per document)")
     add("")
     add("| lane | engine | bytes | tokens | CPU ms (total min) | µs/byte | tokens/s |")
     add("|---|---|---:|---:|---:|---:|---:|")
@@ -934,6 +934,28 @@ def main() -> int:
             corpus_result, sum(d["tokens"] for d in corpus_result["documents"])
         )
 
+        # The interpreter lane: static grammars compile to the VM program
+        # at the 8 KiB threshold (rs#1081's compiled front door), so the
+        # lane runs at the VM's speed on the corpus and walks only the
+        # sub-threshold document.
+        corpus_walker_result = run_json_command(
+            [
+                str(runner),
+                "parse-corpus",
+                str(json_artifact),
+                "main",
+                str(json_corpus),
+                str(args.parse_rounds),
+                "walker",
+            ]
+        )
+        for doc in corpus_walker_result["documents"]:
+            doc["tokens"] = corpus_token_map.get(doc["name"], 0)
+        json_corpus_walker_receipt = parse_summary(
+            corpus_walker_result,
+            sum(d["tokens"] for d in corpus_walker_result["documents"]),
+        )
+
         express_full_raw = run_json_command(
             [
                 str(runner),
@@ -1170,6 +1192,7 @@ def main() -> int:
         "load": load_receipt,
         "parse": {
             "json_corpus": json_corpus_receipt,
+            "json_corpus_walker": json_corpus_walker_receipt,
             "express_sized": {"full": express_full, "half": express_half},
         },
         "state_atoms": state_receipt,
@@ -1188,6 +1211,8 @@ def main() -> int:
         "load.express_sized.pargc.peak_rss_mb": load_receipt["express_sized.pargc"]["peak_rss_mb_median"],
         "parse.json_corpus.vm.tokens_per_second": json_corpus_receipt["tokens_per_second"],
         "parse.json_corpus.vm.peak_rss_mb": json_corpus_receipt["peak_rss_mb"],
+        "parse.json_corpus.walker.tokens_per_second": json_corpus_walker_receipt["tokens_per_second"],
+        "parse.json_corpus.walker.peak_rss_mb": json_corpus_walker_receipt["peak_rss_mb"],
         "parse.express_sized.vm.tokens_per_second": express_full["tokens_per_second"],
         "parse.express_sized.vm.peak_rss_mb": express_full["peak_rss_mb"],
         "parse.state_atoms.counter.walker.tokens_per_second": state_entries["counter"]["tokens_per_second"],
