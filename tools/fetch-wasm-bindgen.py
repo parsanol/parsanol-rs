@@ -2,7 +2,7 @@
 """Fetch the exact lockfile CLI as a hash-pinned task/CI-local executable."""
 from pathlib import Path
 import argparse,hashlib,json,tarfile,urllib.request
-PIN={'0.2.130':'9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f'}
+PIN={'0.2.130':'9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f','0.2.131':'98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862'}
 parser=argparse.ArgumentParser();parser.add_argument('--lockfile',type=Path,required=True);parser.add_argument('--output',type=Path,required=True);args=parser.parse_args()
 version=args.lockfile.read_text().split('name = "wasm-bindgen"\nversion = "')[1].split('"')[0]
 if version not in PIN:raise SystemExit(f'Add the official release archive SHA256 for wasm-bindgen {version} before testing')
