@@ -23,6 +23,53 @@
 use crate::parg::export_text::TextFormat;
 use crate::portable::arena::AstArena;
 use crate::portable::ast::AstNode;
+use crate::portable::diagnostic::ParseDiagnostic;
+use crate::portable::ParseError;
+
+/// Format a native parse failure for the Ruby tier: a parslet-style
+/// expected-set message plus a machine-readable position marker the
+/// Ruby side strips before raising Parsanol::ParseFailed.
+///
+/// Shared by the Ruby extension (magnus) and the C ABI's
+/// `parsanol_c_last_failure` (ruby#752), so the ffi tier reports the same
+/// deepest-failure diagnostics as the magnus tier.
+pub fn native_failure_message(e: &ParseError, diagnostics: Option<(usize, Vec<String>)>) -> String {
+    if let ParseError::Failed { position } = e {
+        let (position, expected) = match diagnostics {
+            Some((pos, labels)) => (pos, labels),
+            None => (*position, Vec::new()),
+        };
+        let what = if expected.is_empty() {
+            "no further input".to_string()
+        } else {
+            format!("one of [{}]", expected.join(", "))
+        };
+        // Position suffix comes from Cause#to_s on the Ruby side; the
+        // marker line carries the byte offset for cause construction.
+        return format!(
+            "Failed to match: expected {}\n@@parsanol_pos:{}",
+            what, position
+        );
+    }
+    e.to_string()
+}
+
+/// [`native_failure_message`] plus the structured diagnostic marker
+/// (rs#1010): a single-line `@@parsanol_diag:<json>` appended after the
+/// position marker. The Ruby side strips it before building the cause
+/// and attaches the parsed diagnostic to `Parsanol::ParseFailed`.
+pub fn native_failure_message_with_diagnostic(
+    e: &ParseError,
+    diagnostics: Option<(usize, Vec<String>)>,
+    diagnostic: Option<&ParseDiagnostic>,
+) -> String {
+    let mut message = native_failure_message(e, diagnostics);
+    if let Some(diagnostic) = diagnostic {
+        message.push_str("\n@@parsanol_diag:");
+        message.push_str(&diagnostic.to_json());
+    }
+    message
+}
 
 /// Whether a node is an empty `[:maybe]` tagged array: an absent optional,
 /// which contributes zero bytes to a sequence fold.
