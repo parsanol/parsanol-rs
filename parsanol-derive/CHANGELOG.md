@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Roll the CHANGELOGs to 1.8.21; release PRs merge by squash or rebase (#1061, #1062)
 ## [1.8.21] - 2026-12-24
 
 ### Other
