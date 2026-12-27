@@ -448,6 +448,39 @@ struct LazySpine {
     names: Vec<String>,
 }
 
+/// The constrained-decoding session's precomputed per-atom tables
+/// (rs#1079). The session oracle builds them once at open time and hands
+/// them to every per-step parser it constructs, so a step pays neither
+/// the construction-time default (`StringShapeMemo::default()` allocated
+/// an `Arc` the next setter immediately replaced) nor a per-dispatch
+/// derivation of facts that never change within a session.
+#[derive(Clone)]
+pub(crate) struct SessionTables {
+    /// The shared string-shape memo (see `share_string_span_rules`).
+    pub string_span_rules: StringShapeMemo,
+    /// The per-atom fixed-regex analyses (rs#988).
+    pub probe_fixed: std::sync::Arc<crate::portable::probe_regex::FixedTable>,
+    /// The per-atom Entity-alias resolution: `alias[atom]` is the atom a
+    /// probe parse dispatches instead of `atom` (the chain followed to
+    /// its end, bounded exactly as the per-dispatch loop was).
+    pub probe_alias: std::sync::Arc<Vec<u16>>,
+    /// The per-atom dispatch policy (the OR of the [`PROBE_*`] flags): one
+    /// byte replaces the five per-atom table probes on the dispatch path.
+    pub probe_policy: std::sync::Arc<Vec<u8>>,
+}
+
+/// The atom is a `terminal_direct` terminal (a literal, or a regex with a
+/// direct class path): evaluated without the memo.
+pub(crate) const PROBE_TERMINAL_DIRECT: u8 = 1 << 0;
+/// The atom skips memoization by grammar policy (`no_cache`).
+pub(crate) const PROBE_NO_CACHE: u8 = 1 << 1;
+/// The atom's outcome depends on the capture context (memo skipped).
+pub(crate) const PROBE_DYNAMIC_DEPENDENT: u8 = 1 << 2;
+/// The atom's `StateSet` writes must re-execute (memo skipped).
+pub(crate) const PROBE_STATE_WRITE_DEPENDENT: u8 = 1 << 3;
+/// The atom's capture writes must re-execute (memo skipped).
+pub(crate) const PROBE_CAPTURE_WRITE_DEPENDENT: u8 = 1 << 4;
+
 /// The recursive-descent packrat engine: one grammar + one input,
 /// memoized per (position, atom), producing arena-backed trees.
 pub struct PortableParser<'a> {
@@ -711,6 +744,16 @@ pub struct PortableParser<'a> {
     /// atom's entry with no pattern-string hash lookup. `None` on parsers
     /// without the table (they fall back to the thread-local cache).
     probe_fixed: Option<std::sync::Arc<crate::portable::probe_regex::FixedTable>>,
+
+    /// The session's precomputed Entity-alias resolution (rs#1079): a
+    /// probe parse resolves an `Entity` chain by one index instead of a
+    /// per-dispatch walk. `None` on parsers without the table.
+    probe_alias: Option<std::sync::Arc<Vec<u16>>>,
+
+    /// The session's precomputed per-atom dispatch policy (rs#1079): the
+    /// five per-atom table probes of the dispatch path as one byte.
+    /// `None` on parsers without the table.
+    probe_policy: Option<std::sync::Arc<Vec<u8>>>,
 
     /// Stable arena backing snapshot-marked cache entries (incremental
     /// reparsing, TODO.perf/4). Hits on snapshot entries adopt their
@@ -1095,20 +1138,23 @@ impl<'a> PortableParser<'a> {
         )
     }
 
-    /// The session-owned constructor with precomputed grammar facts
-    /// (rs#1040): identical to `new_with_cache_in_place_and_analysis`
-    /// but reuses the caller's one-time [`GrammarFacts`] instead of
-    /// rescanning the atom list on every construction.
+    /// The constrained-decoding session's per-step parser (rs#1079): the
+    /// tables the session owns arrive as one [`SessionTables`] value, so a
+    /// construction neither allocates a throwaway default (the string-shape
+    /// memo's `Arc` was malloc'd here and freed the moment
+    /// `share_string_span_rules` replaced it) nor derives a per-atom
+    /// dispatch policy the caller already computed.
     #[inline]
-    pub(crate) fn new_with_cache_in_place_and_analysis_and_facts(
+    pub(crate) fn new_session_step_parser(
         grammar: &'a Grammar,
         input: &'a str,
         arena: &'a mut AstArena,
         cache: DenseCache,
         analysis: &std::sync::Arc<ParserAnalysis>,
         facts: GrammarFacts,
+        tables: SessionTables,
     ) -> Self {
-        Self::with_cache_impl(
+        Self::with_cache_impl_tables(
             grammar,
             input,
             arena,
@@ -1117,6 +1163,7 @@ impl<'a> PortableParser<'a> {
             true,
             Some(analysis),
             Some(facts),
+            Some(tables),
         )
     }
 
@@ -1154,6 +1201,35 @@ impl<'a> PortableParser<'a> {
         analysis: Option<&std::sync::Arc<ParserAnalysis>>,
         facts: Option<GrammarFacts>,
     ) -> Self {
+        Self::with_cache_impl_tables(
+            grammar,
+            input,
+            arena,
+            cache,
+            snapshot_arena,
+            snapshots_in_live,
+            analysis,
+            facts,
+            None,
+        )
+    }
+
+    /// [`Self::with_cache_impl`] with the constrained-decoding session's
+    /// precomputed tables (rs#1079): the only construction difference is
+    /// that the string-shape memo and the probe tables arrive ready-made.
+    #[inline]
+    #[allow(clippy::too_many_arguments)] // mirrors the construction inputs
+    fn with_cache_impl_tables(
+        grammar: &'a Grammar,
+        input: &'a str,
+        arena: &'a mut AstArena,
+        cache: DenseCache,
+        snapshot_arena: Option<&'a AstArena>,
+        snapshots_in_live: bool,
+        analysis: Option<&std::sync::Arc<ParserAnalysis>>,
+        facts: Option<GrammarFacts>,
+        tables: Option<SessionTables>,
+    ) -> Self {
         let owned;
         let analysis = match analysis {
             Some(shared) => shared.as_ref(),
@@ -1190,6 +1266,18 @@ impl<'a> PortableParser<'a> {
             }
         };
         let deferrable = !snapshots_in_live && defer_safe;
+
+        // The session's ready-made tables (rs#1079): a construction with
+        // them builds no throwaway defaults.
+        let (string_span_rules, probe_fixed, probe_alias, probe_policy) = match tables {
+            Some(t) => (
+                t.string_span_rules,
+                Some(t.probe_fixed),
+                Some(t.probe_alias),
+                Some(t.probe_policy),
+            ),
+            None => (StringShapeMemo::default(), None, None, None),
+        };
 
         Self {
             grammar,
@@ -1243,7 +1331,7 @@ impl<'a> PortableParser<'a> {
             trivia_depth: 0,
             pending_trivia: Vec::new(),
             trivia_drained: false,
-            string_span_rules: StringShapeMemo::default(),
+            string_span_rules,
             tag_sequence_idx: None,
             tag_repetition_idx: None,
             tag_maybe_idx: None,
@@ -1260,7 +1348,9 @@ impl<'a> PortableParser<'a> {
             state_write_dependent: analysis.state_write_dependent.clone(),
             capture_write_dependent: analysis.capture_write_dependent.clone(),
             named_atoms: analysis.named_atoms.clone(),
-            probe_fixed: None,
+            probe_fixed,
+            probe_alias,
+            probe_policy,
             snapshot_arena,
             snapshots_in_live,
             dispatch_counts: None,
@@ -1390,6 +1480,8 @@ impl<'a> PortableParser<'a> {
             capture_write_dependent: analysis.capture_write_dependent.clone(),
             named_atoms: analysis.named_atoms.clone(),
             probe_fixed: None,
+            probe_alias: None,
+            probe_policy: None,
             snapshot_arena: None,
             snapshots_in_live: false,
             dispatch_counts: None,
@@ -2219,15 +2311,22 @@ impl<'a> PortableParser<'a> {
         // boundary-spanning spine (rs#982). Normal parses keep the
         // wrapper's memo entry unchanged. The bound keeps a malformed
         // cyclic Entity chain terminating in the ordinary depth guard.
+        // rs#1079: a parser carrying the session's table resolves the
+        // same chain by one index (the table was built by this very loop).
         let atom_id = if self.probe.is_some() {
-            let mut id = atom_id;
-            for _ in 0..self.grammar.atoms.len() {
-                match self.grammar.get_atom(id) {
-                    Some(Atom::Entity { atom }) => id = *atom,
-                    _ => break,
+            match &self.probe_alias {
+                Some(alias) => alias[atom_id] as usize,
+                None => {
+                    let mut id = atom_id;
+                    for _ in 0..self.grammar.atoms.len() {
+                        match self.grammar.get_atom(id) {
+                            Some(Atom::Entity { atom }) => id = *atom,
+                            _ => break,
+                        }
+                    }
+                    id
                 }
             }
-            id
         } else {
             atom_id
         };
@@ -2314,16 +2413,40 @@ impl<'a> PortableParser<'a> {
             //
             // Dynamic-dependent atoms are context-dependent: their outcome
             // varies with capture state, which the memo key ignores (GH-76).
-            let dynamic_dependent = self.dynamic_dependent.get(atom_id).is_some_and(|&dep| dep);
-            if self.compatibility == ParserCompatibility::Strict
-                && self.grammar.is_no_cache(atom_id)
-            {
+            //
+            // rs#1079: a parser carrying the session's policy table reads the
+            // same five facts from one byte instead of five table probes.
+            // The values are the ones the branches below would compute — the
+            // table is built from these very sources at open time.
+            let (dynamic_dependent, no_cache, terminal_direct, state_write, capture_write) =
+                match self.probe_policy.as_ref() {
+                    Some(policy) => {
+                        let p = policy[atom_id];
+                        (
+                            p & PROBE_DYNAMIC_DEPENDENT != 0,
+                            p & PROBE_NO_CACHE != 0,
+                            p & PROBE_TERMINAL_DIRECT != 0,
+                            p & PROBE_STATE_WRITE_DEPENDENT != 0,
+                            p & PROBE_CAPTURE_WRITE_DEPENDENT != 0,
+                        )
+                    }
+                    None => (
+                        self.dynamic_dependent.get(atom_id).is_some_and(|&dep| dep),
+                        self.grammar.is_no_cache(atom_id),
+                        self.terminal_direct.get(atom_id).is_some_and(|&d| d),
+                        self.state_write_dependent
+                            .get(atom_id)
+                            .is_some_and(|&dep| dep),
+                        self.capture_write_dependent
+                            .get(atom_id)
+                            .is_some_and(|&dep| dep),
+                    ),
+                };
+            if self.compatibility == ParserCompatibility::Strict && no_cache {
                 perf_count!(self.uncached_direct);
                 break 'atom_body self.parse_atom_uncached(atom_id, pos, consume_all);
             }
-            if self.compatibility == ParserCompatibility::Strict
-                && self.terminal_direct.get(atom_id).is_some_and(|&d| d)
-            {
+            if self.compatibility == ParserCompatibility::Strict && terminal_direct {
                 let result = match self.parse_atom_uncached(atom_id, pos, consume_all) {
                     Ok(result) => result,
                     Err(error) => break 'atom_body Err(error),
@@ -2334,21 +2457,13 @@ impl<'a> PortableParser<'a> {
                 }
                 break 'atom_body Ok(result);
             }
-            if self
-                .state_write_dependent
-                .get(atom_id)
-                .is_some_and(|&dep| dep)
-            {
+            if state_write {
                 // A replay re-derives the value but skips the slot write
                 // (parsanol-ruby#185): the reader after it would see a
                 // stale slot. No memo at all for these atoms.
                 break 'atom_body self.parse_atom_uncached(atom_id, pos, consume_all);
             }
-            if self
-                .capture_write_dependent
-                .get(atom_id)
-                .is_some_and(|&dep| dep)
-            {
+            if capture_write {
                 // A cached value cannot replay capture writes removed by an
                 // earlier failed branch, scope, or lookahead. The pure inner
                 // value may still be memoized; only its effects must run again.
@@ -3393,15 +3508,6 @@ impl<'a> PortableParser<'a> {
         self.track_max_end = true;
         self.defer_labels = false;
         self.probe = Some(Box::new(state));
-    }
-
-    /// Install the per-atom fixed-regex probe table (rs#988).
-    #[inline]
-    pub(crate) fn share_probe_fixed(
-        &mut self,
-        table: std::sync::Arc<crate::portable::probe_regex::FixedTable>,
-    ) {
-        self.probe_fixed = Some(table);
     }
 
     /// Session/probe parsers keep their callers' retained memo entries

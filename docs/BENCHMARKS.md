@@ -283,6 +283,25 @@ step): **32k 12.29 → 10.69 µs/token (1.15×)**, 128k 16.21 → 15.40
 (~2× faster than llguidance's 20.58). Receipt:
 [the mask-32k receipt](../benchmarks/sota/results/2026-12-17-constrain-mask-32k.md).
 
+The 2026-12-27 mask-engine round (rs#1079's engine half, the 1.8.24
+line) takes the per-step fixed costs out of the walk and the parser
+construction: the root's children are indexed by byte (the ASCII
+frontier visits the reachable children instead of testing all ~100; the
+string-interior filter walks a prebuilt per-byte list), and every
+per-step parser receives the session's tables whole — no throwaway
+string-shape memo allocation, and the probe parses resolve an `Entity`
+chain and their five-atom dispatch policy from precomputed tables.
+Instrumented `walk` **257 → ~95 ns/step**; the spine re-derivation
+(`parse`, 55% of the step) is untouched. Alternating same-host A/B (wire
+byte-identical every step): **32k 2.44 → 2.27 µs/token Rust core
+(1.07×)**, **128k 2.83 → 2.60 (1.09×)**; the C-ABI cell 6.08 → 5.67 µs
+(32k) and 8.54 → 8.25 (128k), of which ~3.2 µs is the published
+binding's per-call constant. rs#1079's ≤2 µs acceptance is **not** met:
+the remainder is the boundary-spanning spine re-derivation and the
+per-step retention, which need the frontier resume or the automaton
+engine. Receipt:
+[the mask-engine receipt](../benchmarks/sota/results/2026-12-27-mask-engine.md).
+
 ## Ruby Thread and Ractor scaling — the GVL released around the native parse (2026-12-26)
 
 parsanol-ruby#773: the magnus extension held Ruby's GVL for the whole
@@ -383,6 +402,7 @@ These rounds landed on the 1.8.19/1.8.20 line without a section above; the files
 - [2026-12-18-benchmark-receipts.md](../benchmarks/sota/results/2026-12-18-benchmark-receipts.md) — the load/parse/incremental/recovery budget receipt (parsanol 1.8.14).
 - [2026-12-21-constrain-mask-value-free.md](../benchmarks/sota/results/2026-12-21-constrain-mask-value-free.md) — the value-free constrained-decoding session parse and construction diet (rs#1040).
 - [2026-12-21-keystroke-diet.md](../benchmarks/sota/results/2026-12-21-keystroke-diet.md) — the incremental keystroke-step diet (#1052).
+- [2026-12-27-mask-engine.md](../benchmarks/sota/results/2026-12-27-mask-engine.md) — the constrained-decoding mask fixed-cost diet: the byte-indexed root walk and the session's precomputed parse tables (rs#1079).
 
 ## Reproducing
 
