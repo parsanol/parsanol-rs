@@ -480,11 +480,18 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Mutex;
 
 use crate::ffi::shared::{collapse_ast, flatten_ast_to_u64};
+use crate::portable::tls_slot::slot;
 use crate::portable::{AstArena, PortableParser};
 
 static C_NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 thread_local! { static C_LAST_ERROR: std::cell::RefCell<CString> = std::cell::RefCell::new(CString::default()); }
 thread_local! { static C_LAST_FAILURE: std::cell::RefCell<CString> = std::cell::RefCell::new(CString::default()); }
+
+/// The valid NUL-terminated empty string [`parsanol_c_last_error`] and
+/// [`parsanol_c_last_failure`] answer with when the calling thread has
+/// no TLS slot (rs#1103): a thread that predates the DLL load still
+/// gets a readable pointer.
+static C_EMPTY_STRING: [u8; 1] = [0];
 
 fn c_handle_map() -> &'static Mutex<HashMap<u64, Grammar>> {
     static MAP: std::sync::OnceLock<Mutex<HashMap<u64, Grammar>>> = std::sync::OnceLock::new();
@@ -494,20 +501,26 @@ fn c_handle_map() -> &'static Mutex<HashMap<u64, Grammar>> {
 /// Record (or clear, with `None`) the native-format failure message of the
 /// last parse on this caller thread — see [`parsanol_c_last_failure`].
 fn c_set_failure(msg: Option<&str>) {
-    C_LAST_FAILURE.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        match msg {
-            Some(msg) => {
-                let end = msg.find('\0').unwrap_or(msg.len());
-                *slot = CString::new(&msg[..end]).expect("NUL prefix removed");
-            }
-            None => {
-                if !slot.as_bytes().is_empty() {
-                    *slot = CString::new("").expect("empty string");
+    // A thread whose TLS slot is unreachable (rs#1103) has no buffer:
+    // the record is a no-op and `parsanol_c_last_failure` answers "".
+    slot(
+        &C_LAST_FAILURE,
+        |cell| {
+            let mut buf = cell.borrow_mut();
+            match msg {
+                Some(msg) => {
+                    let end = msg.find('\0').unwrap_or(msg.len());
+                    *buf = CString::new(&msg[..end]).expect("NUL prefix removed");
+                }
+                None => {
+                    if !buf.as_bytes().is_empty() {
+                        *buf = CString::new("").expect("empty string");
+                    }
                 }
             }
-        }
-    });
+        },
+        || {},
+    );
 }
 
 fn c_set_error(msg: &str) {
@@ -515,16 +528,20 @@ fn c_set_error(msg: &str) {
     // thread owns its buffer; parsing workers return errors to that caller.
     let end = msg.find('\0').unwrap_or(msg.len());
     let prefix = &msg[..end];
-    C_LAST_ERROR.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        // The common success path clears an already-empty slot: skip the
-        // tiny CString allocation a per-step mask call would otherwise
-        // pay (rs#988).
-        if prefix.is_empty() && slot.as_bytes().is_empty() {
-            return;
-        }
-        *slot = CString::new(prefix).expect("NUL prefix removed");
-    });
+    slot(
+        &C_LAST_ERROR,
+        |cell| {
+            let mut buf = cell.borrow_mut();
+            // The common success path clears an already-empty slot: skip the
+            // tiny CString allocation a per-step mask call would otherwise
+            // pay (rs#988).
+            if prefix.is_empty() && buf.as_bytes().is_empty() {
+                return;
+            }
+            *buf = CString::new(prefix).expect("NUL prefix removed");
+        },
+        || {},
+    );
 }
 
 /// Register a grammar JSON and get a handle (0 on failure).
@@ -578,7 +595,12 @@ pub extern "C" fn parsanol_c_release(handle: u64) {
 /// not be freed.
 #[no_mangle]
 pub extern "C" fn parsanol_c_last_error() -> *const c_char {
-    C_LAST_ERROR.with(|slot| slot.borrow().as_ptr())
+    slot(
+        &C_LAST_ERROR,
+        |cell| cell.borrow().as_ptr(),
+        // No slot (rs#1103): a valid static empty string, never a panic.
+        || C_EMPTY_STRING.as_ptr().cast::<c_char>(),
+    )
 }
 
 /// Native-format failure message for the last failed parse on this caller
@@ -592,7 +614,12 @@ pub extern "C" fn parsanol_c_last_error() -> *const c_char {
 /// thread and must not be freed.
 #[no_mangle]
 pub extern "C" fn parsanol_c_last_failure() -> *const c_char {
-    C_LAST_FAILURE.with(|slot| slot.borrow().as_ptr())
+    slot(
+        &C_LAST_FAILURE,
+        |cell| cell.borrow().as_ptr(),
+        // No slot (rs#1103): a valid static empty string, never a panic.
+        || C_EMPTY_STRING.as_ptr().cast::<c_char>(),
+    )
 }
 
 /// Parse `input` (NUL-free UTF-8, NUL-terminated) with a registered handle
@@ -2455,5 +2482,61 @@ mod tests {
         assert_eq!(count, 1);
 
         unsafe { parsanol_grammar_free(grammar) };
+    }
+
+    /// rs#1103: with the TLS slots unreachable the C-ABI error/failure
+    /// channels degrade to the empty string (a valid static pointer)
+    /// and the setters are no-ops; the normal path still records.
+    #[test]
+    fn last_error_and_failure_degrade_without_a_slot() {
+        {
+            let _deny = crate::portable::tls_slot::deny_for_test();
+            c_set_error("boom");
+            c_set_failure(Some("details"));
+            assert_eq!(
+                unsafe { CStr::from_ptr(parsanol_c_last_error()) }
+                    .to_str()
+                    .unwrap(),
+                ""
+            );
+            assert_eq!(
+                unsafe { CStr::from_ptr(parsanol_c_last_failure()) }
+                    .to_str()
+                    .unwrap(),
+                ""
+            );
+            c_set_failure(None);
+            c_set_error("");
+        }
+
+        // The normal path still records and clears.
+        c_set_error("boom");
+        assert_eq!(
+            unsafe { CStr::from_ptr(parsanol_c_last_error()) }
+                .to_str()
+                .unwrap(),
+            "boom"
+        );
+        c_set_failure(Some("details"));
+        assert_eq!(
+            unsafe { CStr::from_ptr(parsanol_c_last_failure()) }
+                .to_str()
+                .unwrap(),
+            "details"
+        );
+        c_set_failure(None);
+        assert_eq!(
+            unsafe { CStr::from_ptr(parsanol_c_last_failure()) }
+                .to_str()
+                .unwrap(),
+            ""
+        );
+        c_set_error("");
+        assert_eq!(
+            unsafe { CStr::from_ptr(parsanol_c_last_error()) }
+                .to_str()
+                .unwrap(),
+            ""
+        );
     }
 }

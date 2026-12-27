@@ -79,6 +79,7 @@ pub mod spine;
 pub mod streaming;
 pub mod streaming_builder;
 pub mod string_shape;
+pub(crate) mod tls_slot;
 pub mod token_cert;
 pub mod token_fastpath;
 pub mod token_leaf;

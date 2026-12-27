@@ -167,6 +167,40 @@ jobs:
             corpus/conformance/recovery_resync_declared.json "a=1;b=2;" | tee /tmp/cpp.out
           grep -q '"ok":true' /tmp/cpp.out
 
+  # ============================================================================
+  # Windows TLS Load Order (rs#1103)
+  # ============================================================================
+  # A host thread that predates the cdylib's load must get an answer from
+  # the engine, not an abort: Rust 1.101's native TLS on windows-gnu
+  # initializes the DLL's PE static-TLS block only for the loading thread
+  # and threads created afterwards. The test spawns the host thread, loads
+  # the cdylib, then calls the C ABI from the older thread.
+  windows-tls-load-order:
+    name: Windows TLS Load Order
+    runs-on: windows-latest
+    needs: preflight
+    if: needs.preflight.outputs.should_run == 'true'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-tls-load-order
+          cache-on-failure: true
+
+      - name: Build the cdylib
+        run: cargo build -p parsanol --no-default-features
+
+      - name: Run the load-order regression
+        shell: bash
+        run: |
+          cargo test -p parsanol --test tls_load_order --no-default-features -- --nocapture | tee /tmp/tls.out
+          grep -q "tls_load_order: load-order: exercised" /tmp/tls.out
+
   machete:
     name: Check Unused Dependencies
     runs-on: ubuntu-latest
@@ -471,7 +505,7 @@ jobs:
   ci-success:
     name: CI Success
     runs-on: ubuntu-latest
-    needs: [typos, security, lint, machete, publish-check, test, features, workspace, coverage, benchmarks, docs]
+    needs: [typos, security, lint, machete, publish-check, test, features, workspace, coverage, benchmarks, docs, windows-tls-load-order]
     if: always() && !contains(needs.*.result, 'failure')
     steps:
       - name: Report success
