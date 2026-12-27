@@ -1,0 +1,101 @@
+# The same-host head-to-head receipt (parsanol/parsanol-rs#1101).
+#
+# workflow_dispatch ONLY — never scheduled: a quiet host is part of the
+# method. The job builds both rust runners, installs the pinned
+# competitors (benchmarks/sota/requirements-headtohead.txt), runs the
+# one-command matrix (`benchmarks/sota/same_host_headtohead.py`), and
+# uploads the dated receipt + raw samples as the `same-host-headtohead`
+# artifact. The steps mirror the receipt's "Reproducing" section; the
+# receipt's host header records whatever load average the host had.
+name: Same-Host Head-to-Head
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_label:
+        description: "Runner label for the receipt host (default ubuntu-latest)"
+        required: false
+        default: "ubuntu-latest"
+      legs:
+        description: "Legs per lane (rotated/alternating)"
+        required: false
+        default: "3"
+
+permissions:
+  contents: read
+
+jobs:
+  headtohead:
+    name: Same-host receipt
+    runs-on: ${{ github.event.inputs.runner_label || 'ubuntu-latest' }}
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+
+      - name: Build the rust runners
+        run: |
+          (cd benchmarks/sota/runners/parsanol && cargo build --release)
+          (cd benchmarks/sota/runners/ts-rust && cargo build --release)
+
+      - name: Install the pinned python competitors
+        run: |
+          python3 -m venv "$RUNNER_TEMP/headtohead-venv"
+          "$RUNNER_TEMP/headtohead-venv/bin/pip" install --disable-pip-version-check \
+            -r benchmarks/sota/requirements-headtohead.txt
+          python3 -m venv benchmarks/sota/runners/antlr/.venv
+          benchmarks/sota/runners/antlr/.venv/bin/pip install --disable-pip-version-check \
+            antlr4-python3-runtime==4.13.2
+
+      - name: Install tree-sitter's node binding (the load lane's require row)
+        run: |
+          mkdir -p "$RUNNER_TEMP/headtohead-node"
+          (cd "$RUNNER_TEMP/headtohead-node" && npm init -y >/dev/null \
+            && npm install --no-audit --no-fund tree-sitter@0.21.1 tree-sitter-json@0.24.8)
+
+      - name: Run the same-host matrix
+        run: |
+          python3 benchmarks/sota/same_host_headtohead.py \
+            --python "$RUNNER_TEMP/headtohead-venv/bin/python" \
+            --node-path "$RUNNER_TEMP/headtohead-node/node_modules" \
+            --legs "${{ github.event.inputs.legs || '3' }}" \
+            --out "benchmarks/sota/results/$(date -u +%F)-same-host-headtohead.md" \
+            --json-out "$RUNNER_TEMP/same-host-headtohead.json"
+
+      - name: Publish the receipt summary
+        if: always()
+        run: |
+          receipt="benchmarks/sota/results/$(date -u +%F)-same-host-headtohead.md"
+          if [ -f "$receipt" ]; then
+            cat "$receipt" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the receipt
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: same-host-headtohead
+          path: |
+            benchmarks/sota/results/*-same-host-headtohead.md
+            ${{ runner.temp }}/same-host-headtohead.json
+          if-no-files-found: warn
+          retention-days: 90
