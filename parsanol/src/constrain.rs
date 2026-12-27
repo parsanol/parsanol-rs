@@ -839,6 +839,143 @@ enum RootFilter {
     MustContain(u32),
 }
 
+/// The root's child index by byte (rs#1079): the per-step walk filters
+/// the root's children against the prefix parse's frontier set, and a
+/// 32k vocabulary puts ~100 children under the root — one filter test
+/// per child per step, all to keep a handful. The quotient trie makes
+/// the filter decidable from a byte instead:
+///
+/// - `ascii_child[b]` is THE root child whose edge admits byte `b`
+///   (class edges partition the ASCII range, so the mapping is a
+///   function; `u32::MAX` when no child's edge admits `b`). The ASCII
+///   frontier filter therefore visits exactly the children the mask can
+///   reach, in byte order.
+/// - `contains` / `contains_at` list, per byte, every root child whose
+///   edge OR subtree admits that byte (the string-interior
+///   `MustContain` filter's exact predicate), and `non_ascii` the
+///   children admitting any non-ASCII codepoint (`cp >= 128`).
+///
+/// The index changes WHICH children are visited never WHAT is decided:
+/// a child the old loop skipped fails the same predicate here, and a
+/// child it visited appears in exactly the same list. Order is
+/// irrelevant to the mask (bits are OR'ed, probes are independent).
+struct RootIndex {
+    ascii_child: Vec<u32>,
+    /// The root-child position (0-based within the root's child range)
+    /// of `ascii_child[b]` — the per-step seen guard's bit index.
+    ascii_child_pos: Vec<u16>,
+    contains_at: Vec<u32>,
+    contains: Vec<u32>,
+    non_ascii: Vec<u32>,
+}
+
+impl RootIndex {
+    fn build(trie: &QuotientTrie) -> Self {
+        let cs = trie.nodes[0].child_start as usize;
+        let ce = trie.nodes[0].child_end as usize;
+        let mut ascii_child = vec![u32::MAX; 128];
+        let mut ascii_child_pos = vec![0u16; 128];
+        let mut contains_at = vec![0u32; 129];
+        let mut contains: Vec<u32> = Vec::new();
+        let mut non_ascii: Vec<u32> = Vec::new();
+        for b in 0..128u32 {
+            for idx in cs..ce {
+                let child = trie.children[idx];
+                let node = &trie.nodes[child as usize];
+                if node.edge_or_subtree_contains_cp(b) {
+                    contains.push(child);
+                }
+            }
+            contains_at[b as usize + 1] = contains.len() as u32;
+        }
+        for (pos, idx) in (cs..ce).enumerate() {
+            let child = trie.children[idx];
+            let node = &trie.nodes[child as usize];
+            if node.edge_non_ascii || node.sub_has_non_ascii {
+                non_ascii.push(child);
+            }
+            for b in 0..128usize {
+                if (node.edge_ascii[b >> 6] & (1u64 << (b & 63))) != 0 {
+                    ascii_child[b] = child;
+                    ascii_child_pos[b] = pos as u16;
+                }
+            }
+        }
+        Self {
+            ascii_child,
+            ascii_child_pos,
+            contains_at,
+            contains,
+            non_ascii,
+        }
+    }
+}
+
+/// The seen-guard word count for the root's child range.
+fn root_child_words(trie: &QuotientTrie) -> usize {
+    let n = (trie.nodes[0].child_end - trie.nodes[0].child_start) as usize;
+    n.div_ceil(64).max(1)
+}
+
+/// The probe parses' Entity-alias resolution table (rs#1079): for every
+/// atom, the atom a probe dispatches instead — the `Entity` chain
+/// followed to its end under the same bound the per-dispatch loop used,
+/// so the resolution is the loop's own result, computed once.
+fn probe_alias_table(grammar: &crate::portable::grammar::Grammar) -> Vec<u16> {
+    let bound = grammar.atoms.len();
+    (0..bound)
+        .map(|atom| {
+            let mut id = atom;
+            for _ in 0..bound {
+                match grammar.get_atom(id) {
+                    Some(crate::portable::grammar::Atom::Entity { atom }) => id = *atom,
+                    _ => break,
+                }
+            }
+            id as u16
+        })
+        .collect()
+}
+
+/// The probe parses' per-atom dispatch policy (rs#1079): the five
+/// per-atom facts the dispatch path reads, OR'ed into one byte. Built
+/// from the same sources the branches consult, so a parser carrying the
+/// table takes exactly the branch a table-less parser would.
+fn probe_policy_table(
+    grammar: &crate::portable::grammar::Grammar,
+    analysis: &std::sync::Arc<crate::portable::parser_analysis::ParserAnalysis>,
+) -> Vec<u8> {
+    use crate::portable::parser::{
+        PROBE_CAPTURE_WRITE_DEPENDENT, PROBE_DYNAMIC_DEPENDENT, PROBE_NO_CACHE,
+        PROBE_STATE_WRITE_DEPENDENT, PROBE_TERMINAL_DIRECT,
+    };
+    (0..grammar.atoms.len())
+        .map(|atom| {
+            let mut p = 0u8;
+            if analysis.terminal_direct.get(atom).is_some_and(|&d| d) {
+                p |= PROBE_TERMINAL_DIRECT;
+            }
+            if grammar.is_no_cache(atom) {
+                p |= PROBE_NO_CACHE;
+            }
+            if analysis.dynamic_dependent.get(atom).is_some_and(|&d| d) {
+                p |= PROBE_DYNAMIC_DEPENDENT;
+            }
+            if analysis.state_write_dependent.get(atom).is_some_and(|&d| d) {
+                p |= PROBE_STATE_WRITE_DEPENDENT;
+            }
+            if analysis
+                .capture_write_dependent
+                .get(atom)
+                .is_some_and(|&d| d)
+            {
+                p |= PROBE_CAPTURE_WRITE_DEPENDENT;
+            }
+            p
+        })
+        .collect()
+}
+
 /// Stateful constrained-decoding mask oracle (rs#743): decodes the artifact
 /// entry and indexes the vocabulary once at open time, then evaluates each
 /// `mask_for(prefix)` step over a grammar-equivalence quotient trie with
@@ -848,6 +985,15 @@ pub struct SessionOracle {
     entry: String,
     decoded: std::sync::Arc<crate::parg::DecodedEntry>,
     trie: QuotientTrie,
+    /// The root's byte-indexed child lookup (rs#1079): the per-step
+    /// frontier filter visits the reachable children instead of testing
+    /// every one of them.
+    root_index: RootIndex,
+    /// The ASCII filter's seen guard (rs#1079), one bit per root child
+    /// position: a class edge covers several bytes, so the byte loop can
+    /// reach the same child more than once. Cleared per step over the
+    /// words the walk touched.
+    root_seen: Vec<u64>,
     /// The session memo, held behind an `Option` so a parser construction
     /// hands it out with `Option::take` (no allocation): `mem::take`
     /// would call `DenseCache::default()` = `new(4096)` — a 16 KiB slot
@@ -877,6 +1023,12 @@ pub struct SessionOracle {
     /// time: a probe parse classifies a regex terminal by atom index
     /// instead of a thread-local pattern-string hash lookup per dispatch.
     probe_fixed: std::sync::Arc<crate::portable::probe_regex::FixedTable>,
+    /// The probe parses' precomputed Entity-alias resolution (rs#1079):
+    /// one index per dispatch instead of a chain walk.
+    probe_alias: std::sync::Arc<Vec<u16>>,
+    /// The probe parses' precomputed per-atom dispatch policy (rs#1079):
+    /// one byte per dispatch instead of five per-atom table probes.
+    probe_policy: std::sync::Arc<Vec<u8>>,
     /// The last retention boundary (rs#988): every cached entry's
     /// derivation depends only on bytes strictly below this offset, so a
     /// step whose LCP reaches it needs no prune pass, and a step whose
@@ -939,12 +1091,24 @@ impl SessionOracle {
                 .collect(),
         );
         let grammar_facts = crate::portable::parser::GrammarFacts::compute(&decoded.grammar);
+        let root_index = RootIndex::build(&trie);
+        let root_seen = vec![0u64; root_child_words(&trie)];
+        // The per-step parser's tables (rs#1079): the alias resolution and
+        // the dispatch policy are functions of the immutable grammar, so
+        // the session computes them once instead of per dispatch.
+        let probe_alias = std::sync::Arc::new(probe_alias_table(&decoded.grammar));
+        let probe_policy =
+            std::sync::Arc::new(probe_policy_table(&decoded.grammar, &decoded.analysis));
         Ok(Self {
             artifact,
             entry: entry.to_string(),
             decoded,
             trie,
+            root_index,
+            root_seen,
             probe_fixed,
+            probe_alias,
+            probe_policy,
             cache: Some(crate::portable::cache::DenseCache::new(4096)),
             arena: crate::portable::arena::AstArena::for_input(4096),
             string_span_rules: crate::portable::parser::StringShapeMemo::default(),
@@ -1079,17 +1243,20 @@ impl SessionOracle {
         if !self.resume_structural {
             self.arena.reset();
         }
-        let mut parser =
-            crate::portable::parser::PortableParser::new_with_cache_in_place_and_analysis_and_facts(
-                &self.decoded.grammar,
-                text,
-                &mut self.arena,
-                self.cache.take().expect("session cache present"),
-                &self.decoded.analysis,
-                self.grammar_facts,
-            );
-        parser.share_string_span_rules(self.string_span_rules.clone());
-        parser.share_probe_fixed(self.probe_fixed.clone());
+        let mut parser = crate::portable::parser::PortableParser::new_session_step_parser(
+            &self.decoded.grammar,
+            text,
+            &mut self.arena,
+            self.cache.take().expect("session cache present"),
+            &self.decoded.analysis,
+            self.grammar_facts,
+            crate::portable::parser::SessionTables {
+                string_span_rules: self.string_span_rules.clone(),
+                probe_fixed: self.probe_fixed.clone(),
+                probe_alias: self.probe_alias.clone(),
+                probe_policy: self.probe_policy.clone(),
+            },
+        );
         parser.disable_arena_rollback();
         parser.set_value_free(self.leaf_certificate);
         if parser
@@ -1142,17 +1309,20 @@ impl SessionOracle {
         if !self.resume_structural {
             self.arena.reset();
         }
-        let mut parser =
-            crate::portable::parser::PortableParser::new_with_cache_in_place_and_analysis_and_facts(
-                &self.decoded.grammar,
-                self.scratch.as_str(),
-                &mut self.arena,
-                self.cache.take().expect("session cache present"),
-                &self.decoded.analysis,
-                self.grammar_facts,
-            );
-        parser.share_string_span_rules(self.string_span_rules.clone());
-        parser.share_probe_fixed(self.probe_fixed.clone());
+        let mut parser = crate::portable::parser::PortableParser::new_session_step_parser(
+            &self.decoded.grammar,
+            self.scratch.as_str(),
+            &mut self.arena,
+            self.cache.take().expect("session cache present"),
+            &self.decoded.analysis,
+            self.grammar_facts,
+            crate::portable::parser::SessionTables {
+                string_span_rules: self.string_span_rules.clone(),
+                probe_fixed: self.probe_fixed.clone(),
+                probe_alias: self.probe_alias.clone(),
+                probe_policy: self.probe_policy.clone(),
+            },
+        );
         parser.disable_arena_rollback();
         parser.set_value_free(self.leaf_certificate);
         if parser
@@ -1354,21 +1524,23 @@ impl SessionOracle {
             self.cache_mut().prune_before(lcp, root_atom, true);
             self.retained_below = lcp;
         }
-
         if !self.resume_structural {
             self.arena.reset();
         }
-        let mut parser =
-            crate::portable::parser::PortableParser::new_with_cache_in_place_and_analysis_and_facts(
-                &self.decoded.grammar,
-                prefix,
-                &mut self.arena,
-                self.cache.take().expect("session cache present"),
-                &self.decoded.analysis,
-                self.grammar_facts,
-            );
-        parser.share_string_span_rules(self.string_span_rules.clone());
-        parser.share_probe_fixed(self.probe_fixed.clone());
+        let mut parser = crate::portable::parser::PortableParser::new_session_step_parser(
+            &self.decoded.grammar,
+            prefix,
+            &mut self.arena,
+            self.cache.take().expect("session cache present"),
+            &self.decoded.analysis,
+            self.grammar_facts,
+            crate::portable::parser::SessionTables {
+                string_span_rules: self.string_span_rules.clone(),
+                probe_fixed: self.probe_fixed.clone(),
+                probe_alias: self.probe_alias.clone(),
+                probe_policy: self.probe_policy.clone(),
+            },
+        );
         parser.disable_arena_rollback();
         parser.set_value_free(self.leaf_certificate);
         let state_ok = parser
@@ -1464,20 +1636,65 @@ impl SessionOracle {
 
         self.scratch.clear();
         self.scratch.push_str(prefix);
-        let cs = self.trie.nodes[0].child_start as usize;
-        let ce = self.trie.nodes[0].child_end as usize;
-        for idx in cs..ce {
-            let child = self.trie.children[idx] as usize;
-            let active = match filter {
-                RootFilter::All => true,
-                RootFilter::MustContain(q) => self.trie.nodes[child].edge_or_subtree_contains_cp(q),
-                RootFilter::Ascii(mask) => {
-                    let n = &self.trie.nodes[child];
-                    ((n.edge_ascii[0] & mask[0]) | (n.edge_ascii[1] & mask[1])) != 0
+        // The root's children by the frontier filter (rs#1079): the
+        // byte-indexed lookup visits exactly the children the old
+        // every-child loop kept, in the filter's own terms — the ASCII
+        // set's reachable children, the quote's containing children, or
+        // every child under `All`.
+        match filter {
+            RootFilter::Ascii(mask) => {
+                for (word, &word_bits) in mask.iter().enumerate() {
+                    let mut bits = word_bits;
+                    while bits != 0 {
+                        let b = (word * 64 + bits.trailing_zeros() as usize) as u8;
+                        bits &= bits - 1;
+                        let child = self.root_index.ascii_child[b as usize];
+                        if child == u32::MAX {
+                            continue;
+                        }
+                        let pos = self.root_index.ascii_child_pos[b as usize] as usize;
+                        if self.root_seen[pos >> 6] & (1u64 << (pos & 63)) == 0 {
+                            self.root_seen[pos >> 6] |= 1u64 << (pos & 63);
+                            self.walk_trie_node(
+                                child as usize,
+                                boundary,
+                                base_mark,
+                                arena_cp,
+                                words,
+                                cert,
+                            );
+                        }
+                    }
                 }
-            };
-            if active {
-                self.walk_trie_node(child, boundary, base_mark, arena_cp, words, cert);
+                self.root_seen.fill(0);
+            }
+            RootFilter::MustContain(q) => {
+                let (in_contains, start, end) = if q < 128 {
+                    let b = q as usize;
+                    (
+                        true,
+                        self.root_index.contains_at[b] as usize,
+                        self.root_index.contains_at[b + 1] as usize,
+                    )
+                } else {
+                    (false, 0, self.root_index.non_ascii.len())
+                };
+                for i in start..end {
+                    let child = if in_contains {
+                        self.root_index.contains[i]
+                    } else {
+                        self.root_index.non_ascii[i]
+                    };
+                    self.walk_trie_node(child as usize, boundary, base_mark, arena_cp, words, cert);
+                }
+            }
+            RootFilter::All => {
+                let cs = self.trie.nodes[0].child_start as usize;
+                let ce = self.trie.nodes[0].child_end as usize;
+                for idx in cs..ce {
+                    let child = self.trie.children[idx] as usize;
+                    self.walk_trie_node(child, boundary, base_mark, arena_cp, words, cert);
+                }
             }
         }
     }
@@ -1497,6 +1714,188 @@ impl SessionOracle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The official constrained-decoding benchmark's vocabulary shape
+    /// (`benchmarks/sota/constrained_decode_bench.py::build_vocab`): all
+    /// 256 one-character tokens plus distinct `zzNNNNNN` fillers up to
+    /// `size`. The fillers are json-inert — they exist to give the mask
+    /// its real width.
+    fn bench_vocab(size: usize) -> Vec<Token> {
+        let mut vocab: Vec<Token> = Vec::new();
+        for b in 0..256u32 {
+            vocab.push(Token {
+                id: b as u64,
+                text: char::from_u32(b).unwrap().to_string(),
+            });
+        }
+        let mut i = 0usize;
+        while vocab.len() < size {
+            vocab.push(Token {
+                id: vocab.len() as u64,
+                text: format!("zz{i:06}"),
+            });
+            i += 1;
+        }
+        vocab
+    }
+
+    /// The benchmark's fixed valid-JSON byte trajectory.
+    const BENCH_DOC: &str = r#"{"key": 1, "value": [10, 20, 30], "alpha": {"id": 7, "deep": [true, null]}, "beta": "text"}"#;
+
+    /// The per-step mask cost over the official trajectory (rs#1079):
+    /// `PARG1079_VOCAB` (default 32768), `PARG1079_STEPS` (default 28),
+    /// `PARG1079_PASSES` (default 7) drive it. Reports the per-leg and
+    /// overall medians; every step's mask must allow something.
+    #[test]
+    #[ignore = "perf probe (rs#1079): the per-step mask medians"]
+    fn perf_mask_step_medians() {
+        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
+        let env_num = |name: &str, default: usize| -> usize {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let (vocab_size, steps, passes) = (
+            env_num("PARG1079_VOCAB", 32768),
+            env_num("PARG1079_STEPS", 28),
+            env_num("PARG1079_PASSES", 7),
+        );
+        let vocab = bench_vocab(vocab_size);
+        let mut session = SessionOracle::new(artifact, "main", vocab).expect("session opens");
+        let traj: Vec<char> = BENCH_DOC.chars().take(steps).collect();
+
+        // Warm the session: the first step pays the cold regex compiles.
+        let mut warm = String::new();
+        for ch in &traj {
+            let _ = session.mask_for_wire(&warm);
+            warm.push(*ch);
+        }
+
+        let med = |v: &mut [u64]| -> u64 {
+            v.sort_unstable();
+            v[v.len() / 2]
+        };
+        let mut legs: Vec<u64> = Vec::with_capacity(passes);
+        let mut all: Vec<u64> = Vec::with_capacity(passes * traj.len());
+        for _ in 0..passes {
+            let mut prefix = String::new();
+            let mut samples: Vec<u64> = Vec::with_capacity(traj.len());
+            for ch in &traj {
+                let t0 = std::time::Instant::now();
+                let out = session.mask_for_wire(&prefix);
+                samples.push(t0.elapsed().as_nanos() as u64);
+                assert!(
+                    out.iter().any(|&b| b != 0),
+                    "the mask allows nothing at {prefix:?}"
+                );
+                prefix.push(*ch);
+            }
+            all.extend_from_slice(&samples);
+            legs.push(med(&mut samples));
+        }
+        println!(
+            "vocab {vocab_size} steps {steps} passes {passes}: leg medians (ns) {legs:?} -> overall median {} ns",
+            med(&mut all)
+        );
+    }
+
+    /// Differential pin (rs#1079): the root's byte-indexed child lookup
+    /// must keep the wire byte-identical to the stateless oracle on the
+    /// vocabulary shape the benchmark drives — all 256 single-character
+    /// tokens (so several root children are multi-byte CLASS edges and the
+    /// ASCII walk reaches one child through several bytes) plus wide
+    /// fillers — across branching, a mid-document rewind, escape and
+    /// non-ASCII tokens, and the benchmark's own byte trajectory.
+    #[test]
+    fn the_root_indexed_walk_matches_the_stateless_wire() {
+        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
+        let entry = artifact.default_entry().unwrap_or("main").to_string();
+
+        // The benchmark shape, scaled to a size the stateless oracle can
+        // afford, plus the escape/non-ASCII probes.
+        let mut vocab = bench_vocab(280);
+        let extras = [
+            "\\\"",
+            "\\u0041\"",
+            "\u{00e9}\"",
+            "\u{4e2d}\"",
+            "\u{1F600}\"",
+            "ey\": 1",
+            "true",
+            "false",
+            "null",
+            "12.34e+5",
+            "-0",
+        ];
+        for (i, text) in extras.iter().enumerate() {
+            vocab.push(Token {
+                id: 100_000 + i as u64 * 7,
+                text: (*text).to_string(),
+            });
+        }
+
+        let prefixes = [
+            "",
+            "{",
+            "{\"",
+            "{\"key\"",
+            "{\"key\":",
+            "{\"key\": ",
+            "{\"key\": 1",
+            "{\"key\": 1,",
+            // branching: the same document opened three ways
+            "[",
+            "[{",
+            "\"",
+            "\"\\",
+            "\"\\u00",
+            // rewinds: shorter prefixes diverging mid-document
+            "{\"key\": 1, \"v",
+            "{\"key\": 2",
+            "{\"key\": t",
+            "",
+        ];
+
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        assert!(
+            session.leaf_certificate,
+            "the json artifact takes the certified path"
+        );
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+        for prefix in prefixes {
+            let want = stateless.mask_for(prefix).to_wire();
+            let got = session.mask_for(prefix).to_wire();
+            assert_eq!(
+                got, want,
+                "the root-indexed wire diverged at prefix {prefix:?}"
+            );
+        }
+
+        // The benchmark's own byte trajectory, sampled across the whole
+        // document (key strings, array values, nested objects, the
+        // case-folded literals, the closing string): the diverse frontier
+        // states the root filter walks. The session advances at EVERY
+        // step (the incremental state is the real one) but only the
+        // sampled prefixes pay the stateless oracle.
+        let mut prefix = String::new();
+        for (step, ch) in BENCH_DOC.chars().enumerate() {
+            if step % 6 == 5 {
+                let want = stateless.mask_for(&prefix).to_wire();
+                let got = session.mask_for(&prefix).to_wire();
+                assert_eq!(
+                    got, want,
+                    "the root-indexed wire diverged at trajectory step {step} ({prefix:?})"
+                );
+            } else {
+                let _ = session.mask_for_wire(&prefix);
+            }
+            prefix.push(ch);
+        }
+    }
 
     fn artifact(name: &str) -> PargArtifact {
         let raw = match name {
