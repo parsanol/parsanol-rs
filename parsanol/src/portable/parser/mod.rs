@@ -52,7 +52,9 @@ pub(crate) type LeafRecordItem = (u16, u32, u32);
 /// lists), 1:1 with the spine records by run index.
 pub(crate) type LeafRecord = (usize, Vec<Vec<LeafRecordItem>>);
 use crate::portable::capture_state::CaptureState;
-use crate::portable::char_class::{utf8_char_len, CharRanges, CharacterPattern};
+use crate::portable::char_class::{
+    is_utf8_continuation, utf8_char_len, CharRanges, CharacterPattern,
+};
 use crate::portable::grammar::{Atom, ConstantValue, Grammar, LookSpec, RepetitionTag};
 use crate::portable::read_marks::ReadMarks;
 use crate::portable::regex_cache;
@@ -3463,7 +3465,7 @@ impl<'a> PortableParser<'a> {
                     self.trivia_depth -= 1;
                     let result = result?;
                     if result.end_pos > pos {
-                        let text = &self.input[pos..result.end_pos];
+                        let text = self.input_span(pos, result.end_pos);
                         let stripped = text.trim_start();
                         if let Some((_, label)) = rules
                             .iter()
@@ -3521,7 +3523,10 @@ impl<'a> PortableParser<'a> {
                         LookSpec::Regex { source } => {
                             let anchored = format!("(?:{})\\z", source);
                             match crate::portable::regex_cache::get_or_compile(&anchored) {
-                                Some(re) => re.is_match(&self.input[..pos]),
+                                // `pos` inside a multi-byte character (a
+                                // recovery-scan probe offset, rs#1111) has
+                                // no preceding text to end at: no match.
+                                Some(re) => self.input.get(..pos).is_some_and(|b| re.is_match(b)),
                                 None => false,
                             }
                         }
@@ -4015,6 +4020,22 @@ impl<'a> PortableParser<'a> {
         pattern: &str,
         pos: usize,
     ) -> Result<AtomResult, ParseError> {
+        // rs#1111: a class/regex cannot start inside a multi-byte
+        // character. The recovery scan (parg/suite.rs) probes spine
+        // atoms at raw byte offsets, so `pos` can sit on a UTF-8
+        // continuation byte — an ordinary mismatch (the scan moves to
+        // the next byte), never the `&self.input[pos..]` slice below
+        // (which panicked on a non-boundary) and never the one-byte
+        // step the `.`/`\D` fast paths would take off a continuation.
+        if self
+            .input_bytes
+            .get(pos)
+            .is_some_and(|&b| is_utf8_continuation(b))
+        {
+            self.mark_failed_read(pos, pos + 1);
+            self.note_terminal_failure(pos, pattern);
+            return Err(ParseError::Failed { position: pos });
+        }
         // rs#955: a fixed-length pattern has a per-position character
         // predicate, so a probe can decide the outcome without the regex
         // engine and observe the exact EOF continuation set instead of the
@@ -5111,6 +5132,17 @@ impl<'a> PortableParser<'a> {
         pos: usize,
         consume_all: bool,
     ) -> Option<Result<AtomResult, ParseError>> {
+        // rs#1111: the fused scan steps whole characters, so a start
+        // inside a multi-byte character (the recovery scan probes raw
+        // byte offsets) falls through to the general loop, whose
+        // leaves refuse the offset.
+        if self
+            .input_bytes
+            .get(pos)
+            .is_some_and(|&b| is_utf8_continuation(b))
+        {
+            return None;
+        }
         let input_len = self.input.len();
         let bytes = self.input_bytes;
         let mut items: Vec<AstNode> = Vec::new();
@@ -5133,7 +5165,9 @@ impl<'a> PortableParser<'a> {
                 if db.len() > rem && bytes[cur..] == db[..rem] {
                     neg_touched_eof = true;
                 }
-                self.input[cur..].starts_with(d.as_str())
+                // The literal compare is byte-wise; slicing `&str` at
+                // `cur` (the old form) panicked off a char boundary.
+                bytes[cur..].starts_with(db)
             }) {
                 break;
             }
@@ -5144,7 +5178,7 @@ impl<'a> PortableParser<'a> {
                     if sb.len() > rem && bytes[cur..] == sb[..rem] {
                         neg_touched_eof = true;
                     }
-                    if self.input[cur..].starts_with(s.as_str()) {
+                    if bytes[cur..].starts_with(sb) {
                         s.len()
                     } else {
                         break;
@@ -5619,7 +5653,7 @@ impl<'a> PortableParser<'a> {
             reason: "StateSet carries neither a literal value nor an expression".to_string(),
         })?;
         let result = self.try_atom_impl(expr_id, pos, consume_all)?;
-        let span = &self.input[pos..result.end_pos];
+        let span = self.input_span(pos, result.end_pos);
         self.capture_state
             .store(slot, super::capture_state::CaptureValue::text(span));
         // The expression form KEEPS the sub-atom's outcome — the Ruby
@@ -5676,7 +5710,7 @@ impl<'a> PortableParser<'a> {
             reason: "StatePush carries neither a literal value nor an expression".to_string(),
         })?;
         let result = self.try_atom_impl(expr_id, pos, consume_all)?;
-        let span = &self.input[pos..result.end_pos];
+        let span = self.input_span(pos, result.end_pos);
         let mut items = base;
         items.push(span.to_string());
         self.capture_state
@@ -5997,7 +6031,7 @@ impl<'a> PortableParser<'a> {
             reason: "StateMapSet carries neither a literal value nor an expression".to_string(),
         })?;
         let result = self.try_atom_impl(expr_id, pos, consume_all)?;
-        let span = &self.input[pos..result.end_pos];
+        let span = self.input_span(pos, result.end_pos);
         map.insert(key.to_string(), span.to_string());
         self.capture_state
             .store(slot, super::capture_state::CaptureValue::Map(map));
@@ -6708,12 +6742,21 @@ impl<'a> PortableParser<'a> {
         }
     }
 
+    /// The input text of `[start, end)`; a raw probe offset inside a
+    /// multi-byte character (rs#1111) has no span — `""`, not a
+    /// panicking slice.
+    #[inline]
+    fn input_span(&self, start: usize, end: usize) -> &str {
+        self.input.get(start..end).unwrap_or("")
+    }
+
     fn describe_atom_failure(&self, atom: Option<&Atom>, pos: usize) -> String {
-        let char_at = if pos < self.input.len() {
-            match self.input[pos..].chars().next() {
-                Some(c) => format!("{:?}", c),
-                None => "end of input".to_string(),
-            }
+        // `get`: a failure note may carry a raw probe offset inside a
+        // multi-byte character (rs#1111); slicing there would panic.
+        let char_at = if let Some(c) = self.input.get(pos..).and_then(|rest| rest.chars().next()) {
+            format!("{c:?}")
+        } else if pos < self.input.len() {
+            "mid-character".to_string()
         } else {
             "end of input".to_string()
         };

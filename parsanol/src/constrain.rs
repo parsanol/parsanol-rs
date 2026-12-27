@@ -1879,6 +1879,56 @@ mod tests {
     /// The benchmark's fixed valid-JSON byte trajectory.
     const BENCH_DOC: &str = r#"{"key": 1, "value": [10, 20, 30], "alpha": {"id": 7, "deep": [true, null]}, "beta": "text"}"#;
 
+    type PanicHook = std::sync::Arc<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+    /// Counts panics on the parser worker thread while alive (rs#1111):
+    /// the recovery parse runs on the scoped `parsanol-parser` worker,
+    /// whose panic the stack dispatcher catches and reports as
+    /// `Err("parser worker panicked")` — invisible to the calling test
+    /// thread unless the panic hook is observed. The previous hook is
+    /// chained (and restored on drop), so the harness's captured output
+    /// is unchanged; panics on test threads themselves are not counted.
+    struct WorkerPanicCounter {
+        count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        previous: Option<PanicHook>,
+    }
+
+    impl WorkerPanicCounter {
+        fn install() -> Self {
+            let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let previous: PanicHook = std::sync::Arc::from(std::panic::take_hook());
+            let chained = previous.clone();
+            let armed = count.clone();
+            std::panic::set_hook(Box::new(move |info| {
+                if std::thread::current().name() == Some("parsanol-parser") {
+                    armed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                chained(info);
+            }));
+            Self {
+                count,
+                previous: Some(previous),
+            }
+        }
+
+        fn count(&self) -> usize {
+            self.count.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for WorkerPanicCounter {
+        fn drop(&mut self) {
+            // `set_hook` panics from a panicking thread (the assert that
+            // failed is already reporting); leave the hook chained then.
+            if std::thread::panicking() {
+                return;
+            }
+            if let Some(previous) = self.previous.take() {
+                std::panic::set_hook(Box::new(move |info| previous(info)));
+            }
+        }
+    }
+
     /// The per-step mask cost over the official trajectory (rs#1079):
     /// `PARG1079_VOCAB` (default 32768), `PARG1079_STEPS` (default 28),
     /// `PARG1079_PASSES` (default 7) drive it. Reports the per-leg and
@@ -2006,6 +2056,14 @@ mod tests {
             session.machine_eligible,
             "the json artifact takes the frontier resume"
         );
+        // rs#1111: the stateless oracle's recovery walk probes the spine
+        // atoms at every byte offset of a candidate — including offsets
+        // inside a multi-byte character — on the parser worker thread. A
+        // panic there is caught and read as a rejection, so the pin must
+        // count worker panics and require ZERO (the pin drives all 128
+        // non-ASCII single-character tokens plus the `é"`/`中"`/`😀"`
+        // probes through that walk).
+        let panics = WorkerPanicCounter::install();
         let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
         for prefix in prefixes {
             let want = stateless.mask_for(prefix).to_wire();
@@ -2039,6 +2097,94 @@ mod tests {
         assert!(
             session.machine_resumes > 0,
             "the trajectory resumes from the boundary frontier"
+        );
+        assert_eq!(
+            panics.count(),
+            0,
+            "the stateless walk raised parser-worker panics (rs#1111)"
+        );
+    }
+
+    /// Regression (rs#1111): a token that starts with a non-ASCII
+    /// character (`é"`, `中"`, `😀"`) makes the stateless oracle's
+    /// recovery walk probe the spine atoms at every byte offset of the
+    /// token — including offsets INSIDE its first multi-byte character.
+    /// The probe used to panic on the parser worker (`&self.input[pos..]`
+    /// in `parse_re`; the string-shape decoder reading a continuation
+    /// byte as a lead byte); the worker caught it, so the whole recovery
+    /// envelope came back as `Err("parser worker panicked")` and the
+    /// oracle read the candidate as a rejection. On the benchmark
+    /// vocabulary shape the walk must be panic-free and every envelope
+    /// must come back; the oracle's answers (valid string content
+    /// mid-string, no value at the root) are pinned as they were.
+    #[test]
+    fn a_non_ascii_leading_token_does_not_panic_the_recovery_walk() {
+        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
+        let entry = artifact.default_entry().unwrap_or("main").to_string();
+
+        let probes = [
+            (100_000u64, "\u{00e9}\""),
+            (100_007, "\u{4e2d}\""),
+            (100_014, "\u{1F600}\""),
+        ];
+        let mut vocab = bench_vocab(280);
+        for (id, text) in probes {
+            vocab.push(Token {
+                id,
+                text: text.to_string(),
+            });
+        }
+
+        let panics = WorkerPanicCounter::install();
+        let oracle = TokenOracle::new(&artifact, &entry, vocab.clone());
+        for (id, text) in probes {
+            // The envelope for the closed and the still-open string: on
+            // main the open one's scan stepped inside the character and
+            // the parse returned "parser worker panicked".
+            for text_all in [
+                format!("{{\"{text}"),
+                format!("{{\"{}", &text[..text.len() - 1]),
+            ] {
+                artifact
+                    .parse_shape_recovering(&entry, &text_all)
+                    .unwrap_or_else(|e| {
+                        panic!("the recovery envelope failed on {text_all:?}: {e}")
+                    });
+            }
+            assert!(
+                oracle.extends("{\"", text),
+                "{text:?} (token {id}) must extend an open string"
+            );
+            // Closing a string that sits mid-member.
+            assert!(
+                oracle.extends("{\"k", text),
+                "{text:?} (token {id}) must extend an open member string"
+            );
+            assert!(
+                !oracle.extends("", text),
+                "{text:?} (token {id}) must not start a value at the root"
+            );
+        }
+        // The same answers through the per-step mask: at `{"` the closing
+        // quote and the three non-ASCII content tokens are the valid set
+        // (the benchmark shape's own non-ASCII single-character tokens
+        // all walk the same scan and are refused without a panic).
+        let mid = oracle.valid_tokens("{\"");
+        assert_eq!(
+            mid,
+            vec![34, 100_000, 100_007, 100_014],
+            "the mid-string valid set ({} worker panics)",
+            panics.count()
+        );
+        assert!(
+            !oracle.valid_tokens("").contains(&0xE9),
+            "the root must not allow standalone non-ASCII content"
+        );
+        assert_eq!(
+            panics.count(),
+            0,
+            "the recovery walk raised parser-worker panics (rs#1111)"
         );
     }
 
