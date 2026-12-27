@@ -97,8 +97,8 @@ pub use ast::{AstNode, ParseError, ParseResult};
 pub use diagnostic::{codes as diagnostic_codes, ParseDiagnostic};
 pub use grammar::{Atom, AtomTypeCounter, AtomVisitor, Grammar};
 pub use parser::{
-    DiagnosticsPolicy, ParseContext, ParserCompatibility, ParserConfig, PortableParser,
-    StackDispatch,
+    shutdown_parser_worker, DiagnosticsPolicy, ParseContext, ParserCompatibility, ParserConfig,
+    PortableParser, StackDispatch,
 };
 
 // ============================================================================

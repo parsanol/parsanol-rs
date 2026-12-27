@@ -98,6 +98,7 @@ pub use portable::{
         Alternative5, GrammarBuilder, Parslet, ParsletExt, Sequence2, Sequence3, Sequence4,
         Sequence5,
     },
+    shutdown_parser_worker,
     // Streaming parsing
     streaming::{ChunkConfig, ChunkSource, StreamingError, StreamingParser, StreamingResult},
     // Transform

@@ -317,8 +317,9 @@ struct ParserWorker {
     /// comparing pids is how a caller tells a live worker from that
     /// ghost, which would otherwise be waited on forever.
     pid: u32,
-    /// Dropped, not joined: see [`ParserWorker::drop`].
-    _handle: std::thread::JoinHandle<()>,
+    /// Taken and joined by [`shutdown_parser_worker`]; dropped (detached)
+    /// by [`ParserWorker::drop`] when no shutdown ran first.
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -335,7 +336,7 @@ impl ParserWorker {
         Ok(Self {
             shared,
             pid: std::process::id(),
-            _handle: handle,
+            handle: Some(handle),
         })
     }
 
@@ -356,12 +357,14 @@ impl Drop for ParserWorker {
             state.shutdown = true;
         }
         self.shared.1.notify_one();
-        // `_handle` drops here and DETACHES the worker: it wakes on the
+        // `handle` drops here and DETACHES the worker: it wakes on the
         // signal and exits by itself. Joining would be wrong twice over —
         // this runs in the thread's TLS destructor, and joining a thread
         // there deadlocks a Windows DLL unload (`DllMain`'s
         // DLL_PROCESS_DETACH holds the loader lock the worker needs to
-        // exit).
+        // exit). Hosts that must not leave a woken worker racing process
+        // teardown call [`shutdown_parser_worker`] at a safe point first
+        // (parsanol-rs#1106).
     }
 }
 
@@ -403,6 +406,37 @@ fn calling_threads_worker() -> Result<Shared, String> {
         })
         .map_err(|_| "the calling thread is being destroyed".to_string())?
 }
+
+/// Shut down the calling thread's reusable parser worker and join it.
+///
+/// The worker is otherwise kept in this thread's TLS until the thread
+/// exits. On Windows that TLS destructor runs during process teardown
+/// (`DLL_PROCESS_DETACH`, loader lock held), where it can only detach the
+/// woken worker — the worker then races the DLL unload and the process
+/// dies with an intermittent access violation after its work is done
+/// (parsanol-rs#1106). Hosts call this at a safe point before exit (a Ruby
+/// end proc, an `atexit` hook): the worker is signalled and joined while
+/// the loader lock is free, and the next dispatch on this thread spawns a
+/// fresh worker. A thread with no worker, or a second call, is a no-op.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn shutdown_parser_worker() {
+    let worker = PARSER_WORKER.try_with(|slot| slot.borrow_mut().take());
+    let Ok(Some(mut worker)) = worker else {
+        return;
+    };
+    {
+        let mut state = lock_shared(&worker.shared);
+        state.shutdown = true;
+    }
+    worker.shared.1.notify_one();
+    if let Some(handle) = worker.handle.take() {
+        let _ = handle.join();
+    }
+}
+
+/// wasm32 has no worker threads: there is nothing to shut down.
+#[cfg(target_arch = "wasm32")]
+pub fn shutdown_parser_worker() {}
 
 /// Run `operation` on the parser stack.
 ///

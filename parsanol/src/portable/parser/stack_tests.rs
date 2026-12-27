@@ -348,6 +348,26 @@ fn a_calling_thread_reuses_its_parser_worker() {
     }
 }
 
+/// The shutdown takes the thread's worker and joins it: the next dispatch
+/// on the thread spawns a fresh worker, and a second shutdown is a no-op
+/// (parsanol-rs#1106: hosts call it at a safe point before process exit so
+/// the worker is never detached during DLL teardown).
+#[test]
+fn shutdown_parser_worker_joins_the_worker_and_the_next_dispatch_respawns() {
+    let first =
+        stack::run_on_parser_stack(&mut || std::thread::current().id()).expect("the worker runs");
+    stack::shutdown_parser_worker();
+    stack::shutdown_parser_worker();
+
+    let second = stack::run_on_parser_stack(&mut || std::thread::current().id())
+        .expect("a fresh worker runs");
+    assert_ne!(
+        first, second,
+        "the shutdown joined the first worker; the next dispatch respawns"
+    );
+    stack::shutdown_parser_worker();
+}
+
 /// A panic is data, not a dead worker: the payload comes back to the
 /// caller (which re-raises or maps it) and the same worker serves the
 /// next call.

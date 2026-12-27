@@ -38,7 +38,7 @@ pub use config::{
 pub use context::ParseContext;
 pub use governor::ResourceGovernor;
 pub(crate) use mask_frontier::MaskFrontier;
-pub use stack::StackDispatch;
+pub use stack::{shutdown_parser_worker, StackDispatch};
 
 use super::parser_analysis::ParserAnalysis;
 use crate::portable::arena::AstArena;
