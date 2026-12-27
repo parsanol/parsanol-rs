@@ -73,6 +73,12 @@ fn in_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
 #[inline]
 fn decode_at(input: &[u8], pos: usize) -> Option<(u32, usize)> {
     let b = *input.get(pos)?;
+    // A continuation byte is not a codepoint start: the kernel is probed
+    // at raw byte offsets (the recovery scan), and reading one as a lead
+    // byte stepped past the sequence's real length (rs#1111).
+    if b & 0xC0 == 0x80 {
+        return None;
+    }
     let len = utf8_char_len(b);
     if pos + len > input.len() {
         return None;
@@ -522,6 +528,40 @@ mod tests {
         assert_eq!(spec.scan(s, 0), Ok(s.len()));
         // Scan from an offset.
         assert_eq!(spec.scan(b"x\"y\"z", 1), Ok(4));
+    }
+
+    /// rs#1111: the kernel is probed at raw byte offsets (the recovery
+    /// scan), so `start` can sit on a continuation byte. The decoder
+    /// used to read it as a lead byte — one byte past the sequence's
+    /// real length, out of bounds at the input's last byte.
+    #[test]
+    fn a_continuation_byte_start_is_a_mismatch_not_a_decode() {
+        let (g, body) = json_string_grammar();
+        let spec = detect(&g, body).unwrap();
+        // Unterminated `"é` (22 C3 A9): the continuation-byte start at
+        // the last byte used to index input[3] out of bounds.
+        assert_eq!(spec.scan(b"\"\xc3\xa9", 0), Err(3));
+        assert_eq!(spec.scan(b"\"\xc3\xa9", 1), Err(1));
+        assert_eq!(spec.scan(b"\"\xc3\xa9", 2), Err(2));
+        // 2-, 3- and 4-byte characters: every continuation offset fails
+        // at itself (the closing quote reopens the scan and runs to EOF).
+        let s = "\"é\"".as_bytes();
+        assert_eq!(spec.scan(s, 0), Ok(4));
+        assert_eq!(spec.scan(s, 1), Err(1));
+        assert_eq!(spec.scan(s, 2), Err(2));
+        assert_eq!(spec.scan(s, 3), Err(4));
+        let s = "\"中\"".as_bytes();
+        assert_eq!(spec.scan(s, 0), Ok(5));
+        assert_eq!(spec.scan(s, 1), Err(1));
+        assert_eq!(spec.scan(s, 2), Err(2));
+        assert_eq!(spec.scan(s, 3), Err(3));
+        assert_eq!(spec.scan(s, 4), Err(5));
+        let s = "\"😀\"".as_bytes();
+        assert_eq!(spec.scan(s, 0), Ok(6));
+        for pos in 1..5 {
+            assert_eq!(spec.scan(s, pos), Err(pos));
+        }
+        assert_eq!(spec.scan(s, 5), Err(6));
     }
 
     #[test]

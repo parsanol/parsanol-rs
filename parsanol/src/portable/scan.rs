@@ -368,10 +368,18 @@ impl ScanPlan {
 
     /// End of the member-run starting at `from` (exclusive index).
     /// Steps whole UTF-8 characters: the lead byte decides membership,
-    /// continuations are consumed unexamined.
+    /// continuations are consumed unexamined. A `from` on a continuation
+    /// byte is not a character start — the run is empty there (the
+    /// recovery scan probes at raw byte offsets, rs#1111).
     pub fn scan_run(&self, input: &[u8], from: usize) -> usize {
         if self.is_ascii_only() {
             return self.scan_run_bytewise(input, from);
+        }
+        if input
+            .get(from)
+            .is_some_and(|&b| crate::portable::char_class::is_utf8_continuation(b))
+        {
+            return from;
         }
         match self {
             ScanPlan::Ranges { ranges, n } => {
@@ -430,6 +438,25 @@ mod tests {
         assert_eq!(plan.scan_run_bytewise(b"abc123", 0), 0);
         assert_eq!(plan.scan_run_bytewise(b"123", 0), 3);
         assert_eq!(plan.scan_run_bytewise(b"123", 3), 3);
+    }
+
+    /// rs#1111: a continuation byte is not a character start — the run
+    /// is empty there (the recovery scan probes at raw byte offsets).
+    #[test]
+    fn scan_run_from_a_continuation_byte_is_empty() {
+        let plan = ScanPlan::from_membership(|b| b != b'"');
+        let s = "é\"".as_bytes(); // C3 A9 22
+        assert_eq!(plan.scan_run(s, 0), 2);
+        assert_eq!(plan.scan_run(s, 1), 1);
+        let s = "中".as_bytes(); // E4 B8 AD
+        assert_eq!(plan.scan_run(s, 0), 3);
+        assert_eq!(plan.scan_run(s, 1), 1);
+        assert_eq!(plan.scan_run(s, 2), 2);
+        let s = "😀".as_bytes(); // F0 9F 98 80
+        assert_eq!(plan.scan_run(s, 0), 4);
+        for pos in 1..4 {
+            assert_eq!(plan.scan_run(s, pos), pos);
+        }
     }
 
     #[test]

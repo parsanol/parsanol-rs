@@ -48,15 +48,19 @@ pub fn is_parg_word_char(ch: char) -> bool {
 /// The documented PARG `\b` test at byte `pos` of valid UTF-8 `input`:
 /// true iff exactly one of the neighbouring code points (the one ending
 /// at `pos`, the one starting at `pos`) is a PARG word character.
-/// Out-of-input counts as a non-word character. `pos` must sit on a
-/// char boundary (every parser position does).
+/// Out-of-input counts as a non-word character. A `pos` inside a
+/// multi-byte character — a raw recovery-scan probe offset (rs#1111) —
+/// has no neighbouring code points and is never a boundary.
 #[inline]
 pub fn parg_word_boundary(input: &str, pos: usize) -> bool {
-    let before = input[..pos]
-        .chars()
-        .next_back()
+    let before = input
+        .get(..pos)
+        .and_then(|head| head.chars().next_back())
         .is_some_and(is_parg_word_char);
-    let after = input[pos..].chars().next().is_some_and(is_parg_word_char);
+    let after = input
+        .get(pos..)
+        .and_then(|tail| tail.chars().next())
+        .is_some_and(is_parg_word_char);
     before != after
 }
 
@@ -739,6 +743,17 @@ pub fn is_utf8_continuation(byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// rs#1111: a raw probe offset inside a multi-byte character has no
+    /// neighbouring code points, so it is never a word boundary.
+    #[test]
+    fn word_boundary_at_a_continuation_byte_is_never_a_boundary() {
+        let s = "a中 b"; // a(0) 中(1..4) space(4) b(5)
+        assert!(parg_word_boundary(s, 0)); // out-of-input → a
+        assert!(!parg_word_boundary(s, 2)); // inside 中
+        assert!(!parg_word_boundary(s, 3)); // inside 中
+        assert!(parg_word_boundary(s, 4)); // 中 | space
+    }
 
     #[test]
     fn test_digit() {
