@@ -1,0 +1,953 @@
+//! The boundary-frontier resume for the constrained-decoding session
+//! parse (rs#1079).
+//!
+//! The `SessionOracle` re-parses its prefix on every mask step. The
+//! retained memo makes everything strictly below the boundary a hit, but
+//! the spine from the root down to the input end is re-derived every
+//! step: every structural atom ending at the boundary is uncached (its
+//! outcome depends on the input ending there) and re-dispatched, along
+//! with its already-completed siblings (cache hits). The fixed-cost diet
+//! of rs#1091 took the surrounding work out; the spine remained ~55% of
+//! the step.
+//!
+//! This module is an explicit-stack evaluator for the certified
+//! combinator class (`leaf_certificate` grammars: `Str`/`Re`/`Sequence`/
+//! `Alternative`/`Repetition`/`Named`/`Entity`/`Cut`/`Ignore`/`Constant`,
+//! value-free, strict). It produces the same memo entries and probe
+//! observations as the recursive walker — it calls the same terminal
+//! evaluators — while making the parse state at the input end an
+//! explicit value.
+//!
+//! The persisted state is the frame stack (and the pending leaf call) at
+//! the moment of the parse's FIRST EOF observation. Everything decided
+//! before that point reads only bytes strictly below the boundary, so it
+//! is invariant under an appended token: a step whose prefix extends the
+//! previous one resumes from that state and derives only the delta past
+//! the old boundary. A diverging prefix (a rewind, a branch switch)
+//! discards the frontier and starts cold from the root.
+//!
+//! Exactness rests on one invariant: an atom's outcome depends on the
+//! input ending at the boundary only if its derivation records an EOF
+//! observation (`ProbeState::mark_eof_*`). All such observations happen
+//! in the leaf evaluations, which are the only snapshot points.
+
+use super::{ParserCompatibility, PortableParser};
+use crate::portable::ast::{AstNode, ParseError};
+use crate::portable::cache::{CacheEntry, RETAINED_PERSISTENT_BIT};
+use crate::portable::char_class::CharacterPattern;
+use crate::portable::grammar::{Atom, Grammar};
+
+/// One leaf call to re-execute on resume: the atom, its start position
+/// and the consume_all threading bit. The atom is the alias-resolved
+/// one (the probe path dispatches the resolved atom directly).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingCall {
+    atom: u16,
+    pos: u32,
+    consume_all: bool,
+}
+
+/// One explicit-stack frame: the combinator being evaluated, its start
+/// position, the consume_all bit it was called with, the `eof_events`
+/// counter at its entry (for the memo insert decision), and the
+/// combinator's own progress state.
+#[derive(Clone, Debug)]
+struct Frame {
+    atom: u16,
+    start: u32,
+    consume_all: bool,
+    eof_entry: u64,
+    kind: FrameKind,
+}
+
+#[derive(Clone, Debug)]
+enum FrameKind {
+    /// `Atom::Sequence`: `idx` is the index of the item being evaluated.
+    Seq { idx: u16 },
+    /// `Atom::Alternative`: `idx` is the branch being evaluated.
+    Alt { idx: u16 },
+    /// `Atom::Repetition` general loop.
+    Rep {
+        body: u16,
+        min: u32,
+        max: Option<u32>,
+        cur_pos: u32,
+        count: u32,
+    },
+    /// `Atom::Named` without a string-span spec (pass-through inner).
+    Named,
+    /// `Atom::Ignore` (pass-through inner).
+    Ignore,
+}
+
+/// The persisted boundary frontier: the parse state at the previous
+/// step's first EOF observation. `pending` is `None` when there is
+/// nothing to resume (a parse that never touched EOF, or a discarded
+/// frontier).
+#[derive(Debug, Default)]
+pub(crate) struct MaskFrontier {
+    frames: Vec<Frame>,
+    /// Capacity carrier for the per-step snapshot copy.
+    scratch: Vec<Frame>,
+    pending: Option<PendingCall>,
+    /// The input length the held state was captured under: a resume is
+    /// valid only for an input that extends exactly that prefix.
+    at_len: usize,
+}
+
+impl MaskFrontier {
+    /// Whether a resumable state is held for an input of `len` bytes.
+    pub(crate) fn is_resumable(&self, len: usize) -> bool {
+        self.pending.is_some() && self.at_len == len
+    }
+
+    /// Drop the held state.
+    pub(crate) fn clear(&mut self) {
+        self.frames.clear();
+        self.pending = None;
+        self.at_len = 0;
+    }
+}
+
+/// The outcome of one atom evaluation: the success end position, or the
+/// failure class. Mirrors the recursive walker's error propagation (the
+/// combinators treat different `ParseError` variants differently).
+#[derive(Clone, Debug)]
+enum MErr {
+    /// `ParseError::Failed`: the branch did not match.
+    Fail,
+    /// Any other error, preserved for the propagation rules.
+    Error(ParseError),
+}
+
+impl MErr {
+    #[inline]
+    fn from_error(e: ParseError) -> Self {
+        match e {
+            ParseError::Failed { .. } => MErr::Fail,
+            other => MErr::Error(other),
+        }
+    }
+
+    /// The recursive `parse_alternative` propagates only these two.
+    fn alt_propagates(&self) -> bool {
+        matches!(
+            self,
+            MErr::Error(
+                ParseError::InvalidGrammar { .. } | ParseError::RecursionLimitExceeded { .. }
+            )
+        )
+    }
+
+    /// The recursive `parse_repetition` propagates only this one (Strict).
+    fn rep_propagates(&self) -> bool {
+        matches!(self, MErr::Error(ParseError::RecursionLimitExceeded { .. }))
+    }
+
+    /// The wrapper (`try_atom_impl`) skips the failure insert for these.
+    fn skips_failure_insert(&self) -> bool {
+        matches!(
+            self,
+            MErr::Error(
+                ParseError::InvalidGrammar { .. } | ParseError::RecursionLimitExceeded { .. }
+            )
+        )
+    }
+}
+
+type MOut = Result<u32, MErr>;
+
+/// The machine's control state between the last outcome and the next
+/// dispatch.
+enum Step {
+    Call {
+        atom: u16,
+        pos: u32,
+        consume_all: bool,
+        eof_entry: u64,
+    },
+    Ret(MOut),
+}
+
+/// Copy the live frame stack into `buf` (reusing its capacity).
+#[inline]
+fn copy_frames(buf: &mut Vec<Frame>, stack: &[Frame]) {
+    buf.clear();
+    buf.extend_from_slice(stack);
+}
+
+impl<'a> PortableParser<'a> {
+    #[inline]
+    fn probe_eof_events(&self) -> u64 {
+        self.probe.as_ref().map(|p| p.eof_events).unwrap_or(0)
+    }
+
+    /// The session probe's policy byte for `atom` (the same table
+    /// `try_atom_impl` reads; the fallback mirrors its table-less path).
+    #[inline]
+    fn machine_policy(&self, atom: usize) -> u8 {
+        if let Some(policy) = &self.probe_policy {
+            return policy[atom];
+        }
+        let mut p = 0u8;
+        if self.terminal_direct.get(atom).is_some_and(|&d| d) {
+            p |= super::PROBE_TERMINAL_DIRECT;
+        }
+        if self.grammar.is_no_cache(atom) {
+            p |= super::PROBE_NO_CACHE;
+        }
+        if self.dynamic_dependent.get(atom).is_some_and(|&d| d) {
+            p |= super::PROBE_DYNAMIC_DEPENDENT;
+        }
+        if self.state_write_dependent.get(atom).is_some_and(|&d| d) {
+            p |= super::PROBE_STATE_WRITE_DEPENDENT;
+        }
+        if self.capture_write_dependent.get(atom).is_some_and(|&d| d) {
+            p |= super::PROBE_CAPTURE_WRITE_DEPENDENT;
+        }
+        p
+    }
+
+    /// The memo insert protocol of `try_atom_impl` for one completed
+    /// atom of the machine's class (success or failure), plus the
+    /// consume_all re-check. Returns the outcome the parent sees.
+    fn machine_finish(
+        &mut self,
+        atom: u16,
+        start: u32,
+        consume_all: bool,
+        eof_entry: u64,
+        out: MOut,
+        node: &AstNode,
+    ) -> MOut {
+        match out {
+            Ok(end) => {
+                if consume_all && end as usize != self.input.len() {
+                    return Err(MErr::Fail);
+                }
+                let eof_now = self.probe_eof_events();
+                // The success insert skip: an outcome that observed EOF
+                // is not cacheable (a longer probe input invalidates it),
+                // and the session's prefix retention drops anything
+                // ending at the input end (rs#1040).
+                if eof_now == eof_entry && end as usize != self.input.len() {
+                    let mut entry =
+                        CacheEntry::from_node(start, atom, end, node, self.arena.generation());
+                    entry.set_consume_all(consume_all);
+                    self.cache.insert(entry);
+                }
+                if end as usize > self.max_end_pos {
+                    self.max_end_pos = end as usize;
+                }
+                self.machine_tail_mark(consume_all, end);
+                Ok(end)
+            }
+            Err(MErr::Fail) => {
+                let eof_now = self.probe_eof_events();
+                if eof_now == eof_entry {
+                    // Definitive failure (rs#988): decided by the bytes
+                    // before the input end, retained across steps.
+                    let mut entry = CacheEntry::failure(start, atom);
+                    entry.set_consume_all(consume_all);
+                    entry.generation |= RETAINED_PERSISTENT_BIT;
+                    self.cache.insert(entry);
+                }
+                // An EOF-dependent failure is not retained: the session's
+                // prefix retention drops it on every step (an extension
+                // can turn it into a match). Inserting it would pay the
+                // hash insert and a retention drop for an entry no later
+                // dispatch of the step reads: the boundary exploration
+                // tries each (atom, pos) once.
+                Err(MErr::Fail)
+            }
+            Err(e) => {
+                if e.skips_failure_insert() {
+                    return Err(e);
+                }
+                // A non-`Failed`, non-`InvalidGrammar`/`Recursion` error
+                // (e.g. a timeout): the wrapper inserts an unmarked
+                // failure entry and propagates the error unchanged.
+                let mut entry = CacheEntry::failure(start, atom);
+                entry.set_consume_all(consume_all);
+                self.cache.insert(entry);
+                Err(e)
+            }
+        }
+    }
+
+    /// Evaluate a direct terminal (`policy` TERMINAL_DIRECT): the
+    /// `parse_atom_uncached` call and the consume_all check of the
+    /// direct branch in `try_atom_impl`. No memo traffic.
+    fn machine_direct_terminal(
+        &mut self,
+        grammar: &'a Grammar,
+        atom: usize,
+        pos: usize,
+        consume_all: bool,
+    ) -> MOut {
+        let r = match grammar.get_atom(atom) {
+            Some(Atom::Str { pattern }) => self.parse_str(pattern, pos),
+            Some(Atom::Re { pattern }) => self.parse_re(atom, pattern, pos),
+            _ => {
+                return Err(MErr::Error(ParseError::Internal {
+                    message: "terminal_direct atom is not a terminal".to_string(),
+                }))
+            }
+        };
+        match r {
+            Ok(result) => {
+                if consume_all && result.end_pos != self.input.len() {
+                    return Err(MErr::Fail);
+                }
+                if result.end_pos > self.max_end_pos {
+                    self.max_end_pos = result.end_pos;
+                }
+                self.machine_tail_mark(consume_all, result.end_pos as u32);
+                Ok(result.end_pos as u32)
+            }
+            Err(e) => Err(MErr::from_error(e)),
+        }
+    }
+
+    /// The `try_atom_impl` tail's consume_all observation: an application
+    /// that had to consume the whole input and did records it. Along the
+    /// consume_all spine this only happens when the root itself consumes
+    /// the input (a complete document), where the mask step consults no
+    /// frontier observation — recorded anyway, so the machine's probe
+    /// state is the walker's exactly.
+    #[inline]
+    fn machine_tail_mark(&mut self, consume_all: bool, end: u32) {
+        if consume_all && end as usize == self.input.len() {
+            if let Some(p) = &mut self.probe {
+                p.mark_eof_all();
+            }
+        }
+    }
+
+    /// The memo lookup: does `atom`, called at `pos` with `consume_all`,
+    /// take a memo hit? Returns `Some(outcome)`.
+    #[inline]
+    fn machine_memo_hit(&mut self, atom: u16, pos: u32, consume_all: bool) -> Option<MOut> {
+        let gen = self.arena.generation();
+        let hit = self
+            .cache
+            .get_ca(pos, atom, gen, consume_all)
+            .map(|e| (e.success, e.end_pos));
+        let (success, end) = hit?;
+        Some(if success {
+            if consume_all && end as usize != self.input.len() {
+                Err(MErr::Fail)
+            } else {
+                if end as usize > self.max_end_pos {
+                    self.max_end_pos = end as usize;
+                }
+                self.machine_tail_mark(consume_all, end);
+                Ok(end)
+            }
+        } else {
+            Err(MErr::Fail)
+        })
+    }
+
+    /// The repetition finalize: the min and consume_all checks of
+    /// `parse_repetition` (Strict).
+    #[inline]
+    fn rep_finish(&self, count: u32, min: u32, cur_pos: u32, consume_all: bool) -> MOut {
+        if count < min {
+            return Err(MErr::Fail);
+        }
+        if consume_all && cur_pos as usize != self.input.len() {
+            return Err(MErr::Fail);
+        }
+        Ok(cur_pos)
+    }
+
+    /// The explicit-stack frontier parse (rs#1079). `extend` is whether
+    /// the current input extends the previous step's prefix; when it
+    /// does and a frontier is held, the machine resumes from the saved
+    /// frame stack and pending leaf call, so it derives only the delta
+    /// past the old boundary. Otherwise it starts cold from the root.
+    ///
+    /// Returns `Ok(())` iff the root matched and consumed the whole
+    /// input (the `PortableParser::parse` success contract); the probe
+    /// observations are in the parser's `ProbeState`, and the memo
+    /// inserts follow the recursive walker's protocol.
+    pub(crate) fn parse_mask_frontier(
+        &mut self,
+        frontier: &mut MaskFrontier,
+        extend: bool,
+    ) -> Result<(), ParseError> {
+        debug_assert!(self.value_free, "the frontier machine is value-free only");
+        debug_assert!(
+            self.probe.is_some(),
+            "the frontier machine needs a probe state"
+        );
+        debug_assert_eq!(self.compatibility, ParserCompatibility::Strict);
+        debug_assert!(!self.reference);
+
+        let grammar: &'a Grammar = self.grammar;
+
+        let mut stack: Vec<Frame> = std::mem::take(&mut frontier.frames);
+        let mut snap_buf: Vec<Frame> = std::mem::take(&mut frontier.scratch);
+        let resume = extend && frontier.pending.is_some();
+        let mut state = if resume {
+            let pending = frontier.pending.take().expect("checked resumable frontier");
+            // The snapshot is taken before the parse's first EOF
+            // observation: every frame's entry counter was zero (and the
+            // fresh probe state restarts at zero).
+            for f in &mut stack {
+                f.eof_entry = 0;
+            }
+            Step::Call {
+                atom: pending.atom,
+                pos: pending.pos,
+                consume_all: pending.consume_all,
+                eof_entry: 0,
+            }
+        } else {
+            stack.clear();
+            frontier.pending = None;
+            Step::Call {
+                atom: grammar.root as u16,
+                pos: 0,
+                consume_all: true,
+                eof_entry: 0,
+            }
+        };
+
+        let mut snap_call: Option<PendingCall> = None;
+
+        let result: MOut = loop {
+            match state {
+                Step::Call {
+                    atom,
+                    pos,
+                    consume_all,
+                    eof_entry,
+                } => {
+                    // Call-depth guard (the try_atom_impl depth check).
+                    if self.max_call_depth != 0 && stack.len() as u64 >= self.max_call_depth {
+                        break Err(MErr::Error(ParseError::RecursionLimitExceeded {
+                            depth: stack.len() + 1,
+                            max_depth: self.max_call_depth as usize,
+                        }));
+                    }
+                    let atom = match &self.probe_alias {
+                        Some(alias) => alias[atom as usize],
+                        None => atom,
+                    };
+                    let policy = self.machine_policy(atom as usize);
+                    if policy & super::PROBE_TERMINAL_DIRECT != 0 {
+                        let out = self.machine_direct_terminal(
+                            grammar,
+                            atom as usize,
+                            pos as usize,
+                            consume_all,
+                        );
+                        // The first EOF observation snapshots the state:
+                        // the stack plus this leaf call, re-executed on
+                        // the next extension.
+                        if snap_call.is_none() && self.probe_eof_events() != 0 {
+                            copy_frames(&mut snap_buf, &stack);
+                            snap_call = Some(PendingCall {
+                                atom,
+                                pos,
+                                consume_all,
+                            });
+                        }
+                        state = Step::Ret(out);
+                        continue;
+                    }
+                    // The memo lane.
+                    if let Some(out) = self.machine_memo_hit(atom, pos, consume_all) {
+                        state = Step::Ret(out);
+                        continue;
+                    }
+                    // A miss: decompose by atom kind. Every leaf arm
+                    // snapshots at the first EOF observation, exactly as
+                    // the direct terminal above.
+                    match grammar.get_atom(atom as usize) {
+                        Some(Atom::Str { pattern }) => {
+                            let r = self.parse_str(pattern, pos as usize);
+                            let (out, node) = match r {
+                                Ok(result) => (Ok(result.end_pos as u32), result.value),
+                                Err(e) => (Err(MErr::from_error(e)), AstNode::Nil),
+                            };
+                            if snap_call.is_none() && self.probe_eof_events() != 0 {
+                                copy_frames(&mut snap_buf, &stack);
+                                snap_call = Some(PendingCall {
+                                    atom,
+                                    pos,
+                                    consume_all,
+                                });
+                            }
+                            state = Step::Ret(self.machine_finish(
+                                atom,
+                                pos,
+                                consume_all,
+                                eof_entry,
+                                out,
+                                &node,
+                            ));
+                        }
+                        Some(Atom::Re { pattern }) => {
+                            let r = self.parse_re(atom as usize, pattern, pos as usize);
+                            let (out, node) = match r {
+                                Ok(result) => (Ok(result.end_pos as u32), result.value),
+                                Err(e) => (Err(MErr::from_error(e)), AstNode::Nil),
+                            };
+                            if snap_call.is_none() && self.probe_eof_events() != 0 {
+                                copy_frames(&mut snap_buf, &stack);
+                                snap_call = Some(PendingCall {
+                                    atom,
+                                    pos,
+                                    consume_all,
+                                });
+                            }
+                            state = Step::Ret(self.machine_finish(
+                                atom,
+                                pos,
+                                consume_all,
+                                eof_entry,
+                                out,
+                                &node,
+                            ));
+                        }
+                        Some(Atom::Sequence { atoms }) => {
+                            if atoms.is_empty() {
+                                state = Step::Ret(self.machine_finish(
+                                    atom,
+                                    pos,
+                                    consume_all,
+                                    eof_entry,
+                                    Ok(pos),
+                                    &AstNode::Nil,
+                                ));
+                            } else {
+                                let last = atoms.len() - 1;
+                                stack.push(Frame {
+                                    atom,
+                                    start: pos,
+                                    consume_all,
+                                    eof_entry,
+                                    kind: FrameKind::Seq { idx: 0 },
+                                });
+                                state = Step::Call {
+                                    atom: atoms[0] as u16,
+                                    pos,
+                                    consume_all: consume_all && last == 0,
+                                    eof_entry: self.probe_eof_events(),
+                                };
+                            }
+                        }
+                        Some(Atom::Alternative { atoms }) => {
+                            if atoms.is_empty() {
+                                state = Step::Ret(self.machine_finish(
+                                    atom,
+                                    pos,
+                                    consume_all,
+                                    eof_entry,
+                                    Err(MErr::Fail),
+                                    &AstNode::Nil,
+                                ));
+                            } else {
+                                stack.push(Frame {
+                                    atom,
+                                    start: pos,
+                                    consume_all,
+                                    eof_entry,
+                                    kind: FrameKind::Alt { idx: 0 },
+                                });
+                                state = Step::Call {
+                                    atom: atoms[0] as u16,
+                                    pos,
+                                    consume_all,
+                                    eof_entry: self.probe_eof_events(),
+                                };
+                            }
+                        }
+                        Some(Atom::Repetition {
+                            atom: body,
+                            min,
+                            max,
+                            tag,
+                        }) => {
+                            // The bulk char-class scan is a leaf op with
+                            // its own probe observations (`parse_repetition`
+                            // runs it before the general loop).
+                            let bulk_pattern = match grammar.get_atom(*body) {
+                                Some(Atom::Re { pattern }) => Some(pattern.as_str()),
+                                _ => None,
+                            };
+                            if let Some(char_pattern) =
+                                bulk_pattern.and_then(CharacterPattern::from_pattern)
+                            {
+                                let r = self.parse_repetition_bulk(
+                                    *body,
+                                    bulk_pattern.expect("checked just above"),
+                                    char_pattern.predicate(),
+                                    *min,
+                                    *max,
+                                    *tag,
+                                    pos as usize,
+                                    consume_all,
+                                );
+                                let (out, node) = match r {
+                                    Ok(result) => (Ok(result.end_pos as u32), result.value),
+                                    Err(e) => (Err(MErr::from_error(e)), AstNode::Nil),
+                                };
+                                if snap_call.is_none() && self.probe_eof_events() != 0 {
+                                    copy_frames(&mut snap_buf, &stack);
+                                    snap_call = Some(PendingCall {
+                                        atom,
+                                        pos,
+                                        consume_all,
+                                    });
+                                }
+                                state = Step::Ret(self.machine_finish(
+                                    atom,
+                                    pos,
+                                    consume_all,
+                                    eof_entry,
+                                    out,
+                                    &node,
+                                ));
+                            } else {
+                                stack.push(Frame {
+                                    atom,
+                                    start: pos,
+                                    consume_all,
+                                    eof_entry,
+                                    kind: FrameKind::Rep {
+                                        body: *body as u16,
+                                        min: (*min).min(u32::MAX as usize) as u32,
+                                        max: max.map(|m| m.min(u32::MAX as usize) as u32),
+                                        cur_pos: pos,
+                                        count: 0,
+                                    },
+                                });
+                                state = Step::Call {
+                                    atom: *body as u16,
+                                    pos,
+                                    consume_all: false,
+                                    eof_entry: self.probe_eof_events(),
+                                };
+                            }
+                        }
+                        Some(Atom::Named { name, atom: inner }) => {
+                            if let Some(spec) = self.string_span_spec_for(*inner) {
+                                let r = self.parse_named_string_span(
+                                    atom as usize,
+                                    name,
+                                    &spec,
+                                    pos as usize,
+                                );
+                                let (out, node) = match r {
+                                    Ok(result) => (Ok(result.end_pos as u32), result.value),
+                                    Err(e) => (Err(MErr::from_error(e)), AstNode::Nil),
+                                };
+                                if snap_call.is_none() && self.probe_eof_events() != 0 {
+                                    copy_frames(&mut snap_buf, &stack);
+                                    snap_call = Some(PendingCall {
+                                        atom,
+                                        pos,
+                                        consume_all,
+                                    });
+                                }
+                                state = Step::Ret(self.machine_finish(
+                                    atom,
+                                    pos,
+                                    consume_all,
+                                    eof_entry,
+                                    out,
+                                    &node,
+                                ));
+                            } else {
+                                stack.push(Frame {
+                                    atom,
+                                    start: pos,
+                                    consume_all,
+                                    eof_entry,
+                                    kind: FrameKind::Named,
+                                });
+                                state = Step::Call {
+                                    atom: *inner as u16,
+                                    pos,
+                                    consume_all,
+                                    eof_entry: self.probe_eof_events(),
+                                };
+                            }
+                        }
+                        Some(Atom::Ignore { atom: inner }) => {
+                            stack.push(Frame {
+                                atom,
+                                start: pos,
+                                consume_all,
+                                eof_entry,
+                                kind: FrameKind::Ignore,
+                            });
+                            state = Step::Call {
+                                atom: *inner as u16,
+                                pos,
+                                consume_all,
+                                eof_entry: self.probe_eof_events(),
+                            };
+                        }
+                        // Zero-width, memo-lane atoms: the wrapper caches
+                        // their outcome like any structural atom.
+                        Some(Atom::Cut) | Some(Atom::Constant { .. }) => {
+                            state = Step::Ret(self.machine_finish(
+                                atom,
+                                pos,
+                                consume_all,
+                                eof_entry,
+                                Ok(pos),
+                                &AstNode::Nil,
+                            ));
+                        }
+                        other => {
+                            // The machine only runs on certified grammars;
+                            // an atom outside the class is an engine bug.
+                            let message = format!(
+                                "frontier machine: atom {atom} is outside the certified class: {other:?}"
+                            );
+                            break Err(MErr::Error(ParseError::InvalidGrammar { reason: message }));
+                        }
+                    }
+                }
+                Step::Ret(out) => {
+                    let Some(frame) = stack.pop() else {
+                        break out;
+                    };
+                    let Frame {
+                        atom,
+                        start,
+                        consume_all,
+                        eof_entry,
+                        kind,
+                    } = frame;
+                    match kind {
+                        FrameKind::Named | FrameKind::Ignore => {
+                            // Pass-through: the inner outcome is the atom's.
+                            state = Step::Ret(self.machine_finish(
+                                atom,
+                                start,
+                                consume_all,
+                                eof_entry,
+                                out,
+                                &AstNode::Nil,
+                            ));
+                        }
+                        FrameKind::Seq { idx } => match out {
+                            Ok(end) => {
+                                let next = idx as usize + 1;
+                                let (next_atom, last) = match grammar.get_atom(atom as usize) {
+                                    Some(Atom::Sequence { atoms }) => {
+                                        (atoms.get(next).copied(), atoms.len() - 1)
+                                    }
+                                    _ => unreachable!("a Seq frame holds a Sequence atom"),
+                                };
+                                if let Some(child) = next_atom {
+                                    stack.push(Frame {
+                                        atom,
+                                        start,
+                                        consume_all,
+                                        eof_entry,
+                                        kind: FrameKind::Seq { idx: next as u16 },
+                                    });
+                                    state = Step::Call {
+                                        atom: child as u16,
+                                        pos: end,
+                                        consume_all: consume_all && next == last,
+                                        eof_entry: self.probe_eof_events(),
+                                    };
+                                } else {
+                                    state = Step::Ret(self.machine_finish(
+                                        atom,
+                                        start,
+                                        consume_all,
+                                        eof_entry,
+                                        Ok(end),
+                                        &AstNode::Nil,
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                state = Step::Ret(self.machine_finish(
+                                    atom,
+                                    start,
+                                    consume_all,
+                                    eof_entry,
+                                    Err(e),
+                                    &AstNode::Nil,
+                                ));
+                            }
+                        },
+                        FrameKind::Alt { idx } => match out {
+                            Ok(_) => {
+                                state = Step::Ret(self.machine_finish(
+                                    atom,
+                                    start,
+                                    consume_all,
+                                    eof_entry,
+                                    out,
+                                    &AstNode::Nil,
+                                ));
+                            }
+                            Err(e) if e.alt_propagates() => {
+                                state = Step::Ret(self.machine_finish(
+                                    atom,
+                                    start,
+                                    consume_all,
+                                    eof_entry,
+                                    Err(e),
+                                    &AstNode::Nil,
+                                ));
+                            }
+                            Err(_) => {
+                                // The branch failed (or was swallowed): try
+                                // the next alternative at the same start.
+                                let next = idx as usize + 1;
+                                let next_atom = match grammar.get_atom(atom as usize) {
+                                    Some(Atom::Alternative { atoms }) => atoms.get(next).copied(),
+                                    _ => unreachable!("an Alt frame holds an Alternative atom"),
+                                };
+                                if let Some(child) = next_atom {
+                                    stack.push(Frame {
+                                        atom,
+                                        start,
+                                        consume_all,
+                                        eof_entry,
+                                        kind: FrameKind::Alt { idx: next as u16 },
+                                    });
+                                    state = Step::Call {
+                                        atom: child as u16,
+                                        pos: start,
+                                        consume_all,
+                                        eof_entry: self.probe_eof_events(),
+                                    };
+                                } else {
+                                    state = Step::Ret(self.machine_finish(
+                                        atom,
+                                        start,
+                                        consume_all,
+                                        eof_entry,
+                                        Err(MErr::Fail),
+                                        &AstNode::Nil,
+                                    ));
+                                }
+                            }
+                        },
+                        FrameKind::Rep {
+                            body,
+                            min,
+                            max,
+                            cur_pos,
+                            count,
+                        } => match out {
+                            Ok(end) => {
+                                let progressed = end != cur_pos;
+                                let new_count = count + 1;
+                                let max_reached = max.is_some_and(|m| new_count >= m);
+                                if progressed && !max_reached {
+                                    stack.push(Frame {
+                                        atom,
+                                        start,
+                                        consume_all,
+                                        eof_entry,
+                                        kind: FrameKind::Rep {
+                                            body,
+                                            min,
+                                            max,
+                                            cur_pos: end,
+                                            count: new_count,
+                                        },
+                                    });
+                                    state = Step::Call {
+                                        atom: body,
+                                        pos: end,
+                                        consume_all: false,
+                                        eof_entry: self.probe_eof_events(),
+                                    };
+                                } else {
+                                    let out2 = self.rep_finish(new_count, min, end, consume_all);
+                                    state = Step::Ret(self.machine_finish(
+                                        atom,
+                                        start,
+                                        consume_all,
+                                        eof_entry,
+                                        out2,
+                                        &AstNode::Nil,
+                                    ));
+                                }
+                            }
+                            Err(e) if e.rep_propagates() => {
+                                state = Step::Ret(self.machine_finish(
+                                    atom,
+                                    start,
+                                    consume_all,
+                                    eof_entry,
+                                    Err(e),
+                                    &AstNode::Nil,
+                                ));
+                            }
+                            Err(_) => {
+                                // Body failure: the loop ends.
+                                let out2 = self.rep_finish(count, min, cur_pos, consume_all);
+                                state = Step::Ret(self.machine_finish(
+                                    atom,
+                                    start,
+                                    consume_all,
+                                    eof_entry,
+                                    out2,
+                                    &AstNode::Nil,
+                                ));
+                            }
+                        },
+                    }
+                }
+            }
+        };
+
+        // Persist the frontier snapshot for the next step (if any).
+        frontier.pending = snap_call;
+        frontier.at_len = if snap_call.is_some() {
+            self.input.len()
+        } else {
+            0
+        };
+        if snap_call.is_some() {
+            std::mem::swap(&mut frontier.frames, &mut snap_buf);
+        }
+        // The other buffer keeps its capacity for the next snapshot.
+        frontier.scratch = stack;
+
+        match result {
+            Ok(end) => {
+                if end as usize == self.input.len() {
+                    if let Some(p) = &mut self.probe {
+                        p.mark_eof_all();
+                    }
+                    Ok(())
+                } else {
+                    Err(ParseError::Incomplete {
+                        expected: self.input.len(),
+                        actual: end as usize,
+                    })
+                }
+            }
+            Err(MErr::Fail) => Err(ParseError::Failed { position: 0 }),
+            Err(MErr::Error(e)) => {
+                if matches!(e, ParseError::RecursionLimitExceeded { .. }) {
+                    self.cache.clear();
+                    self.legacy_cache.clear();
+                    self.legacy_diagnostic_bytes = 0;
+                    self.pending_failure.clear();
+                    self.dyn_cache.clear();
+                    self.dynamic_outcomes.clear();
+                }
+                Err(e)
+            }
+        }
+    }
+}

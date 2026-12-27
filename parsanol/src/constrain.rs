@@ -1042,6 +1042,19 @@ pub struct SessionOracle {
     /// Per-grammar parser-construction facts (rs#1040): computed once at
     /// open time so each per-step parser skips the two atom-list scans.
     grammar_facts: crate::portable::parser::GrammarFacts,
+    /// The boundary-frontier resume state (rs#1079): the explicit-stack
+    /// parse state at the previous step's first EOF observation. A step
+    /// whose prefix extends the previous one resumes from it and derives
+    /// only the delta past the old boundary; a diverging prefix discards
+    /// it (the machine starts cold from the root).
+    frontier: crate::portable::parser::MaskFrontier,
+    /// Whether the grammar takes the frontier-resume prefix parse
+    /// (rs#1079): the certified combinator class with every atom
+    /// memoizable (no `no_cache`, dynamic, state-write or capture-write
+    /// atom) and every `Entity` alias chain resolving off the wrapper.
+    machine_eligible: bool,
+    /// Diagnostic: the prefix parses that resumed from a held frontier.
+    machine_resumes: u64,
 }
 
 impl SessionOracle {
@@ -1096,9 +1109,25 @@ impl SessionOracle {
         // The per-step parser's tables (rs#1079): the alias resolution and
         // the dispatch policy are functions of the immutable grammar, so
         // the session computes them once instead of per dispatch.
-        let probe_alias = std::sync::Arc::new(probe_alias_table(&decoded.grammar));
-        let probe_policy =
-            std::sync::Arc::new(probe_policy_table(&decoded.grammar, &decoded.analysis));
+        let probe_alias = probe_alias_table(&decoded.grammar);
+        let probe_policy = probe_policy_table(&decoded.grammar, &decoded.analysis);
+        // The frontier-resume gate (rs#1079): the certified combinator
+        // class (`leaf_certificate`), every atom memoizable under the
+        // probe path's own policy, and every alias chain resolving off
+        // the `Entity` wrapper — the machine dispatches the resolved atom
+        // exactly as `try_atom_impl`'s probe path does.
+        let machine_eligible = leaf_certificate
+            && probe_policy
+                .iter()
+                .all(|&p| p & !crate::portable::parser::PROBE_TERMINAL_DIRECT == 0)
+            && (0..decoded.grammar.atoms.len()).all(|i| {
+                !matches!(
+                    decoded.grammar.get_atom(probe_alias[i] as usize),
+                    Some(crate::portable::grammar::Atom::Entity { .. })
+                )
+            });
+        let probe_alias = std::sync::Arc::new(probe_alias);
+        let probe_policy = std::sync::Arc::new(probe_policy);
         Ok(Self {
             artifact,
             entry: entry.to_string(),
@@ -1119,6 +1148,9 @@ impl SessionOracle {
             retained_below: 0,
             mask_scratch: Vec::new(),
             grammar_facts,
+            frontier: crate::portable::parser::MaskFrontier::default(),
+            machine_eligible,
+            machine_resumes: 0,
         })
     }
 
@@ -1211,6 +1243,10 @@ impl SessionOracle {
     /// counts when max_end crosses the boundary, an abort (depth/
     /// resource) refuses as the recovery envelope path does.
     pub fn extends(&mut self, prefix: &str, candidate: &str) -> bool {
+        // This path re-seeds `last_text` with `prefix + candidate`
+        // outside the mask step, so a held frontier no longer describes
+        // the session's last prefix (rs#1079).
+        self.frontier.clear();
         self.scratch.clear();
         self.scratch.push_str(prefix);
         self.scratch.push_str(candidate);
@@ -1495,9 +1531,11 @@ impl SessionOracle {
         // Reuse any cached prefix entries strictly below the common prefix
         // with the previous step, then parse `prefix` once to populate the
         // prefix cache and collect the active frontier at `boundary`.
-        let lcp = if boundary >= self.last_text.len()
-            && prefix.as_bytes().starts_with(self.last_text.as_bytes())
-        {
+        // An extending prefix: the previous step's boundary frontier
+        // applies (rs#1079), and the LCP is the whole previous prefix.
+        let extends = boundary >= self.last_text.len()
+            && prefix.as_bytes().starts_with(self.last_text.as_bytes());
+        let lcp = if extends {
             self.last_text.len()
         } else {
             self.last_text
@@ -1557,7 +1595,20 @@ impl SessionOracle {
             // the input end — the bytes before the end decide it.
             probe_state.retain_definitive_failures = self.leaf_certificate;
             parser.set_probe_state(probe_state);
-            let res = parser.parse();
+            let res: Result<(), crate::portable::ParseError> = if self.machine_eligible {
+                // The boundary-frontier resume (rs#1079): the explicit
+                // stack picks up the previous step's state at the old
+                // boundary and derives only the delta. A diverging prefix
+                // — or a frontier held for another prefix — starts cold.
+                let resume = extends && self.frontier.is_resumable(self.last_text.len());
+                if resume {
+                    self.machine_resumes += 1;
+                }
+                parser.parse_mask_frontier(&mut self.frontier, resume)
+            } else {
+                self.frontier.clear();
+                parser.parse().map(|_| ())
+            };
             let probe = parser.take_probe_state().expect("probe state installed");
             (
                 res.is_ok(),
@@ -1566,6 +1617,7 @@ impl SessionOracle {
                 probe,
             )
         } else {
+            self.frontier.clear();
             (
                 false,
                 true,
@@ -1865,6 +1917,10 @@ mod tests {
             session.leaf_certificate,
             "the json artifact takes the certified path"
         );
+        assert!(
+            session.machine_eligible,
+            "the json artifact takes the frontier resume"
+        );
         let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
         for prefix in prefixes {
             let want = stateless.mask_for(prefix).to_wire();
@@ -1895,6 +1951,10 @@ mod tests {
             }
             prefix.push(ch);
         }
+        assert!(
+            session.machine_resumes > 0,
+            "the trajectory resumes from the boundary frontier"
+        );
     }
 
     fn artifact(name: &str) -> PargArtifact {
@@ -2695,6 +2755,202 @@ mod tests {
                 .entries()
                 .any(|e| !e.success && e.is_retained_persistent()),
             "a lookahead grammar retains no failures"
+        );
+    }
+
+    /// Differential + resume pin (rs#1079): the boundary-frontier resume
+    /// must keep the wire byte-identical to the stateless oracle at every
+    /// step of the json byte trajectory — each extending step resumes the
+    /// explicit-stack parse from the previous step's frontier — and
+    /// across mid-document rewinds and branch switches (divergent
+    /// prefixes discard the frontier and start cold from the root). A
+    /// cold session per step (always the root-start parse) must agree
+    /// too, so a resumed step is pinned against a cold parse of the same
+    /// prefix.
+    #[test]
+    fn the_frontier_resume_matches_stateless_across_rewinds_and_branches() {
+        let artifact = artifact("json");
+        let entry = artifact.entry_names()[0].to_string();
+        let texts = [
+            "", "{", "}", "[", "]", "\"", ":", ",", " ", "\\", "k", "e", "y", "v", "a", "l", "u",
+            "1", "0", "-", ".", "t", "r", "f", "s", "n", "true", "false", "null", "2", "3", "key",
+            "\"key\"", "value", "zz000000",
+        ];
+        let vocab: Vec<Token> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Token {
+                id: 1 + i as u64,
+                text: (*text).to_string(),
+            })
+            .collect();
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        assert!(
+            session.machine_eligible,
+            "the json artifact takes the frontier resume"
+        );
+        assert_eq!(session.machine_resumes, 0);
+
+        // The document's prefixes in order: every step after the first is
+        // an extension, so the frontier resumes and derives only the
+        // delta past the previous boundary.
+        let mut prefix = String::new();
+        for (step, ch) in BENCH_DOC.chars().take(40).enumerate() {
+            let want = stateless.mask_for(&prefix).to_wire();
+            let got = session.mask_for(&prefix).to_wire();
+            assert_eq!(
+                got, want,
+                "resume wire diverged at step {step} prefix {prefix:?}"
+            );
+            if step > 0 {
+                assert!(
+                    session.machine_resumes > 0,
+                    "an extending step must resume from the frontier (step {step})"
+                );
+            }
+            let cold = SessionOracle::new(artifact.clone(), &entry, vocab.clone())
+                .expect("cold session opens")
+                .mask_for(&prefix)
+                .to_wire();
+            assert_eq!(
+                cold, want,
+                "cold-session wire diverged at step {step} prefix {prefix:?}"
+            );
+            prefix.push(ch);
+        }
+
+        // Branch switches and mid-document rewinds: a divergent prefix
+        // drops the held frontier and parses cold from the root; an
+        // extension after the switch resumes again.
+        let switches = [
+            "{\"key\": 1, \"v",
+            "{\"key\": 2",
+            "{\"key\": t",
+            "{\"key\": true",
+            "{\"key\": 1, \"value\": [10, 20, 30",
+            "{\"key\": 1, \"value\": [10, 20, 3",
+            "{\"key\": 1, \"value\": [10, 20",
+            "",
+            "{",
+            "{\"k",
+            "{\"key\": 1",
+        ];
+        for switch in switches {
+            let want = stateless.mask_for(switch).to_wire();
+            let got = session.mask_for(switch).to_wire();
+            assert_eq!(
+                got, want,
+                "resume wire diverged after a switch at {switch:?}"
+            );
+            // The frontier now describes this prefix, and a repeat call
+            // (same prefix = a resumed replay) agrees.
+            assert!(session.frontier.is_resumable(switch.len()));
+            let again = session.mask_for(switch).to_wire();
+            assert_eq!(again, want, "the replay at {switch:?} diverged");
+            assert!(
+                session.machine_resumes > 0,
+                "the replay at {switch:?} must resume from the frontier"
+            );
+        }
+    }
+
+    /// Differential pin (rs#1079): the frontier-resume prefix parse and
+    /// the recursive walker (the same session with the resume gate
+    /// disabled) must emit the same wire at every step of the json
+    /// trajectory, with the escape / `\uXXXX` / non-ASCII vocabulary
+    /// shape, and across rewinds and branch switches.
+    #[test]
+    fn the_frontier_resume_matches_the_recursive_walker() {
+        let artifact = artifact("json");
+        let entry = artifact.entry_names()[0].to_string();
+        let texts = [
+            "",
+            "{",
+            "}",
+            "[",
+            "]",
+            "\"",
+            ":",
+            ",",
+            " ",
+            "\\",
+            "k",
+            "e",
+            "y",
+            "v",
+            "a",
+            "l",
+            "u",
+            "1",
+            "0",
+            "-",
+            ".",
+            "t",
+            "r",
+            "f",
+            "s",
+            "n",
+            "true",
+            "false",
+            "null",
+            "2",
+            "3",
+            "key",
+            "\"key\"",
+            "value",
+            "\\\"",
+            "\\u0041\"",
+            "\u{00e9}\"",
+            "\u{4e2d}\"",
+            "zz000000",
+        ];
+        let vocab: Vec<Token> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Token {
+                id: 1 + i as u64,
+                text: (*text).to_string(),
+            })
+            .collect();
+        let mut resume =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        let mut walker =
+            SessionOracle::new(artifact.clone(), &entry, vocab).expect("session opens");
+        assert!(resume.machine_eligible);
+        assert!(walker.machine_eligible);
+        // Disable the resume gate on the second session: the same code
+        // takes the recursive walker path for every prefix parse.
+        walker.machine_eligible = false;
+
+        let mut prefixes: Vec<String> = Vec::new();
+        let mut prefix = String::new();
+        for ch in BENCH_DOC.chars().take(40) {
+            prefixes.push(prefix.clone());
+            prefix.push(ch);
+        }
+        for switch in [
+            "{\"key\": 1, \"v",
+            "{\"key\": 2",
+            "{\"key\": t",
+            "{\"key\": 1, \"value\": [10, 20, 30",
+            "{\"key\": 1",
+            "\"\\u00",
+            "\"\\\"",
+            "",
+            "{",
+        ] {
+            prefixes.push(switch.to_string());
+        }
+        for p in &prefixes {
+            let a = resume.mask_for(p).to_wire();
+            let b = walker.mask_for(p).to_wire();
+            assert_eq!(a, b, "the resume wire diverged from the walker at {p:?}");
+        }
+        assert!(
+            resume.machine_resumes > 0,
+            "the resume session took the frontier path"
         );
     }
 }
