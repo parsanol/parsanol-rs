@@ -114,7 +114,9 @@ struct ParserStackScope;
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for ParserStackScope {
     fn drop(&mut self) {
-        ON_PARSER_STACK.with(|flag| flag.set(false));
+        // A guard's drop may run during TLS teardown: no-op when the slot
+        // is gone instead of panicking.
+        let _ = ON_PARSER_STACK.try_with(|flag| flag.set(false));
     }
 }
 
@@ -123,7 +125,9 @@ impl Drop for ParserStackScope {
 pub(crate) fn on_parser_stack() -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        ON_PARSER_STACK.with(|flag| flag.get())
+        // No thread-local slot reads as "not on the stack": the caller
+        // runs inline instead of dispatching to a worker.
+        ON_PARSER_STACK.try_with(|flag| flag.get()).unwrap_or(false)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -301,7 +305,7 @@ fn worker_loop(shared: Shared) {
 /// dispatch runs inline instead of queueing behind itself.
 #[cfg(not(target_arch = "wasm32"))]
 fn run_job(job: &InFlight) {
-    ON_PARSER_STACK.with(|flag| flag.set(true));
+    let _ = ON_PARSER_STACK.try_with(|flag| flag.set(true));
     let _scope = ParserStackScope;
     // SAFETY: the caller that posted this job is blocked until `done`.
     unsafe { (job.0.run)(job.0.context) };

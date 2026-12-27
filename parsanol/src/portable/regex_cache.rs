@@ -62,11 +62,16 @@ thread_local! {
 /// `None` results are cached too, so non-class patterns pay the HIR
 /// decode exactly once and then go straight to the regex engine.
 pub fn get_or_decode_class(pattern: &str) -> Option<Arc<CharRanges>> {
-    if let Some(cached) = CLASS_CACHE.with(|cache| cache.borrow().get(pattern).cloned()) {
-        return cached;
+    match CLASS_CACHE.try_with(|cache| cache.borrow().get(pattern).cloned()) {
+        Ok(Some(cached)) => return cached,
+        Ok(None) => {}
+        // No thread-local slot (a thread that predates the cdylib on a
+        // native-TLS Windows build, or a read during TLS teardown):
+        // decode without a cache instead of panicking.
+        Err(_) => return CharRanges::from_pattern(pattern).map(Arc::new),
     }
     let decoded = CharRanges::from_pattern(pattern).map(Arc::new);
-    CLASS_CACHE.with(|cache| {
+    let _ = CLASS_CACHE.try_with(|cache| {
         cache
             .borrow_mut()
             .insert(pattern.to_string(), decoded.clone())
@@ -78,7 +83,7 @@ pub fn get_or_decode_class(pattern: &str) -> Option<Arc<CharRanges>> {
 ///
 /// Call this wherever [`clear_cache`] is called to free memory.
 pub fn clear_class_cache() {
-    CLASS_CACHE.with(|cache| cache.borrow_mut().clear());
+    let _ = CLASS_CACHE.try_with(|cache| cache.borrow_mut().clear());
 }
 
 /// Get or compile a regex pattern
@@ -94,42 +99,45 @@ pub fn clear_class_cache() {
 /// * `None` if the pattern is invalid
 #[inline]
 pub fn get_or_compile(pattern: &str) -> Option<std::sync::Arc<Regex>> {
-    REGEX_CACHE.with(|cache| {
-        // Check if already compiled
-        if let Some(regex) = cache.borrow().get(pattern) {
-            // Cache hit
-            CACHE_STATS.with(|stats| {
-                stats.borrow_mut().hits += 1;
+    match REGEX_CACHE.try_with(|cache| cache.borrow().get(pattern).cloned()) {
+        Ok(Some(regex)) => {
+            let _ = CACHE_STATS.try_with(|stats| stats.borrow_mut().hits += 1);
+            return Some(regex);
+        }
+        Ok(None) => {}
+        // No thread-local slot: compile without a cache.
+        Err(_) => return Regex::new(pattern).ok().map(std::sync::Arc::new),
+    }
+
+    // Cache miss - compile and cache
+    match Regex::new(pattern) {
+        Ok(regex) => {
+            let regex = std::sync::Arc::new(regex);
+            let size = REGEX_CACHE
+                .try_with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    cache.insert(pattern.to_string(), regex.clone());
+                    cache.len()
+                })
+                .unwrap_or(0);
+
+            // Update stats
+            let _ = CACHE_STATS.try_with(|stats| {
+                let mut s = stats.borrow_mut();
+                s.misses += 1;
+                s.size = size;
             });
-            return Some(regex.clone());
+
+            Some(regex)
         }
-
-        // Cache miss - compile and cache
-        match Regex::new(pattern) {
-            Ok(regex) => {
-                let regex = std::sync::Arc::new(regex);
-                cache
-                    .borrow_mut()
-                    .insert(pattern.to_string(), regex.clone());
-
-                // Update stats
-                CACHE_STATS.with(|stats| {
-                    let mut s = stats.borrow_mut();
-                    s.misses += 1;
-                    s.size = cache.borrow().len();
-                });
-
-                Some(regex)
-            }
-            Err(_) => {
-                // Still count as a miss even for invalid patterns
-                CACHE_STATS.with(|stats| {
-                    stats.borrow_mut().misses += 1;
-                });
-                None
-            }
+        Err(_) => {
+            // Still count as a miss even for invalid patterns
+            let _ = CACHE_STATS.try_with(|stats| {
+                stats.borrow_mut().misses += 1;
+            });
+            None
         }
-    })
+    }
 }
 
 /// End offset of the match of `pattern` that STARTS exactly at byte `at`
@@ -148,7 +156,7 @@ pub fn match_end_at(pattern: &str, haystack: &str, at: usize) -> Option<usize> {
     // The cache holds Arc'd regexes: cloning a meta::Regex deep-copies
     // its capture pool and dominated the rs#533 profile; an Arc clone
     // is a refcount bump.
-    let re = ANCHORED_CACHE.with(|cache| {
+    let re = match ANCHORED_CACHE.try_with(|cache| {
         if let Some(cached) = cache.borrow().get(pattern) {
             return cached.clone();
         }
@@ -157,7 +165,10 @@ pub fn match_end_at(pattern: &str, haystack: &str, at: usize) -> Option<usize> {
             .borrow_mut()
             .insert(pattern.to_string(), compiled.clone());
         compiled
-    })?;
+    }) {
+        Ok(cached) => cached,
+        Err(_) => MetaRegex::new(pattern).ok().map(std::sync::Arc::new),
+    }?;
     let input = Input::new(haystack)
         .span(at..haystack.len())
         .anchored(Anchored::Yes);
@@ -168,10 +179,10 @@ pub fn match_end_at(pattern: &str, haystack: &str, at: usize) -> Option<usize> {
 ///
 /// Call this to free memory if many unique patterns have been compiled.
 pub fn clear_cache() {
-    REGEX_CACHE.with(|cache| cache.borrow_mut().clear());
-    ANCHORED_CACHE.with(|cache| cache.borrow_mut().clear());
+    let _ = REGEX_CACHE.try_with(|cache| cache.borrow_mut().clear());
+    let _ = ANCHORED_CACHE.try_with(|cache| cache.borrow_mut().clear());
     clear_class_cache();
-    CACHE_STATS.with(|stats| {
+    let _ = CACHE_STATS.try_with(|stats| {
         let mut s = stats.borrow_mut();
         s.hits = 0;
         s.misses = 0;
@@ -181,23 +192,27 @@ pub fn clear_cache() {
 
 /// Get the number of cached patterns
 pub fn cache_size() -> usize {
-    REGEX_CACHE.with(|cache| cache.borrow().len())
+    REGEX_CACHE
+        .try_with(|cache| cache.borrow().len())
+        .unwrap_or(0)
 }
 
 /// Get cache statistics for monitoring
 ///
 /// Returns hit/miss counts and current cache size for the current thread.
 pub fn stats() -> CacheStats {
-    CACHE_STATS.with(|stats| {
-        let mut s = *stats.borrow();
-        s.size = cache_size();
-        s
-    })
+    CACHE_STATS
+        .try_with(|stats| {
+            let mut s = *stats.borrow();
+            s.size = cache_size();
+            s
+        })
+        .unwrap_or_default()
 }
 
 /// Reset cache statistics (keeps cached patterns)
 pub fn reset_stats() {
-    CACHE_STATS.with(|stats| {
+    let _ = CACHE_STATS.try_with(|stats| {
         let mut s = stats.borrow_mut();
         s.hits = 0;
         s.misses = 0;

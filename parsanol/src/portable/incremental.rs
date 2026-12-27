@@ -4369,14 +4369,16 @@ impl<'a> IncrementalParser<'a> {
                                         let mut deepest: Option<(usize, usize, DeepCandidate)> =
                                             None;
                                         let __dw = splice_diag()
-                                            && DIAG_WALK_STEPS.with(|c| {
-                                                let n = c.get();
-                                                c.set(n + 1);
-                                                match diag_walk_range() {
-                                                    Some((lo, hi)) => n >= lo && n <= hi,
-                                                    None => n < 3,
-                                                }
-                                            });
+                                            && DIAG_WALK_STEPS
+                                                .try_with(|c| {
+                                                    let n = c.get();
+                                                    c.set(n + 1);
+                                                    match diag_walk_range() {
+                                                        Some((lo, hi)) => n >= lo && n <= hi,
+                                                        None => n < 3,
+                                                    }
+                                                })
+                                                .unwrap_or(false);
                                         for _level in 0..self.nesting_walk {
                                             let __wl = std::time::Instant::now();
                                             if __dw {
