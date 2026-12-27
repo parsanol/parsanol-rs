@@ -85,6 +85,8 @@ pub(crate) fn is_static_grammar(grammar: &Grammar) -> bool {
                 | Atom::StateSwitchCond { .. }
                 | Atom::StateSeed { .. }
                 | Atom::TriviaCapture { .. }
+                | Atom::Token { .. }
+                | Atom::Tokens { .. }
         )
     })
 }

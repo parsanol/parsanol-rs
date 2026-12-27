@@ -8,8 +8,11 @@
 //! injection (the skip declaration), left-recursion tier rewriting,
 //! use-import merging, and table expressions.
 
-use super::parser::{Document, Node, StateDeclarations};
-use crate::portable::grammar::{Atom, Grammar, LookSpec, RepetitionTag, StateConditionArm};
+use super::parser::{Document, Node, StateDeclarations, TokenDeclarations};
+use crate::portable::grammar::{
+    Atom, Grammar, LookSpec, RepetitionTag, StateConditionArm, TokenLayer, TokenRule,
+    EOF_TOKEN_NAME,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The Ruby compiler's builtin class table (ABNF core rules), mirrored
@@ -379,6 +382,10 @@ enum INode {
     Entity {
         rule: String,
     },
+    /// A parser-side token reference (rs#1105): `Atom::Token { name }`.
+    TokenRef {
+        name: String,
+    },
     /// The injected skip wrapper. Identity-marked: sequences never
     /// inject before it and the injection pass never descends into
     /// it. Flattens to `Trivia`, or `TriviaCapture` when the skip
@@ -473,6 +480,7 @@ impl INode {
             INode::Lookahead { .. } => true,
             INode::Named { child, .. } => child.nullable(),
             INode::Entity { .. } | INode::SkipWrap(_) => false,
+            INode::TokenRef { name } => name == EOF_TOKEN_NAME,
             INode::Scope(child) => child.nullable(),
             INode::StateSet { value, child, .. } | INode::StatePush { value, child, .. } => {
                 if value.is_some() {
@@ -573,6 +581,12 @@ pub struct Compiler<'a> {
     /// Whether any built rule node carried a state atom (the envelope's
     /// `dynamic` flag; mirrors the Ruby compiler's @dynamic).
     saw_state: bool,
+    /// The declared lexer token layer (#1105); empty when the document
+    /// has no `tokens` block.
+    token_decls: TokenDeclarations,
+    /// Whether the builder is inside a token rule body: references then
+    /// resolve to token rule bodies, not token references.
+    building_token_body: bool,
     atoms: Vec<Atom>,
 }
 
@@ -604,6 +618,29 @@ impl<'a> Compiler<'a> {
         mode: Option<&str>,
         glue_rules: &[String],
         state_decls: &StateDeclarations,
+        diagnostics: bool,
+    ) -> Result<Self, CompileError> {
+        Self::new_mode_state_tokens(
+            document,
+            tables,
+            atomic_rules,
+            mode,
+            glue_rules,
+            state_decls,
+            &TokenDeclarations::default(),
+            diagnostics,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_mode_state_tokens(
+        document: &'a Document,
+        tables: &'a Tables,
+        atomic_rules: &[String],
+        mode: Option<&str>,
+        glue_rules: &[String],
+        state_decls: &StateDeclarations,
+        token_decls: &TokenDeclarations,
         diagnostics: bool,
     ) -> Result<Self, CompileError> {
         // Edition 2 is the only edition: the modern wrap is
@@ -643,8 +680,11 @@ impl<'a> Compiler<'a> {
             skip_markers: Vec::new(),
             state_decls: state_decls.clone(),
             saw_state: false,
+            token_decls: token_decls.clone(),
+            building_token_body: false,
             atoms: Vec::new(),
         };
+        compiler.validate_token_decls()?;
         compiler.expand_left_recursion()?;
         compiler.validate_state_program()?;
         compiler.skip_exempt = compiler.collect_skip_exempt();
@@ -665,6 +705,157 @@ impl<'a> Compiler<'a> {
             compiler.order_warnings = compiler.alternatives_order_warnings();
         }
         Ok(compiler)
+    }
+
+    /// Whether a token rule of any mode carries `name` (#1105).
+    fn token_rule_exists(&self, name: &str) -> bool {
+        self.token_decls
+            .modes
+            .iter()
+            .any(|mode| mode.rules.iter().any(|rule| rule.name == name))
+    }
+
+    /// Whether `name` is a token type a parser-side reference may
+    /// name: a token rule's name or a `type(NAME)` target (#1105).
+    fn token_type_exists(&self, name: &str) -> bool {
+        self.token_rule_exists(name)
+            || self.token_decls.modes.iter().any(|mode| {
+                mode.rules.iter().any(|rule| {
+                    rule.commands.iter().any(
+                        |command| matches!(command, crate::portable::grammar::TokenCommand::Type(t) if t == name),
+                    )
+                })
+            })
+    }
+
+    /// The declared token rule's node (#1105), cloneable across the
+    /// builder's mutable passes.
+    fn token_rule_node(&self, name: &str) -> Option<Node> {
+        self.token_decls
+            .modes
+            .iter()
+            .flat_map(|mode| mode.rules.iter())
+            .find(|rule| rule.name == name)
+            .map(|rule| rule.node.clone())
+    }
+
+    /// Compile-time validation of the `tokens` block (#1105): a token
+    /// name is neither `EOF` nor a parser rule, and every `mode(…)` /
+    /// `pushMode(…)` target is a declared mode.
+    fn validate_token_decls(&self) -> Result<(), CompileError> {
+        if self.token_decls.is_empty() {
+            return Ok(());
+        }
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        for mode in &self.token_decls.modes {
+            for rule in &mode.rules {
+                if rule.name == EOF_TOKEN_NAME {
+                    return Err(CompileError {
+                        message: format!(
+                            "token rule name {EOF_TOKEN_NAME:?} is reserved for the end-of-stream token"
+                        ),
+                    });
+                }
+                if self.rules.iter().any(|(n, _)| *n == rule.name) {
+                    return Err(CompileError {
+                        message: format!(
+                            "{:?} is declared as both a parser rule and a token rule",
+                            rule.name
+                        ),
+                    });
+                }
+                if !names.insert(rule.name.clone()) {
+                    return Err(CompileError {
+                        message: format!(
+                            "token rule {:?} is declared in more than one mode",
+                            rule.name
+                        ),
+                    });
+                }
+                for command in &rule.commands {
+                    if let crate::portable::grammar::TokenCommand::Mode(target)
+                    | crate::portable::grammar::TokenCommand::PushMode(target) = command
+                    {
+                        let known = target == &self.token_default_mode()
+                            || self.token_decls.modes.iter().any(|m| &m.name == target);
+                        if !known {
+                            return Err(CompileError {
+                                message: format!(
+                                    "token rule {:?} switches to undeclared mode {target:?}",
+                                    rule.name
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn token_default_mode(&self) -> String {
+        if self.token_decls.default_mode.is_empty() {
+            crate::portable::grammar::DEFAULT_TOKEN_MODE.to_string()
+        } else {
+            self.token_decls.default_mode.clone()
+        }
+    }
+
+    /// The token layer's compiled form (#1105): every mode's rules in
+    /// declaration order, the rule bodies flattened into `self.atoms`.
+    fn build_token_layer(&mut self) -> Result<TokenLayer, CompileError> {
+        let default_mode = self.token_default_mode();
+        let decls = self.token_decls.clone();
+        let mut modes = BTreeMap::new();
+        for mode in &decls.modes {
+            if mode.rules.is_empty() {
+                continue;
+            }
+            let mut rules = Vec::new();
+            for rule in &mode.rules {
+                let tree = self.token_rule_tree(&rule.name)?;
+                let mut path = Vec::new();
+                let atom = self.walk(&tree, &rule.name, &mut path)?;
+                rules.push(TokenRule {
+                    name: rule.name.clone(),
+                    atom,
+                    commands: rule.commands.clone(),
+                });
+            }
+            modes.insert(mode.name.clone(), rules);
+        }
+        Ok(TokenLayer {
+            default_mode,
+            modes,
+        })
+    }
+
+    /// A token rule's body tree (#1105): raw — no trivia injection, no
+    /// edition-2 wrap. A reference inside a token body names another
+    /// token rule (a fragment or an inlined token rule).
+    fn token_rule_tree(&mut self, name: &str) -> Result<INode, CompileError> {
+        if let Some(tree) = self.trees.get(name) {
+            return Ok(tree.clone());
+        }
+        let Some(node) = self.token_rule_node(name) else {
+            return Err(CompileError {
+                message: format!("unknown token rule {name:?}"),
+            });
+        };
+        if self.building.iter().any(|n| n == name) {
+            return Err(CompileError {
+                message: format!("left recursion detected: {name:?}"),
+            });
+        }
+        self.building.push(name.to_string());
+        let previous = self.building_token_body;
+        self.building_token_body = true;
+        let built = self.build(&node);
+        self.building_token_body = previous;
+        self.building.pop();
+        let tree = built?;
+        self.trees.insert(name.to_string(), tree.clone());
+        Ok(tree)
     }
 
     /// Compile-time validation of the state machine program against
@@ -714,7 +905,7 @@ impl<'a> Compiler<'a> {
     /// entry_root_atom).
     pub fn compile_entry_grammar(&mut self, rule: &str) -> Result<Grammar, CompileError> {
         let tree = self.rule_tree(rule)?;
-        if self.state_decls.defaults.is_empty() {
+        if self.state_decls.defaults.is_empty() && self.token_decls.is_empty() {
             return self.flatten(&tree, rule);
         }
         self.atoms.clear();
@@ -724,10 +915,20 @@ impl<'a> Compiler<'a> {
         self.skip_wrap_index = None;
         let mut path = Vec::new();
         let child = self.walk(&tree, rule, &mut path)?;
-        let root = self.push(Atom::StateSeed {
-            defaults: self.state_decls.defaults.clone(),
-            atom: child,
-        });
+        let mut root = child;
+        if !self.state_decls.defaults.is_empty() {
+            root = self.push(Atom::StateSeed {
+                defaults: self.state_decls.defaults.clone(),
+                atom: root,
+            });
+        }
+        if !self.token_decls.is_empty() {
+            let layer = self.build_token_layer()?;
+            root = self.push(Atom::Tokens {
+                layer: Box::new(layer),
+                atom: root,
+            });
+        }
         Ok(Grammar {
             atoms: std::mem::take(&mut self.atoms),
             root,
@@ -747,6 +948,9 @@ impl<'a> Compiler<'a> {
     /// The rule's atom tree: built once, wrapped with trivia injection
     /// and the entry boundary (the Ruby atom_for).
     fn rule_tree(&mut self, name: &str) -> Result<INode, CompileError> {
+        if self.token_rule_exists(name) {
+            return self.token_rule_tree(name);
+        }
         if let Some(tree) = self.trees.get(name) {
             return Ok(tree.clone());
         }
@@ -1430,6 +1634,28 @@ impl<'a> Compiler<'a> {
             }
             "ref" => {
                 let name = node.name.clone().unwrap_or_default();
+                if self.building_token_body {
+                    // Inside a token rule body a reference names another
+                    // token rule (a fragment or an inlined rule) — a
+                    // parser rule is not in scope.
+                    if self.token_rule_exists(&name) {
+                        return Ok(INode::Entity { rule: name });
+                    }
+                    if let Some(ranges) = builtin_ranges(&name) {
+                        return Ok(INode::Re(class_pattern(&ranges)));
+                    }
+                    return Err(CompileError {
+                        message: format!("unknown token rule {name:?}"),
+                    });
+                }
+                // A parser-side reference to a token rule — or the
+                // reserved EOF — is the token reference atom (#1105).
+                if !self.token_decls.is_empty()
+                    && (name == EOF_TOKEN_NAME || self.token_type_exists(&name))
+                    && !self.rules.iter().any(|(n, _)| *n == name)
+                {
+                    return Ok(INode::TokenRef { name });
+                }
                 let is_rule = self.rules.iter().any(|(n, _)| *n == name);
                 if !is_rule {
                     if let Some(ranges) = builtin_ranges(&name) {
@@ -2132,6 +2358,7 @@ impl<'a> Compiler<'a> {
             })),
             INode::Named { name, child } => self.walk_named(name, child, owner, path),
             INode::Entity { rule } => self.walk_entity(rule, key),
+            INode::TokenRef { name } => Ok(self.push(Atom::Token { name: name.clone() })),
             INode::SkipWrap(inner) => self.walk_skip_wrap(inner, owner, path),
             INode::Scope(child) => self.walk_scope(child, owner, path),
             INode::StateSet {
@@ -3777,6 +4004,29 @@ pub fn compiler_for_mode_glue_state<'a>(
         mode,
         glue_rules,
         state_decls,
+        true,
+    )
+}
+
+/// The token-declarations-carrying prepared compiler (#1105).
+#[allow(clippy::too_many_arguments)]
+pub fn compiler_for_mode_glue_state_tokens<'a>(
+    document: &'a Document,
+    tables: &'a Tables,
+    atomic_rules: &[String],
+    mode: Option<&str>,
+    glue_rules: &[String],
+    state_decls: &StateDeclarations,
+    token_decls: &TokenDeclarations,
+) -> Result<Compiler<'a>, CompileError> {
+    Compiler::new_mode_state_tokens(
+        document,
+        tables,
+        atomic_rules,
+        mode,
+        glue_rules,
+        state_decls,
+        token_decls,
         true,
     )
 }

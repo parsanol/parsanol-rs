@@ -505,6 +505,31 @@ pub enum Atom {
         atom: usize,
     },
 
+    /// PARG lexer token layer (rs#1105): installs the grammar's token
+    /// layer (longest-match token rules per mode, the mode stack,
+    /// `more`/skip/channels) and then parses `atom`. The parser-side
+    /// [`Atom::Token`] references consult the token table this layer
+    /// produces. Engines predating it reject the unknown variant
+    /// loudly.
+    Tokens {
+        /// The token layer: modes -> ordered token rules
+        layer: Box<TokenLayer>,
+        /// Entry root atom index
+        atom: usize,
+    },
+
+    /// PARG token reference (rs#1105): succeeds when the token starting
+    /// at the position (after any hidden tokens) was produced by the
+    /// named token rule — or carries its `type` — and consumes it
+    /// through any hidden tokens that follow. `"EOF"` is the reserved
+    /// end-of-stream token: it matches at the end of the default-channel
+    /// stream and consumes nothing. Engines predating it reject the
+    /// unknown variant loudly.
+    Token {
+        /// The token type name
+        name: String,
+    },
+
     /// PARG custom-atom binding (a Ruby class in the artifact's customs
     /// section).
     CustomRef {
@@ -547,6 +572,77 @@ pub struct StateConditionArm {
     /// Resolved target atom index
     #[serde(default)]
     pub target: Option<usize>,
+}
+
+/// The default lexer mode's name (#1105): ANTLR's `DEFAULT_MODE`.
+pub const DEFAULT_TOKEN_MODE: &str = "DEFAULT_MODE";
+
+/// The reserved end-of-stream token name (#1105): `Atom::Token { name:
+/// "EOF" }` matches the end-of-stream marker and no token rule may
+/// carry the name.
+pub const EOF_TOKEN_NAME: &str = "EOF";
+
+/// One lexer rule of a [`TokenLayer`] (#1105): a named, character-level
+/// PARG expression plus the ANTLR lexer commands that run after it
+/// matches. A rule whose body matches the empty string is inert (a
+/// zero-length match never wins the longest match).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub struct TokenRule {
+    /// The token type name the parser's `Token` atoms reference
+    pub name: String,
+    /// Index into the atoms array: the rule body's expression
+    pub atom: usize,
+    /// Lexer commands, applied in order after the rule matches
+    #[serde(default)]
+    pub commands: Vec<TokenCommand>,
+}
+
+/// One ANTLR lexer command (#1105): what a matched token rule does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub enum TokenCommand {
+    /// `-> skip`: drop the matched text, emit no token
+    Skip,
+    /// `-> more`: continue the current token instead of emitting one;
+    /// the next match's text is appended to it
+    More,
+    /// `-> type(T)`: the emitted token's type is `T` (overrides the
+    /// emitting rule's name)
+    Type(String),
+    /// `-> channel(C)`: the emitted token goes to channel `C`; every
+    /// channel except the default is invisible to the parser
+    Channel(String),
+    /// `-> mode(M)`: switch to mode `M` (no stack change)
+    Mode(String),
+    /// `-> pushMode(M)`: push the current mode, switch to `M`
+    PushMode(String),
+    /// `-> popMode`: restore the most recently pushed mode
+    PopMode,
+}
+
+/// A lexer token layer (#1105): ordered token rules per mode, run
+/// before the parser as ANTLR's lexer does — longest match across all
+/// rules of the active mode wins, ties break by rule order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub struct TokenLayer {
+    /// The starting mode's name (defaults to [`DEFAULT_TOKEN_MODE`])
+    #[serde(default = "default_token_mode")]
+    pub default_mode: String,
+    /// Mode name -> the mode's token rules in declaration order
+    pub modes: std::collections::BTreeMap<String, Vec<TokenRule>>,
+}
+
+fn default_token_mode() -> String {
+    DEFAULT_TOKEN_MODE.to_string()
+}
+
+/// Whether a `channel` command names the default channel (the one the
+/// parser reads). Anything else — `HIDDEN`, a custom channel name, a
+/// number — puts the token on a hidden channel the parser skips.
+pub fn is_default_channel(channel: &str) -> bool {
+    channel.is_empty()
+        || channel == "DEFAULT_TOKEN_CHANNEL"
+        || channel == "DEFAULT"
+        || channel == "0"
 }
 
 /// Whether `atom` belongs to the PARG runtime-state machine (#644):
@@ -762,6 +858,8 @@ impl Grammar {
                 Atom::Constant { .. } => "constant",
                 Atom::Lookbehind { .. } => "lookbehind",
                 Atom::WordBoundary { .. } => "word_boundary",
+                Atom::Tokens { .. } => "tokens",
+                Atom::Token { .. } => "token",
                 Atom::Capture { .. } => "capture",
                 Atom::Scope { .. } => "scope",
                 Atom::Dynamic { .. } => "dynamic",
@@ -1214,6 +1312,12 @@ impl Grammar {
                     .chain(default_target.iter().copied())
                     .collect(),
                 Atom::StateSeed { atom, .. } => vec![*atom],
+                // rs#1105: the token rules' bodies are reachable only
+                // through the layer — missing them compacted every rule
+                // away and the stale indices then pointed elsewhere.
+                Atom::Tokens { layer, atom } => std::iter::once(*atom)
+                    .chain(layer.modes.values().flatten().map(|rule| rule.atom))
+                    .collect(),
                 _ => vec![],
             };
             for child in children {
@@ -1309,6 +1413,12 @@ impl Grammar {
                 }
                 Atom::StateSeed { atom, .. } => {
                     *atom = remap[*atom];
+                }
+                Atom::Tokens { layer, atom } => {
+                    *atom = remap[*atom];
+                    for rule in layer.modes.values_mut().flatten() {
+                        rule.atom = remap[rule.atom];
+                    }
                 }
                 _ => {}
             }
@@ -1457,6 +1567,17 @@ pub trait AtomVisitor {
 
     /// Visit a custom atom
     fn visit_custom(&mut self, _id: u64) {}
+
+    /// Visit a token-layer wrapper atom (rs#1105), before its entry
+    /// root and token rule bodies
+    fn visit_tokens_pre(&mut self, _layer: &TokenLayer) {}
+
+    /// Visit a token-layer wrapper atom (rs#1105), after its entry
+    /// root and token rule bodies
+    fn visit_tokens_post(&mut self, _layer: &TokenLayer) {}
+
+    /// Visit a parser-side token reference atom (rs#1105)
+    fn visit_token(&mut self, _name: &str) {}
 }
 
 impl Grammar {
@@ -1560,6 +1681,14 @@ impl Grammar {
                 Atom::StateSwitchCond { .. } => visitor.visit_ruby_state("switch_cond"),
                 Atom::StateSeed { .. } => visitor.visit_ruby_state("seed"),
                 Atom::CustomRef { .. } => visitor.visit_ruby_state("custom"),
+                // rs#1105: the token layer is a root wrapper like
+                // StateSeed; its rule bodies are visited from here.
+                Atom::Tokens { layer, atom } => {
+                    visitor.visit_tokens_pre(layer);
+                    self.visit_atom(*atom, visitor);
+                    visitor.visit_tokens_post(layer);
+                }
+                Atom::Token { name } => visitor.visit_token(name),
             }
         }
     }

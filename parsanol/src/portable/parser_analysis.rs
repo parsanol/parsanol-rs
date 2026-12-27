@@ -65,7 +65,8 @@ fn dependence_closure_until(
             | Atom::Ignore { atom }
             | Atom::Capture { atom, .. }
             | Atom::Scope { atom }
-            | Atom::StateSeed { atom, .. } => children.push(*atom),
+            | Atom::StateSeed { atom, .. }
+            | Atom::Tokens { atom, .. } => children.push(*atom),
             Atom::StateSet {
                 expr: Some(expr), ..
             }

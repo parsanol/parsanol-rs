@@ -487,6 +487,31 @@ fn remap_atom(atom: &Atom, offset: usize) -> Atom {
             defaults: defaults.clone(),
             atom: atom + offset,
         },
+        // rs#1105: the token layer's rule bodies move with the grammar.
+        Atom::Tokens { layer, atom } => Atom::Tokens {
+            layer: Box::new(super::grammar::TokenLayer {
+                default_mode: layer.default_mode.clone(),
+                modes: layer
+                    .modes
+                    .iter()
+                    .map(|(mode, rules)| {
+                        (
+                            mode.clone(),
+                            rules
+                                .iter()
+                                .map(|rule| super::grammar::TokenRule {
+                                    name: rule.name.clone(),
+                                    atom: rule.atom + offset,
+                                    commands: rule.commands.clone(),
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            }),
+            atom: atom + offset,
+        },
+        Atom::Token { name } => Atom::Token { name: name.clone() },
         Atom::CustomRef { name } => Atom::CustomRef { name: name.clone() },
         Atom::Custom { id } => Atom::Custom { id: *id },
     }

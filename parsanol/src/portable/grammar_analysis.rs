@@ -337,7 +337,11 @@ impl<'a> GrammarAnalyzer<'a> {
                 }
                 None
             }
-            Atom::Constant { .. } | Atom::Lookbehind { .. } | Atom::WordBoundary { .. } => None,
+            Atom::Constant { .. }
+            | Atom::Lookbehind { .. }
+            | Atom::WordBoundary { .. }
+            | Atom::Token { .. }
+            | Atom::Tokens { .. } => None,
             Atom::Named { atom, .. }
             | Atom::Ignore { atom }
             | Atom::Trivia { atom }
@@ -484,6 +488,10 @@ impl<'a> GrammarAnalyzer<'a> {
             Atom::Custom { .. } => false, // Custom atoms are not nullable by default
             Atom::Capture { atom, .. } | Atom::Scope { atom } => self.is_nullable(*atom),
             Atom::StateSeed { atom, .. } => self.is_nullable(*atom),
+            // rs#1105: the `EOF` token is zero-width; every other token
+            // consumes at least one code point.
+            Atom::Token { name } => name == crate::portable::grammar::EOF_TOKEN_NAME,
+            Atom::Tokens { atom, .. } => self.is_nullable(*atom),
             Atom::Dynamic { .. }
             | Atom::StateSet { expr: Some(_), .. }
             | Atom::StatePush { expr: Some(_), .. }
@@ -606,6 +614,13 @@ impl<'a> GrammarAnalyzer<'a> {
             Atom::StateSeed { atom, .. } => {
                 self.collect_reachable(*atom, reachable);
             }
+            Atom::Tokens { layer, atom } => {
+                self.collect_reachable(*atom, reachable);
+                for rule in layer.modes.values().flatten() {
+                    self.collect_reachable(rule.atom, reachable);
+                }
+            }
+            Atom::Token { .. } => {}
             Atom::Sequence { atoms } | Atom::Alternative { atoms } => {
                 for &child in atoms {
                     self.collect_reachable(child, reachable);

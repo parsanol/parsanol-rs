@@ -239,6 +239,10 @@ impl<'a> GrammarVisualizer<'a> {
             Atom::StateMapEq { slot, key, .. } => format!("state_map_eq({slot}.{key})"),
             Atom::StateSwitchCond { slot, .. } => format!("state_switch_cond({slot})"),
             Atom::StateSeed { atom, .. } => format!("state_seed(a{})", atom),
+            Atom::Tokens { layer, atom } => {
+                format!("tokens({} modes, a{})", layer.modes.len(), atom)
+            }
+            Atom::Token { name } => format!("token({name})"),
             Atom::CustomRef { name } => format!("custom_ref({name})"),
             Atom::Re { pattern } => format!("re({:?})", pattern),
             Atom::Sequence { atoms } => format!("seq({})", atoms.len()),

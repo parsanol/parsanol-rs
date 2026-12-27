@@ -522,6 +522,15 @@ pub struct PortableParser<'a> {
     /// for the pure-combinator grammars it certifies
     /// (`SessionOracle::leaf_certificate`): no value is read there.
     value_free: bool,
+    /// rs#1105: the lexed token table for this parser's input,
+    /// installed by the `Tokens` root wrapper (or lazily by the first
+    /// `Token` atom). `None` on every grammar without a token layer —
+    /// the layer costs nothing when it is not used.
+    token_table: Option<Box<super::token_layer::TokenTable>>,
+    /// rs#1105: set on the scratch parser the lex pass itself runs: a
+    /// `Token`/`Tokens` atom inside a token rule body is an invalid
+    /// grammar, not a recursive lex.
+    token_lexing: bool,
     /// Partial-tree recovery (TODO.sota/1 R1.5): the deepest repetition
     /// prefix matched before a failure, stashed ONLY while
     /// `collect_partial` is on (recovery passes). `(end_pos, items,
@@ -1285,6 +1294,8 @@ impl<'a> PortableParser<'a> {
             grammar,
             input,
             input_bytes: input.as_bytes(),
+            token_table: None,
+            token_lexing: false,
             deepest_failure_pos: 0,
             track_max_end: false,
             max_end_pos: 0,
@@ -1416,6 +1427,8 @@ impl<'a> PortableParser<'a> {
             grammar,
             input,
             input_bytes: input.as_bytes(),
+            token_table: None,
+            token_lexing: false,
             deepest_failure_pos: 0,
             track_max_end: false,
             max_end_pos: 0,
@@ -3432,6 +3445,8 @@ impl<'a> PortableParser<'a> {
                 Atom::StateSeed { defaults, atom } => {
                     self.parse_state_seed(defaults, *atom, pos, consume_all)
                 }
+                Atom::Tokens { layer, atom } => self.parse_tokens(layer, *atom, pos, consume_all),
+                Atom::Token { name } => self.parse_token(name, pos),
                 Atom::CustomRef { .. } => Err(ParseError::InvalidGrammar {
                     reason: "PARG custom atoms are Ruby-tier: this artifact \
                              carries a `dynamic` flag and parses on a \
@@ -6068,6 +6083,95 @@ impl<'a> PortableParser<'a> {
             self.capture_state.store(slot, stored);
         }
         self.try_atom_impl(atom, pos, consume_all)
+    }
+
+    /// rs#1105: mark this parser as the lex pass's scratch parser.
+    #[inline]
+    pub(crate) fn set_token_lexing(&mut self, on: bool) {
+        self.token_lexing = on;
+    }
+
+    /// PARG lexer token layer (rs#1105): lex this input under `layer`
+    /// (the table is built once per parser) and parse the entry root.
+    fn parse_tokens(
+        &mut self,
+        layer: &super::grammar::TokenLayer,
+        atom: usize,
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<AtomResult, ParseError> {
+        if self.token_table.is_none() {
+            if self.token_lexing {
+                return Err(ParseError::InvalidGrammar {
+                    reason: "a Tokens wrapper inside a token rule body".to_string(),
+                });
+            }
+            let table = super::token_layer::lex(self.grammar, layer, self.input)?;
+            self.token_table = Some(Box::new(table));
+        }
+        self.try_atom_impl(atom, pos, consume_all)
+    }
+
+    /// PARG token reference (rs#1105): match the token at the position
+    /// (hidden tokens before it are walked over) when the named token
+    /// rule — or its `type()` — produced it; the match consumes through
+    /// the hidden tokens that follow. `"EOF"` is the reserved
+    /// end-of-stream token: zero-width, it succeeds after any trailing
+    /// hidden tokens.
+    fn parse_token(&mut self, name: &str, pos: usize) -> Result<AtomResult, ParseError> {
+        if self.token_table.is_none() {
+            if self.token_lexing {
+                return Err(ParseError::InvalidGrammar {
+                    reason: format!(
+                        "Token({name:?}) inside a lexer token rule body: a token rule is \
+                         character-level"
+                    ),
+                });
+            }
+            let layer = self.grammar.atoms.iter().find_map(|a| match a {
+                Atom::Tokens { layer, .. } => Some(&**layer),
+                _ => None,
+            });
+            let Some(layer) = layer else {
+                return Err(ParseError::InvalidGrammar {
+                    reason: format!(
+                        "Token({name:?}) reached without a lexer token layer: the grammar \
+                         carries no Tokens wrapper"
+                    ),
+                });
+            };
+            let table = super::token_layer::lex(self.grammar, layer, self.input)?;
+            self.token_table = Some(Box::new(table));
+        }
+        let lookup = match self.token_table.as_deref() {
+            Some(table) => match table.visible_start(pos) {
+                None => Err(pos),
+                Some(start) => match table.token_at(start) {
+                    Some((tok_name, end)) if tok_name == name => {
+                        Ok((start, end, table.visible_start(end).unwrap_or(end)))
+                    }
+                    _ => Err(start),
+                },
+            },
+            None => Err(pos),
+        };
+        let (start, end, after) = match lookup {
+            Ok(found) => found,
+            Err(fail_pos) => {
+                self.note_terminal_failure(fail_pos, name);
+                return Err(ParseError::Failed { position: fail_pos });
+            }
+        };
+        let value = if self.value_free {
+            AstNode::Nil
+        } else {
+            self.arena.input_ref(start, end - start)
+        };
+        Ok(AtomResult {
+            value,
+            end_pos: after,
+            capture_state: None,
+        })
     }
 
     #[inline]

@@ -434,6 +434,9 @@ impl Compiler {
             | Atom::StateMapEq { .. }
             | Atom::StateSwitchCond { .. }
             | Atom::StateSeed { .. } => Err("a stateful atom"),
+            // rs#1105: the token layer needs the walker's lex pass; this
+            // tier declines and the caller runs the interpreter.
+            Atom::Token { .. } | Atom::Tokens { .. } => Err("a lexer token-layer atom"),
         };
         in_progress.pop();
         verdict
@@ -955,6 +958,12 @@ impl Compiler {
             | Atom::CustomRef { .. } => Err(CompileError::UnsupportedFeature {
                 feature: "ruby-tier state/custom atom (parsanol-ruby#129)".to_string(),
             }),
+            // rs#1105: a token-layer grammar lexes on the interpreter.
+            Atom::Token { .. } | Atom::Tokens { .. } => Err(CompileError::UnsupportedFeature {
+                feature: "lexer token layer (rs#1105); this program tier declines and the \
+                           caller runs the tree-walking interpreter"
+                    .to_string(),
+            }),
             Atom::TriviaCapture { .. } => Err(CompileError::UnsupportedFeature {
                 feature: "trivia capture needs the interpreter's context channel                           (parsanol-ruby#152); this program tier declines and the                           caller runs the tree-walking interpreter"
                     .to_string(),
@@ -1231,6 +1240,8 @@ impl Compiler {
             | Atom::StateMapEq { .. }
             | Atom::StateSwitchCond { .. }
             | Atom::StateSeed { .. }
+            | Atom::Token { .. }
+            | Atom::Tokens { .. }
             | Atom::CustomRef { .. } => None,
         };
         visited.remove(&atom_idx);
