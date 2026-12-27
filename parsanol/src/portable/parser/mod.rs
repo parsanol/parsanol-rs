@@ -71,18 +71,21 @@ fn scan_plan_for(
         static PLANS: std::cell::RefCell<HashMap<String, Arc<crate::portable::scan::ScanPlan>>> =
             std::cell::RefCell::new(HashMap::new());
     }
-    PLANS.with(|plans| {
-        let mut plans = plans.borrow_mut();
-        if let Some(plan) = plans.get(pattern) {
-            return plan.clone();
-        }
-        let plan = Arc::new(crate::portable::scan::ScanPlan::from_membership(predicate));
-        if plans.len() >= 512 {
-            plans.clear();
-        }
-        plans.insert(pattern.to_string(), plan.clone());
-        plan
-    })
+    PLANS
+        .try_with(|plans| {
+            let mut plans = plans.borrow_mut();
+            if let Some(plan) = plans.get(pattern) {
+                return plan.clone();
+            }
+            let plan = Arc::new(crate::portable::scan::ScanPlan::from_membership(predicate));
+            if plans.len() >= 512 {
+                plans.clear();
+            }
+            plans.insert(pattern.to_string(), plan.clone());
+            plan
+        })
+        // No thread-local slot: build the plan without a cache.
+        .unwrap_or_else(|_| Arc::new(crate::portable::scan::ScanPlan::from_membership(predicate)))
 }
 
 /// Atoms whose subtree contains a Dynamic atom. Dynamic resolution

@@ -310,11 +310,13 @@ pub(crate) struct DynamicGuard;
 
 impl Drop for DynamicGuard {
     fn drop(&mut self) {
-        DYNAMIC_DEPTH.with(|d| {
+        // A guard's drop may run during TLS teardown: no-op when the slot
+        // is gone instead of panicking.
+        let _ = DYNAMIC_DEPTH.try_with(|d| {
             let next = d.get().saturating_sub(1);
             d.set(next);
             if next == 0 {
-                DYNAMIC_CALLS.with(|c| c.set(0));
+                let _ = DYNAMIC_CALLS.try_with(|c| c.set(0));
             }
         });
     }
@@ -325,31 +327,37 @@ impl Drop for DynamicGuard {
 /// must fail loudly, not hang or balloon memory. `None` means a
 /// guard tripped — treat it as a parse failure at the call site.
 pub(crate) fn enter_dynamic() -> Option<DynamicGuard> {
-    let depth_ok = DYNAMIC_DEPTH.with(|d| {
-        let v = d.get();
-        if v < MAX_DYNAMIC_DEPTH {
-            d.set(v + 1);
-            true
-        } else {
-            false
-        }
-    });
+    let depth_ok = DYNAMIC_DEPTH
+        .try_with(|d| {
+            let v = d.get();
+            if v < MAX_DYNAMIC_DEPTH {
+                d.set(v + 1);
+                true
+            } else {
+                false
+            }
+        })
+        // No thread-local slot: nothing can be tracked, so the guard is
+        // never tripped and the drop no-ops.
+        .unwrap_or(true);
     if !depth_ok {
         return None;
     }
-    let budget_ok = DYNAMIC_CALLS.with(|c| {
-        let v = c.get();
-        if v < MAX_DYNAMIC_CALLS {
-            c.set(v + 1);
-            true
-        } else {
-            false
-        }
-    });
+    let budget_ok = DYNAMIC_CALLS
+        .try_with(|c| {
+            let v = c.get();
+            if v < MAX_DYNAMIC_CALLS {
+                c.set(v + 1);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(true);
     if budget_ok {
         Some(DynamicGuard)
     } else {
-        DYNAMIC_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        let _ = DYNAMIC_DEPTH.try_with(|d| d.set(d.get().saturating_sub(1)));
         None
     }
 }
@@ -373,7 +381,8 @@ pub fn note_capture_writes(writes: Vec<(String, WriteValue)>) {
     if writes.is_empty() {
         return;
     }
-    CAPTURE_WRITES.with(|w| w.borrow_mut().extend(writes));
+    // No thread-local slot: the writes are dropped rather than panicking.
+    let _ = CAPTURE_WRITES.try_with(|w| w.borrow_mut().extend(writes));
 }
 
 /// A capture write's value (parsanol-ruby#160): literal text, or a
@@ -398,7 +407,7 @@ impl From<&str> for WriteValue {
 /// to a literal-text value. Called by both engines after callback
 /// resolution.
 pub fn drain_capture_writes_into(captures: &mut CaptureState) {
-    CAPTURE_WRITES.with(|w| {
+    let _ = CAPTURE_WRITES.try_with(|w| {
         let mut pending = w.borrow_mut();
         for (name, value) in pending.drain(..) {
             let cv = match value {
@@ -476,8 +485,8 @@ pub fn begin_parse(input: &str) {
         h ^= *b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01B3);
     }
-    INPUT_HASH.with(|c| c.set(h));
-    DISPATCH_CACHE.with(|c| c.borrow_mut().clear());
+    INPUT_HASH.try_with(|c| c.set(h)).ok();
+    DISPATCH_CACHE.try_with(|c| c.borrow_mut().clear()).ok();
     clear_capture_writes();
 }
 
@@ -516,7 +525,7 @@ pub fn cached_fragment(
     // incremental content hash covers the observable inputs).
     _input: &str,
 ) -> Option<FragmentHit> {
-    let input_hash = INPUT_HASH.with(|c| c.get());
+    let input_hash = INPUT_HASH.try_with(|c| c.get()).unwrap_or(0);
     let key = (callback_id, pos, capture_signature(captures) ^ input_hash);
     let trace = std::env::var("PARSANOL_CACHE_TRACE").is_ok();
     if trace {
@@ -525,14 +534,18 @@ pub fn cached_fragment(
             callback_id,
             pos,
             capture_signature(captures) ^ input_hash,
-            DISPATCH_CACHE.with(|c| c.borrow().contains_key(&key))
+            DISPATCH_CACHE
+                .try_with(|c| c.borrow().contains_key(&key))
+                .unwrap_or(false)
         );
     }
-    DISPATCH_CACHE.with(|c| {
-        c.borrow()
-            .get(&key)
-            .map(|f| (std::sync::Arc::clone(&f.grammar), f.root, f.writes.clone()))
-    })
+    DISPATCH_CACHE
+        .try_with(|c| {
+            c.borrow()
+                .get(&key)
+                .map(|f| (std::sync::Arc::clone(&f.grammar), f.root, f.writes.clone()))
+        })
+        .unwrap_or(None)
 }
 
 /// Store a resolved fragment for the key. `writes` are the pending
@@ -548,10 +561,10 @@ pub fn store_dispatch_fragment(
     root: usize,
     writes: Vec<(String, WriteValue)>,
 ) -> std::sync::Arc<super::grammar::Grammar> {
-    let input_hash = INPUT_HASH.with(|c| c.get());
+    let input_hash = INPUT_HASH.try_with(|c| c.get()).unwrap_or(0);
     let key = (callback_id, pos, capture_signature(captures) ^ input_hash);
     let arc = std::sync::Arc::new(grammar);
-    DISPATCH_CACHE.with(|c| {
+    let _ = DISPATCH_CACHE.try_with(|c| {
         let mut cache = c.borrow_mut();
         if cache.len() >= DISPATCH_CACHE_CAP {
             cache.clear();
@@ -580,15 +593,17 @@ pub fn cached_dynamic_outcome(
     _input: &str,
     arena_tag: usize,
 ) -> Option<DynamicOutcome> {
-    let input_hash = INPUT_HASH.with(|c| c.get());
+    let input_hash = INPUT_HASH.try_with(|c| c.get()).unwrap_or(0);
     let key = (callback_id, pos, capture_signature(captures) ^ input_hash);
-    DISPATCH_CACHE.with(|c| {
-        c.borrow()
-            .get(&key)
-            .and_then(|f| f.outcome.as_ref())
-            .filter(|o| o.arena_tag == arena_tag)
-            .cloned()
-    })
+    DISPATCH_CACHE
+        .try_with(|c| {
+            c.borrow()
+                .get(&key)
+                .and_then(|f| f.outcome.as_ref())
+                .filter(|o| o.arena_tag == arena_tag)
+                .cloned()
+        })
+        .unwrap_or(None)
 }
 
 /// Store (or update) the parse outcome for this dispatch key.
@@ -600,32 +615,34 @@ pub fn store_dynamic_outcome(
     _input: &str,
     outcome: DynamicOutcome,
 ) {
-    let input_hash = INPUT_HASH.with(|c| c.get());
+    let input_hash = INPUT_HASH.try_with(|c| c.get()).unwrap_or(0);
     let key = (callback_id, pos, capture_signature(captures) ^ input_hash);
-    DISPATCH_CACHE.with(|c| {
+    let _ = DISPATCH_CACHE.try_with(|c| {
         if let Some(fragment) = c.borrow_mut().get_mut(&key) {
             fragment.outcome = Some(outcome);
         }
-    })
+    });
 }
 
 /// Snapshot the pending capture writes (used by the engine to record
 /// what a freshly resolved block wrote, for replay on cache hits).
 pub fn take_pending_writes() -> Vec<(String, WriteValue)> {
-    CAPTURE_WRITES.with(|w| std::mem::take(&mut *w.borrow_mut()))
+    CAPTURE_WRITES
+        .try_with(|w| std::mem::take(&mut *w.borrow_mut()))
+        .unwrap_or_default()
 }
 
 /// Whether a dynamic dispatch is currently on the stack: nested
 /// fragment parsers are NOT parse entry points and must not reset
 /// per-parse state (dispatch cache, pending writes, input hash).
 pub fn in_dynamic_dispatch() -> bool {
-    DYNAMIC_DEPTH.with(|d| d.get() > 0)
+    DYNAMIC_DEPTH.try_with(|d| d.get() > 0).unwrap_or(false)
 }
 
 /// Clear any pending writes (parse entry points call this so writes
 /// can never leak across parses).
 pub fn clear_capture_writes() {
-    CAPTURE_WRITES.with(|w| w.borrow_mut().clear());
+    let _ = CAPTURE_WRITES.try_with(|w| w.borrow_mut().clear());
 }
 
 /// Run a closure with the registered callback. Engines use this to

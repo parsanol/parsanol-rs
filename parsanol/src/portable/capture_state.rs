@@ -884,7 +884,11 @@ thread_local! {
 ///
 /// Returns a guard that restores the previous state when dropped.
 pub fn set_current_captures(state: CaptureState) -> CaptureGuard {
-    let previous = CURRENT_CAPTURES.with(|c| c.replace(Some(state)));
+    // No thread-local slot: the state is not stored and the guard's drop
+    // no-ops — capture lookups answer `None` instead of panicking.
+    let previous = CURRENT_CAPTURES
+        .try_with(|c| c.replace(Some(state)))
+        .unwrap_or(None);
     CaptureGuard { previous }
 }
 
@@ -892,12 +896,16 @@ pub fn set_current_captures(state: CaptureState) -> CaptureGuard {
 ///
 /// Returns `None` if no capture state is set.
 pub fn current_captures() -> Option<CaptureState> {
-    CURRENT_CAPTURES.with(|c| c.borrow().clone())
+    CURRENT_CAPTURES
+        .try_with(|c| c.borrow().clone())
+        .unwrap_or(None)
 }
 
 /// Get a specific capture from the current state
 pub fn current_capture(name: &str) -> Option<CaptureValue> {
-    CURRENT_CAPTURES.with(|c| c.borrow().as_ref().and_then(|state| state.get(name)))
+    CURRENT_CAPTURES
+        .try_with(|c| c.borrow().as_ref().and_then(|state| state.get(name)))
+        .unwrap_or(None)
 }
 
 /// Guard that restores previous capture state when dropped
@@ -907,7 +915,9 @@ pub struct CaptureGuard {
 
 impl Drop for CaptureGuard {
     fn drop(&mut self) {
-        CURRENT_CAPTURES.with(|c| {
+        // A guard's drop may run during TLS teardown: no-op when the slot
+        // is gone instead of panicking.
+        let _ = CURRENT_CAPTURES.try_with(|c| {
             *c.borrow_mut() = self.previous.take();
         });
     }

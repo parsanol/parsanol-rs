@@ -184,11 +184,14 @@ thread_local! {
 /// pattern is not a fixed-length sequence of single-character positions (the
 /// caller keeps the conservative observation).
 pub(crate) fn fixed_for(pattern: &str) -> Option<Arc<FixedRegex>> {
-    if let Some(hit) = FIXED_CACHE.with(|cache| cache.borrow().get(pattern).cloned()) {
-        return hit;
+    match FIXED_CACHE.try_with(|cache| cache.borrow().get(pattern).cloned()) {
+        Ok(Some(hit)) => return hit,
+        Ok(None) => {}
+        // No thread-local slot: analyze without a cache.
+        Err(_) => return analyze(pattern).map(Arc::new),
     }
     let analyzed = analyze(pattern).map(Arc::new);
-    FIXED_CACHE.with(|cache| {
+    let _ = FIXED_CACHE.try_with(|cache| {
         cache
             .borrow_mut()
             .insert(pattern.to_string(), analyzed.clone())
