@@ -40,6 +40,16 @@ victories is marketing, not measurement.
   manifest under `corpora/<lang>-corrupted/`.
 - `score_recovery.py <manifest> <parsanol-out> <ts-out>` — the recovery
   scorer (diagnostic distance + suffix recovery per class/depth).
+- `same_host_headtohead.py` — the same-host head-to-head (rs#1101): one
+  command runs every lane (raw parse, keystroke incremental, constrained
+  decoding, artifact load, recovery quality) with every competitor and
+  both parsanol engines in one session on one host — the engines' legs
+  rotated/alternating — and writes the dated receipt: the host header
+  (load average, CPU/OS, every version, input hashes), one table per
+  axis with both sides from that run, and an explicit verdict.
+  `requirements-headtohead.txt` pins the python competitors; the
+  `workflow_dispatch` recipe is `.github/workflows/same-host-headtohead.yml`
+  (never scheduled — a quiet host is part of the method).
 - `results/` — dated receipts.
 
 ## Running
@@ -51,6 +61,13 @@ victories is marketing, not measurement.
 
 # JSON suite
 python3 bench.py corpora/json json-artifact.json main 15
+
+# the full same-host matrix (every competitor, one session, one host)
+python3 same_host_headtohead.py \
+  --python /path/to/headtohead-venv/bin/python \
+  --node-path /path/to/node_modules \
+  --out results/<date>-same-host-headtohead.md \
+  --json-out /tmp/same-host-headtohead.json
 ```
 
 ## Honesty clause
