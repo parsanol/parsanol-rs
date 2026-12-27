@@ -254,7 +254,14 @@ walker's 0.0855).
   intern the same literals on different arena pool slots (as since
   #1081's ≥ 8 KiB front door) — the incremental suite's logical-tree
   helper now reads an interned literal as its text (§3).
-- `cargo test -p parsanol --lib`: GATE_LIB (the first run had one
-  failure — the pool-index leak above — fixed and rerun).
+- `cargo test -p parsanol --lib`: 798 passed, 0 failed, 1 ignored
+  (the first run had one failure — the pool-index leak above — fixed
+  and rerun); the state/parity integration tests (`state_dsl_644`,
+  `state_match_ascii`, `state_copy_eq_switch`, `parg_parser_parity`)
+  pass; `cargo fmt --all -- --check`,
+  `cargo check -p parsanol --lib --tests`, the four clippy variants
+  (`--all-targets` default / `--no-default-features` / `+logging` /
+  `+wasm`), `cargo doc --no-deps --all-features` and
+  `cargo check --no-default-features --features wasm` pass.
 - Dated receipt (this file); `docs/BENCHMARKS.md` raw-parse table
   republished.
