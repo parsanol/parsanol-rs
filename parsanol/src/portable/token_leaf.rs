@@ -66,7 +66,20 @@ pub struct LeafTable {
     /// coordinates after `pending[..base]`; later pending shifts apply to
     /// it. Kept tiny (a materialization runs every few shifts).
     fresh: Vec<(LeafRow, usize)>,
+    /// Coarse index over `rows`' STORED offsets: `index[b]` is the first
+    /// row index whose stored offset is at or above `b * INDEX_BUCKET`
+    /// (`index[last] == rows.len()`). Valid while `sorted` holds;
+    /// rebuilt on the passes that move row starts (the same passes that
+    /// re-claim the order). A lookup's predecessor probe then searches
+    /// one bucket of ~100 rows instead of binary-searching the whole
+    /// row array (rs#1099: 47k rows = 1.9 MB on doc3, 16 cache-cold
+    /// probes per step).
+    index: Vec<u32>,
 }
+
+/// Bytes per bucket of the coarse row index (see [`LeafTable::index`]).
+const INDEX_SHIFT: u32 = 8;
+const INDEX_BUCKET: u32 = 1 << INDEX_SHIFT;
 
 /// Apply a slice of pending shifts to an offset (the same rule as
 /// [`LeafTable::key`]).
@@ -105,6 +118,7 @@ impl Default for LeafTable {
             sorted: true,
             tombstones: 0,
             fresh: Vec::new(),
+            index: Vec::new(),
         }
     }
 }
@@ -225,20 +239,107 @@ impl LeafTable {
             })
             .collect();
         rows.sort_unstable_by_key(|row| row.offset);
-        Self {
+        let mut table = Self {
             rows,
             pending: Vec::new(),
             sorted: true,
             tombstones: 0,
             fresh: Vec::new(),
+            index: Vec::new(),
+        };
+        table.refresh_index();
+        table
+    }
+
+    /// Rebuild the coarse offset index over the stored rows. Called by
+    /// every pass that moves row starts (the passes that also re-claim
+    /// or re-prove the order); the fast-path edits never move a start,
+    /// so the index stands across them.
+    fn refresh_index(&mut self) {
+        let n = self.rows.len();
+        let max_off = self.rows.iter().map(|r| r.offset).max().unwrap_or(0);
+        let nb = (max_off >> INDEX_SHIFT) as usize + 2;
+        self.index.clear();
+        self.index.reserve(nb + 1);
+        let mut i = 0usize;
+        for b in 0..=nb {
+            let target = b as u64 * INDEX_BUCKET as u64;
+            while i < n && (self.rows[i].offset as u64) < target {
+                i += 1;
+            }
+            self.index.push(i as u32);
+        }
+    }
+
+    /// The number of stored rows whose stored offset is at or below
+    /// `t` (`rows.partition_point(|r| r.offset <= t)`), through the
+    /// coarse index: one bucket probe plus a binary search inside one
+    /// bucket. Requires `sorted`.
+    #[inline]
+    fn partition_stored(&self, t: u32) -> usize {
+        if self.index.len() < 2 {
+            return self.rows.partition_point(|r| r.offset <= t);
+        }
+        let b = ((t >> INDEX_SHIFT) as usize).min(self.index.len() - 2);
+        let lo = self.index[b] as usize;
+        let hi = self.index[b + 1] as usize;
+        lo + self.rows[lo..hi].partition_point(|r| r.offset <= t)
+    }
+
+    /// The largest stored offset `x` whose CURRENT offset (`key`) is at
+    /// or below `t`, inverting the pending shifts: each shift
+    /// `(c, d)` maps `x -> x + d` for `x >= c` (else `x`), whose
+    /// largest pre-image of `t` is `t - d` when `t - d >= c`, else the
+    /// largest `x < c` at or below `t`. `-1` when no offset maps at or
+    /// below `t` (a shift inserting at 0). With `key` non-decreasing
+    /// (the fast path's edits: a row start never crosses its
+    /// predecessor — the shifted suffix starts past the edited leaf's
+    /// own start), `key(x) <= t` iff `x <= inverse_key(t)`, so the
+    /// partition over current offsets equals the stored one.
+    #[inline]
+    fn inverse_key(&self, t: i64, pending: &[(u32, i64)]) -> i64 {
+        let mut x = t;
+        for &(c, d) in pending.iter().rev() {
+            if x < 0 {
+                return -1;
+            }
+            let cand = x - d;
+            if cand >= c as i64 {
+                x = cand;
+            } else {
+                x = (c as i64 - 1).min(x);
+            }
+        }
+        x
+    }
+
+    /// The partition over CURRENT offsets through the index, for the
+    /// sorted table; falls back to the keyed binary search when the
+    /// order claim is down (matching the pre-index behavior).
+    #[inline]
+    fn partition_current(&self, offset: u32) -> usize {
+        if self.sorted {
+            let stored = self.inverse_key(offset as i64, &self.pending);
+            if stored < 0 {
+                0
+            } else {
+                self.partition_stored(stored.min(u32::MAX as i64) as u32)
+            }
+        } else {
+            self.rows.partition_point(|row| self.key(row) <= offset)
         }
     }
 
     /// Whether the rows are non-decreasing by offset; a dropped claim
-    /// is re-proved by one scan.
+    /// is re-proved by one scan (and the index is rebuilt when it
+    /// stands again: rows that moved while the order was not claimed
+    /// left it stale).
     fn sorted(&mut self) -> bool {
         if !self.sorted {
             self.sorted = self.rows.windows(2).all(|w| w[0].offset <= w[1].offset);
+            if self.sorted {
+                self.refresh_index();
+            }
         }
         self.sorted
     }
@@ -296,14 +397,41 @@ impl LeafTable {
     /// rows stored before the first moving stretch are untouched, and the
     /// suffix is checked against its predecessor as it is rewritten.
     fn materialize(&mut self) {
+        let mut index_ok = true;
         if self.tombstones > 0 {
-            self.rows.retain(|row| !is_tombstone(row));
+            // Retire the tombstones in place; the 1:1 row-index shift of
+            // the surviving rows is applied to the index entries below
+            // (each entry loses the tombstones in front of it) instead of
+            // re-scanning the whole row array (rs#1099: a refresh is
+            // O(rows) = 44 us on doc3's 47k rows).
+            let mut dropped: Vec<u32> = Vec::new();
+            let mut i = 0u32;
+            self.rows.retain(|row| {
+                let keep = !is_tombstone(row);
+                if !keep {
+                    dropped.push(i);
+                }
+                i += 1;
+                keep
+            });
             self.tombstones = 0;
+            if !dropped.is_empty() {
+                if self.sorted {
+                    for e in self.index.iter_mut() {
+                        let below = dropped.partition_point(|&d| d < *e);
+                        *e -= below as u32;
+                    }
+                } else {
+                    index_ok = false;
+                }
+            }
         }
         let pending = std::mem::take(&mut self.pending);
         let fresh = std::mem::take(&mut self.fresh);
         if !pending.is_empty() {
-            self.apply_pending(&pending);
+            // apply_pending keeps the index exact on its sorted path
+            // (fused into the suffix walk, O(moved rows + buckets)).
+            index_ok &= self.apply_pending(&pending);
         }
         if !fresh.is_empty() {
             let fresh_rows: Vec<LeafRow> = fresh
@@ -315,12 +443,54 @@ impl LeafTable {
                 })
                 .collect();
             self.merge_rows(fresh_rows);
+            index_ok = false;
+        }
+        if !index_ok || !self.sorted {
+            self.refresh_index();
+        }
+    }
+
+    /// Apply one batch's shifts to the index: the rows from `start` are
+    /// ascending in their new offsets when the order stood, so their
+    /// buckets refill in the same walk: any bucket at or past the
+    /// first one the suffix can change takes the first row landing in
+    /// it (the rows below `start` keep their entries -- the first bucket
+    /// to change is the one after `rows[start - 1]`'s).
+    fn refill_index_suffix(&mut self, start: usize) {
+        if self.index.len() < 2 {
+            return;
+        }
+        let n = self.rows.len();
+        let nb = self.index.len() - 1;
+        let mut b = if start > 0 {
+            (self.rows[start - 1].offset >> INDEX_SHIFT) as usize + 1
+        } else {
+            0
+        };
+        if b > nb {
+            return;
+        }
+        for i in start..n {
+            let o = self.rows[i].offset as u64;
+            while b < nb && (b as u64) * INDEX_BUCKET as u64 <= o {
+                self.index[b] = i as u32;
+                b += 1;
+            }
+            if b >= nb {
+                break;
+            }
+        }
+        while b <= nb {
+            self.index[b] = n as u32;
+            b += 1;
         }
     }
 
     /// Apply a batch of pending shifts to the stored rows (the piecewise
     /// translation over the stored-offset axis; see [`Self::materialize`]).
-    fn apply_pending(&mut self, pending: &[(u32, i64)]) {
+    /// Returns whether the index was kept exact (the sorted path refills
+    /// the moved suffix's buckets in the same walk).
+    fn apply_pending(&mut self, pending: &[(u32, i64)]) -> bool {
         let mut pieces = [(0u32, 0i64); MAX_PIECES];
         let mut next = [(0u32, 0i64); MAX_PIECES];
         let mut np = 1usize;
@@ -353,7 +523,7 @@ impl LeafTable {
         // their offset (every piece before it has shift 0).
         let Some(start_piece) = (0..np).find(|&i| pieces[i].1 != 0) else {
             // The batch composes to the identity: no row moves.
-            return;
+            return true;
         };
         if self.sorted {
             // The order can only invert where two consecutive NONEMPTY
@@ -408,7 +578,10 @@ impl LeafTable {
                 }
             }
             self.sorted = ordered;
-            return;
+            if ordered {
+                self.refill_index_suffix(start);
+            }
+            return ordered;
         }
         // The order claim was already dropped: rows are not sorted, so
         // each row finds its piece by binary search (at most 16 pieces)
@@ -425,6 +598,7 @@ impl LeafTable {
             row.offset = offset;
         }
         self.sorted = ordered;
+        false
     }
 
     /// Merge sorted fresh rows (current coordinates) into the sorted table.
@@ -479,7 +653,7 @@ impl LeafTable {
         }) {
             return true;
         }
-        let index = self.rows.partition_point(|row| self.key(row) <= offset);
+        let index = self.partition_current(offset);
         let mut i = index;
         while i > 0 {
             i -= 1;
@@ -558,6 +732,9 @@ impl LeafTable {
         } else {
             self.drop_unsorted(drop_spans);
             self.insert_unsorted(add);
+        }
+        if self.sorted {
+            self.refresh_index();
         }
     }
 
@@ -780,7 +957,7 @@ impl LeafTable {
             return None;
         }
         // The last row whose (current) offset is at or before `offset`.
-        let index = self.rows.partition_point(|row| self.key(row) <= offset);
+        let index = self.partition_current(offset);
         let mut i = index;
         while i > 0 {
             i -= 1;
@@ -927,17 +1104,17 @@ impl LeafTable {
             }
             o.max(0) as u32
         };
-        let mut lo = 0usize;
-        let mut hi = self.rows.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if key_before(&self.rows[mid]) <= offset {
-                lo = mid + 1;
+        let index = if self.sorted {
+            let stored = self.inverse_key(offset as i64, &self.pending[..n - 1]);
+            if stored < 0 {
+                0
             } else {
-                hi = mid;
+                self.partition_stored(stored.min(u32::MAX as i64) as u32)
             }
-        }
-        let mut i = lo;
+        } else {
+            self.rows.partition_point(|row| key_before(row) <= offset)
+        };
+        let mut i = index;
         while i > 0 {
             i -= 1;
             let row = &self.rows[i];
@@ -982,7 +1159,7 @@ impl LeafTable {
                 return Some((RowSlot::Fresh(i), row));
             }
         }
-        let index = self.rows.partition_point(|row| self.key(row) <= offset);
+        let index = self.partition_current(offset);
         let mut i = index;
         while i > 0 {
             i -= 1;
@@ -1011,7 +1188,7 @@ impl LeafTable {
         }) {
             return None;
         }
-        let index = self.rows.partition_point(|row| self.key(row) <= offset);
+        let index = self.partition_current(offset);
         let mut i = index;
         while i > 0 {
             i -= 1;
@@ -1042,7 +1219,7 @@ impl LeafTable {
                 return (row.slot == slot).then_some((RowSlot::Fresh(i), row));
             }
         }
-        let index = self.rows.partition_point(|row| self.key(row) <= offset);
+        let index = self.partition_current(offset);
         let mut i = index;
         while i > 0 {
             i -= 1;
@@ -1086,7 +1263,7 @@ impl LeafTable {
         }) {
             return None;
         }
-        let index = self.rows.partition_point(|row| self.key(row) <= offset);
+        let index = self.partition_current(offset);
         let mut i = index;
         while i > 0 {
             i -= 1;
@@ -1124,6 +1301,7 @@ impl LeafTable {
             return false;
         }
         self.rows.insert(pos, row);
+        self.refresh_index();
         true
     }
 }
@@ -1319,13 +1497,16 @@ mod tests {
     }
 
     fn table_of(rows: Vec<LeafRow>) -> LeafTable {
-        LeafTable {
+        let mut t = LeafTable {
             rows,
             pending: Vec::new(),
             sorted: true,
             tombstones: 0,
             fresh: Vec::new(),
-        }
+            index: Vec::new(),
+        };
+        t.refresh_index();
+        t
     }
 
     /// The per-row scan the edit replaced: the drop test on every row,
@@ -1423,6 +1604,87 @@ mod tests {
             "case {case}: the order lost is still claimed"
         );
         assert_eq!(table.sorted(), !inverted, "case {case}: the re-proof");
+    }
+
+    fn check_index_against_rows(
+        table: &LeafTable,
+        rng: &mut Rng,
+        top: u32,
+        case: usize,
+        what: &str,
+    ) {
+        for _ in 0..12 {
+            let t = rng.below(top as usize + 8) as u32;
+            assert_eq!(
+                table.partition_stored(t),
+                table.rows.partition_point(|r| r.offset <= t),
+                "case {case} {what}: stored partition at {t}"
+            );
+        }
+    }
+
+    /// The coarse index (rs#1099) answers exactly what the binary
+    /// searches it replaced: over random sorted tables, the stored
+    /// partition through the index equals `rows.partition_point`, and it
+    /// stands across the fast path's edits (a pending shift, a length
+    /// rewrite, a tombstone, a fresh row) and the materialization; the
+    /// current-coordinate partition (the key inverted through the
+    /// pending shifts) equals the keyed binary search wherever the keyed
+    /// map is monotone -- the regime the fast path's edits keep.
+    #[test]
+    fn the_indexed_partition_equals_the_binary_searches() {
+        let mut rng = Rng(0x51ED);
+        for case in 0..1500 {
+            let n = rng.below(160) + 1 + if case % 5 == 0 { 1800 } else { 0 };
+            let rows = a_sorted_table(&mut rng, n);
+            let top = rows.last().map_or(0, |r| r.offset);
+            let mut table = table_of(rows);
+            check_index_against_rows(&table, &mut rng, top, case, "seeded");
+            // The fast path's edits: a rewrite, a tombstone, a fresh row.
+            let at = rng.below(table.rows.len());
+            table.set_length_at(at, 1 + rng.below(4) as u32);
+            table.tombstone_at(at);
+            table.push_fresh_row(row(top + 3, 1, 9_001));
+            check_index_against_rows(&table, &mut rng, top, case, "edited");
+            // Pending shifts, then the keyed comparison where monotone.
+            for _ in 0..rng.below(4) {
+                let delta = rng.below(5) as i64 - 1;
+                table.shift(
+                    rng.below(top as usize + 1) as u32,
+                    if delta == 0 { 1 } else { delta },
+                );
+            }
+            if table.sorted {
+                check_index_against_rows(&table, &mut rng, top, case, "shifted");
+            }
+            let pending = table.pending.clone();
+            let key = |o: u32| -> u32 {
+                let mut x = o as i64;
+                for &(c, d) in &pending {
+                    if x >= c as i64 {
+                        x += d;
+                    }
+                }
+                x.max(0) as u32
+            };
+            let keys: Vec<u32> = table.rows.iter().map(|r| key(r.offset)).collect();
+            if keys.windows(2).all(|w| w[0] <= w[1]) {
+                for _ in 0..12 {
+                    let p = rng.below(top as usize + 8) as u32;
+                    assert_eq!(
+                        table.partition_current(p),
+                        table.rows.partition_point(|r| key(r.offset) <= p),
+                        "case {case}: current partition at {p}, pending {pending:?}"
+                    );
+                }
+            }
+            // The materialization rebuilds the index over the new frame.
+            table.materialize_now();
+            if table.sorted {
+                let top_now = table.rows.last().map_or(0, |r| r.offset);
+                check_index_against_rows(&table, &mut rng, top_now, case, "materialized");
+            }
+        }
     }
 
     #[test]

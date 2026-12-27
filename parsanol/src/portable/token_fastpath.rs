@@ -98,11 +98,16 @@ pub(crate) fn relex(
         // The scan's Err is the failure extent: the kernel did not
         // close where the leaf must.
         Atom::Named { atom: inner, .. } => {
-            let spec = match span_specs.iter().find(|&&(i, _)| i == atom) {
-                Some((_, spec)) => spec.clone(),
-                // Not memoized (a bare predicate call): detect here.
-                None => std::sync::Arc::new(string_shape::detect(grammar, *inner)?),
-            };
+            let detected;
+            let spec: &string_shape::StringSpanSpec =
+                match span_specs.iter().find(|&&(i, _)| i == atom) {
+                    Some((_, spec)) => spec,
+                    // Not memoized (a bare predicate call): detect here.
+                    None => {
+                        detected = string_shape::detect(grammar, *inner)?;
+                        &detected
+                    }
+                };
             spec.scan(bytes, pos).ok()
         }
         _ => None,

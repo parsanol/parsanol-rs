@@ -30,6 +30,19 @@
 //! bytes have not been read; the suffix shifts with the array), and a
 //! cold full parse starts a fresh document history, so it resets them.
 
+/// One pending splice: the stored array had `marks[start..start +
+/// old_len]` replaced by `new_len` copies of `fill`. The same
+/// deferred-shift rule the arena and leaf table use (rs#1080): the
+/// array stays in the frame of the last materialization and every
+/// reader resolves through the list.
+#[derive(Debug, Clone, Copy)]
+struct Splice {
+    start: usize,
+    old_len: usize,
+    new_len: usize,
+    fill: u8,
+}
+
 /// The failed-attempt read extents of one session, per input byte.
 #[derive(Debug, Default)]
 pub(crate) struct ReadMarks {
@@ -38,7 +51,18 @@ pub(crate) struct ReadMarks {
     /// inside a repetition-body iteration of `body` that started AT that
     /// byte. The boundary splice's U check accepts a marked edited byte
     /// when the repeated body it re-simulated is the only source.
+    ///
+    /// Stored in the coordinates of the last materialization: a splice
+    /// is a push onto `pending` (rs#1099 -- the per-step splice pass
+    /// was an O(tail) memmove of the whole array: 0.8 us on doc0, 2.8
+    /// us on doc3), and every reader below resolves through it.
     marks: Vec<u8>,
+    /// The splices since the last materialization, in edit order.
+    /// Bounded by [`ReadMarks::PENDING_MAX`]: the O(document) pass
+    /// runs once that many accumulate or before a record writes.
+    pending: Vec<Splice>,
+    /// The array's length in CURRENT coordinates.
+    cur_len: usize,
     /// Whether the last splice's replaced span carried a mark (a
     /// deletion leaves no span to inherit into, so the fact rides here).
     last_splice_read: bool,
@@ -58,9 +82,19 @@ pub(crate) struct ReadMarks {
 pub(crate) const UNEXPLAINED: u16 = u16::MAX;
 
 impl ReadMarks {
+    /// Splices kept pending before the O(document) materialization: a
+    /// mark query walks the pending list and splits its range through
+    /// it on two fixed stack arrays (`2 * PENDING_MAX + 1` pieces), so
+    /// the batch stays small enough to keep that walk and those arrays
+    /// short while the materialization stays amortized out of the step
+    /// (doc3's splice was 2.8 us per step; at 16 it is ~0.1 us amortized).
+    const PENDING_MAX: usize = 16;
+
     pub(crate) fn new(input_len: usize) -> Self {
         Self {
             marks: vec![0; input_len],
+            pending: Vec::new(),
+            cur_len: input_len,
             last_splice_read: false,
             last_splice_origin: 0,
             #[cfg(test)]
@@ -68,10 +102,107 @@ impl ReadMarks {
         }
     }
 
+    /// Map a current-coordinate position back through the pending
+    /// splices: `(stored position, Some(fill))` when it lands inside a
+    /// splice's new span, `(stored position, None)` when it maps to a
+    /// stored byte (possibly past `marks`, which reads as unmarked).
+    #[inline]
+    fn map_current(&self, mut pos: usize) -> (usize, Option<u8>) {
+        for s in self.pending.iter().rev() {
+            if pos < s.start {
+                continue;
+            }
+            if pos < s.start + s.new_len {
+                return (0, Some(s.fill));
+            }
+            pos = pos - s.new_len + s.old_len;
+        }
+        (pos, None)
+    }
+
+    /// The raw mark byte at a current-coordinate position (0 when past
+    /// the array).
+    #[inline]
+    fn raw_at(&self, pos: usize) -> u8 {
+        let (stored, fill) = self.map_current(pos);
+        match fill {
+            Some(f) => f,
+            None => self.marks.get(stored).copied().unwrap_or(0),
+        }
+    }
+
+    /// Whether any byte in the current-coordinate range `[start, end)`
+    /// carries a mark: the range is decomposed through the pending
+    /// splices (a piece inside a splice's new span tests its fill). The
+    /// pieces are the intervals between the splices' boundaries, so at
+    /// most `2 * pending + 1` of them -- two stack arrays, no
+    /// allocation (this runs on every fast-path step).
+    fn any_mark_current(&self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+        const CAP: usize = 2 * ReadMarks::PENDING_MAX + 1;
+        let mut cur = [(0usize, 0usize); CAP];
+        let mut scratch = [(0usize, 0usize); CAP];
+        let mut n = 1usize;
+        cur[0] = (start, end);
+        for s in self.pending.iter().rev() {
+            let mut m = 0usize;
+            for &(a, b) in &cur[..n] {
+                if b <= s.start {
+                    scratch[m] = (a, b);
+                    m += 1;
+                    continue;
+                }
+                if a < s.start {
+                    scratch[m] = (a, s.start);
+                    m += 1;
+                }
+                let lo = a.max(s.start);
+                let hi = b.min(s.start + s.new_len);
+                if lo < hi && s.fill != 0 {
+                    return true;
+                }
+                if b > s.start + s.new_len {
+                    let na = lo.max(s.start + s.new_len) - s.new_len + s.old_len;
+                    let nb = b - s.new_len + s.old_len;
+                    scratch[m] = (na, nb);
+                    m += 1;
+                }
+            }
+            debug_assert!(m <= CAP);
+            cur[..m].copy_from_slice(&scratch[..m]);
+            n = m;
+        }
+        for &(a, b) in &cur[..n] {
+            let b = b.min(self.marks.len());
+            if a < b && self.marks[a..b].iter().any(|&byte| byte != 0) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Write the pending splices into the array (the O(document) pass
+    /// the fast path's splice used to pay every step).
+    fn materialize(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        for s in std::mem::take(&mut self.pending) {
+            let end = (s.start + s.old_len).min(self.marks.len());
+            let start = s.start.min(end);
+            self.marks
+                .splice(start..end, std::iter::repeat_n(s.fill, s.new_len));
+        }
+    }
+
     /// Mark `[start, end)` as read by a failed attempt. Clamped to the
     /// array; empty ranges record nothing (a failure at end-of-input
-    /// read no bytes).
+    /// read no bytes). Writes the pending splices first: the records
+    /// come from a parse, which is not a fast-path step.
     pub(crate) fn record(&mut self, start: usize, end: usize) {
+        self.materialize();
         let end = end.min(self.marks.len());
         if start >= end {
             return;
@@ -88,6 +219,7 @@ impl ReadMarks {
     /// `body`, any byte past the start is not (the iteration started
     /// before it).
     pub(crate) fn record_body(&mut self, start: usize, end: usize, body: usize) {
+        self.materialize();
         let end = end.min(self.marks.len());
         if start >= end {
             return;
@@ -113,7 +245,7 @@ impl ReadMarks {
     #[cfg(test)]
     #[inline]
     pub(crate) fn origin_at(&self, pos: usize) -> u16 {
-        match self.marks.get(pos).copied().unwrap_or(0) {
+        match self.raw_at(pos) {
             0 => 0,
             1 => UNEXPLAINED,
             b => b as u16 - 1,
@@ -126,7 +258,7 @@ impl ReadMarks {
     pub(crate) fn byte_explained_by(&self, pos: usize, body: usize) -> bool {
         body.checked_add(2)
             .filter(|&t| t <= u8::MAX as usize)
-            .is_some_and(|t| self.marks.get(pos).copied() == Some(t as u8))
+            .is_some_and(|t| self.raw_at(pos) == t as u8)
     }
 
     /// Whether the last splice's deleted span was marked only by failed
@@ -146,12 +278,12 @@ impl ReadMarks {
     /// (Stage 4's contested-leaf query reads this.)
     #[allow(dead_code)] // wired by the fast path in stage 4
     pub(crate) fn contested(&self, start: usize, end: usize) -> bool {
-        let end = end.min(self.marks.len());
+        let end = end.min(self.cur_len);
         let from = start.saturating_add(1);
         if from >= end {
             return false;
         }
-        self.marks[from..end].iter().any(|&byte| byte != 0)
+        self.any_mark_current(from, end)
     }
 
     /// The edit's splice. The suffix — byte-identical, like the memo
@@ -166,16 +298,21 @@ impl ReadMarks {
     /// (an empty old span) brings no history: its bytes start unread.
     /// `delta` is the edit's NET length change (new length minus old),
     /// negative for a deletion; the array's length follows the input's.
+    ///
+    /// The splice is a PUSH onto the pending list (rs#1099): the
+    /// materialization pass runs at [`Self::PENDING_MAX`] or before a
+    /// record writes.
     pub(crate) fn splice(&mut self, edit_start: usize, edit_end_old: usize, delta: i64) {
-        let end = edit_end_old.min(self.marks.len());
+        let end = edit_end_old.min(self.cur_len);
         let start = edit_start.min(end);
-        let read_before = self.marks[start..end].iter().any(|&byte| byte != 0);
+        let read_before = self.any_mark_current(start, end);
         self.last_splice_read = read_before;
         let mut origin_tag = 0u16;
         if read_before {
             let mut seen = 0u8;
             let mut ok = true;
-            for &b in &self.marks[start..end] {
+            for p in start..end {
+                let b = self.raw_at(p);
                 if b == 0 {
                     continue;
                 }
@@ -197,8 +334,16 @@ impl ReadMarks {
         // the old one plus the delta (a same-length replacement keeps
         // it, a deletion empties it, an insertion fills it).
         let new_len = ((end - start) as i64 + delta).max(0) as usize;
-        self.marks
-            .splice(start..end, std::iter::repeat_n(fill, new_len));
+        self.pending.push(Splice {
+            start,
+            old_len: end - start,
+            new_len,
+            fill,
+        });
+        self.cur_len = self.cur_len - (end - start) + new_len;
+        if self.pending.len() >= Self::PENDING_MAX {
+            self.materialize();
+        }
     }
 
     /// A cold full parse: the document history starts over. The audit
@@ -208,6 +353,8 @@ impl ReadMarks {
     pub(crate) fn reset(&mut self, input_len: usize) {
         self.marks.clear();
         self.marks.resize(input_len, 0);
+        self.pending.clear();
+        self.cur_len = input_len;
         #[cfg(test)]
         self.log.push((usize::MAX, usize::MAX));
     }
@@ -234,36 +381,31 @@ impl ReadMarks {
     /// Whether `pos` carries a mark (clamped).
     #[inline]
     pub(crate) fn marked(&self, pos: usize) -> bool {
-        self.marks.get(pos).is_some_and(|&byte| byte != 0)
+        self.raw_at(pos) != 0
     }
 
     /// Whether any byte in `[start, end)` carries a mark (clamped).
     pub(crate) fn any_mark_in(&self, start: usize, end: usize) -> bool {
-        let end = end.min(self.marks.len());
-        start < end && self.marks[start..end].iter().any(|&byte| byte != 0)
+        let end = end.min(self.cur_len);
+        start < end && self.any_mark_current(start, end)
     }
 
     /// The first marked byte strictly inside `(start, end)` (the
     /// refusal diagnostic).
     #[allow(dead_code)] // read under PARG_FASTPATH_DIAG
     pub(crate) fn first_mark_inside(&self, start: usize, end: usize) -> Option<usize> {
-        let end = end.min(self.marks.len());
-        ((start + 1)..end).find(|&i| self.marks[i] != 0)
+        let end = end.min(self.cur_len);
+        ((start + 1)..end).find(|&i| self.raw_at(i) != 0)
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.marks.len()
+        self.cur_len
     }
 
     /// The marked positions (test and diagnostics).
     #[cfg(test)]
     pub(crate) fn positions(&self) -> Vec<usize> {
-        self.marks
-            .iter()
-            .enumerate()
-            .filter(|(_, &byte)| byte != 0)
-            .map(|(i, _)| i)
-            .collect()
+        (0..self.cur_len).filter(|&i| self.raw_at(i) != 0).collect()
     }
 
     /// The session's raw record tuples after index `n` (test audit).

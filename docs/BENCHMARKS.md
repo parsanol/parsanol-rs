@@ -165,8 +165,8 @@ below are the dated history.
 |---|---|---|---|
 | doc0 (13 KB) step — same-host 2026-12-27 | **10.5 µs** (cpu 10.5) | 13.5 µs | 0 |
 | doc3 (152 KB) step — same-host 2026-12-27 | **30.5 µs** (cpu 29.5) | 99.7 µs | 0 |
-| doc0 (13 KB) fast-path step (200/200 edits) — CI receipts runner | **9.0–10.0 µs** (cpu 9.0–10.0) | ~12 µs | 0 |
-| doc3 (152 KB) fast-path step (200/200 edits) — CI receipts runner | **22.0–29.7 µs** (cpu 22.0–30.0) | 79–87 µs | 0 |
+| doc0 (13 KB) fast-path step (200/200 edits) | **9.0–13.0 µs** (cpu; 9.0 on the CI receipts runner, 13.0 on the loaded rs#1099 A/B host where the base read 13.0) | ~12 µs | 0 |
+| doc3 (152 KB) fast-path step (200/200 edits) | **22.0–23.0 µs** (cpu; 22.0 CI, 31.0 → 23.0 on the rs#1099 A/B host) | 79–87 µs | 0 |
 | doc0 fast-path step before the pending shift (1.8.24) | 12.2 µs | ~12 µs | 0 |
 | doc3 fast-path step before the pending shift (1.8.24) | 69.0 µs | 79–87 µs | 0 |
 | doc0 default step, lazy frame (pre-fast-path bake) | 26–31 µs | 11.9 µs | 0 |
@@ -255,7 +255,38 @@ on the A/B host (3.6× on the CI receipts runner, which read doc0 at
 outright there). Receipt:
 [the arena anchor shift](../benchmarks/sota/results/2026-12-27-arena-anchor-shift.md).
 
+The 2026-12-27 keystroke-step diet (rs#1099) decomposes the fast-path
+step's own bookkeeping to the nanosecond and removes its largest
+pieces: the leaf table's lookup is a coarse offset-bucket index (one
+256-byte bucket probe and a short in-bucket partition instead of a
+12–16-probe binary search over the 4.4k/47k-row table; the
+materialization pass keeps the index exact), the read-marks splice is
+a push onto a pending list resolved by the queries (the per-step
+O(document) array memmove is gone — 2.8 µs on doc3), the edit frame's
+`PieceShift` fills breakpoint-free bucket stretches with one slice fill
+each, its records stay frame-ordered so the frame-axis layout sorts
+nothing and the current-axis sort runs only when a shift reordered the
+records (the overflow breakpoints merge in), the re-lex borrows the
+kernel spec instead of cloning its `Arc`, and the deferred-edit drain
+registers one edit per fast-path step instead of two (the same one
+registration per edit, uniform instead of a double hit on half the
+trace). The boundary-deletion/insertion refusals (16 doc0 / 30 doc3 per
+trace) all take the sibling exact boundary path (200/200 F-tier steps);
+their remaining cost is the store's amortized arena-shift
+materialization and the repetition-block rebuild, named in the receipt.
+Interleaved process-CPU A/B (3 rotated legs/doc, identity 0 in all 12
+runs, 2,400 steps, plus doc1/doc2 at identity 0): doc0 cpu p50 **13.0 →
+13.0 µs** (flat on the 1 µs-quantized read; p95 92 → 80, all-step sum
+5.33 → 4.91 ms, wall p50 14.17 → 12.83), doc3 **31.0 → 23.0 µs**
+(−26%; p95 527 → 464; sum −3.2%). The doc0 ≤ 6 µs / doc3 ≤ 20 µs box
+is **not met**: the doc3 cpu p50 moved −26% but stays above 20 on the
+loaded A/B host, and the doc0 median step is a cache-cold ledger (a
+dozen 0.1–1.5 µs phases) that ledger edits no longer move measurably.
+Receipt:
+[the keystroke-step bookkeeping](../benchmarks/sota/results/2026-12-27-keystroke-bookkeeping.md).
+
 Receipts: [the same-host head-to-head (2026-12-27)](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md),
+[the keystroke-step bookkeeping](../benchmarks/sota/results/2026-12-27-keystroke-bookkeeping.md),
 [the arena anchor shift](../benchmarks/sota/results/2026-12-27-arena-anchor-shift.md),
 [the fast-path band](../benchmarks/sota/results/2026-12-14-deferred-frame-band.md),
 [the keystroke-step diet](../benchmarks/sota/results/2026-12-21-keystroke-diet.md),
