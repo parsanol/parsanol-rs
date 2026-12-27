@@ -5358,8 +5358,25 @@ impl<'a> PortableParser<'a> {
         pos: usize,
         consume_all: bool,
     ) -> Result<AtomResult, ParseError> {
-        // A lookahead inspects without consuming: captures made inside
-        // its body never persist, positive or negative.
+        // A lookahead inspects without consuming: nothing its body did
+        // may persist. Captures made inside it never survive, positive
+        // or negative — and neither do state-slot writes (rs#1104):
+        // PARG state slots live in the capture store (parsanol-ruby#129),
+        // so the scope pushed here IS the predicate's state savepoint:
+        // `pop_scope` runs before either exit (success and failure) and
+        // restores every slot the body wrote through the generational
+        // undo log — a `StateSwitch` reached through `!( dispatcher )`
+        // (the ANTLR lexer-mode lowering, parsanol/grammars#57) leaves
+        // the mode exactly as the guard found it. No separate savepoint
+        // is taken: a grammar without state atoms pays nothing beyond the
+        // capture scope it already needed.
+        //
+        // Memoization keeps its half of the contract (GH-76): the probe
+        // of a state-writing atom must not become cacheable, so
+        // `state_write_dependent` (parser_analysis.rs) still routes the
+        // predicate and every state-writing atom under it past every
+        // memo table — a replay would re-derive the outcome without the
+        // slot write.
         perf_count!(self.scope_push);
         self.capture_state.try_push_scope()?;
         let inner = self.try_atom_impl(atom_id, pos, consume_all);
