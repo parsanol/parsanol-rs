@@ -475,6 +475,25 @@ thread_local! {
 
 const DISPATCH_CACHE_CAP: usize = 512;
 
+/// Whether a grammar can reach the per-parse dynamic state — the
+/// dispatch cache, the pending capture writes and the input hash —
+/// that [`begin_parse`] resets and computes (rs#1100). Only Dynamic
+/// atoms read them (`cached_fragment` & co.); Custom atoms are
+/// included so a registered host callback that re-enters the dynamic
+/// channel keeps the eager state. Skipping [`begin_parse`] for the
+/// static and state-only grammars that never read it removes its
+/// O(input) FNV hash (1.35 ns/B) from every interpreter-tier parse.
+pub(crate) fn needs_parse_state(grammar: &super::grammar::Grammar) -> bool {
+    grammar.atoms.iter().any(|atom| {
+        matches!(
+            atom,
+            super::grammar::Atom::Dynamic { .. }
+                | super::grammar::Atom::Custom { .. }
+                | super::grammar::Atom::CustomRef { .. }
+        )
+    })
+}
+
 /// Begin a parse: fixes the input identity for the dispatch cache
 /// (blocks can dispatch on any byte of the input, so its hash is part
 /// of every key) and clears both the cache and pending capture

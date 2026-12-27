@@ -799,6 +799,12 @@ pub struct PortableParser<'a> {
     /// additionally checks the policy fields below.
     vm_front_door: bool,
 
+    /// True while `cache` is the small placeholder built because the
+    /// grammar's compiled program is already cached (rs#1100): replaced
+    /// by the walker's real `for_input` cache the moment the walker
+    /// runs (`ensure_walker_cache`).
+    vm_front_door_placeholder: bool,
+
     /// Event counters (feature `perf-counters`; absent otherwise).
     #[cfg(feature = "perf-counters")]
     perf: PerfCounters,
@@ -1003,7 +1009,7 @@ impl<'a> PortableParser<'a> {
     /// Create a new parser with default security limits
     #[inline]
     pub fn new(grammar: &'a Grammar, input: &'a str, arena: &'a mut AstArena) -> Self {
-        if !super::dynamic::in_dynamic_dispatch() {
+        if !super::dynamic::in_dynamic_dispatch() && super::dynamic::needs_parse_state(grammar) {
             super::dynamic::begin_parse(input);
         }
         Self::with_limits(
@@ -1022,7 +1028,7 @@ impl<'a> PortableParser<'a> {
     /// differential fuzz arbitrate engine behavior against it.
     #[inline]
     pub fn new_reference(grammar: &'a Grammar, input: &'a str, arena: &'a mut AstArena) -> Self {
-        if !super::dynamic::in_dynamic_dispatch() {
+        if !super::dynamic::in_dynamic_dispatch() && super::dynamic::needs_parse_state(grammar) {
             super::dynamic::begin_parse(input);
         }
         // A one-entry cache: nothing is ever stored (the reference gate
@@ -1365,6 +1371,7 @@ impl<'a> PortableParser<'a> {
             reference: false,
             has_lazy_rep,
             vm_front_door: false,
+            vm_front_door_placeholder: false,
             #[cfg(feature = "perf-counters")]
             perf: PerfCounters::default(),
         }
@@ -1400,7 +1407,17 @@ impl<'a> PortableParser<'a> {
     ) -> Self {
         let analysis: Arc<ParserAnalysis> =
             shared.map_or_else(|| Arc::new(ParserAnalysis::compute(grammar)), Arc::clone);
-        let cache = DenseCache::for_input(input.len(), grammar.atom_count());
+        // rs#1100: a plain parser of a grammar whose front-door program
+        // is already cached is served by the VM, so the walker's
+        // `for_input` memo cache (a 65536-slot table and its entry
+        // buffer, ~5-10 µs) is deferred: the placeholder is replaced by
+        // `ensure_walker_cache` the moment the walker actually runs.
+        let placeholder = shared.is_none() && vm_front_door::cached_program_ready(grammar);
+        let cache = if placeholder {
+            DenseCache::new(1)
+        } else {
+            DenseCache::for_input(input.len(), grammar.atom_count())
+        };
 
         let governor = ResourceGovernor::new()
             .with_max_input_size(max_input_size)
@@ -1496,6 +1513,7 @@ impl<'a> PortableParser<'a> {
             reference: false,
             has_lazy_rep,
             vm_front_door: shared.is_none(),
+            vm_front_door_placeholder: placeholder,
             #[cfg(feature = "perf-counters")]
             perf: PerfCounters::default(),
         }
@@ -1779,7 +1797,8 @@ impl<'a> PortableParser<'a> {
 
     /// Extract the cache
     #[inline]
-    pub fn into_cache(self) -> DenseCache {
+    pub fn into_cache(mut self) -> DenseCache {
+        self.ensure_walker_cache();
         self.cache
     }
 
@@ -1941,6 +1960,7 @@ impl<'a> PortableParser<'a> {
     /// [`Self::parse_from_pos`]'s derivation, on whatever stack
     /// dispatched it.
     fn parse_from_pos_inline(&mut self, pos: usize) -> Result<ParseResult, ParseError> {
+        self.ensure_walker_cache();
         let result = self.root_outcome(pos, false)?;
         Ok(ParseResult {
             value: result.value,
@@ -2048,16 +2068,22 @@ impl<'a> PortableParser<'a> {
     fn parse_inline(&mut self) -> Result<AstNode, ParseError> {
         self.check_input_size()?;
         self.start_timeout_timer();
-        // The interpreter tier's compiled front door (rs#1081): a plain
-        // strict parse of a static grammar at the VM size threshold runs
-        // the memoized bytecode program; a refusal (or a match that
-        // stopped short) falls through to the walker for the error page.
+        // The interpreter tier's compiled front door (rs#1081, rs#1100):
+        // a plain strict parse of a static grammar runs the memoized
+        // bytecode program when the grammar's program is cached (or the
+        // parse reaches the compile trigger: the 8 KiB threshold or the
+        // per-grammar warm-up); a refusal (or a match that stopped
+        // short) falls through to the walker for the error page.
         if let Some(result) = self.vm_front_door_result() {
             if result.end_pos == self.input.len() {
                 log_debug!("Parse successful (VM front door)");
                 return Ok(result.value);
             }
         }
+        // The walker owns the error surface (a refusal, a short match or
+        // a budget overrun): its memo cache must be the real one
+        // (rs#1100 placeholder).
+        self.ensure_walker_cache();
 
         log_debug!(
             "Starting parse: input_len={}, root_atom={}",
@@ -2125,17 +2151,19 @@ impl<'a> PortableParser<'a> {
         if let Some(result) = self.vm_front_door_result() {
             return Ok(result);
         }
+        self.ensure_walker_cache();
         self.root_outcome(0, false).map(Into::into)
     }
 
     /// Whether this parser may take the interpreter tier's compiled front
-    /// door (rs#1081): a plain strict parse of a static grammar at or
-    /// above the VM size threshold, with every walker-configured surface
-    /// (probe, value-free, recovery, limits, policies) at its default.
+    /// door (rs#1081): a plain strict parse of a static grammar with
+    /// every walker-configured surface (probe, value-free, recovery,
+    /// limits, policies) at its default. The input-size gate lives in
+    /// `vm_front_door::warm_vm_program` (rs#1100): a cached program
+    /// serves any input size.
     #[inline]
     fn vm_front_door_eligible(&self) -> bool {
         self.vm_front_door
-            && self.input.len() >= vm_front_door::VM_FRONT_DOOR_THRESHOLD
             && self.compatibility == ParserCompatibility::Strict
             && self.diagnostics_policy == DiagnosticsPolicy::Legacy
             && self.failure_reporter == FailureReporter::Default
@@ -2160,12 +2188,28 @@ impl<'a> PortableParser<'a> {
             && self.governor.max_memory() == 0
     }
 
+    /// Try the compiled front door (rs#1081); `None` when the walker
+    /// decides (ineligible parser/grammar, warm-up not reached, VM
+    /// refusal or budget overrun). Callers that fall through to the
+    /// walker call `ensure_walker_cache` first.
     #[inline]
     fn vm_front_door_result(&mut self) -> Option<ParseResult> {
         if !self.vm_front_door_eligible() {
             return None;
         }
         vm_front_door::run_vm_front_door(self.grammar, self.input, &mut *self.arena)
+    }
+
+    /// Replace the placeholder memo cache the plain constructor built
+    /// because the grammar's front-door program was already cached
+    /// (rs#1100): the walker gets its real `for_input` cache only when
+    /// it actually runs.
+    #[inline]
+    fn ensure_walker_cache(&mut self) {
+        if self.vm_front_door_placeholder {
+            self.vm_front_door_placeholder = false;
+            self.cache = DenseCache::for_input(self.input.len(), self.grammar.atom_count());
+        }
     }
 
     /// The root outcome plus the failure surface: a failed root re-runs
@@ -2219,6 +2263,7 @@ impl<'a> PortableParser<'a> {
         if let Some(table) = self.rule_names.clone() {
             probe.set_rule_names(table);
         }
+        probe.ensure_walker_cache();
         let _ = probe.try_atom_impl(grammar.root, pos, consume_all);
         probe.sync_failure_surface();
         self.has_failure = probe.has_failure;
@@ -2297,7 +2342,10 @@ impl<'a> PortableParser<'a> {
     /// have many alternatives (like EXPRESS with 2273 atoms).
     #[inline]
     pub fn try_atom(&mut self, atom_id: usize, pos: usize) -> Result<ParseResult, ParseError> {
-        self.on_parser_stack(|this| this.try_atom_impl(atom_id, pos, false).map(Into::into))
+        self.on_parser_stack(|this| {
+            this.ensure_walker_cache();
+            this.try_atom_impl(atom_id, pos, false).map(Into::into)
+        })
     }
 
     /// consume_all-threading variant (crate-internal): mirrors the
@@ -6337,6 +6385,7 @@ impl<'a> PortableParser<'a> {
         } else {
             PortableParser::new(temp_grammar, self.input, &mut temp_arena)
         };
+        temp_parser.ensure_walker_cache();
         temp_parser.set_compatibility(self.compatibility)?;
         let _ = temp_parser.set_diagnostics_policy(self.diagnostics_policy);
         temp_parser.set_failure_reporter(self.failure_reporter);
@@ -6438,6 +6487,7 @@ impl<'a> PortableParser<'a> {
     #[allow(clippy::result_large_err)]
     pub fn parse_with_rich_error(&mut self) -> Result<AstNode, super::error::RichError> {
         use super::error::{offset_to_line_col, RichError};
+        self.ensure_walker_cache();
 
         match self.try_atom_with_error(self.grammar.root, 0, None) {
             Ok(result) => {
@@ -6567,6 +6617,7 @@ impl<'a> PortableParser<'a> {
 
     /// Parse with tracing
     pub fn parse_with_trace(&mut self) -> (Result<AstNode, ParseError>, super::debug::ParseTrace) {
+        self.ensure_walker_cache();
         let mut trace = super::debug::ParseTrace::new();
         let result = self.try_atom_traced(self.grammar.root, 0, 0, &mut trace);
 

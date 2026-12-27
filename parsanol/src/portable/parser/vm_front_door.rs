@@ -1,10 +1,12 @@
-//! The interpreter tier's compiled front door (rs#1081).
+//! The interpreter tier's compiled front door (rs#1081, rs#1100).
 //!
 //! A static grammar's first large parse compiles the bytecode program the
 //! VM runs, once, memoized by grammar content; every later parse of an
-//! equal grammar runs the VM. The tree-walker stops being a parallel slow
-//! tier at this size: it is the front door (small inputs, dynamic/state
-//! atoms, VM refusals) and the fallback.
+//! equal grammar runs the VM, whatever its size. A cold grammar's
+//! sub-threshold parses walk until the grammar's walked bytes reach the
+//! compile break-even (`VM_WARM_UP_BYTES`). The tree-walker stops being
+//! a parallel slow tier: it is the front door (cold small inputs,
+//! dynamic/state atoms, VM refusals) and the fallback.
 //!
 //! Safety: the check (is this parser a plain strict parse of a static
 //! grammar?) is the caller's — see `PortableParser::vm_front_door_eligible`.
@@ -19,10 +21,25 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Inputs at or above this size try the compiled VM first — the same
-/// threshold as the ruby ffi tier's `VM_INPUT_THRESHOLD` (8 KiB): below
-/// it the walker's setup cost is the smaller one.
+/// Inputs at or above this size compile the program on a *cold*
+/// grammar — the same threshold as the ruby ffi tier's
+/// `VM_INPUT_THRESHOLD` (8 KiB): below it the walker's single-parse
+/// setup cost is the smaller one. Since rs#1100 the threshold gates
+/// only the first compile: a cached program serves every input size,
+/// and a cold grammar whose sub-threshold parses accumulate
+/// [`VM_WARM_UP_BYTES`] compiles on the next one (the per-grammar
+/// warm-up).
 pub(crate) const VM_FRONT_DOOR_THRESHOLD: usize = 8 * 1024;
+
+/// Sub-threshold input bytes a cold static grammar walks before its
+/// program compiles (rs#1100): the measured break-even with the program
+/// cache in place. The JSON corpus grammar (114 atoms) compiles in
+/// ~0.9 ms and the walker-to-VM delta is ~58 ns/B (0.080 vs 0.022
+/// µs/B), so the compile amortizes after ~15.6 KB of parsed input;
+/// 32 KiB is that break-even with a 2x margin for slower-compiling
+/// grammars. First parse compiles (at the threshold), every parse
+/// after runs the VM regardless of input size.
+pub(crate) const VM_WARM_UP_BYTES: u64 = 32 * 1024;
 
 /// Backtrack budget for a front-door parse (the ruby ffi tier's formula):
 /// linear grammars backtrack ~0.0001/byte and never approach it; a
@@ -43,6 +60,10 @@ enum Cached {
 struct FrontDoor {
     programs: HashMap<u64, Cached>,
     sticky_off: HashSet<u64>,
+    /// Sub-threshold bytes walked per cold grammar (rs#1100): the
+    /// warm-up accumulator that triggers the first compile once the
+    /// compile amortizes.
+    warm_up_bytes: HashMap<u64, u64>,
 }
 
 const FRONT_DOOR_CACHE_CAP: usize = 16;
@@ -53,6 +74,7 @@ fn front_door() -> &'static Mutex<FrontDoor> {
         Mutex::new(FrontDoor {
             programs: HashMap::new(),
             sticky_off: HashSet::new(),
+            warm_up_bytes: HashMap::new(),
         })
     })
 }
@@ -97,9 +119,29 @@ fn grammar_fingerprint(grammar: &Grammar) -> u64 {
     hasher.finish()
 }
 
+/// Whether a compiled program is already cached for this grammar (no
+/// compile, no warm-up accounting): the plain constructor uses it to
+/// pick the small placeholder memo cache — the front door will serve
+/// the parse, so the walker's `for_input` cache is not built up front
+/// (`ensure_walker_cache` builds it if the front door declines).
+pub(crate) fn cached_program_ready(grammar: &Grammar) -> bool {
+    if !is_static_grammar(grammar) {
+        return false;
+    }
+    let fingerprint = grammar_fingerprint(grammar);
+    match front_door().lock() {
+        Ok(guard) => {
+            !guard.sticky_off.contains(&fingerprint)
+                && matches!(guard.programs.get(&fingerprint), Some(Cached::Program(_)))
+        }
+        Err(_) => false,
+    }
+}
+
 /// The compiled program for a grammar, compiling on first use. `None`
 /// when the grammar is ineligible (non-static), the compiler declined
 /// it, or a previous parse tripped the backtrack budget (sticky-off).
+#[cfg(test)]
 pub(crate) fn cached_vm_program(grammar: &Grammar) -> Option<Arc<Program>> {
     if !is_static_grammar(grammar) {
         return None;
@@ -117,9 +159,50 @@ pub(crate) fn cached_vm_program(grammar: &Grammar) -> Option<Arc<Program>> {
             };
         }
     }
-    // Compile outside the lock and on this thread's parser stack: the
-    // caller reaches here inside `on_parser_stack`, whose worker thread
-    // carries the large parser stack a deep grammar's compile needs.
+    compile_and_store(grammar, fingerprint)
+}
+
+/// The warm-up gate (rs#1100): a cached program serves any input size;
+/// a cold grammar compiles at [`VM_FRONT_DOOR_THRESHOLD`], or once its
+/// sub-threshold parses accumulate [`VM_WARM_UP_BYTES`]; below that
+/// this parse walks (`None`).
+fn warm_vm_program(grammar: &Grammar, input_len: usize) -> Option<Arc<Program>> {
+    if !is_static_grammar(grammar) {
+        return None;
+    }
+    let fingerprint = grammar_fingerprint(grammar);
+    {
+        let mut guard = front_door().lock().ok()?;
+        if guard.sticky_off.contains(&fingerprint) {
+            return None;
+        }
+        if let Some(entry) = guard.programs.get(&fingerprint) {
+            return match entry {
+                Cached::Program(program) => Some(Arc::clone(program)),
+                Cached::Declined => None,
+            };
+        }
+        if input_len < VM_FRONT_DOOR_THRESHOLD {
+            // Cold grammar, sub-threshold parse: walk it, and compile
+            // once the grammar's walked bytes reach the break-even.
+            if guard.warm_up_bytes.len() >= FRONT_DOOR_CACHE_CAP * 4 {
+                guard.warm_up_bytes.clear();
+            }
+            let acc = guard.warm_up_bytes.entry(fingerprint).or_insert(0);
+            *acc = acc.saturating_add(input_len as u64);
+            if *acc < VM_WARM_UP_BYTES {
+                return None;
+            }
+        }
+    }
+    compile_and_store(grammar, fingerprint)
+}
+
+/// Compile the grammar outside the lock and on this thread's parser
+/// stack: the caller reaches here inside `on_parser_stack`, whose
+/// worker thread carries the large parser stack a deep grammar's
+/// compile needs.
+fn compile_and_store(grammar: &Grammar, fingerprint: u64) -> Option<Arc<Program>> {
     let compiled = match compile_bytecode(grammar.clone()) {
         Ok(program) => Cached::Program(Arc::new(program)),
         Err(_) => Cached::Declined,
@@ -132,6 +215,7 @@ pub(crate) fn cached_vm_program(grammar: &Grammar) -> Option<Arc<Program>> {
         if guard.programs.len() >= FRONT_DOOR_CACHE_CAP {
             guard.programs.clear();
         }
+        guard.warm_up_bytes.remove(&fingerprint);
         guard.programs.insert(fingerprint, compiled);
     }
     answer
@@ -158,7 +242,7 @@ pub(crate) fn run_vm_front_door(
     input: &str,
     arena: &mut crate::portable::arena::AstArena,
 ) -> Option<crate::portable::ast::ParseResult> {
-    let program = cached_vm_program(grammar)?;
+    let program = warm_vm_program(grammar, input.len())?;
     match parse_with_vm_capped(&program, input, arena, vm_backtrack_budget(input.len())) {
         VmCappedOutcome::Parsed {
             result: Ok(result), ..
@@ -301,11 +385,20 @@ mod tests {
 
     #[test]
     fn small_inputs_and_configured_parsers_stay_on_the_walker() {
-        let grammar = ab_grammar();
-        let small = "abab";
+        // A cold grammar's sub-threshold parse walks (rs#1100): the
+        // program is neither cached nor compiled.
+        let fresh = GrammarBuilder::new().rule("root", re("[cd]+")).build();
+        let small = "cdcd";
+        assert!(!cached_program_ready(&fresh));
         let mut arena = AstArena::new();
-        assert!(!PortableParser::new(&grammar, small, &mut arena).vm_front_door_eligible());
+        let parsed = PortableParser::new(&fresh, small, &mut arena)
+            .parse_with_end_pos()
+            .expect("the walker parses the small input");
+        assert_eq!(parsed.end_pos, small.len());
+        assert!(!cached_program_ready(&fresh), "the walk did not compile");
 
+        // Walker-configured surfaces keep the front door off at any size.
+        let grammar = ab_grammar();
         let big = "ab".repeat(5000);
         let mut arena2 = AstArena::new();
         let mut tracked = PortableParser::new(&grammar, &big, &mut arena2);
@@ -320,6 +413,135 @@ mod tests {
         let mut arena4 = AstArena::new();
         let reference = PortableParser::new_reference(&grammar, &big, &mut arena4);
         assert!(!reference.vm_front_door_eligible());
+    }
+
+    #[test]
+    fn a_warm_program_serves_sub_threshold_parses_identically() {
+        // rs#1100: once a grammar's program is cached (a first parse at
+        // the 8 KiB threshold), every later parse takes the VM whatever
+        // its size — the threshold gates the compile, not the parse.
+        let grammar = GrammarBuilder::new().rule("root", re("[ef]+")).build();
+        let big = "ef".repeat(5000); // 10,000 bytes, above the threshold
+        let mut warm_arena = AstArena::new();
+        let warm = PortableParser::new(&grammar, &big, &mut warm_arena)
+            .parse_with_end_pos()
+            .expect("the cold big parse compiles and parses");
+        assert_eq!(warm.end_pos, big.len());
+        assert!(cached_program_ready(&grammar));
+
+        let small = "efefef"; // 6 bytes, far below the threshold
+        let mut walker_arena = AstArena::new();
+        let walk = PortableParser::new_reference(&grammar, small, &mut walker_arena)
+            .parse_with_end_pos()
+            .expect("the reference walker parses");
+        assert_eq!(walk.end_pos, small.len());
+
+        // The front-door lane serves the 6-byte parse and its tree is
+        // the walker's.
+        let mut arena = AstArena::new();
+        let mut parser = PortableParser::new(&grammar, small, &mut arena);
+        assert!(parser.vm_front_door_eligible());
+        let front = parser
+            .parse_with_end_pos()
+            .expect("the warm front door parses");
+        assert_eq!(front.end_pos, small.len());
+        assert_eq!(
+            materialize(&front.value, &arena, small),
+            materialize(&walk.value, &walker_arena, small)
+        );
+
+        // And the internal gate agrees: the VM ran, not the walker.
+        let mut gate_arena = AstArena::new();
+        assert!(run_vm_front_door(&grammar, small, &mut gate_arena).is_some());
+    }
+
+    #[test]
+    fn repeated_small_parses_accumulate_to_the_warm_up() {
+        // rs#1100: a cold grammar whose sub-threshold parses accumulate
+        // VM_WARM_UP_BYTES of input compiles on the crossing parse.
+        let grammar = GrammarBuilder::new().rule("root", re("[gh]+")).build();
+        let input = "gh".repeat(512); // 1,024 bytes per parse
+        let mut reference_arena = AstArena::new();
+        let reference = PortableParser::new_reference(&grammar, &input, &mut reference_arena)
+            .parse_with_end_pos()
+            .expect("the reference walker parses");
+        assert_eq!(reference.end_pos, input.len());
+        let reference_tree = materialize(&reference.value, &reference_arena, &input);
+
+        let per_parse = input.len() as u64;
+        let crossing = (VM_WARM_UP_BYTES.div_ceil(per_parse)) as usize;
+
+        // Feed sub-threshold parses until the grammar's walked bytes reach
+        // the warm-up: the first parse walks (no compile), and the
+        // crossing parse compiles. The accumulator is process-global and
+        // capped (a busy process clears it), so the loop only requires
+        // that the compile is not immediate and is eventually reached.
+        let mut parses = 0usize;
+        loop {
+            parses += 1;
+            let mut arena = AstArena::new();
+            let parsed = PortableParser::new(&grammar, &input, &mut arena)
+                .parse_with_end_pos()
+                .expect("the walker parses");
+            assert_eq!(parsed.end_pos, input.len());
+            assert_eq!(materialize(&parsed.value, &arena, &input), reference_tree);
+            if cached_program_ready(&grammar) {
+                break;
+            }
+            assert!(
+                parses < 1024,
+                "the warm-up never reached the compile (expected ~{crossing} parses)"
+            );
+        }
+        assert!(
+            parses >= 2,
+            "the first sub-threshold parse must walk (the accumulator starts empty)"
+        );
+    }
+
+    #[test]
+    fn warm_placeholder_cache_falls_back_to_the_walker_on_refusal() {
+        // rs#1100: a plain parser of a warmed grammar is built with the
+        // placeholder memo cache; a VM refusal must swap in the real
+        // cache and hand the refusal back byte-identically.
+        let grammar = GrammarBuilder::new().rule("root", re("[ij]+")).build();
+        let _warm = cached_vm_program(&grammar).expect("the program compiles");
+        assert!(cached_program_ready(&grammar));
+
+        let refusing = "ijijx"; // sub-threshold and refused by the VM
+        let mut arena = AstArena::new();
+        let front = PortableParser::new(&grammar, refusing, &mut arena).parse();
+        let mut walker_arena = AstArena::new();
+        let walker = PortableParser::new_with_cache(
+            &grammar,
+            refusing,
+            &mut walker_arena,
+            crate::portable::cache::DenseCache::for_input(refusing.len(), grammar.atom_count()),
+        )
+        .parse();
+        assert!(front.is_err());
+        assert!(walker.is_err());
+        assert_eq!(
+            format!("{:?}", front.expect_err("refusal")),
+            format!("{:?}", walker.expect_err("refusal"))
+        );
+
+        // A successful sub-threshold parse with the warm program matches
+        // the reference walker too.
+        let ok = "ijij";
+        let mut walker_arena = AstArena::new();
+        let walk = PortableParser::new_reference(&grammar, ok, &mut walker_arena)
+            .parse_with_end_pos()
+            .expect("the reference walker parses");
+        let mut arena = AstArena::new();
+        let front = PortableParser::new(&grammar, ok, &mut arena)
+            .parse_with_end_pos()
+            .expect("the warm front door parses");
+        assert_eq!(front.end_pos, ok.len());
+        assert_eq!(
+            materialize(&front.value, &arena, ok),
+            materialize(&walk.value, &walker_arena, ok)
+        );
     }
 
     #[test]

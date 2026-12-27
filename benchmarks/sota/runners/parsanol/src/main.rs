@@ -644,9 +644,12 @@ fn main() {
     }
 
     let mut total_ns = 0u128;
+    let mut total_cpu_ns = 0u128;
     for (name, input) in &docs {
         let mut best = u128::MAX;
+        let mut best_cpu = u128::MAX;
         for _ in 0..rounds {
+            let cpu0 = cpu_time_ns();
             let t = Instant::now();
             match engine.as_str() {
                 "interpreter" => {
@@ -663,12 +666,21 @@ fn main() {
                 }
             }
             let ns = t.elapsed().as_nanos();
+            let cpu = cpu_time_ns().saturating_sub(cpu0);
             if ns < best {
                 best = ns;
             }
+            if cpu < best_cpu {
+                best_cpu = cpu;
+            }
         }
         total_ns += best;
+        total_cpu_ns += best_cpu;
         println!("{name} {} {best}", input.len());
     }
     println!("TOTAL {total_bytes} {total_ns}");
+    // Process-CPU (user+sys) per-parse minima, summed: the load-robust
+    // companion to the wall-clock TOTAL (rs#1100). Prefixed CPUTOTAL so
+    // the bench.py driver's `TOTAL` scan is untouched.
+    println!("CPUTOTAL {total_bytes} {total_cpu_ns}");
 }
