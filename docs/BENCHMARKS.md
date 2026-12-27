@@ -63,6 +63,12 @@ the 2026-12-14 receipt); the parsanol/tree-sitter gap held — 1.49×
 faster VM (0.0213 vs 0.0318) and 1.34× faster interpreter (0.0237 vs
 0.0318), same run.
 
+Since rs#1100 (the warm front door and the per-parse diet) the
+interpreter lane reads **0.0229 µs/B** — at the VM's number — in the
+3-run interleaved A/B (base 1.8.26: VM 0.0233, interpreter 0.0246;
+candidate: VM 0.0241, interpreter 0.0229; shared host, load 270–350,
+recorded in [the walker-lanes receipt](../benchmarks/sota/results/2026-12-27-walker-lanes.md)).
+
 The reversal. The first receipt of this corpus (2026-11-15, parsanol
 1.5.1) read the VM at 1.073 µs/B — **37× behind** tree-sitter's 0.029.
 The climb since: the Scan campaign (bulk class-run kernels),
@@ -77,14 +83,24 @@ regression.
 
 The interpreter row (the tree-walker tier) is **0.023 µs/B** since
 1.8.24's compiled front door ([the front-door
-receipt](../benchmarks/sota/results/2026-12-26-interpreter-front-door.md)):
-a static grammar's first large parse compiles the same bytecode program
-the VM runs and memoizes it by grammar content, so the walker is the
-VM's front door (sub-8 KiB inputs, dynamic/stateful grammars) and its
-fallback (refusals, budget overruns). The walker alone measured
-0.0910 µs/B on this corpus (down from the 0.502 the 1.8.6 receipt
-published), the front door 0.0229 — 3.97× faster than the 1.8.23
-walker and at the VM's number.
+receipt](../benchmarks/sota/results/2026-12-26-interpreter-front-door.md))
+and rs#1100's warm-up front door ([the walker-lanes
+receipt](../benchmarks/sota/results/2026-12-27-walker-lanes.md)): a
+static grammar's first large parse compiles the same bytecode program
+the VM runs and memoizes it by grammar content, and a cached program
+now serves every input size (the 8 KiB threshold gates only the first
+compile; a cold grammar compiles after 32 KiB of walked input). The
+interpreter lane's 3-run median is 0.0229 µs/B — at the VM lane's
+0.0233–0.0241 on the same runs (base 1.8.26 `e1d4943` interpreter
+median 0.0246; candidate per-document: doc0 0.0246, doc1 0.0234,
+doc2 0.0228, doc3 0.0221). The sub-8 KiB document (doc2, 1,507 B) went from 0.1175 to
+0.0228 µs/B once the warm program serves it; the walker-only lanes
+remain for dynamic/stateful grammars — 0.059–0.118 µs/B on the state
+fixtures, the eager-label regime (0.125–1.59 µs/B) on state-reading
+grammars over JSON — and for VM refusals (0.25–0.30 µs/B) and budget
+overruns (sticky-off to the walker). The walker alone measured 0.0910
+µs/B on this corpus in the 1.8.23 receipt (down from the 0.502 the
+1.8.6 receipt published).
 
 Caveats (carried from the first receipt): tree-sitter parses a
 CONCRETE syntax tree (every token a node) while parsanol produces a
@@ -96,9 +112,14 @@ measured 0.0910 µs/B and the front door 0.0229 in [the front-door
 receipt](../benchmarks/sota/results/2026-12-26-interpreter-front-door.md)).
 The earlier hosts' numbers (2026-12-14: tree-sitter 0.032, Lark 3.528,
 ANTLR 1.860; 2026-12-26: parsanol 0.020 / 0.023) stay in those dated
-receipts.
+receipts. The post-rs#1100 interpreter number above is the 2026-12-27
+interleaved `run_parsanol` A/B (3 runs per arm, min-of-15 per
+document, shared host — load average 270–350; base = 1.8.26 `e1d4943`:
+VM 0.0233 median, interpreter 0.0246; candidate: VM 0.0241,
+interpreter 0.0229, process CPU 0.0229).
 
 Receipts: [the same-host head-to-head (2026-12-27)](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md);
+[the walker-lanes receipt](../benchmarks/sota/results/2026-12-27-walker-lanes.md);
 [the front-door receipt](../benchmarks/sota/results/2026-12-26-interpreter-front-door.md);
 [the 1.8.6 head-to-head](../benchmarks/sota/results/2026-12-14-json-186.md);
 the climb's history: [the pooled-writes receipt](../benchmarks/sota/results/2026-11-20-memo-pooled-writes.md),
