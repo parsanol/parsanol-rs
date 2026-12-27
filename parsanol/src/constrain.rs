@@ -1000,7 +1000,6 @@ pub struct SessionOracle {
     /// fill plus a ~100 KiB entries allocation per probe (rs#982).
     cache: Option<crate::portable::cache::DenseCache>,
     arena: crate::portable::arena::AstArena,
-    string_span_rules: crate::portable::parser::StringShapeMemo,
     last_text: String,
     scratch: String,
     /// The memoized partial resume (rs#972): keep the arena alive across
@@ -1019,16 +1018,13 @@ pub struct SessionOracle {
     /// prefix parse's completion observations can certify a leaf probe
     /// without re-deriving the boundary-spanning spine.
     leaf_certificate: bool,
-    /// The per-atom fixed-regex probe table (rs#988), built once at open
-    /// time: a probe parse classifies a regex terminal by atom index
-    /// instead of a thread-local pattern-string hash lookup per dispatch.
-    probe_fixed: std::sync::Arc<crate::portable::probe_regex::FixedTable>,
-    /// The probe parses' precomputed Entity-alias resolution (rs#1079):
-    /// one index per dispatch instead of a chain walk.
-    probe_alias: std::sync::Arc<Vec<u16>>,
-    /// The probe parses' precomputed per-atom dispatch policy (rs#1079):
-    /// one byte per dispatch instead of five per-atom table probes.
-    probe_policy: std::sync::Arc<Vec<u8>>,
+    /// The per-step parsers' tables (rs#1079): the string-shape memo, the
+    /// per-atom fixed-regex probe table (rs#988), the Entity-alias
+    /// resolution and the dispatch policy (rs#1079), the grammar's
+    /// per-atom analysis and the diagnostics sentinels. Built once at open
+    /// time and MOVED into each per-step parser (`into_session_parts`
+    /// hands them back), so a step pays no refcount traffic for them.
+    tables: Option<crate::portable::parser::SessionTables>,
     /// The last retention boundary (rs#988): every cached entry's
     /// derivation depends only on bytes strictly below this offset, so a
     /// step whose LCP reaches it needs no prune pass, and a step whose
@@ -1042,6 +1038,11 @@ pub struct SessionOracle {
     /// Per-grammar parser-construction facts (rs#1040): computed once at
     /// open time so each per-step parser skips the two atom-list scans.
     grammar_facts: crate::portable::parser::GrammarFacts,
+    /// The session's reusable probe box (rs#1079): one allocation for the
+    /// session's lifetime instead of one per step (the parser's
+    /// `set_probe_state_boxed` takes it, `take_probe_state_boxed` hands
+    /// it back).
+    probe_box: Option<Box<crate::portable::parser::ProbeState>>,
     /// The boundary-frontier resume state (rs#1079): the explicit-stack
     /// parse state at the previous step's first EOF observation. A step
     /// whose prefix extends the previous one resumes from it and derives
@@ -1055,6 +1056,28 @@ pub struct SessionOracle {
     machine_eligible: bool,
     /// Diagnostic: the prefix parses that resumed from a held frontier.
     machine_resumes: u64,
+}
+
+/// A fresh probe state in the session's reusable box (rs#1079): the first
+/// step allocates, every later one rewrites the same box. A free function
+/// so a caller holding another session field (the scratch text, the arena)
+/// can still take it.
+#[inline]
+fn probe_box_state(
+    slot: &mut Option<Box<crate::portable::parser::ProbeState>>,
+    boundary: usize,
+    collect_frontier: bool,
+) -> Box<crate::portable::parser::ProbeState> {
+    match slot.take() {
+        Some(mut boxed) => {
+            *boxed = crate::portable::parser::ProbeState::new(boundary, collect_frontier);
+            boxed
+        }
+        None => Box::new(crate::portable::parser::ProbeState::new(
+            boundary,
+            collect_frontier,
+        )),
+    }
 }
 
 impl SessionOracle {
@@ -1128,6 +1151,10 @@ impl SessionOracle {
             });
         let probe_alias = std::sync::Arc::new(probe_alias);
         let probe_policy = std::sync::Arc::new(probe_policy);
+        let mut tables = crate::portable::parser::SessionTables::from_analysis(&decoded.analysis);
+        tables.probe_fixed = probe_fixed;
+        tables.probe_alias = probe_alias;
+        tables.probe_policy = probe_policy;
         Ok(Self {
             artifact,
             entry: entry.to_string(),
@@ -1135,12 +1162,9 @@ impl SessionOracle {
             trie,
             root_index,
             root_seen,
-            probe_fixed,
-            probe_alias,
-            probe_policy,
+            tables: Some(tables),
             cache: Some(crate::portable::cache::DenseCache::new(4096)),
             arena: crate::portable::arena::AstArena::for_input(4096),
-            string_span_rules: crate::portable::parser::StringShapeMemo::default(),
             last_text: String::new(),
             scratch: String::new(),
             resume_structural,
@@ -1148,6 +1172,7 @@ impl SessionOracle {
             retained_below: 0,
             mask_scratch: Vec::new(),
             grammar_facts,
+            probe_box: None,
             frontier: crate::portable::parser::MaskFrontier::default(),
             machine_eligible,
             machine_resumes: 0,
@@ -1279,19 +1304,17 @@ impl SessionOracle {
         if !self.resume_structural {
             self.arena.reset();
         }
+        // The probe box is taken before the construction borrows the
+        // arena (rs#1079).
+        let mut probe_state = probe_box_state(&mut self.probe_box, usize::MAX, false);
+        probe_state.skip_eof_dependent = true;
         let mut parser = crate::portable::parser::PortableParser::new_session_step_parser(
             &self.decoded.grammar,
             text,
             &mut self.arena,
             self.cache.take().expect("session cache present"),
-            &self.decoded.analysis,
             self.grammar_facts,
-            crate::portable::parser::SessionTables {
-                string_span_rules: self.string_span_rules.clone(),
-                probe_fixed: self.probe_fixed.clone(),
-                probe_alias: self.probe_alias.clone(),
-                probe_policy: self.probe_policy.clone(),
-            },
+            self.tables.take().expect("session tables present"),
         );
         parser.disable_arena_rollback();
         parser.set_value_free(self.leaf_certificate);
@@ -1299,18 +1322,24 @@ impl SessionOracle {
             .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
             .is_err()
         {
-            self.cache = Some(parser.into_cache());
+            let (cache, mut tables) = parser.into_session_parts();
+            tables.reset_diagnostics();
+            self.cache = Some(cache);
+            self.tables = Some(tables);
+            self.probe_box = Some(probe_state);
             self.last_text.clear();
             self.last_text.push_str(text);
             return false;
         }
         parser.set_track_max_end(true);
-        let mut probe_state = crate::portable::parser::ProbeState::new(usize::MAX, false);
-        probe_state.skip_eof_dependent = true;
-        parser.set_probe_state(probe_state);
+        parser.set_probe_state_boxed(probe_state);
         let result = parser.parse();
         let max_end = parser.max_end_pos();
-        self.cache = Some(parser.into_cache());
+        self.probe_box = parser.take_probe_state_boxed();
+        let (cache, mut tables) = parser.into_session_parts();
+        tables.reset_diagnostics();
+        self.cache = Some(cache);
+        self.tables = Some(tables);
         self.last_text.clear();
         self.last_text.push_str(text);
         if self.resume_structural {
@@ -1345,19 +1374,16 @@ impl SessionOracle {
         if !self.resume_structural {
             self.arena.reset();
         }
+        // The probe box is taken before the construction borrows the
+        // arena (rs#1079).
+        let probe_box = probe_box_state(&mut self.probe_box, boundary, false);
         let mut parser = crate::portable::parser::PortableParser::new_session_step_parser(
             &self.decoded.grammar,
             self.scratch.as_str(),
             &mut self.arena,
             self.cache.take().expect("session cache present"),
-            &self.decoded.analysis,
             self.grammar_facts,
-            crate::portable::parser::SessionTables {
-                string_span_rules: self.string_span_rules.clone(),
-                probe_fixed: self.probe_fixed.clone(),
-                probe_alias: self.probe_alias.clone(),
-                probe_policy: self.probe_policy.clone(),
-            },
+            self.tables.take().expect("session tables present"),
         );
         parser.disable_arena_rollback();
         parser.set_value_free(self.leaf_certificate);
@@ -1365,38 +1391,52 @@ impl SessionOracle {
             .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
             .is_err()
         {
-            self.cache = Some(parser.into_cache());
+            let (cache, mut tables) = parser.into_session_parts();
+            tables.reset_diagnostics();
+            self.cache = Some(cache);
+            self.tables = Some(tables);
+            self.probe_box = Some(probe_box);
             self.rollback_probe_tail(base_mark, boundary, root_atom);
             if self.resume_structural {
                 self.arena.rollback(arena_cp);
             }
             return ProbeOutcome::AllDead;
         }
-        parser.set_probe_state(crate::portable::parser::ProbeState::new(boundary, false));
+        parser.set_probe_state_boxed(probe_box);
         let result = parser.parse();
         let max_end = parser.max_end_pos();
-        let probe = parser.take_probe_state().expect("probe state installed");
-        self.cache = Some(parser.into_cache());
+        let probe = parser
+            .take_probe_state_boxed()
+            .expect("probe state installed");
+        let (cache, mut tables) = parser.into_session_parts();
+        tables.reset_diagnostics();
+        self.cache = Some(cache);
+        self.tables = Some(tables);
         self.rollback_probe_tail(base_mark, boundary, root_atom);
         if self.resume_structural {
             self.arena.rollback(arena_cp);
         }
 
-        if probe.early_live {
-            return ProbeOutcome::AllLive;
-        }
-        let exact_live = match result {
-            Ok(_) => true,
-            Err(error) if error.is_abort() => false,
-            Err(_) => max_end > boundary,
+        let outcome = if probe.early_live {
+            ProbeOutcome::AllLive
+        } else {
+            let exact_live = match result {
+                Ok(_) => true,
+                Err(error) if error.is_abort() => false,
+                Err(_) => max_end > boundary,
+            };
+            if !exact_live && !probe.touched_eof {
+                ProbeOutcome::AllDead
+            } else {
+                ProbeOutcome::Continue {
+                    exact_live,
+                    string_eof_quote: probe.string_only_eof_quote(),
+                }
+            }
         };
-        if !exact_live && !probe.touched_eof {
-            return ProbeOutcome::AllDead;
-        }
-        ProbeOutcome::Continue {
-            exact_live,
-            string_eof_quote: probe.string_only_eof_quote(),
-        }
+        // The box rides back to the session for the next probe.
+        self.probe_box = Some(probe);
+        outcome
     }
 
     fn walk_trie_node(
@@ -1481,9 +1521,33 @@ impl SessionOracle {
     /// bytes are written once into the returned buffer (one spare byte
     /// for the C ABI's NUL).
     pub(crate) fn mask_for_wire(&mut self, prefix: &str) -> Vec<u8> {
+        let word_count = self.trie.word_count;
+        let bytes = word_count * 4;
+        // The returned wire buffer IS the word store (rs#1079): the words
+        // are filled in place, so the step pays neither a scratch
+        // zero-fill nor the copy-out `encode_wire` made. The buffer is
+        // 4-byte-aligned in practice (the allocator's), and the check
+        // keeps the cast sound: an unaligned buffer takes the scratch
+        // path below, byte-identical.
+        #[cfg(target_endian = "little")]
+        {
+            let mut out = Vec::with_capacity(bytes + 1);
+            if out.as_ptr() as usize % std::mem::align_of::<u32>() == 0 {
+                out.resize(bytes, 0);
+                // SAFETY: `out` owns `bytes` bytes at a 4-byte-aligned
+                // address (checked just above) — exactly `word_count`
+                // little-endian u32 words — and no other reference to the
+                // buffer is live while `words` is.
+                let words = unsafe {
+                    std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u32>(), word_count)
+                };
+                self.fill_mask_words(prefix, words);
+                return out;
+            }
+        }
         let mut words = std::mem::take(&mut self.mask_scratch);
         words.clear();
-        words.resize(self.trie.word_count, 0);
+        words.resize(word_count, 0);
         self.fill_mask_words(prefix, &mut words);
         let out = encode_wire(&words);
         self.mask_scratch = words;
@@ -1496,11 +1560,30 @@ impl SessionOracle {
     /// `out` is shorter than that nothing is copied and the caller
     /// retries with `out.len() >=` the returned length.
     pub(crate) fn mask_for_wire_into(&mut self, prefix: &str, out: &mut [u8]) -> usize {
+        let word_count = self.trie.word_count;
+        let bytes = word_count * 4;
+        // The caller's buffer IS the word store (rs#1079): zeroed once and
+        // filled in place, with no copy-out. The same 4-byte-alignment
+        // check keeps the cast sound; a shorter, unaligned or
+        // big-endian buffer takes the scratch path below, byte-identical.
+        #[cfg(target_endian = "little")]
+        {
+            if out.len() >= bytes && out.as_ptr() as usize % std::mem::align_of::<u32>() == 0 {
+                out[..bytes].fill(0);
+                // SAFETY: `out[..bytes]` is 4-byte-aligned (checked just
+                // above) and live for `word_count` u32 words, and no other
+                // reference to it is live while `words` is.
+                let words = unsafe {
+                    std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u32>(), word_count)
+                };
+                self.fill_mask_words(prefix, words);
+                return bytes;
+            }
+        }
         let mut words = std::mem::take(&mut self.mask_scratch);
         words.clear();
-        words.resize(self.trie.word_count, 0);
+        words.resize(word_count, 0);
         self.fill_mask_words(prefix, &mut words);
-        let bytes = words.len() * 4;
         if out.len() >= bytes {
             #[cfg(target_endian = "little")]
             {
@@ -1565,19 +1648,16 @@ impl SessionOracle {
         if !self.resume_structural {
             self.arena.reset();
         }
+        // The probe box is taken before the construction borrows the
+        // arena (rs#1079).
+        let mut probe_state = probe_box_state(&mut self.probe_box, boundary, true);
         let mut parser = crate::portable::parser::PortableParser::new_session_step_parser(
             &self.decoded.grammar,
             prefix,
             &mut self.arena,
             self.cache.take().expect("session cache present"),
-            &self.decoded.analysis,
             self.grammar_facts,
-            crate::portable::parser::SessionTables {
-                string_span_rules: self.string_span_rules.clone(),
-                probe_fixed: self.probe_fixed.clone(),
-                probe_alias: self.probe_alias.clone(),
-                probe_policy: self.probe_policy.clone(),
-            },
+            self.tables.take().expect("session tables present"),
         );
         parser.disable_arena_rollback();
         parser.set_value_free(self.leaf_certificate);
@@ -1585,7 +1665,6 @@ impl SessionOracle {
             .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
             .is_ok();
         let (prefix_ok, prefix_aborted, prefix_probe) = if state_ok {
-            let mut probe_state = crate::portable::parser::ProbeState::new(boundary, true);
             // The memoized partial resume keeps the prefix's successes
             // below the boundary; a success whose derivation observed
             // EOF is stale for a longer probe input, so it is not cached.
@@ -1594,7 +1673,7 @@ impl SessionOracle {
             // grammar keeps a failure whose derivation never consulted
             // the input end — the bytes before the end decide it.
             probe_state.retain_definitive_failures = self.leaf_certificate;
-            parser.set_probe_state(probe_state);
+            parser.set_probe_state_boxed(probe_state);
             let res: Result<(), crate::portable::ParseError> = if self.machine_eligible {
                 // The boundary-frontier resume (rs#1079): the explicit
                 // stack picks up the previous step's state at the old
@@ -1609,7 +1688,9 @@ impl SessionOracle {
                 self.frontier.clear();
                 parser.parse().map(|_| ())
             };
-            let probe = parser.take_probe_state().expect("probe state installed");
+            let probe = parser
+                .take_probe_state_boxed()
+                .expect("probe state installed");
             (
                 res.is_ok(),
                 res.as_ref()
@@ -1618,17 +1699,18 @@ impl SessionOracle {
             )
         } else {
             self.frontier.clear();
-            (
-                false,
-                true,
-                crate::portable::parser::ProbeState::new(boundary, false),
-            )
+            *probe_state = crate::portable::parser::ProbeState::new(boundary, false);
+            (false, true, probe_state)
         };
-        self.cache = Some(parser.into_cache());
+        let (cache, mut tables) = parser.into_session_parts();
+        tables.reset_diagnostics();
+        self.cache = Some(cache);
+        self.tables = Some(tables);
         self.last_text.clear();
         self.last_text.push_str(prefix);
 
         if !state_ok {
+            self.probe_box = Some(prefix_probe);
             return;
         }
 
@@ -1685,6 +1767,9 @@ impl SessionOracle {
         } else {
             None
         };
+        // The probe box rides back to the session for the next step
+        // (rs#1079): one allocation per session, not one per step.
+        self.probe_box = Some(prefix_probe);
 
         self.scratch.clear();
         self.scratch.push_str(prefix);
@@ -2952,5 +3037,143 @@ mod tests {
             resume.machine_resumes > 0,
             "the resume session took the frontier path"
         );
+        assert!(
+            resume.frontier.tail_skips > 0,
+            "the resume session skipped a verified-definitive alternative tail"
+        );
+    }
+
+    /// Differential pin (rs#1079): the verified-definitive
+    /// alternative-tail skip. Once a branch of an alternative fails and
+    /// every later branch of the SAME alternative at the SAME position
+    /// has a definitive failure (its derivation recorded no EOF
+    /// observation, so no appended byte can turn it into a match), the
+    /// machine fails the alternative without dispatching that tail — and
+    /// the verdict rides the persisted frontier, so the next extending
+    /// step skips it too. The wire must stay byte-identical to the
+    /// stateless oracle's and to the recursive walker's at every step,
+    /// including the steps that skip; a divergent prefix (a rewind, a
+    /// branch switch) drops the frontier and with it the verdict, and the
+    /// re-walked tail must agree as well.
+    #[test]
+    fn the_alternative_tail_skip_matches_the_stateless_wire() {
+        let artifact = artifact("json");
+        let entry = artifact.entry_names()[0].to_string();
+        let texts = [
+            "",
+            "{",
+            "}",
+            "[",
+            "]",
+            "\"",
+            ":",
+            ",",
+            " ",
+            "\\",
+            "k",
+            "e",
+            "y",
+            "v",
+            "a",
+            "l",
+            "u",
+            "1",
+            "0",
+            "-",
+            ".",
+            "t",
+            "r",
+            "f",
+            "s",
+            "n",
+            "true",
+            "false",
+            "null",
+            "2",
+            "3",
+            "key",
+            "\"key\"",
+            "value",
+            "\\\"",
+            "\\u0041\"",
+            "\u{00e9}\"",
+            "\u{4e2d}\"",
+            "\u{1F600}\"",
+            "zz000000",
+        ];
+        let vocab: Vec<Token> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Token {
+                id: 1 + i as u64,
+                text: (*text).to_string(),
+            })
+            .collect();
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        assert!(
+            session.machine_eligible,
+            "the json artifact takes the machine"
+        );
+        let mut walker =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        walker.machine_eligible = false;
+
+        // The trajectory: the skips accumulate on the alternative-rich
+        // steps (the value alternative's tail after the in-flight branch
+        // fails at the boundary).
+        let mut prefix = String::new();
+        let mut skipping_steps = 0usize;
+        for (step, ch) in BENCH_DOC.chars().take(40).enumerate() {
+            let before = session.frontier.tail_skips;
+            let want = stateless.mask_for(&prefix).to_wire();
+            let got = session.mask_for(&prefix).to_wire();
+            let walked = walker.mask_for(&prefix).to_wire();
+            assert_eq!(
+                got, want,
+                "the skip wire diverged at step {step} ({prefix:?})"
+            );
+            assert_eq!(
+                got, walked,
+                "the skip wire diverged from the walker at step {step} ({prefix:?})"
+            );
+            if session.frontier.tail_skips > before {
+                skipping_steps += 1;
+                if step > 0 {
+                    // An extending step's verdict rides the frontier the
+                    // previous step persisted.
+                    assert!(
+                        session.machine_resumes > 0,
+                        "a skipping step must have resumed from the frontier (step {step})"
+                    );
+                }
+            }
+            prefix.push(ch);
+        }
+        assert!(
+            skipping_steps > 0,
+            "the trajectory must skip verified-definitive alternative tails"
+        );
+
+        // A divergent prefix drops the frontier, so its verdicts go with
+        // it: the tail is re-walked (and re-verified) before it skips
+        // again, and the wire agrees throughout.
+        for switch in [
+            "{\"key\": 1, \"value\": [10, 20",
+            "{\"key\": 2",
+            "[\"k",
+            "",
+            "{\"key\": t",
+        ] {
+            let want = stateless.mask_for(switch).to_wire();
+            let got = session.mask_for(switch).to_wire();
+            assert_eq!(
+                got, want,
+                "the skip wire diverged after a switch at {switch:?}"
+            );
+            let again = session.mask_for(switch).to_wire();
+            assert_eq!(again, want, "the replay at {switch:?} diverged");
+        }
     }
 }
