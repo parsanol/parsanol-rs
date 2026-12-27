@@ -147,7 +147,7 @@ fn number_vs_name(number_first: bool, wanted: &str) -> Grammar {
 fn longest_match_wins_across_the_modes_rules_whatever_their_order() {
     for number_first in [true, false] {
         let name = number_vs_name(number_first, "NAME");
-        // FOO: NUMBER can take only `F`; BAZE: only `BA` — NAME wins both.
+        // FOO: NUMBER can take only `F`; BAZE: only its `B`+`A` start — NAME wins both.
         assert!(accepts(&name, "FOO"), "number_first={number_first}");
         assert!(accepts(&name, "BAZE"), "number_first={number_first}");
         let number = number_vs_name(number_first, "NUMBER");
