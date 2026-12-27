@@ -105,14 +105,14 @@
     {
       "metric": "incremental.doc0.cpu_p50_us",
       "direction": "max",
-      "limit": 120.0,
-      "basis": "measured 16.0 us CPU p50; ~7x headroom (wall p50 15.6 us)"
+      "limit": 80.0,
+      "basis": "measured 16.0 us CPU p50 before the pending span shift, 10.0 us on the A/B host after it (2026-12-27 receipt); ~5x headroom over the post-shift read"
     },
     {
       "metric": "incremental.doc0.cpu_p95_us",
       "direction": "max",
-      "limit": 800.0,
-      "basis": "measured 58.0 us CPU p95; ~13x headroom"
+      "limit": 500.0,
+      "basis": "measured 58.0 us CPU p95 before the pending span shift, 66 us on the A/B host after it (the deferred pass lands on one step in eight); ~7x headroom"
     },
     {
       "metric": "incremental.doc0.identity_failures",
@@ -123,14 +123,14 @@
     {
       "metric": "incremental.doc3.cpu_p50_us",
       "direction": "max",
-      "limit": 600.0,
-      "basis": "measured 97.0 us CPU p50; ~6x headroom (wall p50 100.5 us)"
+      "limit": 250.0,
+      "basis": "measured 97.0 us CPU p50 before the pending span shift, 30 us on the A/B host after it (2026-12-27 receipt); ~8x headroom over the post-shift read"
     },
     {
       "metric": "incremental.doc3.cpu_p95_us",
       "direction": "max",
-      "limit": 3000.0,
-      "basis": "measured 467 us CPU p95; ~6x headroom"
+      "limit": 2200.0,
+      "basis": "measured 467 us CPU p95 before the pending span shift, 366-377 us on the A/B host after it; ~6x headroom"
     },
     {
       "metric": "incremental.doc3.identity_failures",

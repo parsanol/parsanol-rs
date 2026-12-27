@@ -141,7 +141,7 @@ fn collect_raw_spans(
         AstNode::Hash { pool_index, length } => (
             "hash",
             if *length == 1 {
-                Some(arena.hash_item(*pool_index as usize, 0).0.to_string())
+                Some(arena.hash_item_at(*pool_index as usize, 0).0.to_string())
             } else {
                 None
             },
@@ -175,13 +175,13 @@ fn collect_raw_spans(
             absorb(Some((*offset, offset.saturating_add(*length))));
         }
         AstNode::Array { pool_index, length } => {
-            for item in arena.array_iter(*pool_index as usize, *length as usize) {
-                absorb(collect_raw_spans(item, arena, Some(index), nodes));
+            for item in arena.array_iter_at(*pool_index as usize, *length as usize) {
+                absorb(collect_raw_spans(&item, arena, Some(index), nodes));
             }
         }
         AstNode::Hash { pool_index, length } => {
-            for value in arena.hash_values(*pool_index as usize, *length as usize) {
-                absorb(collect_raw_spans(value, arena, Some(index), nodes));
+            for value in arena.hash_values_at(*pool_index as usize, *length as usize) {
+                absorb(collect_raw_spans(&value, arena, Some(index), nodes));
             }
         }
         _ => {}

@@ -131,8 +131,10 @@ binary search. Quiet-host receipts:
 
 | lane | parsanol p50 | tree-sitter p50 | identity |
 |---|---|---|---|
-| doc0 (13 KB) fast-path step (184/200 edits) | **10.0–13.2 µs** | ~12 µs | 0 |
-| doc3 (152 KB) fast-path step (170/200 edits) | **79–86 µs** | 79–87 µs | 0 |
+| doc0 (13 KB) fast-path step (200/200 edits) | **10.0 µs** (cpu 10.0) | ~12 µs | 0 |
+| doc3 (152 KB) fast-path step (200/200 edits) | **29.7 µs** (cpu 30.0) | 79–87 µs | 0 |
+| doc0 fast-path step before the pending shift (1.8.24) | 12.2 µs | ~12 µs | 0 |
+| doc3 fast-path step before the pending shift (1.8.24) | 69.0 µs | 79–87 µs | 0 |
 | doc0 default step, lazy frame (pre-fast-path bake) | 26–31 µs | 11.9 µs | 0 |
 | doc3 default step, lazy frame | 160–186 µs | 78.6–87 µs | 0 |
 | doc3 incumbent steps after the binary-search table (1.8.6) | repair walks 29–34 µs (was 735–935) | — | 0 |
@@ -192,7 +194,29 @@ tree-sitter**, doc0 at parity. The remaining step cost is the arena
 span shift's ~half-document offset rewrite. Receipt:
 [the keystroke-step diet](../benchmarks/sota/results/2026-12-21-keystroke-diet.md).
 
-Receipts: [the fast-path band](../benchmarks/sota/results/2026-12-14-deferred-frame-band.md),
+The 2026-12-27 arena anchor shift removes the last O(document) pass in
+the step: `shift_input_refs` is a PUSH onto an ordered `(cutoff, delta)`
+list and the pool offsets resolve through the accessors
+(`get_array`/`get_hash_items` and the additive `array_item_at`/
+`array_iter_at`/`hash_values_at`/`hash_item_at`; the raw borrowing
+accessors are deprecated), with the O(moved leaves) pass running once
+per eight shifts or before any store brings in a fresh node. Interleaved
+process-CPU A/B (3 rotated legs/doc, identity 0 in all 12 runs, 2,400
+steps): doc0 cpu p50 **12.0 → 10.0 µs** (−17%), doc3 **67 → 30 µs**
+(−55%); the shift phase's own median **3.0 → 0.0 µs** (doc0) and
+**34.0 → 0.0 µs** (doc3), its mean 5.6 → 1.6 and 54.2 → 13.7 µs. All-step
+CPU sums are flat (doc0 3.65 → 3.66 ms, doc3 21.88 → 21.76 ms) and the
+cpu p95s are flat (60 → 66 µs, 370 → 366 µs): the deferred pass is paid
+by one step in eight, so the typical step — not the total — is what got
+cheaper. The consumer read path (the identity walk the runner now times:
+`walk_p50` in the SUMMARY line) costs one compare and at most eight
+ordered steps per leaf: +3% on doc0's walk, inside the noise on doc3's.
+doc3's fast-path step is now **2.6–2.9× below tree-sitter's 79–87 µs**;
+doc0 sits at its 10 µs ceiling. Receipt:
+[the arena anchor shift](../benchmarks/sota/results/2026-12-27-arena-anchor-shift.md).
+
+Receipts: [the arena anchor shift](../benchmarks/sota/results/2026-12-27-arena-anchor-shift.md),
+[the fast-path band](../benchmarks/sota/results/2026-12-14-deferred-frame-band.md),
 [the keystroke-step diet](../benchmarks/sota/results/2026-12-21-keystroke-diet.md),
 [the token-width fast path](../benchmarks/sota/results/2026-12-08-token-width-fast-path.md),
 [the lazy edit frame](../benchmarks/sota/results/2026-12-03-lazy-frame.md),

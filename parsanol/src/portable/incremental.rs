@@ -637,13 +637,13 @@ fn leaves_of(arena: &AstArena, node: &AstNode, out: &mut Vec<(u32, u32)>) {
     match node {
         AstNode::InputRef { offset, length } => out.push((*offset, *length)),
         AstNode::Array { pool_index, length } => {
-            for child in arena.array_iter(*pool_index as usize, *length as usize) {
-                leaves_of(arena, child, out);
+            for child in arena.array_iter_at(*pool_index as usize, *length as usize) {
+                leaves_of(arena, &child, out);
             }
         }
         AstNode::Hash { pool_index, length } => {
-            for v in arena.hash_values(*pool_index as usize, *length as usize) {
-                leaves_of(arena, v, out);
+            for v in arena.hash_values_at(*pool_index as usize, *length as usize) {
+                leaves_of(arena, &v, out);
             }
         }
         _ => {}
@@ -659,25 +659,21 @@ fn leaf_slots_of(arena: &AstArena, node: &AstNode, out: &mut Vec<(u32, u32, u32)
         AstNode::InputRef { .. } => {}
         AstNode::Array { pool_index, length } => {
             let start = *pool_index as usize;
-            for (i, child) in arena.array_iter(start, *length as usize).enumerate() {
+            for (i, child) in arena.array_iter_at(start, *length as usize).enumerate() {
                 if let AstNode::InputRef { offset, length } = child {
-                    out.push(((start + i) as u32, (*offset), (*length)));
+                    out.push(((start + i) as u32, offset, length));
                 } else {
-                    leaf_slots_of(arena, child, out);
+                    leaf_slots_of(arena, &child, out);
                 }
             }
         }
         AstNode::Hash { pool_index, length } => {
             let start = *pool_index as usize;
-            for (i, child) in arena.hash_values(start, *length as usize).enumerate() {
+            for (i, child) in arena.hash_values_at(start, *length as usize).enumerate() {
                 if let AstNode::InputRef { offset, length } = child {
-                    out.push((
-                        ((start + i) as u32) | AstArena::INDEX_HASH,
-                        (*offset),
-                        (*length),
-                    ));
+                    out.push((((start + i) as u32) | AstArena::INDEX_HASH, offset, length));
                 } else {
-                    leaf_slots_of(arena, child, out);
+                    leaf_slots_of(arena, &child, out);
                 }
             }
         }
@@ -690,13 +686,13 @@ fn count_leaves(arena: &AstArena, node: &AstNode, out: &mut usize) {
     match node {
         AstNode::InputRef { .. } => *out += 1,
         AstNode::Array { pool_index, length } => {
-            for child in arena.array_iter(*pool_index as usize, *length as usize) {
-                count_leaves(arena, child, out);
+            for child in arena.array_iter_at(*pool_index as usize, *length as usize) {
+                count_leaves(arena, &child, out);
             }
         }
         AstNode::Hash { pool_index, length } => {
-            for v in arena.hash_values(*pool_index as usize, *length as usize) {
-                count_leaves(arena, v, out);
+            for v in arena.hash_values_at(*pool_index as usize, *length as usize) {
+                count_leaves(arena, &v, out);
             }
         }
         _ => {}
@@ -727,19 +723,19 @@ fn edge_leaf(arena: &AstArena, node: &AstNode, last: bool) -> Option<(u32, u32)>
     match node {
         AstNode::InputRef { offset, length } => Some((*offset, *length)),
         AstNode::Array { pool_index, length } => {
-            let mut iter = arena.array_iter(*pool_index as usize, *length as usize);
+            let mut iter = arena.array_iter_at(*pool_index as usize, *length as usize);
             if last {
-                iter.rev().find_map(|c| edge_leaf(arena, c, last))
+                iter.rev().find_map(|c| edge_leaf(arena, &c, last))
             } else {
-                iter.find_map(|c| edge_leaf(arena, c, last))
+                iter.find_map(|c| edge_leaf(arena, &c, last))
             }
         }
         AstNode::Hash { pool_index, length } => {
-            let mut iter = arena.hash_values(*pool_index as usize, *length as usize);
+            let mut iter = arena.hash_values_at(*pool_index as usize, *length as usize);
             if last {
-                iter.rev().find_map(|c| edge_leaf(arena, c, last))
+                iter.rev().find_map(|c| edge_leaf(arena, &c, last))
             } else {
-                iter.find_map(|c| edge_leaf(arena, c, last))
+                iter.find_map(|c| edge_leaf(arena, &c, last))
             }
         }
         _ => None,
@@ -891,7 +887,7 @@ fn region_walk(
             let start = *pool_index as usize;
             for i in 0..*length as usize {
                 let slot = (start + i) as u32;
-                let child = arena.array_item(start, i).clone();
+                let child = arena.array_item_at(start, i);
                 match &child {
                     AstNode::InputRef { offset, length } => {
                         if slot_fresh(slot) {
@@ -925,7 +921,7 @@ fn region_walk(
             let start = *pool_index as usize;
             for i in 0..*length as usize {
                 let slot = ((start + i) as u32) | AstArena::INDEX_HASH;
-                let child = arena.hash_item(start, i).1.clone();
+                let child = arena.hash_item_at(start, i).1;
                 match &child {
                     AstNode::InputRef { offset, length } => {
                         if slot_fresh(slot) {
@@ -986,11 +982,11 @@ fn first_leaf_offset(arena: &AstArena, node: &AstNode) -> Option<u32> {
     match node {
         AstNode::InputRef { offset, .. } => Some(*offset),
         AstNode::Array { pool_index, length } => arena
-            .array_iter(*pool_index as usize, *length as usize)
-            .find_map(|child| first_leaf_offset(arena, child)),
+            .array_iter_at(*pool_index as usize, *length as usize)
+            .find_map(|child| first_leaf_offset(arena, &child)),
         AstNode::Hash { pool_index, length } => arena
-            .hash_values(*pool_index as usize, *length as usize)
-            .find_map(|v| first_leaf_offset(arena, v)),
+            .hash_values_at(*pool_index as usize, *length as usize)
+            .find_map(|v| first_leaf_offset(arena, &v)),
         _ => None,
     }
 }
@@ -1001,11 +997,11 @@ fn first_leaf_node(arena: &AstArena, node: &AstNode) -> Option<AstNode> {
     match node {
         AstNode::InputRef { .. } => Some(node.clone()),
         AstNode::Array { pool_index, length } => arena
-            .array_iter(*pool_index as usize, *length as usize)
-            .find_map(|child| first_leaf_node(arena, child)),
+            .array_iter_at(*pool_index as usize, *length as usize)
+            .find_map(|child| first_leaf_node(arena, &child)),
         AstNode::Hash { pool_index, length } => arena
-            .hash_values(*pool_index as usize, *length as usize)
-            .find_map(|v| first_leaf_node(arena, v)),
+            .hash_values_at(*pool_index as usize, *length as usize)
+            .find_map(|v| first_leaf_node(arena, &v)),
         _ => None,
     }
 }
@@ -1139,15 +1135,15 @@ fn diag_walk_range() -> Option<(usize, usize)> {
 fn node_kind(arena: &AstArena, node: &AstNode) -> String {
     match node {
         AstNode::Array { pool_index, length } => {
-            let head = match arena.array_item(*pool_index as usize, 0) {
-                AstNode::StringRef { pool_index: s } => arena.get_string(*s as usize).to_string(),
+            let head = match arena.array_item_at(*pool_index as usize, 0) {
+                AstNode::StringRef { pool_index: s } => arena.get_string(s as usize).to_string(),
                 AstNode::InputRef { offset, .. } => format!("@{offset}"),
                 other => format!("{other:?}").chars().take(16).collect(),
             };
             format!("Array(len={}, tag={head})", *length as usize - 1)
         }
         AstNode::Hash { pool_index, length } => {
-            let (key, _) = arena.hash_item(*pool_index as usize, 0);
+            let (key, _) = arena.hash_item_at(*pool_index as usize, 0);
             format!("Hash(len={}, key={key})", *length as usize - 1)
         }
         other => format!("{other:?}").chars().take(24).collect(),
@@ -1167,7 +1163,7 @@ fn walk_fail_step(
         let ok = match step {
             SpineStep::Named { name } => match &node {
                 AstNode::Hash { pool_index, .. } => {
-                    arena.hash_item(*pool_index as usize, 0).0 == *name
+                    arena.hash_item_at(*pool_index as usize, 0).0 == *name
                 }
                 _ => false,
             },
@@ -1183,12 +1179,12 @@ fn walk_fail_step(
         match step {
             SpineStep::Named { .. } => {
                 if let AstNode::Hash { pool_index, .. } = &node {
-                    node = arena.hash_item(*pool_index as usize, 0).1.clone();
+                    node = arena.hash_item_at(*pool_index as usize, 0).1;
                 }
             }
             SpineStep::Sequence { index, .. } => {
                 if let AstNode::Array { pool_index, .. } = &node {
-                    node = arena.array_item(*pool_index as usize, *index + 1).clone();
+                    node = arena.array_item_at(*pool_index as usize, *index + 1);
                 }
             }
             SpineStep::Alternative { .. } => {}
@@ -1808,12 +1804,12 @@ fn walk_containers(
                     if *length == 0 {
                         return None;
                     }
-                    let (key, value) = arena.hash_item(*pool_index as usize, 0);
+                    let (key, value) = arena.hash_item_at(*pool_index as usize, 0);
                     if key != name {
                         return None;
                     }
                     containers.push((si, node.clone()));
-                    node = value.clone();
+                    node = value;
                 } else {
                     return None;
                 }
@@ -1823,7 +1819,7 @@ fn walk_containers(
                     if *index + 1 >= *length as usize {
                         return None;
                     }
-                    let child = arena.array_item(*pool_index as usize, *index + 1).clone();
+                    let child = arena.array_item_at(*pool_index as usize, *index + 1);
                     containers.push((si, node.clone()));
                     node = child;
                 } else {
@@ -3552,8 +3548,8 @@ impl<'a> IncrementalParser<'a> {
                 AstNode::Array { pool_index, length } => {
                     let fresh = (*pool_index as usize) >= wm.0;
                     out.push(('A', *pool_index as usize, fresh));
-                    for child in arena.array_iter(*pool_index as usize, *length as usize) {
-                        if descend(arena, child, offset, wm, out) {
+                    for child in arena.array_iter_at(*pool_index as usize, *length as usize) {
+                        if descend(arena, &child, offset, wm, out) {
                             return true;
                         }
                     }
@@ -3563,8 +3559,8 @@ impl<'a> IncrementalParser<'a> {
                 AstNode::Hash { pool_index, length } => {
                     let fresh = (*pool_index as usize) >= wm.1;
                     out.push(('H', *pool_index as usize, fresh));
-                    for child in arena.hash_values(*pool_index as usize, *length as usize) {
-                        if descend(arena, child, offset, wm, out) {
+                    for child in arena.hash_values_at(*pool_index as usize, *length as usize) {
+                        if descend(arena, &child, offset, wm, out) {
                             return true;
                         }
                     }
@@ -4003,13 +3999,10 @@ impl<'a> IncrementalParser<'a> {
                                 Some(AstNode::Hash { pool_index, length }),
                             ) => {
                                 ok = *length > 0
-                                    && self.output_arena.hash_item(*pool_index as usize, 0).0
+                                    && self.output_arena.hash_item_at(*pool_index as usize, 0).0
                                         == name;
                                 current = ok.then(|| {
-                                    self.output_arena
-                                        .hash_item(*pool_index as usize, 0)
-                                        .1
-                                        .clone()
+                                    self.output_arena.hash_item_at(*pool_index as usize, 0).1
                                 });
                             }
                             (
@@ -4024,15 +4017,13 @@ impl<'a> IncrementalParser<'a> {
                                     let arena = &self.output_arena;
                                     leading_siblings.push(
                                         arena
-                                            .array_iter(*pool_index as usize, *length as usize)
+                                            .array_iter_at(*pool_index as usize, *length as usize)
                                             .skip(1)
                                             .take(*index)
-                                            .cloned()
                                             .collect(),
                                     );
-                                    current = Some(
-                                        arena.array_item(*pool_index as usize, *index + 1).clone(),
-                                    );
+                                    current =
+                                        Some(arena.array_item_at(*pool_index as usize, *index + 1));
                                 }
                             }
                             // The alternative passes its chosen
@@ -4472,11 +4463,10 @@ impl<'a> IncrementalParser<'a> {
                                                                 (*index + 1 < *length as usize).then(|| {
                                                                     parser
                                                                         .arena()
-                                                                        .array_item(
+                                                                        .array_item_at(
                                                                             *pool_index as usize,
                                                                             *index + 1,
                                                                         )
-                                                                        .clone()
                                                                 })
                                                             } else {
                                                                 None
@@ -4601,7 +4591,7 @@ impl<'a> IncrementalParser<'a> {
                                                     let tree_item = match &prev_deep_list {
                                                         AstNode::Array { pool_index, length } => {
                                                             (k + 1 < *length as usize).then(|| {
-                                                                parser.arena().array_item(
+                                                                parser.arena().array_item_at(
                                                                     *pool_index as usize,
                                                                     k + 1,
                                                                 )
@@ -4612,10 +4602,11 @@ impl<'a> IncrementalParser<'a> {
                                                     // It starts with a leaf at pd
                                                     // when the pairing is the live
                                                     // one.
-                                                    let anchored = tree_item.is_some_and(|item| {
-                                                        first_leaf_offset(parser.arena(), item)
-                                                            == Some(pd as u32)
-                                                    });
+                                                    let anchored =
+                                                        tree_item.as_ref().is_some_and(|item| {
+                                                            first_leaf_offset(parser.arena(), item)
+                                                                == Some(pd as u32)
+                                                        });
                                                     // It must REACH the edit by its
                                                     // own last leaf (#917): a run
                                                     // whose straddling item's end
@@ -4624,15 +4615,16 @@ impl<'a> IncrementalParser<'a> {
                                                     // probe's shift identity then
                                                     // passes whenever the
                                                     // staleness cancels the delta.
-                                                    let reaches = tree_item.is_some_and(|item| {
-                                                        last_leaf_end_old(
-                                                            parser.arena(),
-                                                            item,
-                                                            edit_start as u32,
-                                                            delta,
-                                                        )
-                                                        .is_some_and(|end| end > edit_start)
-                                                    });
+                                                    let reaches =
+                                                        tree_item.as_ref().is_some_and(|item| {
+                                                            last_leaf_end_old(
+                                                                parser.arena(),
+                                                                item,
+                                                                edit_start as u32,
+                                                                delta,
+                                                            )
+                                                            .is_some_and(|end| end > edit_start)
+                                                        });
                                                     if !reaches {
                                                         if __dw {
                                                             __skip.push(format!(
@@ -4730,8 +4722,7 @@ impl<'a> IncrementalParser<'a> {
                                                     length: _,
                                                 } => parser
                                                     .arena()
-                                                    .array_item(*pool_index as usize, k + 1)
-                                                    .clone(),
+                                                    .array_item_at(*pool_index as usize, k + 1),
                                                 _ => unreachable!("a deep candidate holds a list"),
                                             };
                                             walk_span = cand.span;
@@ -4770,13 +4761,10 @@ impl<'a> IncrementalParser<'a> {
                                                         AstNode::Array { pool_index, length } => {
                                                             let idx = below_d.len() + 1;
                                                             (idx < *length as usize).then(|| {
-                                                                parser
-                                                                    .arena()
-                                                                    .array_item(
-                                                                        *pool_index as usize,
-                                                                        idx,
-                                                                    )
-                                                                    .clone()
+                                                                parser.arena().array_item_at(
+                                                                    *pool_index as usize,
+                                                                    idx,
+                                                                )
                                                             })
                                                         }
                                                         _ => None,
@@ -6680,8 +6668,8 @@ mod edit_sequence_tests {
             }
             AstNode::Array { pool_index, length } => {
                 out.push("[".to_string());
-                for child in arena.array_iter(*pool_index as usize, *length as usize) {
-                    logical(child, arena, input, out);
+                for child in arena.array_iter_at(*pool_index as usize, *length as usize) {
+                    logical(&child, arena, input, out);
                 }
                 out.push("]".to_string());
             }
@@ -8680,8 +8668,8 @@ mod container_record_tests {
             ),
             AstNode::Array { pool_index, length } => {
                 out.push("[".to_string());
-                for child in arena.array_iter(*pool_index as usize, *length as usize) {
-                    signature(arena, child, input, out);
+                for child in arena.array_iter_at(*pool_index as usize, *length as usize) {
+                    signature(arena, &child, input, out);
                 }
                 out.push("]".to_string());
             }
@@ -8727,13 +8715,13 @@ mod container_record_tests {
             out.push((node.clone(), parent));
             match node {
                 AstNode::Array { pool_index, length } => {
-                    for child in arena.array_iter(*pool_index as usize, *length as usize) {
-                        containers_of(arena, child, Some(slot), out);
+                    for child in arena.array_iter_at(*pool_index as usize, *length as usize) {
+                        containers_of(arena, &child, Some(slot), out);
                     }
                 }
                 AstNode::Hash { pool_index, length } => {
-                    for child in arena.hash_values(*pool_index as usize, *length as usize) {
-                        containers_of(arena, child, Some(slot), out);
+                    for child in arena.hash_values_at(*pool_index as usize, *length as usize) {
+                        containers_of(arena, &child, Some(slot), out);
                     }
                 }
                 _ => {}

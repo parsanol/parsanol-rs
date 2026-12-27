@@ -152,6 +152,22 @@ pub struct AstArena {
     /// session's mode, primed after its initial parse). Off for plain
     /// parses: the per-leaf insert measured ~6% of a corpus parse.
     leaf_pos_tracked: bool,
+    /// The span shifts NOT yet written into the pools (rs#1080): the
+    /// ordered `(cutoff, delta)` edits, each cutoff in the coordinates
+    /// AFTER the entries before it applied (the leaf table's pending
+    /// rule, [`crate::portable::token_leaf::LeafTable`]). A pool leaf's
+    /// stored offset is in the frame of the last materialization and
+    /// reads absolute only through a resolving accessor
+    /// ([`Self::resolve`]); a shift is one push instead of the
+    /// O(moved leaves) pool pass, which was the last O(document) work in
+    /// a keystroke step (34 us p50 on doc3, 27 of them the pool writes).
+    /// Bounded by [`AstArena::PENDING_SHIFTS_MAX`]: the pass a shift
+    /// defers runs once that many accumulate.
+    pending_shifts: Vec<(u32, i64)>,
+    /// The smallest cutoff in `pending_shifts` (`u32::MAX` when none):
+    /// no entry touches an offset below it, so a read below the edit
+    /// resolves in one compare.
+    pending_min: u32,
     /// Container tracking (the L3 tier's arena record). Off for plain
     /// parses: every store then pays one branch and nothing else. Per
     /// pool slot, the record's index + 1 (0: no container starts there).
@@ -182,24 +198,60 @@ pub struct AstArena {
 
 static ARENA_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
-/// Move one indexed leaf's pool node by `delta` (the pool side of
-/// `AstArena::shift_input_refs`).
+/// Write one indexed leaf's pool node's offset (the pool side of
+/// [`AstArena::materialize_shifts`]).
 #[inline]
-fn shift_pool_leaf(
+fn set_pool_leaf_offset(
     array_pool: &mut [ArrayPoolEntry],
     hash_pool: &mut [HashPoolEntry],
     slot: u32,
-    delta: i64,
+    offset: u32,
 ) {
-    let shifted = |offset: u32| ((offset as i64) + delta).max(0) as u32;
     let node = if slot & AstArena::INDEX_HASH != 0 {
         &mut hash_pool[(slot & !AstArena::INDEX_HASH) as usize].value
     } else {
         &mut array_pool[slot as usize].value
     };
-    if let AstNode::InputRef { offset, .. } = node {
-        *offset = shifted(*offset);
+    if let AstNode::InputRef { offset: at, .. } = node {
+        *at = offset;
     }
+}
+
+/// The pending shifts composed into ONE delta table over the stored
+/// axis: the intervals' starts, sorted, each carrying the total shift
+/// its interval reads with (an interval runs to the next one's start,
+/// the last to the end of the axis). Composing entry by entry splits
+/// only the interval whose current image straddles the new cutoff, so
+/// the table stays a handful of rows and the materialization's walk
+/// pays one lookup and one add per leaf.
+///
+/// None when a clamp would land inside the list — an interval whose
+/// image starts below zero (a deletion reaching past the document's
+/// start) has no constant delta, and the per-leaf ordered resolution
+/// is exact where a table is not.
+fn composed_shift_pieces(pending: &[(u32, i64)]) -> Option<Vec<(u32, i64)>> {
+    let mut pieces: Vec<(u32, i64)> = vec![(0, 0)];
+    for &(cutoff, delta) in pending {
+        let mut next: Vec<(u32, i64)> = Vec::with_capacity(pieces.len() + 1);
+        for (i, &(lo, shift)) in pieces.iter().enumerate() {
+            let hi = pieces.get(i + 1).map_or(u32::MAX as i64, |p| p.0 as i64);
+            // The stored offset whose image is this entry's cutoff.
+            let split = cutoff as i64 - shift;
+            if split <= lo as i64 {
+                next.push((lo, shift + delta));
+            } else if split >= hi {
+                next.push((lo, shift));
+            } else {
+                next.push((lo, shift));
+                next.push((split as u32, shift + delta));
+            }
+        }
+        if next.iter().any(|&(lo, shift)| lo as i64 + shift < 0) {
+            return None;
+        }
+        pieces = next;
+    }
+    Some(pieces)
 }
 
 impl AstArena {
@@ -208,6 +260,125 @@ impl AstArena {
     #[inline]
     pub fn id(&self) -> usize {
         self.id
+    }
+
+    /// How many span shifts stay deferred before the pool pass runs
+    /// ([`Self::shift_input_refs`]). Eight is the leaf table's own
+    /// budget: the mean keeps 1/8 of the pass it replaced and every
+    /// read resolves at most eight entries.
+    pub const PENDING_SHIFTS_MAX: usize = 8;
+
+    /// The offset a stored leaf offset reads as: every pending shift
+    /// whose cutoff it sits at or above, applied in edit order (each
+    /// cutoff is in the coordinates the entries before it left). An
+    /// offset below the smallest cutoff is untouched, so the common
+    /// read pays one compare.
+    #[inline]
+    fn resolve(&self, offset: u32) -> u32 {
+        if offset < self.pending_min {
+            return offset;
+        }
+        let mut o = offset as i64;
+        for &(cutoff, delta) in &self.pending_shifts {
+            if o >= cutoff as i64 {
+                o = (o + delta).max(0);
+            }
+        }
+        o as u32
+    }
+
+    /// `node` as a caller outside the pools reads it: a leaf's offset
+    /// resolved to the current input, everything else unchanged.
+    #[inline]
+    fn resolve_node(&self, node: &AstNode) -> AstNode {
+        match node {
+            AstNode::InputRef { offset, length } => AstNode::InputRef {
+                offset: self.resolve(*offset),
+                length: *length,
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// The shifts not yet written into the pools (a diagnostic read).
+    #[inline]
+    pub fn pending_shift_count(&self) -> usize {
+        self.pending_shifts.len()
+    }
+
+    /// Write every pending shift into the pools and the leaf index —
+    /// the O(moved leaves) pass [`Self::shift_input_refs`] defers. Runs
+    /// when the pending list reaches [`Self::PENDING_SHIFTS_MAX`] and
+    /// before any store hands the pool a node from outside it (such a
+    /// node carries a current offset, and the pools must be in the
+    /// current frame to keep it).
+    ///
+    /// Only entries at or above the smallest cutoff can move, so the
+    /// walk is the suffix the eager pass always walked, and the shifts
+    /// compose into one delta table first
+    /// ([`composed_shift_pieces`]): the walk then pays one lookup and
+    /// one add per leaf — the eager pass's own cost — instead of the
+    /// whole pending list. An offset the composition lands below its
+    /// predecessor's (a deletion) drops the sorted-order claim exactly
+    /// as the eager pass did.
+    pub fn materialize_shifts(&mut self) {
+        if self.pending_shifts.is_empty() {
+            return;
+        }
+        let pending = mem::take(&mut self.pending_shifts);
+        let floor = self.pending_min;
+        self.pending_min = u32::MAX;
+        let pieces = composed_shift_pieces(&pending);
+        // The table cannot express a clamp in the middle of the list
+        // (a deletion past the document's start): those shifts resolve
+        // per leaf, in order, exactly as they read.
+        let resolve = |o: u32| -> u32 {
+            match &pieces {
+                Some(pieces) => {
+                    let i = pieces.partition_point(|p| p.0 <= o).saturating_sub(1);
+                    (o as i64 + pieces[i].1) as u32
+                }
+                None => {
+                    let mut o = o as i64;
+                    for &(cutoff, delta) in &pending {
+                        if o >= cutoff as i64 {
+                            o = (o + delta).max(0);
+                        }
+                    }
+                    o as u32
+                }
+            }
+        };
+        let sorted = self.ref_index_sorted.min(self.input_ref_index.len());
+        let split = self.input_ref_index[..sorted].partition_point(|ie| ie.0 < floor);
+        let mut prev = split.checked_sub(1).map(|i| self.input_ref_index[i].0);
+        let mut demote = false;
+        for ie in self.input_ref_index[split..].iter_mut() {
+            if ie.0 < floor {
+                continue;
+            }
+            let next = resolve(ie.0);
+            ie.0 = next;
+            set_pool_leaf_offset(&mut self.array_pool, &mut self.hash_pool, ie.1, next);
+            if let Some(p) = prev {
+                if next < p {
+                    demote = true;
+                }
+            }
+            prev = Some(next);
+        }
+        if demote {
+            self.ref_index_sorted = 0;
+        }
+    }
+
+    /// A store is about to hand the pools a node from outside them:
+    /// put them in the current frame first.
+    #[inline]
+    fn materialize_before_write(&mut self) {
+        if !self.pending_shifts.is_empty() {
+            self.materialize_shifts();
+        }
     }
 }
 
@@ -237,6 +408,8 @@ impl AstArena {
             leaf_pos: HashMap::new(),
             leaf_pos_exact: true,
             leaf_pos_tracked: false,
+            pending_shifts: Vec::new(),
+            pending_min: u32::MAX,
             array_rec: Vec::new(),
             hash_rec: Vec::new(),
             array_records: Vec::new(),
@@ -294,6 +467,8 @@ impl AstArena {
             leaf_pos: HashMap::new(),
             leaf_pos_exact: true,
             leaf_pos_tracked: false,
+            pending_shifts: Vec::new(),
+            pending_min: u32::MAX,
             array_rec: Vec::new(),
             hash_rec: Vec::new(),
             array_records: Vec::new(),
@@ -451,6 +626,8 @@ impl AstArena {
         self.array_pool.clear();
         self.hash_pool.clear();
         self.ref_index_sorted = 0;
+        self.pending_shifts.clear();
+        self.pending_min = u32::MAX;
 
         // Optionally clear string pools
         if clear_strings {
@@ -576,6 +753,7 @@ impl AstArena {
         tag_pool_index: u32,
         items: &[AstNode],
     ) -> (u32, u32) {
+        self.materialize_before_write();
         // Chunked pool growth (Phase 2, rs#574): a tree-dwarfing-input
         // corpus makes the pool double from the small pre-sized seed
         // many times, and each macOS realloc of a large block pays the
@@ -690,58 +868,28 @@ impl AstArena {
         (s, entry.offset, entry.length, entry.input_offset)
     }
 
-    /// Store an array in the pool
+    /// The splice's lazy span shift (rs#528's graft diet, rs#1080's
+    /// pending form): every InputRef at or after `stale_start` moves by
+    /// `delta`. The shift is now a PUSH — one `(cutoff, delta)` entry
+    /// the resolving accessors apply — instead of the per-leaf pool
+    /// pass (34 us p50 on doc3, 27 of it the pool writes). The pass
+    /// runs in [`Self::materialize_shifts`] once
+    /// [`Self::PENDING_SHIFTS_MAX`] shifts accumulate, or before any
+    /// store brings in a node that already carries a current offset.
     ///
-    /// Arrays are flattened for cache efficiency.
-    /// Returns the starting index and length.
-    #[inline]
-    /// The splice's lazy span shift (rs#528's graft diet): every
-    /// InputRef at or after `stale_start` moves by `delta` — the
-    /// bulk equivalent of the deep `copy_shift_tree` walk. The
-    /// splice then re-references the suffix items' handles instead
-    /// of deep-restoring every node (the leaves are inline values
-    /// in these flat pools, so the pass is sequential and cheap).
     /// Dead pool nodes (superseded trees) shift harmlessly: nothing
-    /// references them.
+    /// references them, and the resumed pass walks the same index
+    /// suffix the eager one walked.
     pub fn shift_input_refs(&mut self, stale_start: u32, delta: i64) {
-        let shifted = |offset: u32| ((offset as i64) + delta).max(0) as u32;
-        let sorted = self.ref_index_sorted.min(self.input_ref_index.len());
-        if sorted == 0 {
-            for ie in self.input_ref_index.iter_mut() {
-                if ie.0 < stale_start {
-                    continue;
-                }
-                ie.0 = shifted(ie.0);
-                shift_pool_leaf(&mut self.array_pool, &mut self.hash_pool, ie.1, delta);
-            }
+        if delta == 0 {
             return;
         }
-        // The sorted prefix: binary-search the cutoff, walk only the
-        // suffix that moves (the prefix entries are below `stale_start`
-        // and stay put).
-        let split = self.input_ref_index[..sorted].partition_point(|ie| ie.0 < stale_start);
-        for ie in self.input_ref_index[split..sorted].iter_mut() {
-            ie.0 = shifted(ie.0);
-            shift_pool_leaf(&mut self.array_pool, &mut self.hash_pool, ie.1, delta);
+        self.pending_shifts.push((stale_start, delta));
+        if stale_start < self.pending_min {
+            self.pending_min = stale_start;
         }
-        // The unordered tail (appends the sorted order did not absorb):
-        // linear scan.
-        for ie in self.input_ref_index[sorted..].iter_mut() {
-            if ie.0 < stale_start {
-                continue;
-            }
-            ie.0 = shifted(ie.0);
-            shift_pool_leaf(&mut self.array_pool, &mut self.hash_pool, ie.1, delta);
-        }
-        if delta < 0
-            && split > 0
-            && split < sorted
-            && self.input_ref_index[split].0 < self.input_ref_index[split - 1].0
-        {
-            // The moving suffix's first offset landed below the prefix's
-            // last one: the sorted-order claim is gone (the full scan
-            // decides until a re-seed restores it).
-            self.ref_index_sorted = 0;
+        if self.pending_shifts.len() >= Self::PENDING_SHIFTS_MAX {
+            self.materialize_shifts();
         }
     }
 
@@ -810,6 +958,10 @@ impl AstArena {
     /// walk found an inconsistent handle — the arena is left
     /// untouched and the caller keeps the un-compacted layout.
     pub fn compact(&mut self, roots: &mut [AstNode]) -> Option<PoolRemap> {
+        // The compaction rewrites every slot's node from the pool's own
+        // frame; the pending shifts are written first so the new layout
+        // starts at shift zero.
+        self.materialize_shifts();
         const UNMAPPED: u32 = u32::MAX;
         let n_a = self.array_pool.len();
         let n_h = self.hash_pool.len();
@@ -1058,6 +1210,7 @@ impl AstArena {
     /// offset, a leaf that becomes a container leaves the index, a
     /// container that becomes a leaf enters it.
     pub fn set_array_slot(&mut self, slot: usize, node: AstNode) {
+        self.materialize_before_write();
         self.ensure_leaf_pos();
         let was_leaf = matches!(self.array_pool[slot].value, AstNode::InputRef { .. });
         let new_offset = match &node {
@@ -1134,7 +1287,7 @@ impl AstArena {
             &self.array_pool.get(slot as usize)?.value
         };
         match node {
-            AstNode::InputRef { offset, .. } => Some(*offset),
+            AstNode::InputRef { offset, .. } => Some(self.resolve(*offset)),
             _ => None,
         }
     }
@@ -1158,6 +1311,7 @@ impl AstArena {
 
     /// Store an untagged array; returns (start, length) in the pool.
     pub fn store_array(&mut self, items: &[AstNode]) -> (u32, u32) {
+        self.materialize_before_write();
         let start = self.array_pool.len() as u32;
         for item in items {
             self.index_leaf(item, self.array_pool.len() as u32);
@@ -1181,14 +1335,61 @@ impl AstArena {
         self.store_tagged_array_indexed(tag_index, items)
     }
 
-    /// Get array items from pool
+    /// Get array items from pool, their leaf offsets resolved to the
+    /// current input (the pools store the frame of the last shift
+    /// materialization, rs#1080).
     #[inline]
     pub fn get_array(&self, start: usize, len: usize) -> Vec<AstNode> {
         let mut result = Vec::with_capacity(len);
         for i in 0..len {
-            result.push(self.array_pool[start + i].value.clone());
+            result.push(self.resolve_node(&self.array_pool[start + i].value));
         }
         result
+    }
+
+    /// One array item, leaf offsets resolved — the owned counterpart of
+    /// the deprecated raw `array_item`.
+    #[inline]
+    pub fn array_item_at(&self, start: usize, index: usize) -> AstNode {
+        self.resolve_node(&self.array_pool[start + index].value)
+    }
+
+    /// An array node's items in order, leaf offsets resolved — the
+    /// owned counterpart of the deprecated raw `array_iter`.
+    #[inline]
+    pub fn array_iter_at(
+        &self,
+        start: usize,
+        len: usize,
+    ) -> impl DoubleEndedIterator<Item = AstNode> + '_ {
+        self.array_pool[start..start + len]
+            .iter()
+            .map(move |e| self.resolve_node(&e.value))
+    }
+
+    /// A hash node's values in order, leaf offsets resolved — the owned
+    /// counterpart of the deprecated raw `hash_values`.
+    #[inline]
+    pub fn hash_values_at(
+        &self,
+        pool_index: usize,
+        len: usize,
+    ) -> impl DoubleEndedIterator<Item = AstNode> + '_ {
+        self.hash_pool[pool_index..pool_index + len]
+            .iter()
+            .map(move |e| self.resolve_node(&e.value))
+    }
+
+    /// One hash pair as `(key text, value)`, the value's leaf offset
+    /// resolved — the owned counterpart of the deprecated raw
+    /// `hash_item`.
+    #[inline]
+    pub fn hash_item_at(&self, pool_index: usize, index: usize) -> (&str, AstNode) {
+        let entry = &self.hash_pool[pool_index + index];
+        (
+            self.get_string(entry.key_pool_index as usize),
+            self.resolve_node(&entry.value),
+        )
     }
 
     /// Borrow the `index`-th element of an array node's pool run without
@@ -1196,6 +1397,11 @@ impl AstArena {
     /// consumers that walk the pool element-wise and build their own
     /// owned containers (the parslet-shaped value trees), this skips one
     /// heap allocation and one AstNode clone per node visited.
+    ///
+    /// Deprecated: the node is the pool's raw entry, so a leaf's offset
+    /// is in the frame of the last shift materialization — NOT the
+    /// current input. Use [`Self::array_item_at`].
+    #[deprecated(note = "raw pool node: leaf offsets are unresolved; use array_item_at (rs#1080)")]
     #[inline]
     pub fn array_item(&self, start: usize, index: usize) -> &AstNode {
         &self.array_pool[start + index].value
@@ -1204,6 +1410,9 @@ impl AstArena {
     /// Borrow an array node's items in order (`get_array` as an
     /// iterator: no temporary Vec, no per-node clone) — the
     /// per-keystroke tree walks of the incremental session.
+    ///
+    /// Deprecated: raw pool nodes, see [`Self::array_iter_at`].
+    #[deprecated(note = "raw pool nodes: leaf offsets are unresolved; use array_iter_at (rs#1080)")]
     #[inline]
     pub fn array_iter(
         &self,
@@ -1215,6 +1424,11 @@ impl AstArena {
 
     /// Borrow a hash node's values in order (`get_hash_items` without
     /// the per-key String and the temporary Vec).
+    ///
+    /// Deprecated: raw pool nodes, see [`Self::hash_values_at`].
+    #[deprecated(
+        note = "raw pool nodes: leaf offsets are unresolved; use hash_values_at (rs#1080)"
+    )]
     #[inline]
     pub fn hash_values(
         &self,
@@ -1230,6 +1444,9 @@ impl AstArena {
     /// copying (`get_hash_items` without the per-call temporary Vec and
     /// the per-key String). The key text lives in the interned string
     /// pool; callers that need an owned key pay one `to_string`.
+    ///
+    /// Deprecated: raw pool nodes, see [`Self::hash_item_at`].
+    #[deprecated(note = "raw pool nodes: leaf offsets are unresolved; use hash_item_at (rs#1080)")]
     #[inline]
     pub fn hash_item(&self, pool_index: usize, index: usize) -> (&str, &AstNode) {
         let entry = &self.hash_pool[pool_index + index];
@@ -1283,6 +1500,7 @@ impl AstArena {
     /// Returns the pool index and length.
     #[inline]
     pub fn store_hash(&mut self, pairs: &[(&str, AstNode)]) -> (u32, u32) {
+        self.materialize_before_write();
         let start = self.hash_pool.len() as u32;
 
         for (key, value) in pairs {
@@ -1326,6 +1544,7 @@ impl AstArena {
     /// probe otherwise runs on every capture node).
     #[inline]
     pub fn store_hash_indexed_key(&mut self, key_pool_index: u32, value: AstNode) -> (u32, u32) {
+        self.materialize_before_write();
         let start = self.hash_pool.len() as u32;
         self.index_leaf(&value, start | Self::INDEX_HASH);
         let tracked = self.containers_tracked.then(|| value.clone());
@@ -1340,14 +1559,15 @@ impl AstArena {
         (start, 1)
     }
 
-    /// Get hash items from pool
+    /// Get hash items from pool, their leaf offsets resolved to the
+    /// current input (rs#1080).
     #[inline]
     pub fn get_hash_items(&self, pool_index: usize, len: usize) -> Vec<(String, AstNode)> {
         let mut result = Vec::with_capacity(len);
         for i in 0..len {
             let entry = &self.hash_pool[pool_index + i];
             let key = self.get_string(entry.key_pool_index as usize).to_string();
-            result.push((key, entry.value.clone()));
+            result.push((key, self.resolve_node(&entry.value)));
         }
         result
     }
@@ -1363,7 +1583,7 @@ impl AstArena {
         let mut result = Vec::with_capacity(len);
         for i in 0..len {
             let entry = &self.hash_pool[pool_index + i];
-            result.push((entry.key_pool_index, entry.value.clone()));
+            result.push((entry.key_pool_index, self.resolve_node(&entry.value)));
         }
         result
     }
@@ -1371,6 +1591,7 @@ impl AstArena {
     /// Store a hash whose keys are already interned pool indexes.
     #[inline]
     pub fn store_hash_indexed(&mut self, pairs: &[(u32, AstNode)]) -> (u32, u32) {
+        self.materialize_before_write();
         let start = self.hash_pool.len() as u32;
         for (key_pool_index, value) in pairs {
             self.index_leaf(value, self.hash_pool.len() as u32 | Self::INDEX_HASH);
@@ -1616,7 +1837,7 @@ impl AstArena {
     /// something else or no slot at all.
     fn leaf_span_at(&self, slot: u32) -> Option<(u32, u32)> {
         match self.node_at(slot & Self::INDEX_HASH != 0, slot & !Self::INDEX_HASH) {
-            AstNode::InputRef { offset, length } => Some((*offset, *length)),
+            AstNode::InputRef { offset, length } => Some((self.resolve(*offset), *length)),
             _ => None,
         }
     }
@@ -2043,7 +2264,7 @@ impl AstArena {
         (e <= self.array_pool.len()).then(|| {
             self.array_pool[s..e]
                 .iter()
-                .map(|e| e.value.clone())
+                .map(|e| self.resolve_node(&e.value))
                 .collect()
         })
     }
@@ -2251,13 +2472,344 @@ mod tests {
             "a monotone suffix shift keeps the order"
         );
         // A deletion at 10 by 6 moves the leaf at 10 to 4, below the
-        // untouched prefix leaf at 5: the order claim is dropped.
+        // untouched prefix leaf at 5: the composed offsets read right
+        // away, and the order claim drops when they are written.
         arena.shift_input_refs(10, -6);
         assert_eq!(offsets(&arena), vec![5, 4, 17, 27, 37]);
+        arena.materialize_shifts();
         assert_eq!(arena.ref_index_sorted, 0);
         // The full-scan fallback shifts every entry exactly once.
         arena.shift_input_refs(17, 2);
         assert_eq!(offsets(&arena), vec![5, 4, 19, 29, 39]);
+        arena.materialize_shifts();
+        assert_eq!(offsets(&arena), vec![5, 4, 19, 29, 39]);
+    }
+
+    /// The pending form of the same shifts: what a keystroke step now
+    /// pays, and what every reader still sees.
+    #[test]
+    fn a_pending_shift_reads_absolute_and_leaves_the_pools_alone() {
+        let mut arena = AstArena::new();
+        let leaves: Vec<AstNode> = [5u32, 10, 20, 30, 40]
+            .iter()
+            .map(|&o| arena.input_ref(o as usize, 1))
+            .collect();
+        let (start, len) = arena.store_array(&leaves);
+        arena.prime_leaf_pos();
+        arena.shift_input_refs(20, 3);
+        assert_eq!(arena.pending_shift_count(), 1, "the shift is a push");
+        #[allow(deprecated)]
+        let raw = arena.array_item(start as usize, 2).clone();
+        assert!(
+            matches!(raw, AstNode::InputRef { offset: 20, .. }),
+            "the pool node still holds the pre-shift offset: {raw:?}"
+        );
+        assert!(
+            matches!(
+                arena.array_item_at(start as usize, 2),
+                AstNode::InputRef { offset: 23, .. }
+            ),
+            "the resolving accessor reads the current offset"
+        );
+        assert_eq!(
+            arena.leaf_offset(start + 2),
+            Some(23),
+            "the fast path's slot probe resolves too"
+        );
+        let items = arena.get_array(start as usize, len as usize);
+        let offsets: Vec<u32> = items
+            .iter()
+            .map(|n| match n {
+                AstNode::InputRef { offset, .. } => *offset,
+                other => panic!("not a leaf: {other:?}"),
+            })
+            .collect();
+        assert_eq!(offsets, vec![5, 10, 23, 33, 43]);
+        arena.materialize_shifts();
+        assert_eq!(arena.pending_shift_count(), 0);
+        assert_eq!(
+            arena.array_item_at(start as usize, 2),
+            AstNode::InputRef {
+                offset: 23,
+                length: 1
+            }
+        );
+    }
+
+    /// The composed pending shifts equal the eager one-at-a-time shifts,
+    /// including a deletion that inverts the order and a shift at the
+    /// very start.
+    #[test]
+    fn composed_pending_shifts_equal_the_sequential_pass() {
+        let edits: [(u32, i64); 6] = [(20, 3), (10, -6), (0, 2), (35, -4), (12, 5), (9, -1)];
+        let build = || {
+            let mut arena = AstArena::new();
+            let leaves: Vec<AstNode> = [0u32, 5, 9, 12, 20, 33, 41, 60]
+                .iter()
+                .map(|&o| arena.input_ref(o as usize, 1))
+                .collect();
+            let (start, len) = arena.store_array(&leaves);
+            arena.prime_leaf_pos();
+            (arena, start, len)
+        };
+        let read = |a: &AstArena, start: u32, len: u32| -> Vec<u32> {
+            a.get_array(start as usize, len as usize)
+                .iter()
+                .map(|n| match n {
+                    AstNode::InputRef { offset, .. } => *offset,
+                    other => panic!("not a leaf: {other:?}"),
+                })
+                .collect()
+        };
+        // The eager arm: every shift written before the next.
+        let (mut eager, s1, l1) = build();
+        for (cutoff, delta) in edits {
+            eager.shift_input_refs(cutoff, delta);
+            eager.materialize_shifts();
+        }
+        // The pending arm: the same edits pushed, read before any pass.
+        let (mut lazy, s2, l2) = build();
+        for (cutoff, delta) in edits {
+            lazy.shift_input_refs(cutoff, delta);
+        }
+        assert_eq!(read(&lazy, s2, l2), read(&eager, s1, l1));
+        lazy.materialize_shifts();
+        assert_eq!(read(&lazy, s2, l2), read(&eager, s1, l1));
+        assert_eq!(lazy.pending_shift_count(), 0);
+    }
+
+    /// A node from outside the pools carries a current offset: the store
+    /// that takes it writes the pending shifts first, so the two frames
+    /// never meet (an inserted leaf's offset has no pre-shift pre-image).
+    #[test]
+    fn a_store_of_a_fresh_leaf_writes_the_pending_shifts_first() {
+        let mut arena = AstArena::new();
+        let leaves: Vec<AstNode> = [5u32, 10, 20]
+            .iter()
+            .map(|&o| arena.input_ref(o as usize, 1))
+            .collect();
+        let (start, len) = arena.store_array(&leaves);
+        arena.prime_leaf_pos();
+        arena.shift_input_refs(10, 4);
+        let (start2, _len2) = arena.store_array(&[arena.input_ref(11, 1)]);
+        assert_eq!(arena.pending_shift_count(), 0, "the store ran the pass");
+        assert_eq!(
+            arena.array_item_at(start2 as usize, 0),
+            AstNode::InputRef {
+                offset: 11,
+                length: 1
+            },
+            "the inserted leaf keeps its own offset"
+        );
+        let offsets: Vec<u32> = arena
+            .get_array(start as usize, len as usize)
+            .iter()
+            .map(|n| match n {
+                AstNode::InputRef { offset, .. } => *offset,
+                other => panic!("not a leaf: {other:?}"),
+            })
+            .collect();
+        assert_eq!(offsets, vec![5, 14, 24]);
+        // An in-place slot write takes the same rule.
+        arena.shift_input_refs(14, 1);
+        arena.set_array_slot(start as usize + 1, arena.input_ref(15, 2));
+        assert_eq!(arena.pending_shift_count(), 0);
+        assert_eq!(
+            arena.array_item_at(start as usize, 1),
+            AstNode::InputRef {
+                offset: 15,
+                length: 2
+            }
+        );
+        assert_eq!(
+            arena.array_item_at(start as usize, 2),
+            AstNode::InputRef {
+                offset: 25,
+                length: 1
+            },
+            "the leaf above the edit moved once, not twice"
+        );
+    }
+
+    /// The budget: the pass runs on the shift that fills the list, and a
+    /// compaction or a reset leaves no shift behind.
+    #[test]
+    fn the_pending_list_is_bounded_and_the_boundaries_clear_it() {
+        let mut arena = AstArena::new();
+        let leaves: Vec<AstNode> = [5u32, 10, 20]
+            .iter()
+            .map(|&o| arena.input_ref(o as usize, 1))
+            .collect();
+        let (start, len) = arena.store_array(&leaves);
+        arena.prime_leaf_pos();
+        for i in 0..AstArena::PENDING_SHIFTS_MAX - 1 {
+            arena.shift_input_refs(10, 1);
+            assert_eq!(arena.pending_shift_count(), i + 1);
+        }
+        arena.shift_input_refs(10, 1);
+        assert_eq!(
+            arena.pending_shift_count(),
+            0,
+            "the shift that fills the budget ran the pass"
+        );
+        let offsets: Vec<u32> = arena
+            .get_array(start as usize, len as usize)
+            .iter()
+            .map(|n| match n {
+                AstNode::InputRef { offset, .. } => *offset,
+                other => panic!("not a leaf: {other:?}"),
+            })
+            .collect();
+        assert_eq!(offsets, vec![5, 18, 28]);
+        // A compaction while shifts pend keeps the resolved offsets.
+        arena.shift_input_refs(18, 2);
+        let mut root = AstNode::Array {
+            pool_index: start,
+            length: len,
+        };
+        let remap = arena
+            .compact(std::slice::from_mut(&mut root))
+            .expect("compacts");
+        assert_eq!(arena.pending_shift_count(), 0);
+        assert_eq!(remap.array[start as usize], start, "one run stays put");
+        let AstNode::Array { pool_index, length } = root else {
+            panic!("the root stays an array");
+        };
+        let offsets: Vec<u32> = arena
+            .get_array(pool_index as usize, length as usize)
+            .iter()
+            .map(|n| match n {
+                AstNode::InputRef { offset, .. } => *offset,
+                other => panic!("not a leaf: {other:?}"),
+            })
+            .collect();
+        assert_eq!(offsets, vec![5, 20, 30]);
+        // A reset drops the list with the pools.
+        arena.shift_input_refs(20, 1);
+        arena.reset();
+        assert_eq!(arena.pending_shift_count(), 0);
+    }
+
+    /// The materialization's delta table IS the ordered per-leaf
+    /// resolution, for every offset and every edit list — and a list
+    /// that would clamp in the middle asks for the per-leaf form.
+    #[test]
+    fn the_composed_delta_table_equals_the_ordered_resolution() {
+        let sequential = |pending: &[(u32, i64)], mut o: i64| -> u32 {
+            for &(cutoff, delta) in pending {
+                if o >= cutoff as i64 {
+                    o = (o + delta).max(0);
+                }
+            }
+            o as u32
+        };
+        // Deterministic pseudo-random edit lists (an LCG: no dependency
+        // for one test), each checked against the ordered resolution at
+        // every offset a document of 200 bytes could hold.
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as u32
+        };
+        for case in 0..200u32 {
+            let n = 1 + (next() % 6) as usize;
+            let pending: Vec<(u32, i64)> = (0..n)
+                .map(|_| {
+                    let cutoff = next() % 200;
+                    let delta = (next() % 60) as i64 - 30;
+                    (cutoff, delta)
+                })
+                .collect();
+            match composed_shift_pieces(&pending) {
+                Some(pieces) => {
+                    assert!(
+                        pieces.iter().any(|&(lo, shift)| lo as i64 + shift >= 0),
+                        "case {case}: a negative image refuses the table"
+                    );
+                    for o in 0..200u32 {
+                        let i = pieces.partition_point(|p| p.0 <= o).saturating_sub(1);
+                        assert_eq!(
+                            (o as i64 + pieces[i].1) as u32,
+                            sequential(&pending, o as i64),
+                            "case {case} offset {o} pending {pending:?} pieces {pieces:?}"
+                        );
+                    }
+                }
+                None => {
+                    // The refusal is allowed only where the ordered form
+                    // really does clamp inside the list.
+                    let clamps = (0..200u32).any(|o| {
+                        let mut x = o as i64;
+                        pending.iter().any(|&(cutoff, delta)| {
+                            if x >= cutoff as i64 {
+                                x += delta;
+                                if x < 0 {
+                                    return true;
+                                }
+                            }
+                            false
+                        })
+                    });
+                    assert!(
+                        clamps,
+                        "case {case} refused a list that never clamps: {pending:?}"
+                    );
+                }
+            }
+        }
+        // The one case the table must refuse: a deletion reaching past
+        // the document's start, then a shift on top of the clamp.
+        assert!(composed_shift_pieces(&[(0, -50), (10, 5)]).is_none());
+        assert!(composed_shift_pieces(&[(100, -20), (150, 3)]).is_some());
+    }
+
+    /// A hash pool leaf resolves through the same accessors, and a
+    /// rollback keeps the shifts the surviving leaves still need.
+    #[test]
+    fn hash_leaves_resolve_and_a_rollback_keeps_the_pending_shifts() {
+        let mut arena = AstArena::new();
+        let (h, hlen) = arena.store_hash(&[("k", arena.input_ref(30, 2))]);
+        arena.shift_input_refs(20, -5);
+        let (key, value) = arena.hash_item_at(h as usize, 0);
+        assert_eq!(key, "k");
+        assert_eq!(
+            value,
+            AstNode::InputRef {
+                offset: 25,
+                length: 2
+            }
+        );
+        let values: Vec<AstNode> = arena.hash_values_at(h as usize, hlen as usize).collect();
+        assert_eq!(
+            values,
+            vec![AstNode::InputRef {
+                offset: 25,
+                length: 2
+            }]
+        );
+        let items = arena.get_hash_items(h as usize, hlen as usize);
+        assert_eq!(
+            items[0].1,
+            AstNode::InputRef {
+                offset: 25,
+                length: 2
+            }
+        );
+        let cp = arena.checkpoint();
+        arena.shift_input_refs(20, 3);
+        arena.rollback(cp);
+        assert_eq!(
+            arena.pending_shift_count(),
+            2,
+            "the survivors still need it"
+        );
+        assert_eq!(
+            arena.hash_item_at(h as usize, 0).1,
+            AstNode::InputRef {
+                offset: 28,
+                length: 2
+            }
+        );
     }
 
     #[test]
@@ -2442,19 +2994,19 @@ mod tests {
             match node {
                 AstNode::InputRef { offset, length } => Some((*offset, *length)),
                 AstNode::Array { pool_index, length } => {
-                    let mut items = arena.array_iter(*pool_index as usize, *length as usize);
+                    let mut items = arena.array_iter_at(*pool_index as usize, *length as usize);
                     if last {
-                        items.rev().find_map(|c| leaf(arena, c, last))
+                        items.rev().find_map(|c| leaf(arena, &c, last))
                     } else {
-                        items.find_map(|c| leaf(arena, c, last))
+                        items.find_map(|c| leaf(arena, &c, last))
                     }
                 }
                 AstNode::Hash { pool_index, length } => {
-                    let mut items = arena.hash_values(*pool_index as usize, *length as usize);
+                    let mut items = arena.hash_values_at(*pool_index as usize, *length as usize);
                     if last {
-                        items.rev().find_map(|c| leaf(arena, c, last))
+                        items.rev().find_map(|c| leaf(arena, &c, last))
                     } else {
-                        items.find_map(|c| leaf(arena, c, last))
+                        items.find_map(|c| leaf(arena, &c, last))
                     }
                 }
                 _ => None,
@@ -2482,13 +3034,13 @@ mod tests {
             out.push((node.clone(), parent));
             match node {
                 AstNode::Array { pool_index, length } => {
-                    for child in arena.array_iter(*pool_index as usize, *length as usize) {
-                        containers_of(arena, child, Some(slot), out);
+                    for child in arena.array_iter_at(*pool_index as usize, *length as usize) {
+                        containers_of(arena, &child, Some(slot), out);
                     }
                 }
                 AstNode::Hash { pool_index, length } => {
-                    for child in arena.hash_values(*pool_index as usize, *length as usize) {
-                        containers_of(arena, child, Some(slot), out);
+                    for child in arena.hash_values_at(*pool_index as usize, *length as usize) {
+                        containers_of(arena, &child, Some(slot), out);
                     }
                 }
                 _ => {}
@@ -2597,9 +3149,7 @@ mod tests {
 
     fn array(arena: &AstArena, node: &AstNode, index: usize) -> AstNode {
         match node {
-            AstNode::Array { pool_index, .. } => {
-                arena.array_item(*pool_index as usize, index).clone()
-            }
+            AstNode::Array { pool_index, .. } => arena.array_item_at(*pool_index as usize, index),
             _ => panic!("an array"),
         }
     }

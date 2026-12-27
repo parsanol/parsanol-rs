@@ -428,6 +428,11 @@ fn incremental_mode(artifact_path: &str, trace_path: &str, source_path: &str) {
     let mut latencies: Vec<u128> = Vec::new();
     let mut cpu_latencies: Vec<u128> = Vec::new();
     let mut fresh_latencies: Vec<u128> = Vec::new();
+    // The consumer read path: the full tree walk the identity check
+    // performs through the arena's accessors. The span shift's lazy
+    // form resolves there (rs#1080), so the receipt tracks it: a
+    // read-side regression is a regression for every consumer.
+    let mut walk_latencies: Vec<u128> = Vec::new();
     let mut identity_failures = 0usize;
     let mut total_reused = 0usize;
     let mut total_invalidated = 0usize;
@@ -462,6 +467,7 @@ fn incremental_mode(artifact_path: &str, trace_path: &str, source_path: &str) {
         let fresh_res = fresh.parse_with_end_pos().expect("fresh parse");
         let fresh_ns = tf.elapsed().as_nanos();
         fresh_latencies.push(fresh_ns);
+        let tw = Instant::now();
         let ok = fresh_res.end_pos == next.len()
             && deep_eq_dbg(
                 incr_root,
@@ -471,6 +477,7 @@ fn incremental_mode(artifact_path: &str, trace_path: &str, source_path: &str) {
                 "root",
                 0,
             );
+        walk_latencies.push(tw.elapsed().as_nanos());
         if !ok {
             identity_failures += 1;
         }
@@ -496,10 +503,11 @@ fn incremental_mode(artifact_path: &str, trace_path: &str, source_path: &str) {
     latencies.sort();
     cpu_latencies.sort();
     fresh_latencies.sort();
+    walk_latencies.sort();
     let n = latencies.len();
     let p = |q: f64, v: &[u128]| v[((q * (v.len() - 1) as f64).round()) as usize];
     println!(
-        "SUMMARY steps {} incr_p50 {} incr_p95 {} incr_max {} cpu_p50 {} cpu_p95 {} fresh_p50 {} fresh_p95 {} fresh_max {} identity_failures {} reused {} invalidated {} spliced {} fastpath {}",
+        "SUMMARY steps {} incr_p50 {} incr_p95 {} incr_max {} cpu_p50 {} cpu_p95 {} fresh_p50 {} fresh_p95 {} fresh_max {} walk_p50 {} walk_p95 {} identity_failures {} reused {} invalidated {} spliced {} fastpath {}",
         n,
         p(0.50, &latencies),
         p(0.95, &latencies),
@@ -509,6 +517,8 @@ fn incremental_mode(artifact_path: &str, trace_path: &str, source_path: &str) {
         p(0.50, &fresh_latencies),
         p(0.95, &fresh_latencies),
         fresh_latencies[n - 1],
+        p(0.50, &walk_latencies),
+        p(0.95, &walk_latencies),
         identity_failures,
         total_reused,
         total_invalidated,
