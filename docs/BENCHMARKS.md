@@ -462,6 +462,31 @@ clean-host ~10.0 µs) while llguidance reads 31.88 µs (its clean-host
 xgrammar 0.46 / 0.83 s, llguidance 1.01 / 5.61 s; peak RSS: parsanol
 51 / 141 MB, xgrammar 295 / 309 MB, llguidance 44 / 97 MB. Receipt:
 [the same-host head-to-head](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md).
+The 2026-12-27 residual-diet round (rs#1079, after the frontier resume)
+bounds the step's remaining ~29 dispatches and ~290 ns of per-step parser
+lifecycle before building: the verified-definitive **alternative-tail
+skip** (an `Alternative` frame carries `dead_from` — the smallest branch
+index whose suffix is verified definitively dead, carried by a new
+`MErr::DeadFail` — and the verdict rides the persisted frontier), the
+**wire buffer filled in place** (the returned `Vec<u8>` / the caller's
+`&mut [u8]` is the word store; no copy-out), the **session tables moved**
+through the per-step parser instead of cloned (`SessionTables` now also
+carries the grammar's five analysis tables and the diagnostics
+sentinels; `into_session_parts` moves them back) and the **reusable
+probe box**. Dispatches/step 28.86 → 23.11 (memo-hit failures 6.64 →
+0.89), the per-step parser cycle measured at 229 ns (its Arc traffic
+turned out to be a small part of it), the wire pass ~40 ns at 32k /
+~250 ns at 128k. Alternating same-host A/B (wire byte-identical every
+step): **32k 1.08 → 1.00 µs/token Rust core (1.13×)**, **128k 1.42 →
+1.17 (1.22×)**; the C-ABI 128k `mask_step_into` cell 5.98 → 4.69 µs,
+32k 3.44 → 3.40 (a ~2.3 µs ctypes constant dominates the 32k cell). The
+32k ≤ 0.8 µs target is **not** met: the landed levers floor at ~0.90 µs;
+the next exact levers are a merged character-class-alternative leaf
+(~0.11–0.15 µs) and a per-step-parser reuse design (~0.2 µs, unsafe or
+a `PortableParser` refactor). A pre-existing char-boundary panic in the
+stateless `TokenOracle` recovery path (non-ASCII-leading tokens) is
+recorded in the receipt, not fixed here. Receipt:
+[the residual-diet receipt](../benchmarks/sota/results/2026-12-27-mask-residual-diet.md).
 
 ## Ruby Thread and Ractor scaling — the GVL released around the native parse (2026-12-26)
 
@@ -585,6 +610,7 @@ These rounds landed on the 1.8.19/1.8.20 line without a section above; the files
 - [2026-12-27-mask-engine.md](../benchmarks/sota/results/2026-12-27-mask-engine.md) — the constrained-decoding mask fixed-cost diet: the byte-indexed root walk and the session's precomputed parse tables (rs#1079).
 - [2026-12-27-mask-frontier-resume.md](../benchmarks/sota/results/2026-12-27-mask-frontier-resume.md) — the constrained-decoding boundary-frontier resume: the explicit-stack parse state at the first EOF observation persisted across steps (rs#1079).
 - [2026-12-27-same-host-headtohead.md](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md) — the same-host head-to-head: every competitor and both parsanol engines measured in one session on one host, with explicit per-axis verdicts (rs#1101).
+- [2026-12-27-mask-residual-diet.md](../benchmarks/sota/results/2026-12-27-mask-residual-diet.md) — the constrained-decoding mask residual diet: the verified-definitive alternative-tail skip, the wire filled in place, the session tables moved (rs#1079).
 
 ## Reproducing
 

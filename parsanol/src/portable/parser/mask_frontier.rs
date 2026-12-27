@@ -64,8 +64,13 @@ struct Frame {
 enum FrameKind {
     /// `Atom::Sequence`: `idx` is the index of the item being evaluated.
     Seq { idx: u16 },
-    /// `Atom::Alternative`: `idx` is the branch being evaluated.
-    Alt { idx: u16 },
+    /// `Atom::Alternative`: `idx` is the branch being evaluated and
+    /// `dead_from` the smallest branch index whose whole suffix
+    /// (`dead_from..`) is VERIFIED definitively dead at this frame's
+    /// start position (rs#1079). It starts at the branch count (the
+    /// empty suffix) and only ever shrinks; a frame whose `idx + 1`
+    /// reaches it fails without dispatching the tail.
+    Alt { idx: u16, dead_from: u16 },
     /// `Atom::Repetition` general loop.
     Rep {
         body: u16,
@@ -93,6 +98,9 @@ pub(crate) struct MaskFrontier {
     /// The input length the held state was captured under: a resume is
     /// valid only for an input that extends exactly that prefix.
     at_len: usize,
+    /// Diagnostic (rs#1079): the alternative tails the machine skipped
+    /// on a verified-definitive dead suffix.
+    pub(crate) tail_skips: u64,
 }
 
 impl MaskFrontier {
@@ -114,8 +122,17 @@ impl MaskFrontier {
 /// combinators treat different `ParseError` variants differently).
 #[derive(Clone, Debug)]
 enum MErr {
-    /// `ParseError::Failed`: the branch did not match.
+    /// `ParseError::Failed`: the branch did not match, and whether the
+    /// outcome survives an appended byte is NOT established.
     Fail,
+    /// A DEFINITIVE failure (rs#1079): the derivation that produced it
+    /// recorded no EOF observation, so it is a function of the bytes
+    /// strictly below the input end — no extension of the input can turn
+    /// it into a match. This is the same fact `machine_finish` tests to
+    /// insert a retained-persistent failure entry (rs#988), carried with
+    /// the outcome so an alternative frame can verify a dead branch tail
+    /// without a memo probe per branch.
+    DeadFail,
     /// Any other error, preserved for the propagation rules.
     Error(ParseError),
 }
@@ -174,6 +191,30 @@ enum Step {
 fn copy_frames(buf: &mut Vec<Frame>, stack: &[Frame]) {
     buf.clear();
     buf.extend_from_slice(stack);
+}
+
+/// Mirror a frame's verified-dead suffix into the persisted snapshot
+/// (rs#1079). The snapshot is a copy of the same stack taken earlier in
+/// this step (frames below the top are never replaced, only the top is
+/// pushed or popped), so `depth` addresses the same frame; the atom and
+/// start guard the identity, and a frame the snapshot does not hold (the
+/// snapshot was taken below it, or not at all) keeps its own value.
+#[inline]
+fn mirror_dead_from(snap_buf: &mut [Frame], depth: usize, atom: u16, start: u32, dead_from: u16) {
+    let Some(frame) = snap_buf.get_mut(depth) else {
+        return;
+    };
+    if frame.atom != atom || frame.start != start {
+        return;
+    }
+    if let FrameKind::Alt {
+        dead_from: held, ..
+    } = &mut frame.kind
+    {
+        if dead_from < *held {
+            *held = dead_from;
+        }
+    }
 }
 
 impl<'a> PortableParser<'a> {
@@ -242,7 +283,7 @@ impl<'a> PortableParser<'a> {
                 self.machine_tail_mark(consume_all, end);
                 Ok(end)
             }
-            Err(MErr::Fail) => {
+            Err(MErr::Fail | MErr::DeadFail) => {
                 let eof_now = self.probe_eof_events();
                 if eof_now == eof_entry {
                     // Definitive failure (rs#988): decided by the bytes
@@ -251,6 +292,9 @@ impl<'a> PortableParser<'a> {
                     entry.set_consume_all(consume_all);
                     entry.generation |= RETAINED_PERSISTENT_BIT;
                     self.cache.insert(entry);
+                    // The outcome is definitive for THIS atom too: its
+                    // whole derivation recorded no EOF observation.
+                    return Err(MErr::DeadFail);
                 }
                 // An EOF-dependent failure is not retained: the session's
                 // prefix retention drops it on every step (an extension
@@ -285,6 +329,7 @@ impl<'a> PortableParser<'a> {
         pos: usize,
         consume_all: bool,
     ) -> MOut {
+        let eof_entry = self.probe_eof_events();
         let r = match grammar.get_atom(atom) {
             Some(Atom::Str { pattern }) => self.parse_str(pattern, pos),
             Some(Atom::Re { pattern }) => self.parse_re(atom, pattern, pos),
@@ -305,7 +350,14 @@ impl<'a> PortableParser<'a> {
                 self.machine_tail_mark(consume_all, result.end_pos as u32);
                 Ok(result.end_pos as u32)
             }
-            Err(e) => Err(MErr::from_error(e)),
+            Err(e) => Err(match MErr::from_error(e) {
+                // The direct-terminal lane writes no memo entry, so the
+                // leaf's own EOF observation is the whole proof: a
+                // mismatch on a byte below the input end records none,
+                // and no extension can turn it into a match.
+                MErr::Fail if self.probe_eof_events() == eof_entry => MErr::DeadFail,
+                other => other,
+            }),
         }
     }
 
@@ -332,8 +384,8 @@ impl<'a> PortableParser<'a> {
         let hit = self
             .cache
             .get_ca(pos, atom, gen, consume_all)
-            .map(|e| (e.success, e.end_pos));
-        let (success, end) = hit?;
+            .map(|e| (e.success, e.end_pos, e.is_retained_persistent()));
+        let (success, end, definitive) = hit?;
         Some(if success {
             if consume_all && end as usize != self.input.len() {
                 Err(MErr::Fail)
@@ -344,6 +396,10 @@ impl<'a> PortableParser<'a> {
                 self.machine_tail_mark(consume_all, end);
                 Ok(end)
             }
+        } else if definitive {
+            // A retained-persistent failure (rs#988): its derivation
+            // recorded no EOF observation, so the outcome is definitive.
+            Err(MErr::DeadFail)
         } else {
             Err(MErr::Fail)
         })
@@ -556,7 +612,10 @@ impl<'a> PortableParser<'a> {
                                     start: pos,
                                     consume_all,
                                     eof_entry,
-                                    kind: FrameKind::Alt { idx: 0 },
+                                    kind: FrameKind::Alt {
+                                        idx: 0,
+                                        dead_from: atoms.len() as u16,
+                                    },
                                 });
                                 state = Step::Call {
                                     atom: atoms[0] as u16,
@@ -783,7 +842,7 @@ impl<'a> PortableParser<'a> {
                                 ));
                             }
                         },
-                        FrameKind::Alt { idx } => match out {
+                        FrameKind::Alt { idx, dead_from } => match out {
                             Ok(_) => {
                                 state = Step::Ret(self.machine_finish(
                                     atom,
@@ -804,21 +863,64 @@ impl<'a> PortableParser<'a> {
                                     &AstNode::Nil,
                                 ));
                             }
-                            Err(_) => {
+                            Err(branch) => {
                                 // The branch failed (or was swallowed): try
                                 // the next alternative at the same start.
-                                let next = idx as usize + 1;
-                                let next_atom = match grammar.get_atom(atom as usize) {
-                                    Some(Atom::Alternative { atoms }) => atoms.get(next).copied(),
+                                let atoms = match grammar.get_atom(atom as usize) {
+                                    Some(Atom::Alternative { atoms }) => atoms,
                                     _ => unreachable!("an Alt frame holds an Alternative atom"),
                                 };
+                                let next = idx as usize + 1;
+                                // rs#1079: a definitively failed branch
+                                // extends the verified-dead suffix by one.
+                                let mut dead_from = dead_from;
+                                if matches!(branch, MErr::DeadFail) && next as u16 >= dead_from {
+                                    dead_from = idx;
+                                    mirror_dead_from(
+                                        &mut snap_buf,
+                                        stack.len(),
+                                        atom,
+                                        start,
+                                        dead_from,
+                                    );
+                                }
+                                if next as u16 >= dead_from {
+                                    // The verified-definitive alternative
+                                    // tail skip (rs#1079): every remaining
+                                    // branch fails on the bytes below the
+                                    // input end, so the alternative fails
+                                    // without dispatching them. A
+                                    // definitive failure writes nothing its
+                                    // dispatch could have written (no memo
+                                    // entry a hit would repeat, no probe
+                                    // observation — every EOF observation
+                                    // bumps `eof_events`, and every
+                                    // completion mark follows one), so the
+                                    // skip is invisible to the wire.
+                                    if next < atoms.len() {
+                                        frontier.tail_skips += 1;
+                                    }
+                                    state = Step::Ret(self.machine_finish(
+                                        atom,
+                                        start,
+                                        consume_all,
+                                        eof_entry,
+                                        Err(MErr::Fail),
+                                        &AstNode::Nil,
+                                    ));
+                                    continue;
+                                }
+                                let next_atom = atoms.get(next).copied();
                                 if let Some(child) = next_atom {
                                     stack.push(Frame {
                                         atom,
                                         start,
                                         consume_all,
                                         eof_entry,
-                                        kind: FrameKind::Alt { idx: next as u16 },
+                                        kind: FrameKind::Alt {
+                                            idx: next as u16,
+                                            dead_from,
+                                        },
                                     });
                                     state = Step::Call {
                                         atom: child as u16,
@@ -936,7 +1038,7 @@ impl<'a> PortableParser<'a> {
                     })
                 }
             }
-            Err(MErr::Fail) => Err(ParseError::Failed { position: 0 }),
+            Err(MErr::Fail | MErr::DeadFail) => Err(ParseError::Failed { position: 0 }),
             Err(MErr::Error(e)) => {
                 if matches!(e, ParseError::RecursionLimitExceeded { .. }) {
                     self.cache.clear();

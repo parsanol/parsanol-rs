@@ -155,7 +155,7 @@ enum NegScanTerm {
 /// Selected failed-subtree diagnostics for opt-in Parslet execution.
 /// Successful applications discard their speculative child failures.
 #[derive(Clone, Default)]
-struct LegacyFailure {
+pub(crate) struct LegacyFailure {
     position: usize,
     present: bool,
     labels: std::sync::Arc<Vec<String>>,
@@ -185,9 +185,15 @@ impl LegacyFailure {
 /// four empty Arcs were four malloc/free pairs each. Cloning one
 /// process-wide empty Arc is a refcount bump; the failure paths still
 /// replace it with a fresh Arc when a label is actually recorded.
+/// The shared empty label/rank sentinels: every construction starts
+/// from them (a clone is one refcount bump), and the constrained-decoding
+/// session moves them in and out of its per-step parsers instead
+/// (`SessionTables`, rs#1079).
+static EMPTY_LABELS: std::sync::OnceLock<std::sync::Arc<Vec<String>>> = std::sync::OnceLock::new();
+static EMPTY_RANKS: std::sync::OnceLock<std::sync::Arc<LabelRanks>> = std::sync::OnceLock::new();
+
 fn empty_labels_arc() -> std::sync::Arc<Vec<String>> {
-    static EMPTY: std::sync::OnceLock<std::sync::Arc<Vec<String>>> = std::sync::OnceLock::new();
-    EMPTY
+    EMPTY_LABELS
         .get_or_init(|| std::sync::Arc::new(Vec::new()))
         .clone()
 }
@@ -196,8 +202,7 @@ fn empty_labels_arc() -> std::sync::Arc<Vec<String>> {
 type LabelRanks = Vec<(usize, Vec<String>)>;
 
 fn empty_ranks_arc() -> std::sync::Arc<LabelRanks> {
-    static EMPTY: std::sync::OnceLock<std::sync::Arc<LabelRanks>> = std::sync::OnceLock::new();
-    EMPTY
+    EMPTY_RANKS
         .get_or_init(|| std::sync::Arc::new(Vec::new()))
         .clone()
 }
@@ -472,6 +477,62 @@ pub(crate) struct SessionTables {
     /// The per-atom dispatch policy (the OR of the [`PROBE_*`] flags): one
     /// byte replaces the five per-atom table probes on the dispatch path.
     pub probe_policy: std::sync::Arc<Vec<u8>>,
+    /// The grammar's per-atom analysis, and the diagnostics sentinels a
+    /// construction defaults to (rs#1079): the session owns them and
+    /// MOVES them into each per-step parser (`into_session_parts` hands
+    /// them back), so a step pays no refcount traffic for tables that
+    /// never change within a session.
+    pub dynamic_dependent: std::sync::Arc<Vec<bool>>,
+    pub terminal_direct: std::sync::Arc<Vec<bool>>,
+    pub state_write_dependent: std::sync::Arc<Vec<bool>>,
+    pub capture_write_dependent: std::sync::Arc<Vec<bool>>,
+    pub named_atoms: std::sync::Arc<std::collections::HashMap<String, usize>>,
+    pub expected_labels: std::sync::Arc<Vec<String>>,
+    pub ranked_failures: std::sync::Arc<Vec<(usize, Vec<String>)>>,
+    pub empty_legacy_failure: LegacyFailure,
+}
+
+impl SessionTables {
+    /// The tables a plain (non-session) construction would have built:
+    /// the grammar's analysis, cloned once, and the empty diagnostics
+    /// sentinels. The session oracle calls this once at open time.
+    pub(crate) fn from_analysis(analysis: &std::sync::Arc<ParserAnalysis>) -> Self {
+        Self {
+            string_span_rules: StringShapeMemo::default(),
+            probe_fixed: std::sync::Arc::new(Vec::new()),
+            probe_alias: std::sync::Arc::new(Vec::new()),
+            probe_policy: std::sync::Arc::new(Vec::new()),
+            dynamic_dependent: std::sync::Arc::clone(&analysis.dynamic_dependent),
+            terminal_direct: std::sync::Arc::clone(&analysis.terminal_direct),
+            state_write_dependent: std::sync::Arc::clone(&analysis.state_write_dependent),
+            capture_write_dependent: std::sync::Arc::clone(&analysis.capture_write_dependent),
+            named_atoms: std::sync::Arc::clone(&analysis.named_atoms),
+            expected_labels: empty_labels_arc(),
+            ranked_failures: empty_ranks_arc(),
+            empty_legacy_failure: empty_legacy_failure(),
+        }
+    }
+
+    /// Restore the diagnostics sentinels after a parse (rs#1079): a
+    /// derivation that materialized a failure surface replaced them, and
+    /// the session keeps only the shared empties (a materialized surface
+    /// is dropped here, exactly where the per-step parser's drop used to
+    /// drop it).
+    pub(crate) fn reset_diagnostics(&mut self) {
+        let empty_labels = EMPTY_LABELS.get_or_init(|| std::sync::Arc::new(Vec::new()));
+        if !std::sync::Arc::ptr_eq(&self.expected_labels, empty_labels) {
+            self.expected_labels = std::sync::Arc::clone(empty_labels);
+        }
+        let empty_ranks = EMPTY_RANKS.get_or_init(|| std::sync::Arc::new(Vec::new()));
+        if !std::sync::Arc::ptr_eq(&self.ranked_failures, empty_ranks) {
+            self.ranked_failures = std::sync::Arc::clone(empty_ranks);
+        }
+        if !std::sync::Arc::ptr_eq(&self.empty_legacy_failure.labels, empty_labels)
+            || !std::sync::Arc::ptr_eq(&self.empty_legacy_failure.ranks, empty_ranks)
+        {
+            self.empty_legacy_failure = empty_legacy_failure();
+        }
+    }
 }
 
 /// The atom is a `terminal_direct` terminal (a literal, or a regex with a
@@ -1161,7 +1222,6 @@ impl<'a> PortableParser<'a> {
         input: &'a str,
         arena: &'a mut AstArena,
         cache: DenseCache,
-        analysis: &std::sync::Arc<ParserAnalysis>,
         facts: GrammarFacts,
         tables: SessionTables,
     ) -> Self {
@@ -1172,10 +1232,51 @@ impl<'a> PortableParser<'a> {
             cache,
             None,
             true,
-            Some(analysis),
+            None,
             Some(facts),
             Some(tables),
         )
+    }
+
+    /// Hand back what a session-step parser borrowed from its session
+    /// (rs#1079): the memo cache and the per-step tables, MOVED out (no
+    /// refcount traffic, no deallocation) so the next step's construction
+    /// moves them in again.
+    pub(crate) fn into_session_parts(self) -> (DenseCache, SessionTables) {
+        // A plain move out of the consumed parser: every table lands in
+        // the session's hands untouched (no `mem::take`, which would
+        // build a fresh default per field — nine allocations a step).
+        let Self {
+            cache,
+            string_span_rules,
+            probe_fixed,
+            probe_alias,
+            probe_policy,
+            dynamic_dependent,
+            terminal_direct,
+            state_write_dependent,
+            capture_write_dependent,
+            named_atoms,
+            expected_labels,
+            ranked_failures,
+            empty_legacy_failure,
+            ..
+        } = self;
+        let tables = SessionTables {
+            string_span_rules,
+            probe_fixed: probe_fixed.expect("a session-step parser carries the probe tables"),
+            probe_alias: probe_alias.expect("a session-step parser carries the probe tables"),
+            probe_policy: probe_policy.expect("a session-step parser carries the probe tables"),
+            dynamic_dependent,
+            terminal_direct,
+            state_write_dependent,
+            capture_write_dependent,
+            named_atoms,
+            expected_labels,
+            ranked_failures,
+            empty_legacy_failure,
+        };
+        (cache, tables)
     }
 
     /// Create a parser that reads precomputed analyses instead of
@@ -1241,14 +1342,6 @@ impl<'a> PortableParser<'a> {
         facts: Option<GrammarFacts>,
         tables: Option<SessionTables>,
     ) -> Self {
-        let owned;
-        let analysis = match analysis {
-            Some(shared) => shared.as_ref(),
-            None => {
-                owned = ParserAnalysis::compute(grammar);
-                &owned
-            }
-        };
         let governor = ResourceGovernor::new()
             .with_max_input_size(DEFAULT_MAX_INPUT_SIZE)
             .with_max_recursion_depth(DEFAULT_MAX_RECURSION_DEPTH);
@@ -1279,15 +1372,60 @@ impl<'a> PortableParser<'a> {
         let deferrable = !snapshots_in_live && defer_safe;
 
         // The session's ready-made tables (rs#1079): a construction with
-        // them builds no throwaway defaults.
-        let (string_span_rules, probe_fixed, probe_alias, probe_policy) = match tables {
+        // them builds no throwaway defaults and moves the session's own
+        // `Arc`s in instead of cloning them per field.
+        let (
+            string_span_rules,
+            probe_fixed,
+            probe_alias,
+            probe_policy,
+            dynamic_dependent,
+            terminal_direct,
+            state_write_dependent,
+            capture_write_dependent,
+            named_atoms,
+            expected_labels,
+            ranked_failures,
+            empty_legacy_failure,
+        ) = match tables {
             Some(t) => (
                 t.string_span_rules,
                 Some(t.probe_fixed),
                 Some(t.probe_alias),
                 Some(t.probe_policy),
+                t.dynamic_dependent,
+                t.terminal_direct,
+                t.state_write_dependent,
+                t.capture_write_dependent,
+                t.named_atoms,
+                t.expected_labels,
+                t.ranked_failures,
+                t.empty_legacy_failure,
             ),
-            None => (StringShapeMemo::default(), None, None, None),
+            None => {
+                let owned;
+                let analysis = match analysis {
+                    Some(shared) => shared.as_ref(),
+                    None => {
+                        owned = ParserAnalysis::compute(grammar);
+                        &owned
+                    }
+                };
+                (
+                    StringShapeMemo::default(),
+                    None,
+                    None,
+                    None,
+                    std::sync::Arc::clone(&analysis.dynamic_dependent),
+                    std::sync::Arc::clone(&analysis.terminal_direct),
+                    std::sync::Arc::clone(&analysis.state_write_dependent),
+                    std::sync::Arc::clone(&analysis.capture_write_dependent),
+                    std::sync::Arc::clone(&analysis.named_atoms),
+                    empty_labels_arc(),
+                    empty_ranks_arc(),
+                    empty_legacy_failure(),
+                )
+            }
         };
 
         Self {
@@ -1301,8 +1439,8 @@ impl<'a> PortableParser<'a> {
             value_free: false,
             collect_partial: false,
             partial_stash: None,
-            ranked_failures: empty_ranks_arc(),
-            empty_legacy_failure: empty_legacy_failure(),
+            ranked_failures,
+            empty_legacy_failure,
             label_buf: String::new(),
             pending_failure: pending::PendingFailure::default(),
             rule_names: None,
@@ -1310,7 +1448,7 @@ impl<'a> PortableParser<'a> {
             deepest_rule_path: Vec::new(),
             reporter_rule_path: Vec::new(),
             has_failure: false,
-            expected_labels: empty_labels_arc(),
+            expected_labels,
             expected_label_hashes: None,
             arena,
             cache,
@@ -1354,11 +1492,11 @@ impl<'a> PortableParser<'a> {
             call_depth_limit_hit: false,
             stack_dispatch: StackDispatch::Auto,
             host_callback_free,
-            dynamic_dependent: analysis.dynamic_dependent.clone(),
-            terminal_direct: analysis.terminal_direct.clone(),
-            state_write_dependent: analysis.state_write_dependent.clone(),
-            capture_write_dependent: analysis.capture_write_dependent.clone(),
-            named_atoms: analysis.named_atoms.clone(),
+            dynamic_dependent,
+            terminal_direct,
+            state_write_dependent,
+            capture_write_dependent,
+            named_atoms,
             probe_fixed,
             probe_alias,
             probe_policy,
@@ -3557,10 +3695,20 @@ impl<'a> PortableParser<'a> {
         }
     }
 
-    pub(crate) fn set_probe_state(&mut self, state: ProbeState) {
+    /// Install the probe state in a caller-owned box (rs#1079): the
+    /// constrained-decoding session keeps one `Box<ProbeState>` alive
+    /// across its steps (`take_probe_state_boxed` hands it back), so a
+    /// step pays neither the allocation nor the free.
+    pub(crate) fn set_probe_state_boxed(&mut self, state: Box<ProbeState>) {
         self.track_max_end = true;
         self.defer_labels = false;
-        self.probe = Some(Box::new(state));
+        self.probe = Some(state);
+    }
+
+    /// Take the probe state back in its box (rs#1079): the session
+    /// reuses the allocation on its next step.
+    pub(crate) fn take_probe_state_boxed(&mut self) -> Option<Box<ProbeState>> {
+        self.probe.take()
     }
 
     /// Session/probe parsers keep their callers' retained memo entries
@@ -3595,10 +3743,6 @@ impl<'a> PortableParser<'a> {
         } else {
             self.capture_state.try_push_scope()
         }
-    }
-
-    pub(crate) fn take_probe_state(&mut self) -> Option<ProbeState> {
-        self.probe.take().map(|b| *b)
     }
 
     /// The furthest position any successful atom match ended (valid
