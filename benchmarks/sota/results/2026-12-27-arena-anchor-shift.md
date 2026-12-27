@@ -31,13 +31,17 @@ and the ordered `(cutoff, delta)` list resolves them on read.
   accessors (`get_array`, `get_hash_items`, `get_hash_pairs_indexed`,
   `array_block_nodes`, `leaf_offset`, `leaf_span_at`) resolve; the
   borrowing ones (`array_item`, `array_iter`, `hash_values`,
-  `hash_item`) are **deprecated** (they hand out the pool's raw node)
-  and replaced with additive owned resolving counterparts
+  `hash_item`) hand out the pool's raw node — their docs now say so
+  — and each has an additive owned resolving counterpart
   (`array_item_at`, `array_iter_at`, `hash_values_at`, `hash_item_at`).
   All 43 in-crate call sites moved to the resolving forms — including
   the splice's graft sources and the leaf table's seed, which re-store
   what they read and so must read absolute offsets. No public API was
-  removed.
+  removed. The raw accessors carry no `#[deprecated]` attribute: the
+  repository's semver gate (`cargo-semver-checks`, the
+  `type_method_marked_deprecated` lint) reads a new deprecation on an
+  existing public method as a minor-version change, and this is a patch
+  train; the attribute is the owner's call for the next minor.
 - **Scope.** Plain parses pay one branch per store (`pending_shifts`
   empty) and one compare per leaf read (`pending_min == u32::MAX`).
   Only the incremental session's output arena ever carries a shift.

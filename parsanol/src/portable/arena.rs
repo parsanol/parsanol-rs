@@ -315,10 +315,9 @@ impl AstArena {
     ///
     /// Only entries at or above the smallest cutoff can move, so the
     /// walk is the suffix the eager pass always walked, and the shifts
-    /// compose into one delta table first
-    /// ([`composed_shift_pieces`]): the walk then pays one lookup and
-    /// one add per leaf — the eager pass's own cost — instead of the
-    /// whole pending list. An offset the composition lands below its
+    /// compose into one delta table first (`composed_shift_pieces`): the
+    /// walk then pays one lookup and one add per leaf — the eager pass's
+    /// own cost — instead of the whole pending list. An offset the composition lands below its
     /// predecessor's (a deletion) drops the sorted-order claim exactly
     /// as the eager pass did.
     pub fn materialize_shifts(&mut self) {
@@ -1348,14 +1347,14 @@ impl AstArena {
     }
 
     /// One array item, leaf offsets resolved — the owned counterpart of
-    /// the deprecated raw `array_item`.
+    /// the raw `array_item`.
     #[inline]
     pub fn array_item_at(&self, start: usize, index: usize) -> AstNode {
         self.resolve_node(&self.array_pool[start + index].value)
     }
 
     /// An array node's items in order, leaf offsets resolved — the
-    /// owned counterpart of the deprecated raw `array_iter`.
+    /// owned counterpart of the raw `array_iter`.
     #[inline]
     pub fn array_iter_at(
         &self,
@@ -1368,7 +1367,7 @@ impl AstArena {
     }
 
     /// A hash node's values in order, leaf offsets resolved — the owned
-    /// counterpart of the deprecated raw `hash_values`.
+    /// counterpart of the raw `hash_values`.
     #[inline]
     pub fn hash_values_at(
         &self,
@@ -1381,8 +1380,7 @@ impl AstArena {
     }
 
     /// One hash pair as `(key text, value)`, the value's leaf offset
-    /// resolved — the owned counterpart of the deprecated raw
-    /// `hash_item`.
+    /// resolved — the owned counterpart of the raw `hash_item`.
     #[inline]
     pub fn hash_item_at(&self, pool_index: usize, index: usize) -> (&str, AstNode) {
         let entry = &self.hash_pool[pool_index + index];
@@ -1398,10 +1396,11 @@ impl AstArena {
     /// owned containers (the parslet-shaped value trees), this skips one
     /// heap allocation and one AstNode clone per node visited.
     ///
-    /// Deprecated: the node is the pool's raw entry, so a leaf's offset
-    /// is in the frame of the last shift materialization — NOT the
-    /// current input. Use [`Self::array_item_at`].
-    #[deprecated(note = "raw pool node: leaf offsets are unresolved; use array_item_at (rs#1080)")]
+    /// The node is the pool's RAW entry: a leaf's `offset` is in the
+    /// frame of the last shift materialization, not the current input
+    /// (rs#1080). A caller that reads an offset wants
+    /// [`Self::array_item_at`]; this stays for a caller that navigates
+    /// containers only (their handles carry no offset).
     #[inline]
     pub fn array_item(&self, start: usize, index: usize) -> &AstNode {
         &self.array_pool[start + index].value
@@ -1411,8 +1410,9 @@ impl AstArena {
     /// iterator: no temporary Vec, no per-node clone) — the
     /// per-keystroke tree walks of the incremental session.
     ///
-    /// Deprecated: raw pool nodes, see [`Self::array_iter_at`].
-    #[deprecated(note = "raw pool nodes: leaf offsets are unresolved; use array_iter_at (rs#1080)")]
+    /// RAW pool nodes: a leaf's `offset` is unresolved (rs#1080) — walk
+    /// with [`Self::array_iter_at`] unless the walk reads containers
+    /// only.
     #[inline]
     pub fn array_iter(
         &self,
@@ -1425,10 +1425,9 @@ impl AstArena {
     /// Borrow a hash node's values in order (`get_hash_items` without
     /// the per-key String and the temporary Vec).
     ///
-    /// Deprecated: raw pool nodes, see [`Self::hash_values_at`].
-    #[deprecated(
-        note = "raw pool nodes: leaf offsets are unresolved; use hash_values_at (rs#1080)"
-    )]
+    /// RAW pool nodes: a leaf's `offset` is unresolved (rs#1080) — read
+    /// with [`Self::hash_values_at`] unless the values are containers
+    /// only.
     #[inline]
     pub fn hash_values(
         &self,
@@ -1445,8 +1444,8 @@ impl AstArena {
     /// the per-key String). The key text lives in the interned string
     /// pool; callers that need an owned key pay one `to_string`.
     ///
-    /// Deprecated: raw pool nodes, see [`Self::hash_item_at`].
-    #[deprecated(note = "raw pool nodes: leaf offsets are unresolved; use hash_item_at (rs#1080)")]
+    /// RAW pool node: a leaf's `offset` is unresolved (rs#1080) — use
+    /// [`Self::hash_item_at`] unless only the key is wanted.
     #[inline]
     pub fn hash_item(&self, pool_index: usize, index: usize) -> (&str, &AstNode) {
         let entry = &self.hash_pool[pool_index + index];
@@ -2498,7 +2497,6 @@ mod tests {
         arena.prime_leaf_pos();
         arena.shift_input_refs(20, 3);
         assert_eq!(arena.pending_shift_count(), 1, "the shift is a push");
-        #[allow(deprecated)]
         let raw = arena.array_item(start as usize, 2).clone();
         assert!(
             matches!(raw, AstNode::InputRef { offset: 20, .. }),

@@ -199,7 +199,8 @@ the step: `shift_input_refs` is a PUSH onto an ordered `(cutoff, delta)`
 list and the pool offsets resolve through the accessors
 (`get_array`/`get_hash_items` and the additive `array_item_at`/
 `array_iter_at`/`hash_values_at`/`hash_item_at`; the raw borrowing
-accessors are deprecated), with the O(moved leaves) pass running once
+accessors hand out unresolved pool nodes and are documented so), with
+the O(moved leaves) pass running once
 per eight shifts or before any store brings in a fresh node. Interleaved
 process-CPU A/B (3 rotated legs/doc, identity 0 in all 12 runs, 2,400
 steps): doc0 cpu p50 **12.0 → 10.0 µs** (−17%), doc3 **67 → 30 µs**
