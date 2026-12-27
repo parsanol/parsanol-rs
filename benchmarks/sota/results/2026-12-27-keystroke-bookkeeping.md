@@ -165,7 +165,7 @@ one-run-per-arm pass over doc1/doc2 (400 steps per arm) also reads 0.
 | 3 | base | 31 | 565 | 25.488 ms | 31.33 | 629 ms |
 | 3 | new | 20 | 424 | 25.557 ms | 20.58 | 249 ms |
 | **med** | **base** | **31.0** | **527** | **26.403 ms** | **31.71** | **629 ms** |
-| **med** | **new** | **23.0** | **464** | **25.557 ms** | **28.21** | **307 ms** |
+| **med** | **new** | **23.0** | **464** | **25.703 ms** | **28.21** | **307 ms** |
 
 ### Result summary (medians)
 
@@ -176,7 +176,7 @@ one-run-per-arm pass over doc1/doc2 (400 steps per arm) also reads 0.
 | doc0 | all-step cpu sum | 5.33 ms | 4.91 ms | **−7.8%** |
 | doc3 | cpu p50 / wall p50 | 31.0 / 31.71 µs | **23.0** / 28.21 µs | **−26%** / −11% |
 | doc3 | cpu p95 | 527 µs | 464 µs | **−12%** |
-| doc3 | all-step cpu sum | 26.40 ms | 25.56 ms | −3.2% |
+| doc3 | all-step cpu sum | 26.40 ms | 25.70 ms | −2.7% |
 | doc0 | walk p50 | 1.207 ms | 1.392 ms | legs 1.17–1.42 both arms: noise |
 | doc3 | walk p50 | 629 ms | 307 ms | legs 200–800 ms both arms: noise |
 
@@ -217,10 +217,12 @@ evicted it — the work per phase is already a handful of loads.
 - `cargo fmt --all -- --check`: green.
 - `identity_failures 0` in the 12 A/B runs (2,400 steps) and the
   doc1/doc2 one-run-per-arm pass (800 steps); fastpath 200/200.
-- clippy (default / no-default-features / logging / wasm) and
-  `cargo check --no-default-features --features wasm`: see the PR
-  description (the local stable-1.98 runs were still compiling when
-  this receipt was committed; CI's clippy runs rustc 1.101).
+- clippy (local stable rustc 1.98; CI's clippy runs 1.101):
+  `cargo clippy --all-targets -- -D warnings` clean;
+  `--no-default-features`: clean;
+  `--no-default-features --features logging`: clean;
+  `--no-default-features --features wasm`: clean;
+  `cargo check --no-default-features --features wasm`: green.
 - Public API: no public item added, removed or changed (all additions
   are private or `pub(crate)`); no new dependencies.
 

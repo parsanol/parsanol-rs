@@ -278,7 +278,7 @@ Interleaved process-CPU A/B (3 rotated legs/doc, identity 0 in all 12
 runs, 2,400 steps, plus doc1/doc2 at identity 0): doc0 cpu p50 **13.0 →
 13.0 µs** (flat on the 1 µs-quantized read; p95 92 → 80, all-step sum
 5.33 → 4.91 ms, wall p50 14.17 → 12.83), doc3 **31.0 → 23.0 µs**
-(−26%; p95 527 → 464; sum −3.2%). The doc0 ≤ 6 µs / doc3 ≤ 20 µs box
+(−26%; p95 527 → 464; sum −2.7%). The doc0 ≤ 6 µs / doc3 ≤ 20 µs box
 is **not met**: the doc3 cpu p50 moved −26% but stays above 20 on the
 loaded A/B host, and the doc0 median step is a cache-cold ledger (a
 dozen 0.1–1.5 µs phases) that ledger edits no longer move measurably.
