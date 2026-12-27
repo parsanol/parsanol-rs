@@ -1666,9 +1666,7 @@ impl SessionOracle {
                         }
                     }
                 }
-                for w in &mut self.root_seen {
-                    *w = 0;
-                }
+                self.root_seen.fill(0);
             }
             RootFilter::MustContain(q) => {
                 let (in_contains, start, end) = if q < 128 {
