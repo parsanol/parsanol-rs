@@ -1212,13 +1212,15 @@ impl DenseCache {
             kill_to_end,
         } = edit;
         if let Some(frame) = &self.frame {
-            if frame.touches(cutoff, end_old) || frame.at_budget(self.entries.len()) {
+            let touches = frame.touches(cutoff, end_old);
+            let at_budget = frame.at_budget(self.entries.len());
+            if touches || at_budget {
                 if frame_diag() {
                     eprintln!(
                         "FRAME compact before edit cutoff {cutoff} end_old {end_old} delta {delta}: edits {} touches {} budget {} entries {}",
                         frame.edits(),
-                        frame.touches(cutoff, end_old),
-                        frame.at_budget(self.entries.len()),
+                        touches,
+                        at_budget,
                         self.entries.len()
                     );
                 }

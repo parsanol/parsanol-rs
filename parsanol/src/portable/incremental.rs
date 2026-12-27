@@ -2147,11 +2147,14 @@ impl<'a> IncrementalParser<'a> {
     ///    slice (a quarter of the entries by default, >= 2k; the
     ///    `PARG_FRAME_SLICE_DIV` lever changes the divisor).
     /// 2. When the frame's queued edits (registered + still deferred)
-    ///    reach the drain watermark, up to two deferred edits are
-    ///    registered into the frame in exact edit order per fast-path
-    ///    step, so the frame's budget is reached on a fast-path step and
-    ///    never inside the next consulting step's drain. Below the
-    ///    watermark the log stays deferred (the fast path's own win).
+    ///    reach the drain watermark, one deferred edit is registered
+    ///    into the frame in exact edit order per fast-path step, so the
+    ///    frame's budget is reached on a fast-path step and never inside
+    ///    the next consulting step's drain (rs#1099: one per step, not
+    ///    two per alternating step -- every edit registers exactly once,
+    ///    so the total is the same and the per-step cost is uniform
+    ///    instead of a double registration on half the trace). Below
+    ///    the watermark the log stays deferred (the fast path's own win).
     /// 3. If the frame is at budget (the last registration filled it),
     ///    its compaction starts and takes the first slice here.
     ///
@@ -2170,7 +2173,7 @@ impl<'a> IncrementalParser<'a> {
                     .unwrap_or(4)
             })
         }
-        const FRAME_DRAIN_RATE: usize = 2;
+        const FRAME_DRAIN_RATE: usize = 1;
         const FRAME_DRAIN_WATERMARK: usize = 24;
         let slice = |n: usize| (n / slice_div()).max(2048);
         self.cache.advance_frame_compaction(slice(self.cache.len()));

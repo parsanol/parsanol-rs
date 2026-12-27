@@ -106,27 +106,34 @@ impl StringSpanSpec {
             return Err(start);
         }
         let mut pos = start + len;
+        // The ASCII fast path's invariants, hoisted out of the loop
+        // (the per-byte re-test of the quote's and the escape's width
+        // was a share of the fast path's re-lex, rs#1099): valid while
+        // quote and escape are themselves ASCII -- the detector routes
+        // the general decode path below otherwise.
+        let escape = self.escape.as_ref();
+        let ascii_path = self.quote < 0x80 && escape.is_none_or(|e| e.byte < 0x80);
+        let quote = self.quote;
+        let esc_byte = escape.filter(|_| ascii_path).map(|e| e.byte as u8);
+        let interior = self.interior.as_slice();
         loop {
             let b = match input.get(pos) {
                 Some(&b) => b,
                 None => return Err(pos),
             };
-            // ASCII fast path: quote/escape membership on the raw
-            // byte, the interior check without a decode. Valid while
-            // quote and escape are themselves ASCII — the detector
-            // routes the general decode path below otherwise.
-            if b < 0x80 && self.quote < 0x80 && self.escape.as_ref().is_none_or(|e| e.byte < 0x80) {
+            if b < 0x80 && ascii_path {
                 let cp = u32::from(b);
-                if cp == self.quote {
+                if cp == quote {
                     return Ok(pos + 1);
                 }
-                if let Some(esc) = &self.escape {
-                    if cp == esc.byte {
-                        pos = self.scan_escape(input, pos + 1, esc)?;
-                        continue;
-                    }
+                if esc_byte.is_some_and(|e| b == e) {
+                    let Some(esc) = escape else {
+                        return Err(pos);
+                    };
+                    pos = self.scan_escape(input, pos + 1, esc)?;
+                    continue;
                 }
-                if in_ranges(cp, &self.interior) {
+                if in_ranges(cp, interior) {
                     pos += 1;
                     continue;
                 }
@@ -136,7 +143,7 @@ impl StringSpanSpec {
             if cp == self.quote {
                 return Ok(pos + len);
             }
-            if let Some(esc) = &self.escape {
+            if let Some(esc) = escape {
                 if cp == esc.byte {
                     pos = self.scan_escape(input, pos + len, esc)?;
                     continue;

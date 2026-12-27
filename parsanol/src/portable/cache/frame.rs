@@ -61,35 +61,58 @@ impl PieceShift {
     /// three allocations (and three frees of the axis it replaced) per
     /// axis per keystroke — on the fast path every one of them is a cold
     /// allocator round trip and a cold block the step then reads.
+    ///
+    /// The fill walks the BUCKET spans between breakpoints: a bucket
+    /// that holds no breakpoint has a constant base and an empty split
+    /// range, so a whole stretch of such buckets is one slice fill
+    /// (rs#1099: doc3's 152 KB axis is 595 buckets against ~65-97
+    /// breakpoints; the per-bucket loop was 1.3 us per axis, 2.6 us per
+    /// registration).
     fn refill(&mut self, points: &[(u32, i32)], axis_len: u32) {
         let n = Self::buckets(axis_len).max(2);
-        self.base.clear();
-        self.off.clear();
+        self.base.resize(n, 0);
+        self.off.resize(n + 1, 0);
         self.splits.clear();
-        self.base.reserve(n);
-        self.off.reserve(n + 1);
         self.splits.reserve(points.len());
         // The value holding at a bucket's start is the last breakpoint
         // at or before it — carried across buckets that hold none.
         let mut current = 0i32;
         let mut pi = 0usize;
-        for b in 0..n {
+        let mut b = 0usize;
+        while b < n {
             let start = (b as u32) * BUCKET;
             while pi < points.len() && points[pi].0 <= start {
                 current = points[pi].1;
                 pi += 1;
             }
-            self.base.push(current);
-            self.off.push(self.splits.len() as u32);
-            let mut prev = current;
-            while pi < points.len() && points[pi].0 < start + BUCKET {
-                self.splits.push((points[pi].0, points[pi].1 - prev));
-                prev = points[pi].1;
-                pi += 1;
+            if pi < points.len() && points[pi].0 < start + BUCKET {
+                // This bucket holds breakpoints: one entry plus its
+                // splits (the old per-bucket body).
+                self.base[b] = current;
+                self.off[b] = self.splits.len() as u32;
+                let mut prev = current;
+                while pi < points.len() && points[pi].0 < start + BUCKET {
+                    self.splits.push((points[pi].0, points[pi].1 - prev));
+                    prev = points[pi].1;
+                    pi += 1;
+                }
+                current = prev;
+                b += 1;
+            } else {
+                // A stretch of buckets with no breakpoint: constant base
+                // until the bucket that holds the next breakpoint (or
+                // the end), one fill each.
+                let stop = if pi < points.len() {
+                    ((points[pi].0 >> BUCKET_SHIFT) as usize).max(b + 1).min(n)
+                } else {
+                    n
+                };
+                self.base[b..stop].fill(current);
+                self.off[b..stop].fill(self.splits.len() as u32);
+                b = stop;
             }
-            current = prev;
         }
-        self.off.push(self.splits.len() as u32);
+        self.off[n] = self.splits.len() as u32;
     }
 
     #[inline]
@@ -104,6 +127,33 @@ impl PieceShift {
             }
         }
         d
+    }
+}
+
+/// Whether every element of `v` except possibly the last is in
+/// non-decreasing key order: the premise of [`insert_last_sorted_by`].
+#[inline]
+fn prefix_sorted_by<T, K: Ord>(v: &[T], key: impl Fn(&T) -> K) -> bool {
+    let n = v.len();
+    n < 3 || v[..n - 1].windows(2).all(|w| key(&w[0]) <= key(&w[1]))
+}
+
+/// Insert `v.last()` into its place in a sorted prefix `v[..n-1]`,
+/// after every equal key (the order a stable sort of the appended list
+/// gives); one rotation instead of a sort.
+#[inline]
+fn insert_last_sorted_by<T, K: Ord>(v: &mut [T], key: impl Fn(&T) -> K) {
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    let last = key(&v[n - 1]);
+    let mut pos = n - 1;
+    while pos > 0 && key(&v[pos - 1]) > last {
+        pos -= 1;
+    }
+    if pos != n - 1 {
+        v[pos..].rotate_right(1);
     }
 }
 
@@ -226,10 +276,13 @@ pub(super) struct EditFrame {
     root_atom: u16,
     opened_len: usize,
     /// [`Self::rebuild`]'s scratch: the records in the axis's own order,
-    /// and the breakpoints. Refilled per edit, never reallocated once
+    /// the breakpoints, and the insertion breakpoints (each insertion's
+    /// overflow-arena start, which the frame-axis pass generates out of
+    /// order and merges in). Refilled per edit, never reallocated once
     /// grown (the frame is bounded at `FRAME_EDITS` records).
     sorted: Vec<EditRec>,
     points: Vec<(u32, i32)>,
+    ov_points: Vec<(u32, i32)>,
 }
 
 impl EditFrame {
@@ -251,6 +304,7 @@ impl EditFrame {
             opened_len: entries_len,
             sorted: Vec::new(),
             points: Vec::new(),
+            ov_points: Vec::new(),
         }
     }
 
@@ -338,6 +392,12 @@ impl EditFrame {
                 c: cutoff,
                 e_new,
             });
+            // The records stay ordered by their FRAME interval: the
+            // shift below moves `c`/`e_new` only, so the order once
+            // built stands, and the frame-axis layout reads them without
+            // a sort (rs#1099: two `sort_by_key` per axis per
+            // registration were most of a registration's cost).
+            insert_last_sorted_by(&mut self.edits, |r| (r.c_f, r.e_f));
         }
         self.kills.push(Kill {
             c_f,
@@ -376,9 +436,23 @@ impl EditFrame {
         // scratch, refilled per edit: a per-keystroke clone of the
         // records plus two fresh point lists were five of the step's
         // allocations, and both axes then replaced three more each.
+        //
+        // Sorting (rs#1099): the record list is already in FRAME order
+        // (kept there by `register`), so the frame-axis pass sorts
+        // nothing; the current-axis pass orders by (c, e_new, e_f)
+        // through a sorted-check + the cheap last-into-place rotation
+        // (an insertion-only edit preserves the order) and sorts only
+        // when a shift reordered the records; the breakpoints come out
+        // of the ordered records already sorted (a replay of the
+        // pre-rs#1099 `sort_by_key` stays as the safety net).
+        let key_cur = |r: &EditRec| (r.c, r.e_new, r.e_f);
         self.sorted.clear();
         self.sorted.extend_from_slice(&self.edits);
-        self.sorted.sort_by_key(|r| (r.c, r.e_new, r.e_f));
+        if !prefix_sorted_by(&self.sorted, key_cur) {
+            self.sorted.sort_by_key(key_cur);
+        } else {
+            insert_last_sorted_by(&mut self.sorted, key_cur);
+        }
         self.points.clear();
         self.points.reserve(3 * self.sorted.len() + 1);
         self.points.push((0, 0));
@@ -397,16 +471,24 @@ impl EditFrame {
             // The plain area after the region resumes at the old end.
             self.points.push((r.e_new, r.e_f as i32 - r.e_new as i32));
         }
-        self.points.sort_by_key(|p| p.0);
+        if !self.points.is_sorted_by_key(|p| p.0) {
+            self.points.sort_by_key(|p| p.0);
+        }
         let axis_len = (input_len + 1).max(self.high_water);
         self.to_frame.refill(&self.points, axis_len);
 
+        let key_frame = |r: &EditRec| (r.c_f, r.e_f);
         self.sorted.clear();
         self.sorted.extend_from_slice(&self.edits);
-        self.sorted.sort_by_key(|r| (r.c_f, r.e_f));
+        if !prefix_sorted_by(&self.sorted, key_frame) {
+            self.sorted.sort_by_key(key_frame);
+        } else {
+            insert_last_sorted_by(&mut self.sorted, key_frame);
+        }
         self.points.clear();
         self.points.reserve(3 * self.sorted.len() + 1);
         self.points.push((0, 0));
+        self.ov_points.clear();
         for r in &self.sorted {
             let (l_old, l_new) = (r.l_old(), r.l_new());
             // The old interval's live prefix maps into the new span.
@@ -414,13 +496,46 @@ impl EditFrame {
                 self.points.push((r.c_f, r.c as i32 - r.c_f as i32));
             }
             if l_new > l_old {
-                self.points.push((r.ov, (r.c + l_old) as i32 - r.ov as i32));
+                self.ov_points
+                    .push((r.ov, (r.c + l_old) as i32 - r.ov as i32));
             }
             self.points.push((r.e_f, r.e_new as i32 - r.e_f as i32));
         }
-        self.points.sort_by_key(|p| p.0);
+        if !self.points.is_sorted_by_key(|p| p.0) {
+            self.points.sort_by_key(|p| p.0);
+        }
+        if !self.ov_points.is_sorted_by_key(|p| p.0) {
+            self.ov_points.sort_by_key(|p| p.0);
+        }
+        self.merge_ov_points();
         let axis_len = self.high_water + 1;
         self.to_cur.refill(&self.points, axis_len);
+    }
+
+    /// Merge the frame-axis pass's overflow breakpoints (each insertion
+    /// arena's start, past the frame document) into its sorted
+    /// breakpoint list, both sorted, in place from the back. An
+    /// overflow position never equals a frame position, so the merge's
+    /// tie rule is unreachable; a tie would put the overflow point
+    /// after (the later of the two, as generated).
+    fn merge_ov_points(&mut self) {
+        let k = self.ov_points.len();
+        if k == 0 {
+            return;
+        }
+        let n = self.points.len();
+        self.points.resize(n + k, (0, 0));
+        let (mut i, mut j, mut d) = (n, k, n + k);
+        while j > 0 {
+            if i == 0 || self.ov_points[j - 1].0 >= self.points[i - 1].0 {
+                self.points[d - 1] = self.ov_points[j - 1];
+                j -= 1;
+            } else {
+                self.points[d - 1] = self.points[i - 1];
+                i -= 1;
+            }
+            d -= 1;
+        }
     }
 
     /// Current -> frame.
@@ -808,6 +923,147 @@ mod tests {
         assert_eq!(ps.at(599), -2);
         assert_eq!(ps.at(600), 9);
         assert_eq!(ps.at(700), 9);
+    }
+
+    /// The pre-rs#1099 per-bucket fill, kept as the differential
+    /// reference for the span-fill refill: same base / off / splits for
+    /// any breakpoint list and axis length.
+    fn refill_reference(points: &[(u32, i32)], axis_len: u32) -> PieceShift {
+        let n = PieceShift::buckets(axis_len).max(2);
+        let mut out = PieceShift {
+            base: Vec::with_capacity(n),
+            off: Vec::with_capacity(n + 1),
+            splits: Vec::with_capacity(points.len()),
+        };
+        let mut current = 0i32;
+        let mut pi = 0usize;
+        for b in 0..n {
+            let start = (b as u32) * BUCKET;
+            while pi < points.len() && points[pi].0 <= start {
+                current = points[pi].1;
+                pi += 1;
+            }
+            out.base.push(current);
+            out.off.push(out.splits.len() as u32);
+            let mut prev = current;
+            while pi < points.len() && points[pi].0 < start + BUCKET {
+                out.splits.push((points[pi].0, points[pi].1 - prev));
+                prev = points[pi].1;
+                pi += 1;
+            }
+            current = prev;
+        }
+        out.off.push(out.splits.len() as u32);
+        out
+    }
+
+    #[test]
+    fn the_span_fill_refill_equals_the_per_bucket_fill() {
+        // A small xorshift so the spec runs on a fixed random stream.
+        let mut seed: u64 = 0x9E3779B97F4A7C15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..2000 {
+            let axis_len = (next() % 200_000) as u32 + 2;
+            let npts = (next() % 120) as usize;
+            let mut points: Vec<(u32, i32)> = (0..npts)
+                .map(|_| {
+                    (
+                        (next() % (axis_len as u64 + 300)) as u32,
+                        (next() % 1000) as i32 - 500,
+                    )
+                })
+                .collect();
+            points.sort_by_key(|p| p.0);
+            let want = refill_reference(&points, axis_len);
+            let got = PieceShift::build(&points, axis_len);
+            assert_eq!(got.base, want.base, "case {case} base");
+            assert_eq!(got.off, want.off, "case {case} off");
+            assert_eq!(got.splits, want.splits, "case {case} splits");
+            for _ in 0..16 {
+                let p = (next() % (axis_len as u64 + 400)) as u32;
+                assert_eq!(got.at(p), want.at(p), "case {case} at({p})");
+            }
+        }
+    }
+
+    /// `insert_last_sorted_by` over a sorted prefix places the appended
+    /// last element exactly where a stable sort would (after every
+    /// equal key), and the sorted-prefix check agrees with the
+    /// sortedness of the prefix.
+    #[test]
+    fn the_last_into_place_rotation_equals_a_stable_sort() {
+        let mut seed: u64 = 0x2545F4914F6CDD1D;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..2000 {
+            let n = 1 + (next() % 40) as usize;
+            let v: Vec<(u32, u32)> = (0..n)
+                .map(|_| ((next() % 12) as u32, (next() % 5) as u32))
+                .collect();
+            let mut sorted = v.clone();
+            sorted.sort_by_key(|&(a, b)| (a, b));
+            let mut rot = sorted.clone();
+            let key = |t: &(u32, u32)| *t;
+            if prefix_sorted_by(&rot, key) {
+                insert_last_sorted_by(&mut rot, key);
+            } else {
+                rot.sort_by_key(key);
+            }
+            assert_eq!(rot, sorted, "case {case}");
+        }
+    }
+
+    /// An insertion-only session keeps the axes exact: every current
+    /// position round-trips through the frame and back, across
+    /// successive insertions at the same and different points (the
+    /// frame-axis pass's overflow merge and the record order rotation
+    /// exercised).
+    #[test]
+    fn insertion_only_sessions_round_trip_both_axes() {
+        let mut seed: u64 = 0x51ED;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..300 {
+            let len0 = 8 + (next() % 60) as usize;
+            let mut f = EditFrame::new(len0, 0);
+            let mut cur_len = len0;
+            for _ in 0..12 {
+                let cutoff = 1 + (next() % (cur_len - 1) as u64) as u32;
+                if f.touches(cutoff, cutoff) {
+                    continue;
+                }
+                let delta = 1 + (next() % 3) as usize;
+                if !f.register(
+                    frame_edit(cutoff, cutoff, delta as i64, cur_len + delta, true, false),
+                    0,
+                    0,
+                ) {
+                    continue;
+                }
+                cur_len += delta;
+                for p in 0..cur_len as u32 {
+                    let q = f.to_frame(p);
+                    assert_eq!(f.to_cur(q), p, "case {case}: round trip of current {p}");
+                }
+                for q in 0..=(len0 as u32) {
+                    let p = f.to_cur(q);
+                    assert_eq!(f.to_frame(p), q, "case {case}: round trip of frame {q}");
+                }
+            }
+        }
     }
 
     #[test]
