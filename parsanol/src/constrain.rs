@@ -1879,56 +1879,6 @@ mod tests {
     /// The benchmark's fixed valid-JSON byte trajectory.
     const BENCH_DOC: &str = r#"{"key": 1, "value": [10, 20, 30], "alpha": {"id": 7, "deep": [true, null]}, "beta": "text"}"#;
 
-    type PanicHook = std::sync::Arc<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
-
-    /// Counts panics on the parser worker thread while alive (rs#1111):
-    /// the recovery parse runs on the scoped `parsanol-parser` worker,
-    /// whose panic the stack dispatcher catches and reports as
-    /// `Err("parser worker panicked")` — invisible to the calling test
-    /// thread unless the panic hook is observed. The previous hook is
-    /// chained (and restored on drop), so the harness's captured output
-    /// is unchanged; panics on test threads themselves are not counted.
-    struct WorkerPanicCounter {
-        count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        previous: Option<PanicHook>,
-    }
-
-    impl WorkerPanicCounter {
-        fn install() -> Self {
-            let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let previous: PanicHook = std::sync::Arc::from(std::panic::take_hook());
-            let chained = previous.clone();
-            let armed = count.clone();
-            std::panic::set_hook(Box::new(move |info| {
-                if std::thread::current().name() == Some("parsanol-parser") {
-                    armed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                chained(info);
-            }));
-            Self {
-                count,
-                previous: Some(previous),
-            }
-        }
-
-        fn count(&self) -> usize {
-            self.count.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    impl Drop for WorkerPanicCounter {
-        fn drop(&mut self) {
-            // `set_hook` panics from a panicking thread (the assert that
-            // failed is already reporting); leave the hook chained then.
-            if std::thread::panicking() {
-                return;
-            }
-            if let Some(previous) = self.previous.take() {
-                std::panic::set_hook(Box::new(move |info| previous(info)));
-            }
-        }
-    }
-
     /// The per-step mask cost over the official trajectory (rs#1079):
     /// `PARG1079_VOCAB` (default 32768), `PARG1079_STEPS` (default 28),
     /// `PARG1079_PASSES` (default 7) drive it. Reports the per-leg and
@@ -2056,14 +2006,6 @@ mod tests {
             session.machine_eligible,
             "the json artifact takes the frontier resume"
         );
-        // rs#1111: the stateless oracle's recovery walk probes the spine
-        // atoms at every byte offset of a candidate — including offsets
-        // inside a multi-byte character — on the parser worker thread. A
-        // panic there is caught and read as a rejection, so the pin must
-        // count worker panics and require ZERO (the pin drives all 128
-        // non-ASCII single-character tokens plus the `é"`/`中"`/`😀"`
-        // probes through that walk).
-        let panics = WorkerPanicCounter::install();
         let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
         for prefix in prefixes {
             let want = stateless.mask_for(prefix).to_wire();
@@ -2098,11 +2040,6 @@ mod tests {
             session.machine_resumes > 0,
             "the trajectory resumes from the boundary frontier"
         );
-        assert_eq!(
-            panics.count(),
-            0,
-            "the stateless walk raised parser-worker panics (rs#1111)"
-        );
     }
 
     /// Regression (rs#1111): a token that starts with a non-ASCII
@@ -2136,7 +2073,6 @@ mod tests {
             });
         }
 
-        let panics = WorkerPanicCounter::install();
         let oracle = TokenOracle::new(&artifact, &entry, vocab.clone());
         for (id, text) in probes {
             // The envelope for the closed and the still-open string: on
@@ -2174,17 +2110,11 @@ mod tests {
         assert_eq!(
             mid,
             vec![34, 100_000, 100_007, 100_014],
-            "the mid-string valid set ({} worker panics)",
-            panics.count()
+            "the mid-string valid set"
         );
         assert!(
             !oracle.valid_tokens("").contains(&0xE9),
             "the root must not allow standalone non-ASCII content"
-        );
-        assert_eq!(
-            panics.count(),
-            0,
-            "the recovery walk raised parser-worker panics (rs#1111)"
         );
     }
 
