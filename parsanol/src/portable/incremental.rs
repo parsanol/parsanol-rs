@@ -6681,6 +6681,13 @@ mod edit_sequence_tests {
                 }
                 out.push("}".to_string());
             }
+            // An interned literal is its TEXT: the VM front door and the
+            // walker intern the same tag on different pool slots (rs#1100
+            // serves a warm program at any input size), and this view is
+            // the logical tree, never a pool index.
+            AstNode::StringRef { pool_index } => {
+                out.push(arena.get_string(*pool_index as usize).to_string())
+            }
             other => out.push(format!("{other:?}")),
         }
     }

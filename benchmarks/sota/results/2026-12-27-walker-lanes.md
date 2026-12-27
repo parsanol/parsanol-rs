@@ -184,6 +184,16 @@ Measured stateful-lane floors and the reason:
   serves a 6-byte parse and matches the reference walker;
   `VM_WARM_UP_BYTES` accumulation crossing; placeholder cache fallback
   on a VM refusal with the walker's error.
+- The incremental suite's `logical` tree helper
+  (`parsanol/src/portable/incremental.rs`, test-only) resolved
+  `InputRef`/`Array`/`Hash` but printed a `StringRef` as its Debug form,
+  pool index included — contradicting its own "never a pool index"
+  contract. It passed while a cold `PortableParser::new` parse of a
+  small document always walked; once a warm program serves any size,
+  the cold reference parse runs the VM, which interns the same tag on a
+  different pool slot (the arena layout has been engine-specific since
+  #1081's ≥ 8 KiB front door). The helper now prints the literal's
+  text, like the three sibling helpers in the file.
 - Harness: `examples/measure.rs` (lanes/sweep/state/fail/budget) and
   the `CPUTOTAL` process-CPU line in the runner.
 
@@ -237,9 +247,14 @@ walker's 0.0855).
   the dispatch loop at 0.079–0.096 µs/B (doc1 outlier 0.58); refusals
   cost 0.25–0.30 µs/B and budget overruns are sticky-off to the walker.
 - **Byte-identical trees on every lane**: the measure harness asserts
-  the materialized trees equal across VM / front door / walker for
-  every corpus doc and sweep size; the vm_front_door unit tests compare
-  the warm small-input parse and the refusal fallback against the
-  reference walker.
+  the materialized trees (values, shape, ordering, literal text) equal
+  across VM / front door / walker for every corpus doc and sweep size;
+  the vm_front_door unit tests compare the warm small-input parse and
+  the refusal fallback against the reference walker. The two engines
+  intern the same literals on different arena pool slots (as since
+  #1081's ≥ 8 KiB front door) — the incremental suite's logical-tree
+  helper now reads an interned literal as its text (§3).
+- `cargo test -p parsanol --lib`: GATE_LIB (the first run had one
+  failure — the pool-index leak above — fixed and rerun).
 - Dated receipt (this file); `docs/BENCHMARKS.md` raw-parse table
   republished.
