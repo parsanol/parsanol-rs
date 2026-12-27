@@ -109,6 +109,13 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- The host-facing thread_local! slots degrade via try_with, plus the Windows load-order regression (rs#1103) ([#1114](https://github.com/parsanol/parsanol-rs/pull/1114))
+- A non-ASCII-leading token does not panic the mask oracle's recovery walk (rs#1111) ([#1116](https://github.com/parsanol/parsanol-rs/pull/1116))
+- Public shutdown_parser_worker() to join the reusable worker before process exit ([#1106](https://github.com/parsanol/parsanol-rs/pull/1106)) ([#1108](https://github.com/parsanol/parsanol-rs/pull/1108))
+- The verified-definitive alternative-tail skip, the wire in place, the moved session tables (rs#1079) ([#1107](https://github.com/parsanol/parsanol-rs/pull/1107))
+- Warm-up front door and per-parse diet for the interpreter lane (rs#1100) ([#1109](https://github.com/parsanol/parsanol-rs/pull/1109))
+- The keystroke step's bookkeeping — indexed lookup, lazy marks, leaner frame registration (rs#1099) ([#1112](https://github.com/parsanol/parsanol-rs/pull/1112))
+- Make the portable thread-local caches degrade instead of panicking
 - The boundary-frontier resume for the mask step (rs#1079) ([#1095](https://github.com/parsanol/parsanol-rs/pull/1095))
 - The arena anchor shift (rs#1080) ([#1090](https://github.com/parsanol/parsanol-rs/pull/1090))
 - The mask step's fixed-cost diet (rs#1079) ([#1091](https://github.com/parsanol/parsanol-rs/pull/1091))
