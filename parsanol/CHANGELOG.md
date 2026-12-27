@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.26 ([#1096](https://github.com/parsanol/parsanol-rs/pull/1096))
+- The boundary-frontier resume for the mask step (rs#1079) ([#1095](https://github.com/parsanol/parsanol-rs/pull/1095))
 - The boundary-frontier resume for the mask step (rs#1079) ([#1095](https://github.com/parsanol/parsanol-rs/pull/1095))
 - The arena anchor shift (rs#1080) ([#1090](https://github.com/parsanol/parsanol-rs/pull/1090))
 - The mask step's fixed-cost diet (rs#1079) ([#1091](https://github.com/parsanol/parsanol-rs/pull/1091))
