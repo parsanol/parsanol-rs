@@ -178,13 +178,15 @@ same-process cell is the 3.44 µs row above.
 - `cargo test --release -p parsanol --lib`: **795 passed**, 0 failed,
   1 ignored (the opt-in perf harness).
 - `cargo test --release -p parsanol --test mask_ffi`: **6 passed**.
-- `limited-cargo test -p parsanol --lib`: see the PR (the mandated
-  memory-limited debug run).
+- `limited-cargo test -p parsanol --lib`: **795 passed**, 0 failed, 1
+  ignored (the memory-limited debug run).
 - `cargo fmt --all -- --check`: green.
-- Clippy (`--all-targets`, default / `--no-default-features` /
-  `--features logging` / `--features wasm`), `cargo check -p parsanol
-  --no-default-features --features wasm`, `cargo doc --no-deps`: see
-  the PR.
+- `cargo clippy -p parsanol --all-targets -- -D warnings`: green, and
+  green with `--no-default-features`, `--features logging` and
+  `--features wasm` (rustc 1.98 locally; CI's 1.101 lints are the
+  authority).
+- `cargo check -p parsanol --no-default-features --features wasm`:
+  green. `cargo doc --no-deps`: green.
 - No public API change (all additions are `pub(crate)`/private:
   `MaskFrontier`, `parse_mask_frontier`, three private `SessionOracle`
   fields); no new dependencies.
@@ -211,8 +213,10 @@ same-process cell is the 3.44 µs row above.
 
 ## Status
 
-Branch `perf/mask-frontier-resume` (worktree `rs-1079-frontier`), based
-on origin/main `27f3d13` (engine 1.8.25). Changed files:
+Branch `perf/mask-frontier-resume` (worktree `rs-1079-frontier`), rebased
+onto origin/main `02ad2e6` (the 1.8.25 engine-compat train; its only
+change over `27f3d13` is `ENGINE-COMPAT.json`, so the A/B baseline
+binary at `27f3d13` is the same engine code). Changed files:
 `parsanol/src/constrain.rs`, `parsanol/src/portable/parser/mod.rs`,
 `parsanol/src/portable/parser/mask_frontier.rs` (new),
 `docs/BENCHMARKS.md`, this receipt.
