@@ -113,6 +113,13 @@ The doc0 tail is now `try` (3 µs: lookup 2, predicate 1, patch 0-1) plus
 ~4 µs of per-step bookkeeping outside the timed phases — the shift is no
 longer a line item.
 
+**The CI runner's read.** The `benchmark-receipts` workflow (a quieter
+host than the A/B above, and the environment the budgets gate runs in)
+measured this branch at **doc0 cpu p50 9.0 µs** and **doc3 cpu p50
+22.0 µs**, identity 0 on both, cpu p95 86 µs / 438 µs — the previous
+receipt's reads of the same lanes were 16.0 and 97.0 µs. doc0 is inside
+the 10 µs box outright there, not at its ceiling.
+
 ## 3. Residual profile (`PARG_FASTPATH_DIAG=2`, medians over 200 steps)
 
 The diag adds per-step timers and two stderr lines; compare shares, not

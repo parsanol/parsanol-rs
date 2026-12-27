@@ -131,8 +131,8 @@ binary search. Quiet-host receipts:
 
 | lane | parsanol p50 | tree-sitter p50 | identity |
 |---|---|---|---|
-| doc0 (13 KB) fast-path step (200/200 edits) | **10.0 µs** (cpu 10.0) | ~12 µs | 0 |
-| doc3 (152 KB) fast-path step (200/200 edits) | **29.7 µs** (cpu 30.0) | 79–87 µs | 0 |
+| doc0 (13 KB) fast-path step (200/200 edits) | **9.0–10.0 µs** (cpu 9.0–10.0) | ~12 µs | 0 |
+| doc3 (152 KB) fast-path step (200/200 edits) | **22.0–29.7 µs** (cpu 22.0–30.0) | 79–87 µs | 0 |
 | doc0 fast-path step before the pending shift (1.8.24) | 12.2 µs | ~12 µs | 0 |
 | doc3 fast-path step before the pending shift (1.8.24) | 69.0 µs | 79–87 µs | 0 |
 | doc0 default step, lazy frame (pre-fast-path bake) | 26–31 µs | 11.9 µs | 0 |
@@ -212,8 +212,10 @@ by one step in eight, so the typical step — not the total — is what got
 cheaper. The consumer read path (the identity walk the runner now times:
 `walk_p50` in the SUMMARY line) costs one compare and at most eight
 ordered steps per leaf: +3% on doc0's walk, inside the noise on doc3's.
-doc3's fast-path step is now **2.6–2.9× below tree-sitter's 79–87 µs**;
-doc0 sits at its 10 µs ceiling. Receipt:
+doc3's fast-path step is now **2.6–2.9× below tree-sitter's 79–87 µs**
+on the A/B host (3.6× on the CI receipts runner, which read doc0 at
+9.0 µs and doc3 at 22.0 µs with identity 0 — doc0 inside its 10 µs box
+outright there). Receipt:
 [the arena anchor shift](../benchmarks/sota/results/2026-12-27-arena-anchor-shift.md).
 
 Receipts: [the arena anchor shift](../benchmarks/sota/results/2026-12-27-arena-anchor-shift.md),
