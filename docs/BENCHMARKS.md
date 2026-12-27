@@ -329,6 +329,30 @@ per-step retention, which need the frontier resume or the automaton
 engine. Receipt:
 [the mask-engine receipt](../benchmarks/sota/results/2026-12-27-mask-engine.md).
 
+The 2026-12-27 frontier-resume round (rs#1079's second engine slice)
+adds the **boundary-frontier resume**: an explicit-stack evaluator for
+the certified combinator class persists the parse state (frame stack +
+pending leaf call) at the parse's first EOF observation — everything
+decided before that point reads only bytes below the boundary, so it is
+invariant under an appended token — and an extending step resumes from
+it, deriving only the delta past the old boundary; a diverging prefix
+(rewind, branch switch) starts cold from the root. The same leaf
+evaluators and memo protocol as the recursive walker are reused, so the
+probe observations and retained entries are identical; EOF-dependent
+failures (dropped by the retention every step anyway) are no longer
+inserted. Instrumented `parse` **1,604 → 709 ns/step (2.26×)**,
+`retain` 333 → 41, dispatches per step 48 → ~29. Alternating same-host
+A/B (wire byte-identical every step): **32k 2.29 → 1.08 µs/token Rust
+core (2.12×)**, **128k 2.67 → 1.42 (1.88×)**; the same-process C-ABI
+cell (`mask_step_into`) 4.92 → 3.44 µs (32k) and 7.60 → 4.23 (128k);
+the official bench cell (installed binding 1.5.28, its ~3.2 µs
+per-call constant included) 6.38 → 4.33 µs at 32k. The Rust-core
+acceptance (32k ≤ 2 µs/token) is **met**; the cell-level ≤ 2 µs is not
+reached on this host — the remainder is the binding constant and ~29
+dispatches/step of boundary exploration plus parser
+construction/teardown. Receipt:
+[the frontier-resume receipt](../benchmarks/sota/results/2026-12-27-mask-frontier-resume.md).
+
 ## Ruby Thread and Ractor scaling — the GVL released around the native parse (2026-12-26)
 
 parsanol-ruby#773: the magnus extension held Ruby's GVL for the whole
@@ -430,6 +454,7 @@ These rounds landed on the 1.8.19/1.8.20 line without a section above; the files
 - [2026-12-21-constrain-mask-value-free.md](../benchmarks/sota/results/2026-12-21-constrain-mask-value-free.md) — the value-free constrained-decoding session parse and construction diet (rs#1040).
 - [2026-12-21-keystroke-diet.md](../benchmarks/sota/results/2026-12-21-keystroke-diet.md) — the incremental keystroke-step diet (#1052).
 - [2026-12-27-mask-engine.md](../benchmarks/sota/results/2026-12-27-mask-engine.md) — the constrained-decoding mask fixed-cost diet: the byte-indexed root walk and the session's precomputed parse tables (rs#1079).
+- [2026-12-27-mask-frontier-resume.md](../benchmarks/sota/results/2026-12-27-mask-frontier-resume.md) — the constrained-decoding boundary-frontier resume: the explicit-stack parse state at the first EOF observation persisted across steps (rs#1079).
 
 ## Reproducing
 

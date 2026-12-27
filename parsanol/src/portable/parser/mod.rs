@@ -16,6 +16,7 @@
 mod config;
 mod context;
 mod governor;
+mod mask_frontier;
 mod pending;
 mod result;
 pub(crate) mod stack;
@@ -36,6 +37,7 @@ pub use config::{
 };
 pub use context::ParseContext;
 pub use governor::ResourceGovernor;
+pub(crate) use mask_frontier::MaskFrontier;
 pub use stack::StackDispatch;
 
 use super::parser_analysis::ParserAnalysis;
