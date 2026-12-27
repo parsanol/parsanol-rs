@@ -5,6 +5,7 @@
 
 use crate::portable::dynamic::{DynamicCallback, DynamicContext};
 use crate::portable::grammar::Atom;
+use crate::portable::tls_slot::slot;
 use magnus::{value::ReprValue, Error, IntoValue, Module, RArray, RClass, Ruby, TryConvert, Value};
 
 // ============================================================================
@@ -30,23 +31,32 @@ thread_local! {
 }
 
 fn live_registry() -> Option<RArray> {
-    HOST_ATOMS.with(|r| r.borrow().as_deref().copied())
+    // No slot (rs#1103): no live values to hand back.
+    slot(&HOST_ATOMS, |r| r.borrow().as_deref().copied(), || None)
 }
 
 /// Register a live host value and return its handle.
+///
+/// A thread whose TLS slot is unreachable (rs#1103) has no registry:
+/// the value is not interned and handle 0 is answered — a sentinel
+/// [`host_atom`] never resolves.
 pub fn intern_host_atom(value: &Value) -> u64 {
-    HOST_ATOMS.with(|r| {
-        let mut slot = r.borrow_mut();
-        if slot.is_none() {
-            let ruby = Ruby::get().expect("intern_host_atom called off the Ruby thread");
-            let registry = Box::new(ruby.ary_new());
-            ruby.gc_register_address(&*registry);
-            *slot = Some(registry);
-        }
-        let registry = slot.as_deref().copied().expect("just initialized");
-        registry.push(*value).expect("host atom registry push");
-        (registry.len() - 1) as u64
-    })
+    slot(
+        &HOST_ATOMS,
+        |cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                let ruby = Ruby::get().expect("intern_host_atom called off the Ruby thread");
+                let registry = Box::new(ruby.ary_new());
+                ruby.gc_register_address(&*registry);
+                *slot = Some(registry);
+            }
+            let registry = slot.as_deref().copied().expect("just initialized");
+            registry.push(*value).expect("host atom registry push");
+            (registry.len() - 1) as u64
+        },
+        || 0,
+    )
 }
 
 /// Fetch a live host value by handle.
@@ -57,16 +67,21 @@ pub fn host_atom(handle: u64) -> Option<Value> {
 /// Drop all registered host values. Called at top-level parse entry:
 /// handles are only meaningful within one parse's capture state.
 pub fn reset_host_atoms() {
-    HOST_ATOMS.with(|r| {
-        if let Some(registry) = r.borrow_mut().take() {
-            match Ruby::get() {
-                Ok(ruby) => ruby.gc_unregister_address(&*registry),
-                // No Ruby thread to unregister on: leaking the box keeps
-                // the registered address pointing at live memory.
-                Err(_) => std::mem::forget(registry),
+    // No slot (rs#1103): nothing registered, nothing to drop.
+    slot(
+        &HOST_ATOMS,
+        |cell| {
+            if let Some(registry) = cell.borrow_mut().take() {
+                match Ruby::get() {
+                    Ok(ruby) => ruby.gc_unregister_address(&*registry),
+                    // No Ruby thread to unregister on: leaking the box keeps
+                    // the registered address pointing at live memory.
+                    Err(_) => std::mem::forget(registry),
+                }
             }
-        }
-    });
+        },
+        || {},
+    );
 }
 
 /// Resolve Parsanol::Atoms::Base once per call site use.
