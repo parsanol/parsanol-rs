@@ -576,33 +576,30 @@ pub fn build_loop_dfa_envelopes(grammar: &Grammar, body_idx: usize) -> Option<Lo
         Some((idx, min, max))
     }
     // Whether an atom is a CHOICE of bare span leaves (tranche 8): an
-    // Alternative (Named/Entity wrappers unwrap) whose arms each resolve
-    // to one non-empty Str or class Re leaf. The arm atom ids return in
+    // Alternative (Named/Entity wrappers unwrap) whose arms are each a
+    // DIRECT non-empty Str or class Re leaf. The arm atom ids return in
     // order; anything else — an arm that is a sequence, a nested
-    // alternative, an envelope, a named wrap around a non-leaf — refuses
-    // (the shape falls to the tranche-9 builder or the classic path).
+    // alternative, an envelope, or an Entity/Named-wrapped leaf (the
+    // compiler's element_plan() reads those as RefBare/Hash, never
+    // Bare) — refuses. The compiler's flat8 gate is element_plan()'s
+    // Alternative arm (Bare arms only); an arm wrapper must therefore
+    // refuse HERE too, or the builder lowers the plain union (no cut
+    // markers) while the compiler marks the tranche-9 per-arm slot tree
+    // — every arm cut stays unset and assemble_choice falls to its
+    // zero-length span (the IALA slug corruption, rs#1130).
     fn choice_span_arms(grammar: &Grammar, idx: usize, depth: u8) -> Option<Vec<usize>> {
         if depth > 64 {
             return None;
         }
         let bare_leaf = |i: usize| -> Option<usize> {
-            let mut cur = i;
-            for _ in 0..16 {
-                match grammar.get_atom(cur)? {
-                    Atom::Entity { atom } | Atom::Named { atom, .. } => cur = *atom,
-                    other => {
-                        return match other {
-                            Atom::Str { pattern } if !pattern.is_empty() => Some(cur),
-                            Atom::Re { pattern } => {
-                                CharRanges::from_pattern(pattern)?;
-                                Some(cur)
-                            }
-                            _ => None,
-                        };
-                    }
+            match grammar.get_atom(i)? {
+                Atom::Str { pattern } if !pattern.is_empty() => Some(i),
+                Atom::Re { pattern } => {
+                    CharRanges::from_pattern(pattern)?;
+                    Some(i)
                 }
+                _ => None,
             }
-            None
         };
         let mut cur = idx;
         for _ in 0..16 {
