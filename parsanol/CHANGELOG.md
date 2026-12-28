@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.29 ([#1124](https://github.com/parsanol/parsanol-rs/pull/1124))
+- Refuse the DFA loop table whose iteration accept still grows (rs#1122) ([#1123](https://github.com/parsanol/parsanol-rs/pull/1123))
 - Refuse the DFA loop table whose iteration accept still grows (rs#1122) ([#1123](https://github.com/parsanol/parsanol-rs/pull/1123))
 - The additive lexer token layer — the tokens block, longest match, modes, a mode stack and more (rs#1105) ([#1118](https://github.com/parsanol/parsanol-rs/pull/1118))
 - Pin the predicate state-slot savepoint and the mode-dispatcher guard specs (rs#1104) ([#1117](https://github.com/parsanol/parsanol-rs/pull/1117))
