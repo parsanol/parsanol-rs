@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.30
+- Parse a rule named render/derive/import as a rule, guard skip_construct underflow
 - Parse a rule named render/derive/import as a rule, guard skip_construct underflow
 - Refuse the DFA loop table whose iteration accept still grows (rs#1122) ([#1123](https://github.com/parsanol/parsanol-rs/pull/1123))
 - The additive lexer token layer — the tokens block, longest match, modes, a mode stack and more (rs#1105) ([#1118](https://github.com/parsanol/parsanol-rs/pull/1118))
