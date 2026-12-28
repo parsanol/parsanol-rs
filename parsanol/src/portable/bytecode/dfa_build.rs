@@ -1239,6 +1239,31 @@ fn determinize_marked(
     let mut transitions: Vec<u32> = Vec::new();
     let mut accepts: Vec<bool> = Vec::new();
 
+    // The DIRTY-ACCEPT law: an iteration-accept state must not carry a
+    // mid-body continuation. A state whose subset holds, besides the
+    // completion markers and their epsilon closure (the restart
+    // region), a node that still advances on a byte — the tail of an
+    // optional inner envelope (e.g. a trailing `space?` in the body) —
+    // merges two readings: the iteration is complete AND it can keep
+    // growing. The walker reads the greedy inner tail as part of THIS
+    // iteration; the crossing executor would see a second accept
+    // crossing for the same iteration (and assemble it against stale
+    // cuts — the rs#1122 leaf-span underflow). Refuse; the classic
+    // path keeps the body.
+    let restart_region: std::collections::HashSet<u32> = marked
+        .iter()
+        .flat_map(|n| closures[*n as usize].iter().copied())
+        .collect();
+    let mut has_byte_edge: Vec<bool> = vec![false; nfa.nodes as usize];
+    for (from, _, _) in &nfa.byte_edges {
+        has_byte_edge[*from as usize] = true;
+    }
+    let ambiguous_accept = |subset: &[u32]| -> bool {
+        subset
+            .iter()
+            .any(|n| !restart_region.contains(n) && has_byte_edge[*n as usize])
+    };
+
     let initial = close(&[start]);
     ids.insert(initial.clone(), 0);
     subsets.push(initial);
@@ -1290,6 +1315,19 @@ fn determinize_marked(
                 }
             };
             transitions[(worklist - 1) * 256 + byte as usize] = next;
+        }
+    }
+
+    if !marked.is_empty() {
+        for (id, subset) in subsets.iter().enumerate() {
+            if iteration_accepts[id] && ambiguous_accept(subset) {
+                if std::env::var("PARG_DFA_DIAG").is_ok() {
+                    eprintln!(
+                        "determinize_marked: refusing: state {id} is an iteration accept with a mid-body continuation: {subset:?}"
+                    );
+                }
+                return None;
+            }
         }
     }
 

@@ -557,4 +557,55 @@ mod tests {
         assert!(cached_vm_program(&dynamic).is_none());
         assert!(is_static_grammar(&ab_grammar()));
     }
+
+    #[test]
+    fn the_ruby_calc_grammar_small_after_warm_up() {
+        // The exact serialized calculator grammar from the ruby spec
+        // (spec/performance_spec.rb, `Serialized by Parsanol::Native.serialize_grammar`).
+        // The 1.8.28 ruby ride hit `leaf span underflow` on the small
+        // inputs once the warm-up front door (rs#1100) served them.
+        let json = r#"{"atoms":[{"Entity":{"atom":30}},{"Entity":{"atom":20}},{"Entity":{"atom":10}},{"Entity":{"atom":4}},{"Re":{"pattern":"[0-9]"}},{"Repetition":{"atom":3,"min":1,"max":null,"tag":"Repetition"}},{"Named":{"name":"i","atom":5}},{"Entity":{"atom":9}},{"Re":{"pattern":"[ ]"}},{"Repetition":{"atom":8,"min":0,"max":null,"tag":"Repetition"}},{"Sequence":{"atoms":[6,7]}},{"Named":{"name":"l","atom":2}},{"Entity":{"atom":15}},{"Re":{"pattern":"[*/]"}},{"Named":{"name":"o","atom":13}},{"Sequence":{"atoms":[14,7]}},{"Named":{"name":"r","atom":2}},{"Sequence":{"atoms":[12,16]}},{"Repetition":{"atom":17,"min":1,"max":null,"tag":"Repetition"}},{"Sequence":{"atoms":[11,18]}},{"Alternative":{"atoms":[19,2]}},{"Named":{"name":"l","atom":1}},{"Entity":{"atom":25}},{"Re":{"pattern":"[+-]"}},{"Named":{"name":"o","atom":23}},{"Sequence":{"atoms":[24,7]}},{"Named":{"name":"r","atom":1}},{"Sequence":{"atoms":[22,26]}},{"Repetition":{"atom":27,"min":1,"max":null,"tag":"Repetition"}},{"Sequence":{"atoms":[21,28]}},{"Alternative":{"atoms":[29,1]}}],"root":0}"#;
+        let grammar: Grammar = serde_json::from_str(json).expect("the ruby grammar json loads");
+
+        // rs#1100 warm-up: the benchmark-style loop of small parses of the
+        // same grammar accumulates VM_WARM_UP_BYTES (32 KiB) and the next
+        // parse compiles the program and runs the VM on that small input.
+        let small = "1 + 2 * 3 + 4 * 5";
+        let mut compiled_at = None;
+        for i in 0..2600 {
+            let mut arena = AstArena::new();
+            let parsed = PortableParser::new(&grammar, small, &mut arena).parse_with_end_pos();
+            if let Err(e) = parsed {
+                panic!("parse {i} failed: {e:?}");
+            }
+            if compiled_at.is_none() && cached_program_ready(&grammar) {
+                compiled_at = Some(i);
+            }
+        }
+        assert!(
+            compiled_at.is_some(),
+            "the warm-up compiled within the loop"
+        );
+        for input in ["1 + 2", "1 * 2 + 3", "10 + 20 * 30", "1+2+3+4+5"] {
+            let mut walker_arena = AstArena::new();
+            let walk = PortableParser::new_reference(&grammar, input, &mut walker_arena)
+                .parse_with_end_pos()
+                .expect("the walker parses");
+            let mut arena = AstArena::new();
+            let front = PortableParser::new(&grammar, input, &mut arena)
+                .parse_with_end_pos()
+                .expect("the warm front door parses");
+            assert_eq!(front.end_pos, walk.end_pos);
+            // The bridge shape: a `1*class` repetition fuses to one span
+            // on the VM while the walker keeps the per-char tagged array;
+            // `collapse_ast` joins both (the shape every bridge delivers).
+            let front_tree = crate::ffi::shared::collapse_ast(&front.value, &mut arena);
+            let walk_tree = crate::ffi::shared::collapse_ast(&walk.value, &mut walker_arena);
+            assert_eq!(
+                materialize(&front_tree, &arena, input),
+                materialize(&walk_tree, &walker_arena, input),
+                "the tree diverged for {input:?}"
+            );
+        }
+    }
 }

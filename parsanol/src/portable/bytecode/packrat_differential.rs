@@ -2195,3 +2195,82 @@ fn differential_dfa_routed_per_arm_choice_slots_match_the_walker() {
         );
     }
 }
+
+#[test]
+fn differential_dfa_routed_trailing_envelope_bodies_refuse() {
+    // rs#1122 (ruby#788): a loop body that ENDS with a greedy inner
+    // envelope (`"a" " "*` or `"a" [0-9]+`) has an iteration-accept
+    // state that can still grow: after the mandatory part the subset
+    // holds BOTH the completion marker (the envelope matched zero
+    // copies / the mandatory copies are done) and the inner tail's
+    // next-copy nodes. The walker reads the greedy tail as part of
+    // THIS iteration; the crossing executor would count a second
+    // accept crossing and assemble it against stale cuts (the
+    // leaf-span underflow). The determinizer's dirty-accept law
+    // refuses the body — the classic path keeps it — and the trees
+    // agree.
+    let trailing_optional = GrammarBuilder::new()
+        .rule(
+            "root",
+            dynamic(
+                seq(vec![
+                    dynamic(parser_dsl::str("a")),
+                    dynamic(parser_dsl::re("[ ]").many()),
+                ])
+                .many(),
+            ),
+        )
+        .build()
+        .to_json()
+        .unwrap();
+    let trailing_plus = GrammarBuilder::new()
+        .rule(
+            "root",
+            dynamic(
+                seq(vec![
+                    dynamic(parser_dsl::str("a")),
+                    dynamic(parser_dsl::re("[0-9]").repeat(1, None)),
+                ])
+                .many(),
+            ),
+        )
+        .build()
+        .to_json()
+        .unwrap();
+    for (name, g, inputs, raw) in [
+        (
+            "trailing_optional",
+            &trailing_optional,
+            vec![
+                "", "a", "a ", "a  ", "a  a", "aa", " a", "a a ", "a  a a", "b", "a b",
+            ],
+            true,
+        ),
+        (
+            "trailing_plus",
+            &trailing_plus,
+            vec!["", "a", "a1", "a12", "a12a3", "a1a", "b", "a1 2", "a1a23a"],
+            // The `1*class` tail fuses to one span on the VM (the
+            // documented raw divergence) — the bridge shape agrees.
+            false,
+        ),
+    ] {
+        let grammar = Grammar::from_json(g).unwrap();
+        let program = compile_bytecode(grammar.clone()).unwrap();
+        // The outer loop is a composite sequence body: it would ride the
+        // tranche-9 plan-tree registry. The refusal leaves that registry
+        // empty (the inner class loops route their own bare tables).
+        for idx in 0..16u32 {
+            assert!(
+                program.get_dfa_loop_plan_trees9(idx).is_none(),
+                "{name}: the trailing-envelope loop routed (the dirty-accept law must refuse it)"
+            );
+        }
+        for input in inputs {
+            if raw {
+                assert_agree(g, input);
+            }
+            assert_agree_collapsed(g, input);
+        }
+    }
+}
