@@ -12,8 +12,8 @@
 #[allow(unused_imports)]
 use parsanol::ffi::c::{
     parsanol_c_last_error, parsanol_c_parse, parsanol_c_parse_len, parsanol_c_register,
-    parsanol_c_release, parsanol_mask_free, parsanol_mask_open, parsanol_mask_step,
-    parsanol_parg_apply_bindings, parsanol_parg_artifact_parse_and_bind,
+    parsanol_c_release, parsanol_c_shutdown_parser_worker, parsanol_mask_free, parsanol_mask_open,
+    parsanol_mask_step, parsanol_parg_apply_bindings, parsanol_parg_artifact_parse_and_bind,
     parsanol_parg_artifact_parse_recovering, parsanol_parg_artifact_parse_with_compatibility,
     parsanol_parg_canonical_json, parsanol_parg_canonical_sha256, parsanol_parg_error,
     parsanol_parg_error_prepared, parsanol_parg_export_text, parsanol_parg_free,
@@ -345,5 +345,13 @@ grammar GoldenExport version "2.3.1" edition "v2" {
             .into_owned();
         assert!(wire_str.contains("\"offset\""), "wire: {}", wire_str);
         unsafe { parsanol_parg_free(wire) };
+    }
+
+    #[test]
+    fn shutdown_parser_worker_symbol_is_exported_and_a_noop_without_a_worker() {
+        // parsanol-ruby#790, parsanol-rs#1106: the ffi tier's Ruby end
+        // proc (at_exit) calls this at exit. A test thread that never
+        // dispatched a parse has no worker, so the call is a no-op.
+        unsafe { parsanol_c_shutdown_parser_worker() };
     }
 }
