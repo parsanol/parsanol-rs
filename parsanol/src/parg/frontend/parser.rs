@@ -1001,9 +1001,11 @@ impl Parser {
                         docs.clear();
                         self.tokens_block(token_decls)?;
                     }
-                    "render" | "derive" | "import" => {
+                    "render" | "derive" | "import" if self.construct_block_ahead() => {
                         // No corpus fixture exercises these; recognized
-                        // and skipped.
+                        // and skipped. A rule whose name collides with the
+                        // keyword (`import = ...`) is a rule, not a
+                        // construct: only a following `{` marks the block.
                         self.skip_construct()?;
                     }
                     _ => {
@@ -1768,6 +1770,17 @@ impl Parser {
         Ok(())
     }
 
+    /// Whether the construct keyword at the cursor is followed by a block:
+    /// the next non-newline token is `{`. A rule definition whose name is
+    /// the keyword (`import = ...`) has `=` (or another name token) there.
+    fn construct_block_ahead(&self) -> bool {
+        let mut ahead = 1;
+        while self.peek_at(ahead).map(|t| t.kind) == Some(TokenKind::Newline) {
+            ahead += 1;
+        }
+        self.is_punct_at(ahead, "{")
+    }
+
     /// Slice-3 constructs: skip to the matching closing brace.
     fn skip_construct(&mut self) -> Result<(), ParseError> {
         let mut depth = 0usize;
@@ -1781,7 +1794,12 @@ impl Parser {
                 match token.value.as_str() {
                     "{" => depth += 1,
                     "}" => {
-                        depth -= 1;
+                        let Some(next) = depth.checked_sub(1) else {
+                            return Err(ParseError {
+                                message: "unmatched '}' in construct".to_string(),
+                            });
+                        };
+                        depth = next;
                         if depth == 0 {
                             return Ok(());
                         }
