@@ -2274,3 +2274,72 @@ fn differential_dfa_routed_trailing_envelope_bodies_refuse() {
         }
     }
 }
+
+#[test]
+fn differential_dfa_routed_choice_bodies_with_ref_arms_match_the_walker() {
+    // rs#1130 (the pubid IALA slug): a choice loop body whose arms are
+    // Entity- or Named-wrapped leaf rules. The compiler's element_plan()
+    // reads a wrapped arm as RefBare/Hash (never Bare), so flat8 is
+    // false and the compiler marks the tranche-9 per-arm slot tree; the
+    // builder's choice_span_arms unwrapped the arm wrappers and lowered
+    // the plain union with NO cut markers — assemble_choice then found
+    // no arm cut and returned its zero-length span at prev (every slug
+    // character came out empty; the collapse joined the lone dashes).
+    let ref_arm_loop = GrammarBuilder::new()
+        .rule(
+            "root",
+            dynamic(choice(vec![dynamic(ref_("lower")), dynamic(ref_("digit"))]).many()),
+        )
+        .rule("lower", dynamic(re("[a-z]")))
+        .rule("digit", dynamic(re("[0-9]")))
+        .build()
+        .to_json()
+        .unwrap();
+    let named_arm_loop = GrammarBuilder::new()
+        .rule(
+            "root",
+            dynamic(
+                choice(vec![
+                    dynamic(ref_("lower").label("lo")),
+                    dynamic(ref_("digit")),
+                ])
+                .many(),
+            ),
+        )
+        .rule("lower", dynamic(re("[a-z]")))
+        .rule("digit", dynamic(re("[0-9]")))
+        .build()
+        .to_json()
+        .unwrap();
+    for (name, g) in [
+        ("ref_arm_loop", &ref_arm_loop),
+        ("named_arm_loop", &named_arm_loop),
+    ] {
+        let grammar = Grammar::from_json(g).unwrap();
+        let program = compile_bytecode(grammar).unwrap();
+        assert!(
+            program.has_iteration_accept_tables(),
+            "{name}: the reffed-arm choice body did not route"
+        );
+    }
+    for input in ["", "a", "abc", "a1b2", "xyz09", "A", "a-"] {
+        assert_agree(&ref_arm_loop, input);
+        assert_agree(&named_arm_loop, input);
+    }
+    // The per-iteration values are the matched arm's span, never the
+    // zero-length fallback (rs#1130: empty spans collapsed the slug to
+    // its dashes).
+    {
+        let grammar = Grammar::from_json(&ref_arm_loop).unwrap();
+        let program = compile_bytecode(grammar).unwrap();
+        let mut a = AstArena::new();
+        let v = parse_with_vm(&program, "abc", &mut a).unwrap();
+        let shape = materialize(&v.value, &a, "abc");
+        assert!(
+            shape.contains("in:\"a\";")
+                && shape.contains("in:\"b\";")
+                && shape.contains("in:\"c\";"),
+            "the per-arm slot iteration values: {shape}"
+        );
+    }
+}
