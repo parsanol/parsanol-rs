@@ -2100,6 +2100,316 @@ mod state_tests {
             );
         }
     }
+
+    // rs#1104: a predicate evaluates its body and discards the result —
+    // nothing the body did may survive, INCLUDING state-slot writes.
+    // A StateSwitch reached from inside a not-predicate (the ANTLR mode
+    // lowering's `!( dispatcher )` guard) writes its slot through its
+    // arm; the slot must read back the pre-guard value after the guard,
+    // whether the probe matched (X succeeded) or failed.
+
+    // The probe MATCHES (`X` succeeds -> `!( X )` fails): the guard's
+    // failure is recovered by an alternative whose branch reads the
+    // slot. With a leak the second branch would observe the arm's
+    // write and the parse would fail.
+    #[test]
+    fn negative_lookahead_rolls_back_a_matching_probes_state_write() {
+        let mut g = Grammar::new();
+        let init = g.add_atom(Atom::StateSet {
+            slot: "mode".to_string(),
+            value: Some("A".to_string()),
+            expr: None,
+        });
+        // arm_a = "x" (set mode = "B")
+        let arm_x = g.add_atom(Atom::Str {
+            pattern: "x".to_string(),
+        });
+        let arm_set_b = g.add_atom(Atom::StateSet {
+            slot: "mode".to_string(),
+            value: Some("B".to_string()),
+            expr: None,
+        });
+        let arm_a = g.add_atom(Atom::Sequence {
+            atoms: vec![arm_x, arm_set_b],
+        });
+        g.add_atom(Atom::Named {
+            name: "arm_a".to_string(),
+            atom: arm_a,
+        });
+        let switch = g.add_atom(Atom::StateSwitch {
+            slot: "mode".to_string(),
+            arms: [("A".to_string(), "arm_a".to_string())]
+                .into_iter()
+                .collect(),
+            default: None,
+            arm_targets: Default::default(),
+            default_target: None,
+        });
+        let guard = g.add_atom(Atom::Lookahead {
+            atom: switch,
+            positive: false,
+        });
+        let piece = g.add_atom(Atom::Str {
+            pattern: "x".to_string(),
+        });
+        // Branch that fails because the probe matched.
+        let probe_branch = g.add_atom(Atom::Sequence {
+            atoms: vec![guard, piece],
+        });
+        // Recovery branch: reads the slot the guard must have left alone.
+        let check = g.add_atom(Atom::StateEq {
+            slot: "mode".to_string(),
+            value: "A".to_string(),
+        });
+        let read_branch = g.add_atom(Atom::Sequence {
+            atoms: vec![check, piece],
+        });
+        let alt = g.add_atom(Atom::Alternative {
+            atoms: vec![probe_branch, read_branch],
+        });
+        let root = g.add_atom(Atom::Sequence {
+            atoms: vec![init, alt],
+        });
+        g.root = root;
+
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "x", &mut arena);
+        assert!(
+            p.parse().is_ok(),
+            "the recovery branch must find the pre-guard slot value"
+        );
+        assert_eq!(
+            p.capture_state()
+                .get("mode")
+                .and_then(|v| v.state_text("x"))
+                .as_deref(),
+            Some("A"),
+            "the guard's arm write (mode:=B) must not survive !(dispatcher)"
+        );
+    }
+
+    // The probe WRITES then fails (`X` fails -> `!( X )` succeeds): the
+    // guard's own success path must also see the slot restored.
+    #[test]
+    fn negative_lookahead_rolls_back_a_failing_probes_state_write() {
+        let mut g = Grammar::new();
+        let init = g.add_atom(Atom::StateSet {
+            slot: "mode".to_string(),
+            value: Some("A".to_string()),
+            expr: None,
+        });
+        // arm_a = (set mode = "B") "x"
+        let arm_set_b = g.add_atom(Atom::StateSet {
+            slot: "mode".to_string(),
+            value: Some("B".to_string()),
+            expr: None,
+        });
+        let arm_x = g.add_atom(Atom::Str {
+            pattern: "x".to_string(),
+        });
+        let arm_a = g.add_atom(Atom::Sequence {
+            atoms: vec![arm_set_b, arm_x],
+        });
+        g.add_atom(Atom::Named {
+            name: "arm_a".to_string(),
+            atom: arm_a,
+        });
+        let switch = g.add_atom(Atom::StateSwitch {
+            slot: "mode".to_string(),
+            arms: [("A".to_string(), "arm_a".to_string())]
+                .into_iter()
+                .collect(),
+            default: None,
+            arm_targets: Default::default(),
+            default_target: None,
+        });
+        let guard = g.add_atom(Atom::Lookahead {
+            atom: switch,
+            positive: false,
+        });
+        let piece = g.add_atom(Atom::Str {
+            pattern: "y".to_string(),
+        });
+        let check = g.add_atom(Atom::StateEq {
+            slot: "mode".to_string(),
+            value: "A".to_string(),
+        });
+        let root = g.add_atom(Atom::Sequence {
+            atoms: vec![init, guard, piece, check],
+        });
+        g.root = root;
+
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "y", &mut arena);
+        assert!(
+            p.parse().is_ok(),
+            "X fails -> !(X) succeeds; the slot must still hold the pre-guard mode"
+        );
+    }
+
+    // The and-predicate `&( X )` has the same contract: its probe's
+    // writes are discarded on the success path too.
+    #[test]
+    fn positive_lookahead_rolls_back_the_probes_state_write() {
+        let mut g = Grammar::new();
+        let init = g.add_atom(Atom::StateSet {
+            slot: "mode".to_string(),
+            value: Some("A".to_string()),
+            expr: None,
+        });
+        // arm_a = "x" (set mode = "B")
+        let arm_x = g.add_atom(Atom::Str {
+            pattern: "x".to_string(),
+        });
+        let arm_set_b = g.add_atom(Atom::StateSet {
+            slot: "mode".to_string(),
+            value: Some("B".to_string()),
+            expr: None,
+        });
+        let arm_a = g.add_atom(Atom::Sequence {
+            atoms: vec![arm_x, arm_set_b],
+        });
+        g.add_atom(Atom::Named {
+            name: "arm_a".to_string(),
+            atom: arm_a,
+        });
+        let switch = g.add_atom(Atom::StateSwitch {
+            slot: "mode".to_string(),
+            arms: [("A".to_string(), "arm_a".to_string())]
+                .into_iter()
+                .collect(),
+            default: None,
+            arm_targets: Default::default(),
+            default_target: None,
+        });
+        let guard = g.add_atom(Atom::Lookahead {
+            atom: switch,
+            positive: true,
+        });
+        let piece = g.add_atom(Atom::Str {
+            pattern: "x".to_string(),
+        });
+        let check = g.add_atom(Atom::StateEq {
+            slot: "mode".to_string(),
+            value: "A".to_string(),
+        });
+        let root = g.add_atom(Atom::Sequence {
+            atoms: vec![init, guard, piece, check],
+        });
+        g.root = root;
+
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "x", &mut arena);
+        assert!(
+            p.parse().is_ok(),
+            "&(X) succeeds; the slot must still hold the pre-guard mode"
+        );
+    }
+
+    // The yara shape (grammars#6): a two-arm mode dispatcher (`RP`)
+    // whose producers write the mode slot after matching, guarded by
+    // the loop-exit `!( RP )` ahead of the REAL `RP` reference. The
+    // guard's probe matches `)` through the DEFAULT arm and writes the
+    // slot; with the leak the real `RP` call dispatches on the leaked
+    // mode (the STR arm expects `!`), and the parse fails.
+    #[test]
+    fn yara_shaped_guard_around_a_two_arm_dispatcher_keeps_the_mode() {
+        let mut g = Grammar::new();
+        let init = g.add_atom(Atom::StateSet {
+            slot: "__antlr_mode".to_string(),
+            value: Some("DEFAULT_MODE".to_string()),
+            expr: None,
+        });
+        // RP__m0 = ( ")" ) (set __antlr_mode = "STR")
+        let rp_raw = g.add_atom(Atom::Str {
+            pattern: ")".to_string(),
+        });
+        let set_str = g.add_atom(Atom::StateSet {
+            slot: "__antlr_mode".to_string(),
+            value: Some("STR".to_string()),
+            expr: None,
+        });
+        let rp_m0 = g.add_atom(Atom::Sequence {
+            atoms: vec![rp_raw, set_str],
+        });
+        // RP__m1 = ( "!" ) (set __antlr_mode = "DEFAULT_MODE")
+        let bang = g.add_atom(Atom::Str {
+            pattern: "!".to_string(),
+        });
+        let set_default = g.add_atom(Atom::StateSet {
+            slot: "__antlr_mode".to_string(),
+            value: Some("DEFAULT_MODE".to_string()),
+            expr: None,
+        });
+        let rp_m1 = g.add_atom(Atom::Sequence {
+            atoms: vec![bang, set_default],
+        });
+        g.add_atom(Atom::Named {
+            name: "RP__m0".to_string(),
+            atom: rp_m0,
+        });
+        g.add_atom(Atom::Named {
+            name: "RP__m1".to_string(),
+            atom: rp_m1,
+        });
+        let switch = g.add_atom(Atom::StateSwitch {
+            slot: "__antlr_mode".to_string(),
+            arms: [
+                ("DEFAULT_MODE".to_string(), "RP__m0".to_string()),
+                ("STR".to_string(), "RP__m1".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            default: None,
+            arm_targets: Default::default(),
+            default_target: None,
+        });
+        let rp = g.add_atom(Atom::Named {
+            name: "RP".to_string(),
+            atom: switch,
+        });
+        // *( !( RP ) "w" )
+        let guard = g.add_atom(Atom::Lookahead {
+            atom: rp,
+            positive: false,
+        });
+        let w = g.add_atom(Atom::Str {
+            pattern: "w".to_string(),
+        });
+        let body = g.add_atom(Atom::Sequence {
+            atoms: vec![guard, w],
+        });
+        let rep = g.add_atom(Atom::Repetition {
+            atom: body,
+            min: 0,
+            max: None,
+            tag: crate::portable::grammar::RepetitionTag::Repetition,
+        });
+        let cond = g.add_atom(Atom::StateEq {
+            slot: "__antlr_mode".to_string(),
+            value: "STR".to_string(),
+        });
+        let root = g.add_atom(Atom::Sequence {
+            atoms: vec![init, rep, rp, cond],
+        });
+        g.root = root;
+
+        // With the leak the real RP dispatches on STR and expects "!".
+        let mut arena = AstArena::new();
+        let mut p = PortableParser::new(&g, "ww)", &mut arena);
+        assert!(
+            p.parse().is_ok(),
+            "the real RP must dispatch on the pre-guard mode and write STR"
+        );
+        assert_eq!(
+            p.capture_state()
+                .get("__antlr_mode")
+                .and_then(|v| v.state_text("ww)"))
+                .as_deref(),
+            Some("STR"),
+            "the real close's arm write is the only surviving mode write"
+        );
+    }
 }
 
 #[cfg(test)]
