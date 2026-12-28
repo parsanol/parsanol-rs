@@ -250,7 +250,9 @@ fn thompson(
         | Atom::StateMapMatch { .. }
         | Atom::StateMapEq { .. }
         | Atom::StateSwitchCond { .. }
-        | Atom::StateSeed { .. } => None,
+        | Atom::StateSeed { .. }
+        | Atom::Token { .. }
+        | Atom::Tokens { .. } => None,
     };
     in_progress.pop();
     fragment

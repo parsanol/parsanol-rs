@@ -5,7 +5,9 @@
 //! vice versa) silently-by-design. A change here must be a conscious
 //! shape decision (PARSANOL-SHAPE-v2.md's grammar twin).
 
-use parsanol::portable::grammar::{Atom, LookSpec, RepetitionTag};
+use parsanol::portable::grammar::{
+    Atom, LookSpec, RepetitionTag, TokenCommand, TokenLayer, TokenRule,
+};
 use serde_json::json;
 
 #[test]
@@ -100,6 +102,48 @@ fn atom_wire_tags_are_pinned() {
         (
             Atom::WordBoundary { positive: false },
             json!({"WordBoundary": {"positive": false}}),
+        ),
+        // rs#1105: the lexer token layer's wrapper and reference.
+        (
+            Atom::Token {
+                name: "NAME".into(),
+            },
+            json!({"Token": {"name": "NAME"}}),
+        ),
+        (
+            Atom::Tokens {
+                layer: Box::new(TokenLayer {
+                    default_mode: "DEFAULT_MODE".into(),
+                    modes: [(
+                        "DEFAULT_MODE".to_string(),
+                        vec![TokenRule {
+                            name: "WS".into(),
+                            atom: 3,
+                            commands: vec![
+                                TokenCommand::Skip,
+                                TokenCommand::Type("X".into()),
+                                TokenCommand::Channel("HIDDEN".into()),
+                                TokenCommand::Mode("M".into()),
+                                TokenCommand::PushMode("M".into()),
+                                TokenCommand::PopMode,
+                                TokenCommand::More,
+                            ],
+                        }],
+                    )]
+                    .into_iter()
+                    .collect(),
+                }),
+                atom: 4,
+            },
+            json!({"Tokens": {"layer": {
+                "default_mode": "DEFAULT_MODE",
+                "modes": {"DEFAULT_MODE": [
+                    {"name": "WS", "atom": 3, "commands": [
+                        "Skip", {"Type": "X"}, {"Channel": "HIDDEN"},
+                        {"Mode": "M"}, {"PushMode": "M"}, "PopMode", "More"
+                    ]}
+                ]}
+            }, "atom": 4}}),
         ),
     ];
 

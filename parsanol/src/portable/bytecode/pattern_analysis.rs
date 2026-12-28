@@ -92,7 +92,9 @@ impl FixedLenAnalysis {
             | Atom::StateMapEq { .. }
             | Atom::StateSwitchCond { .. }
             | Atom::StateSeed { .. }
-            | Atom::CustomRef { .. } => PatternLength::Variable,
+            | Atom::CustomRef { .. }
+            | Atom::Token { .. }
+            | Atom::Tokens { .. } => PatternLength::Variable,
         }
     }
 }
@@ -172,6 +174,9 @@ impl NullableAnalysis {
             | Atom::StateSwitchCond { .. }
             | Atom::StateSeed { .. }
             | Atom::CustomRef { .. } => PatternNullability::NotNullable,
+            // rs#1105: conservative — the `EOF` token is zero-width and
+            // the wrapper delegates to its root.
+            Atom::Token { .. } | Atom::Tokens { .. } => PatternNullability::Nullable,
         }
     }
 }
@@ -306,6 +311,12 @@ impl FirstSetAnalysis {
             | Atom::CustomRef { .. } => FirstSetAnalysis {
                 charset: vec![],
                 nullable: false,
+            },
+            // rs#1105: a token's first set is the lexer's, not this
+            // grammar-local analysis'; no predictable first set.
+            Atom::Token { .. } | Atom::Tokens { .. } => FirstSetAnalysis {
+                charset: vec![],
+                nullable: true,
             },
         }
     }

@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use super::{lex, LexError, Token, TokenKind};
+use crate::portable::grammar::TokenCommand;
 use serde::Serialize;
 
 /// A tree node, mirroring the Ruby parser's Node (kind + payloads).
@@ -505,6 +506,7 @@ type ParsedFile = (
     Option<String>,
     Vec<String>,
     StateDeclarations,
+    TokenDeclarations,
 );
 
 /// Declared PARG state slots (#644): the raw type spelling per slot
@@ -525,6 +527,58 @@ impl StateDeclarations {
     pub fn is_empty(&self) -> bool {
         self.states.is_empty() && self.defaults.is_empty()
     }
+}
+
+/// The lexer token layer's declaration (#1105): the parsed `tokens { … }`
+/// block. It rides beside the public `Document` for the same reason the
+/// state declarations do — a field on an exhaustively-constructible pub
+/// struct is a semver major, and the declaration is compile-time only
+/// (the artifact carries the compiled
+/// [`crate::portable::grammar::TokenLayer`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TokenDeclarations {
+    /// The mode the rules declared before any `mode` block belong to
+    /// (`DEFAULT_MODE`, ANTLR's default).
+    pub default_mode: String,
+    /// The modes in declaration order (the default mode first when it
+    /// has rules).
+    pub modes: Vec<TokenModeDecl>,
+}
+
+impl TokenDeclarations {
+    /// Whether no token rule is declared.
+    pub fn is_empty(&self) -> bool {
+        self.modes.iter().all(|mode| mode.rules.is_empty())
+    }
+
+    /// Every declared token rule name, every mode, in declaration order.
+    pub fn rule_names(&self) -> Vec<String> {
+        self.modes
+            .iter()
+            .flat_map(|mode| mode.rules.iter().map(|rule| rule.name.clone()))
+            .collect()
+    }
+}
+
+/// One mode's token rules (#1105).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenModeDecl {
+    /// The mode's name.
+    pub name: String,
+    /// The mode's token rules in declaration order (longest match wins;
+    /// ties break by this order).
+    pub rules: Vec<TokenRuleDecl>,
+}
+
+/// One token rule's declaration (#1105).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenRuleDecl {
+    /// The token type name.
+    pub name: String,
+    /// The rule's character-level expression.
+    pub node: Node,
+    /// The `-> …` lexer commands, in order.
+    pub commands: Vec<crate::portable::grammar::TokenCommand>,
 }
 
 /// The parse output that compiles from: the parity document plus the
@@ -608,11 +662,40 @@ pub(crate) fn parse_grammar_mode_glue(
         .map(|(parsed, mode, glue_rules, _states)| (parsed, mode, glue_rules))
 }
 
+/// The parse output carrying every compile-time declaration (#1105):
+/// the document, the header edition, the glue names, the state
+/// declarations and the `tokens { … }` block — the declarations ride
+/// the tuple, never a public `Document` field (semver).
+pub type ParsedWithAllDeclarations = (
+    ParsedSource,
+    Option<String>,
+    Vec<String>,
+    StateDeclarations,
+    TokenDeclarations,
+);
+
+/// The token-declaration-carrying parse (#1105): the `tokens { … }`
+/// block rides the tuple like the state declarations do — never a
+/// public `Document` field (semver).
+pub fn parse_grammar_with_tokens(source: &str) -> Result<ParsedWithAllDeclarations, ParseError> {
+    parse_grammar_mode_glue_state_tokens(source)
+}
+
 pub(crate) fn parse_grammar_mode_glue_state(
     source: &str,
 ) -> Result<(ParsedSource, Option<String>, Vec<String>, StateDeclarations), ParseError> {
+    parse_grammar_mode_glue_state_tokens(source)
+        .map(|(parsed, mode, glue_rules, states, _tokens)| (parsed, mode, glue_rules, states))
+}
+
+/// The inner parse carrying every compile-time declaration: the
+/// `tokens` block rides beside mode, glue and state (#1105).
+pub(crate) fn parse_grammar_mode_glue_state_tokens(
+    source: &str,
+) -> Result<ParsedWithAllDeclarations, ParseError> {
     let tokens = lex(source)?;
-    let (document, atomic_rules, docs, mode, glue_rules, states) = Parser::new(tokens).file()?;
+    let (document, atomic_rules, docs, mode, glue_rules, states, token_decls) =
+        Parser::new(tokens).file()?;
     let own_entries = document
         .entries
         .iter()
@@ -629,6 +712,7 @@ pub(crate) fn parse_grammar_mode_glue_state(
         mode,
         glue_rules,
         states,
+        token_decls,
     ))
 }
 
@@ -781,6 +865,7 @@ impl Parser {
         let mut atomic_rules = Vec::new();
         let mut glue_rules = Vec::new();
         let mut states = StateDeclarations::default();
+        let mut token_decls = TokenDeclarations::default();
         let mut mode = None;
         // Top-level items: `##` doc comments and `use` imports precede
         // the grammar block.
@@ -836,6 +921,7 @@ impl Parser {
             &mut glue_rules,
             &mut Vec::new(),
             &mut states,
+            &mut token_decls,
         )?;
         self.skip_blank();
         Ok((
@@ -845,6 +931,7 @@ impl Parser {
             mode,
             glue_rules,
             states,
+            token_decls,
         ))
     }
 
@@ -857,6 +944,7 @@ impl Parser {
         glue_rules: &mut Vec<String>,
         docs: &mut Vec<String>,
         states: &mut StateDeclarations,
+        token_decls: &mut TokenDeclarations,
     ) -> Result<(), ParseError> {
         loop {
             self.skip_blank();
@@ -908,6 +996,10 @@ impl Parser {
                     "state" => {
                         docs.clear();
                         self.state_declaration(states)?;
+                    }
+                    "tokens" => {
+                        docs.clear();
+                        self.tokens_block(token_decls)?;
                     }
                     "render" | "derive" | "import" => {
                         // No corpus fixture exercises these; recognized
@@ -999,6 +1091,141 @@ impl Parser {
             states.defaults.insert(slot, value);
         }
         Ok(())
+    }
+
+    /// `tokens { NAME = expr [-> cmd, …]  mode M { … } }` (#1105): the
+    /// lexer token layer. Rules before any `mode` block belong to the
+    /// default mode; a `mode M { … }` block's rules are active only
+    /// after a mode switch to `M`.
+    fn tokens_block(&mut self, tokens: &mut TokenDeclarations) -> Result<(), ParseError> {
+        self.pos += 1; // the `tokens` keyword
+        self.expect_punct("{")?;
+        if tokens.default_mode.is_empty() {
+            tokens.default_mode = crate::portable::grammar::DEFAULT_TOKEN_MODE.to_string();
+        }
+        let default = tokens.default_mode.clone();
+        self.tokens_until_close(tokens, &default)
+    }
+
+    /// One `{ … }` level of the tokens block: token rules until the
+    /// closing brace, with nested `mode NAME { … }` blocks.
+    fn tokens_until_close(
+        &mut self,
+        tokens: &mut TokenDeclarations,
+        mode: &str,
+    ) -> Result<(), ParseError> {
+        loop {
+            self.skip_blank();
+            let Some(token) = self.peek().cloned() else {
+                return Err(ParseError {
+                    message: "unterminated tokens block".to_string(),
+                });
+            };
+            if token.kind == TokenKind::Punct && token.value == "}" {
+                self.pos += 1;
+                return Ok(());
+            }
+            if token.kind == TokenKind::Ident
+                && token.value == "mode"
+                && self.peek_at(1).map(|t| t.kind) == Some(TokenKind::Ident)
+                && self.peek_at(2).map(|t| t.value.clone()) == Some("{".to_string())
+            {
+                self.pos += 1;
+                let name = self.expect_ident()?;
+                self.expect_punct("{")?;
+                self.mode_entry(tokens, &name);
+                self.tokens_until_close(tokens, &name)?;
+                continue;
+            }
+            let (name, node, commands) = self.token_rule()?;
+            let entry = self.mode_entry(tokens, mode);
+            if entry.rules.iter().any(|rule| rule.name == name) {
+                return Err(ParseError {
+                    message: format!("duplicate token rule {name:?} in mode {mode:?}"),
+                });
+            }
+            entry.rules.push(TokenRuleDecl {
+                name,
+                node,
+                commands,
+            });
+        }
+    }
+
+    fn mode_entry<'t>(
+        &self,
+        tokens: &'t mut TokenDeclarations,
+        name: &str,
+    ) -> &'t mut TokenModeDecl {
+        if let Some(index) = tokens.modes.iter().position(|mode| mode.name == name) {
+            &mut tokens.modes[index]
+        } else {
+            tokens.modes.push(TokenModeDecl {
+                name: name.to_string(),
+                rules: Vec::new(),
+            });
+            tokens.modes.last_mut().expect("pushed above")
+        }
+    }
+
+    /// `NAME = <line expression> [-> cmd, cmd …]` (#1105).
+    fn token_rule(&mut self) -> Result<(String, Node, Vec<TokenCommand>), ParseError> {
+        let name = self.expect_ident()?;
+        self.expect_punct("=")?;
+        let node = self.line_expression()?.ok_or_else(|| ParseError {
+            message: format!("token rule {name:?} has an empty body"),
+        })?;
+        let mut commands = Vec::new();
+        if self.peek().map(|t| t.kind) == Some(TokenKind::Arrow) {
+            self.pos += 1;
+            loop {
+                commands.push(self.token_command()?);
+                if self.is_punct(",") {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        self.accept_newline();
+        Ok((name, node, commands))
+    }
+
+    /// One `->` lexer command (#1105): `skip`, `more`, `popMode`, or
+    /// `type(NAME)` / `channel(NAME)` / `mode(NAME)` / `pushMode(NAME)`.
+    fn token_command(&mut self) -> Result<TokenCommand, ParseError> {
+        let name = self.expect_ident()?;
+        match name.as_str() {
+            "skip" => Ok(TokenCommand::Skip),
+            "more" => Ok(TokenCommand::More),
+            "popMode" => Ok(TokenCommand::PopMode),
+            "mode" | "pushMode" | "type" | "channel" => {
+                self.expect_punct("(")?;
+                let target = match self.peek().map(|t| t.kind) {
+                    Some(TokenKind::Ident) | Some(TokenKind::Num) => {
+                        self.bump().expect("peeked").value
+                    }
+                    _ => {
+                        return Err(ParseError {
+                            message: format!("{name}(…) expects a name or a number"),
+                        })
+                    }
+                };
+                self.expect_punct(")")?;
+                Ok(match name.as_str() {
+                    "mode" => TokenCommand::Mode(target),
+                    "pushMode" => TokenCommand::PushMode(target),
+                    "type" => TokenCommand::Type(target),
+                    _ => TokenCommand::Channel(target),
+                })
+            }
+            other => Err(ParseError {
+                message: format!(
+                    "unknown lexer command {other:?} (use skip, more, type(NAME), \
+                     channel(NAME), mode(NAME), pushMode(NAME), or popMode)"
+                ),
+            }),
+        }
     }
 
     fn state_default(
@@ -1929,10 +2156,14 @@ impl Parser {
             let capture_suffix = self.peek().map(|t| t.kind) == Some(TokenKind::Ident)
                 && self.peek().map(|t| t.value.clone()) == Some("capture".to_string())
                 && self.peek_at(1).map(|t| t.value.clone()) == Some(":".to_string());
+            // A `->` ends the expression: a token rule's lexer commands
+            // follow it (#1105); nowhere else may an arrow stand here.
+            let arrow = self.peek().map(|t| t.kind) == Some(TokenKind::Arrow);
             if self.peek().map(|t| t.kind) == Some(TokenKind::Newline)
                 || self.is_punct("/")
                 || self.is_punct("}")
                 || capture_suffix
+                || arrow
             {
                 break;
             }

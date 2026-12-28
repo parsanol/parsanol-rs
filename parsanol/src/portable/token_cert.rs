@@ -102,6 +102,10 @@ impl TokenCert {
                 Atom::WordBoundary { .. } => (SlotCert::Unsafe, Some("WordBoundary")),
                 Atom::Trivia { .. } => (SlotCert::Unsafe, Some("Trivia")),
                 Atom::TriviaCapture { .. } => (SlotCert::Unsafe, Some("TriviaCapture")),
+                // rs#1105: a token-layer grammar is lexed as a whole; the
+                // leaf-wise re-lex certificate does not apply.
+                Atom::Token { .. } => (SlotCert::Unsafe, Some("Token")),
+                Atom::Tokens { .. } => (SlotCert::Unsafe, Some("Tokens")),
                 _ => (SlotCert::Unsafe, None),
             };
             slots.push(cert);

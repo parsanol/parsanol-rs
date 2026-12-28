@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::compile::{self, CompileError, Tables};
 use super::imports;
-use super::parser::{self, Document, Node, ParsedSource, StateDeclarations};
+use super::parser::{self, Document, Node, ParsedSource, StateDeclarations, TokenDeclarations};
 use crate::parg::{checksum_hex, SCHEMA_VERSION};
 
 /// Assemble the full envelope a Ruby compile would emit (minus
@@ -64,14 +64,38 @@ pub fn build_mode_glue_state(
     glue_rules: &[String],
     state_decls: &StateDeclarations,
 ) -> Result<Value, CompileError> {
+    build_mode_glue_state_tokens(
+        parsed,
+        tables,
+        bindings,
+        mode,
+        glue_rules,
+        state_decls,
+        &TokenDeclarations::default(),
+    )
+}
+
+/// The token-declarations-carrying envelope build (#1105): the `tokens`
+/// block rides a parameter like the state declarations do.
+#[allow(clippy::too_many_arguments)]
+pub fn build_mode_glue_state_tokens(
+    parsed: &ParsedSource,
+    tables: &Tables,
+    bindings: Option<Value>,
+    mode: Option<&str>,
+    glue_rules: &[String],
+    state_decls: &StateDeclarations,
+    token_decls: &TokenDeclarations,
+) -> Result<Value, CompileError> {
     let document = &parsed.document;
-    let mut compiler = compile::compiler_for_mode_glue_state(
+    let mut compiler = compile::compiler_for_mode_glue_state_tokens(
         document,
         tables,
         &parsed.atomic_rules,
         mode,
         glue_rules,
         state_decls,
+        token_decls,
     )?;
 
     let mut entries = Map::new();
@@ -193,17 +217,18 @@ pub fn build_mode_glue_state(
 /// checksum covers this crate's version stamp, so the artifact is
 /// self-consistent and honestly provenance-stamped.
 pub fn compile_source(source: &str) -> Result<Value, String> {
-    let (mut parsed, mode, glue_rules, state_decls) =
-        parser::parse_grammar_mode_glue_state(source).map_err(|e| e.to_string())?;
+    let (mut parsed, mode, glue_rules, state_decls, token_decls) =
+        parser::parse_grammar_mode_glue_state_tokens(source).map_err(|e| e.to_string())?;
     imports::merge_with_atomic(&mut parsed.document, &[], &mut parsed.atomic_rules)
         .map_err(|e| e.to_string())?;
-    let mut value = build_mode_glue_state(
+    let mut value = build_mode_glue_state_tokens(
         &parsed,
         &Tables::default(),
         None,
         mode.as_deref(),
         &glue_rules,
         &state_decls,
+        &token_decls,
     )
     .map_err(|e| e.to_string())?;
     if let Some(obj) = value.as_object_mut() {
