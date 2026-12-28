@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- The additive lexer token layer — the tokens block, longest match, modes, a mode stack and more (rs#1105) ([#1118](https://github.com/parsanol/parsanol-rs/pull/1118))
+- Pin the predicate state-slot savepoint and the mode-dispatcher guard specs (rs#1104) ([#1117](https://github.com/parsanol/parsanol-rs/pull/1117))
 - The host-facing thread_local! slots degrade via try_with, plus the Windows load-order regression (rs#1103) ([#1114](https://github.com/parsanol/parsanol-rs/pull/1114))
 - A non-ASCII-leading token does not panic the mask oracle's recovery walk (rs#1111) ([#1116](https://github.com/parsanol/parsanol-rs/pull/1116))
 - Public shutdown_parser_worker() to join the reusable worker before process exit ([#1106](https://github.com/parsanol/parsanol-rs/pull/1106)) ([#1108](https://github.com/parsanol/parsanol-rs/pull/1108))
