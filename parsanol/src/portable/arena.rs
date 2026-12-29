@@ -7,6 +7,7 @@
 use super::ast::AstNode;
 use std::collections::HashMap;
 use std::mem;
+use std::sync::OnceLock;
 
 /// Checkpoint for arena rollback
 #[derive(Debug, Clone, Copy)]
@@ -26,20 +27,349 @@ struct StringPoolEntry {
     input_offset: u32,
 }
 
-/// Hash pool entry - key-value pair
-#[derive(Debug, Clone)]
-struct HashPoolEntry {
-    /// Key string pool index
-    key_pool_index: u32,
-    /// Value node
-    value: AstNode,
+/// One pool slot's tag: the low three bits of its word.
+const TAG_NIL: u64 = 0;
+const TAG_BOOL: u64 = 1;
+const TAG_STRING: u64 = 2;
+const TAG_ARRAY: u64 = 3;
+const TAG_HASH: u64 = 4;
+const TAG_INPUT: u64 = 5;
+const TAG_INT: u64 = 6;
+const TAG_ESCAPE: u64 = 7;
+
+/// The escape kinds (the low two bits of an escape's 61-bit payload).
+const ESC_FLOAT: u64 = 0;
+const ESC_BIGINT: u64 = 1;
+const ESC_WIDE: u64 = 2;
+
+/// The largest length (or offset) the 29-bit handle field carries.
+const MAX_PACKED_LEN: u32 = (1 << 29) - 1;
+/// The signed range the 61-bit `Int` payload carries.
+const MIN_PACKED_INT: i64 = -(1 << 60);
+const MAX_PACKED_INT: i64 = (1 << 60) - 1;
+
+/// A packed AST-node pool (rs#1134): one 8-byte word per slot instead of
+/// the 16-byte `AstNode` enum the arena used to store — the array pool
+/// was 84% of the 21 KB EXPRESS schema's arena at 16 B/slot.
+///
+/// The low three bits of a word are the node's tag, the upper 61 its
+/// payload:
+///
+/// | tag | node | payload |
+/// |-----|------|---------|
+/// | 0 | `Nil` | — |
+/// | 1 | `Bool` | the flag |
+/// | 2 | `StringRef` | the string-pool index |
+/// | 3 | `Array` | pool index (32 bits) \| length (29 bits) << 32 |
+/// | 4 | `Hash` | pool index (32 bits) \| length (29 bits) << 32 |
+/// | 5 | `InputRef` | offset (32 bits) \| length (29 bits) << 32 |
+/// | 6 | `Int` | signed 61-bit value |
+/// | 7 | escape | 2-bit kind << 3 \| 59-bit side-table index << 5 |
+///
+/// The values the 61-bit payload cannot carry — `f64`s, `Int`s outside
+/// `[-2^60, 2^60)`, and the rare handle whose length is 2^29 or more —
+/// go to the escape side tables whole, so every `AstNode` the public
+/// API can express round-trips exactly. The side tables are append-only
+/// across rollbacks (their entries are as rare as their conditions) and
+/// rebuilt fresh by [`AstArena::compact`].
+///
+/// The borrowed `&AstNode` accessors (`array_item`, `array_iter`,
+/// `hash_item`, `hash_values`) materialize a decoded view on first use
+/// (`legacy`) that every mutation drops: the view is rebuilt on the
+/// next borrow, so it can never serve a stale node.
+struct NodePool {
+    /// The packed slot words: 8 bytes per slot.
+    words: Vec<u64>,
+    /// Escape side tables (see the table above).
+    floats: Vec<f64>,
+    big_ints: Vec<i64>,
+    wide: Vec<AstNode>,
+    /// The borrowed `&AstNode` view, materialized on the first legacy
+    /// accessor call and dropped by every mutation.
+    legacy: OnceLock<Box<[AstNode]>>,
 }
 
-/// Array pool entry - stores AstNode directly
-#[derive(Debug, Clone)]
-struct ArrayPoolEntry {
-    /// The AST node
-    value: AstNode,
+impl std::fmt::Debug for NodePool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodePool")
+            .field("len", &self.words.len())
+            .field("capacity", &self.words.capacity())
+            .field("floats", &self.floats.len())
+            .field("big_ints", &self.big_ints.len())
+            .field("wide", &self.wide.len())
+            .finish()
+    }
+}
+
+impl NodePool {
+    #[inline]
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            words: Vec::with_capacity(capacity),
+            floats: Vec::new(),
+            big_ints: Vec::new(),
+            wide: Vec::new(),
+            legacy: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.words.capacity()
+    }
+
+    /// Drop the borrowed view if one was materialized (a single relaxed
+    /// check on the hot push path when the legacy accessors went unused).
+    #[inline]
+    fn touch(&mut self) {
+        if self.legacy.get().is_some() {
+            self.legacy.take();
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.words.clear();
+        self.floats.clear();
+        self.big_ints.clear();
+        self.wide.clear();
+        self.touch();
+    }
+
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        if len < self.words.len() {
+            self.words.truncate(len);
+            self.touch();
+        }
+    }
+
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        self.words.reserve(additional);
+    }
+
+    /// Encode one node into a slot word, appending an escape side entry
+    /// when the 61-bit payload cannot carry it.
+    #[inline]
+    fn encode(&mut self, node: &AstNode) -> u64 {
+        match node {
+            AstNode::Nil => TAG_NIL,
+            AstNode::Bool(b) => ((*b as u64) << 3) | TAG_BOOL,
+            AstNode::StringRef { pool_index } => ((*pool_index as u64) << 3) | TAG_STRING,
+            AstNode::Array { pool_index, length } => {
+                if *length <= MAX_PACKED_LEN {
+                    let payload = *pool_index as u64 | ((*length as u64) << 32);
+                    (payload << 3) | TAG_ARRAY
+                } else {
+                    self.escape_wide(node.clone())
+                }
+            }
+            AstNode::Hash { pool_index, length } => {
+                if *length <= MAX_PACKED_LEN {
+                    let payload = *pool_index as u64 | ((*length as u64) << 32);
+                    (payload << 3) | TAG_HASH
+                } else {
+                    self.escape_wide(node.clone())
+                }
+            }
+            AstNode::InputRef { offset, length } => {
+                if *length <= MAX_PACKED_LEN {
+                    let payload = *offset as u64 | ((*length as u64) << 32);
+                    (payload << 3) | TAG_INPUT
+                } else {
+                    self.escape_wide(node.clone())
+                }
+            }
+            AstNode::Int(v) => {
+                if (MIN_PACKED_INT..=MAX_PACKED_INT).contains(v) {
+                    ((*v as u64) << 3) | TAG_INT
+                } else {
+                    let idx = self.big_ints.len() as u64;
+                    self.big_ints.push(*v);
+                    (idx << 5) | (ESC_BIGINT << 3) | TAG_ESCAPE
+                }
+            }
+            AstNode::Float(v) => {
+                let idx = self.floats.len() as u64;
+                self.floats.push(*v);
+                (idx << 5) | (ESC_FLOAT << 3) | TAG_ESCAPE
+            }
+        }
+    }
+
+    /// Push one escape's wide node (a handle whose length overflows the
+    /// 29-bit field) into the side table and return its slot word.
+    #[cold]
+    fn escape_wide(&mut self, node: AstNode) -> u64 {
+        let idx = self.wide.len() as u64;
+        self.wide.push(node);
+        (idx << 5) | (ESC_WIDE << 3) | TAG_ESCAPE
+    }
+
+    #[inline]
+    fn decode(&self, word: u64) -> AstNode {
+        match word & 7 {
+            TAG_NIL => AstNode::Nil,
+            TAG_BOOL => AstNode::Bool((word >> 3) & 1 != 0),
+            TAG_STRING => AstNode::StringRef {
+                pool_index: (word >> 3) as u32,
+            },
+            TAG_ARRAY => {
+                let payload = word >> 3;
+                AstNode::Array {
+                    pool_index: payload as u32,
+                    length: (payload >> 32) as u32,
+                }
+            }
+            TAG_HASH => {
+                let payload = word >> 3;
+                AstNode::Hash {
+                    pool_index: payload as u32,
+                    length: (payload >> 32) as u32,
+                }
+            }
+            TAG_INPUT => {
+                let payload = word >> 3;
+                AstNode::InputRef {
+                    offset: payload as u32,
+                    length: (payload >> 32) as u32,
+                }
+            }
+            TAG_INT => AstNode::Int((word as i64) >> 3),
+            _ => {
+                let idx = (word >> 5) as usize;
+                match (word >> 3) & 3 {
+                    ESC_FLOAT => AstNode::Float(self.floats[idx]),
+                    ESC_BIGINT => AstNode::Int(self.big_ints[idx]),
+                    _ => self.wide[idx].clone(),
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> AstNode {
+        self.decode(self.words[index])
+    }
+
+    /// The stored offset of the `InputRef` a slot holds, if it holds one
+    /// (the leaf-index and span reads skip the full decode).
+    #[inline]
+    fn input_offset(&self, index: usize) -> Option<u32> {
+        let word = *self.words.get(index)?;
+        match word & 7 {
+            TAG_INPUT => Some((word >> 3) as u32),
+            TAG_ESCAPE if (word >> 3) & 3 == ESC_WIDE => match &self.wide[(word >> 5) as usize] {
+                AstNode::InputRef { offset, .. } => Some(*offset),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, node: &AstNode) {
+        let word = self.encode(node);
+        self.words.push(word);
+        self.touch();
+    }
+
+    /// Overwrite one slot in place with `node` (the splice's spine
+    /// patch). A slot that held an escape leaves its side entry to the
+    /// next compaction's rebuild — the condition is as rare as the
+    /// encoding's overflow.
+    #[inline]
+    fn set(&mut self, index: usize, node: &AstNode) {
+        let word = self.encode(node);
+        self.words[index] = word;
+        self.touch();
+    }
+
+    /// Rewrite one slot's `InputRef` offset in place (the span-shift
+    /// pass). Non-leaf slots are ignored, as the slice walk did.
+    #[inline]
+    fn set_input_offset(&mut self, index: usize, offset: u32) {
+        let word = self.words[index];
+        match word & 7 {
+            TAG_INPUT => {
+                let payload = word >> 3;
+                let length = payload >> 32;
+                self.words[index] = (((length << 32) | offset as u64) << 3) | TAG_INPUT;
+                self.touch();
+            }
+            TAG_ESCAPE if (word >> 3) & 3 == ESC_WIDE => {
+                if let AstNode::InputRef { offset: at, .. } = &mut self.wide[(word >> 5) as usize] {
+                    *at = offset;
+                    self.touch();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Rewrite one slot's `InputRef` length in place; false when the
+    /// slot holds no leaf.
+    #[inline]
+    fn set_input_length(&mut self, index: usize, length: u32) -> bool {
+        let word = self.words[index];
+        match word & 7 {
+            TAG_INPUT => {
+                let offset = (word >> 3) as u32;
+                self.words[index] = if length <= MAX_PACKED_LEN {
+                    let payload = offset as u64 | ((length as u64) << 32);
+                    (payload << 3) | TAG_INPUT
+                } else {
+                    self.escape_wide(AstNode::InputRef { offset, length })
+                };
+                self.touch();
+                true
+            }
+            TAG_ESCAPE if (word >> 3) & 3 == ESC_WIDE => {
+                if let AstNode::InputRef { length: at, .. } = &mut self.wide[(word >> 5) as usize] {
+                    *at = length;
+                    self.touch();
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// The borrowed `&AstNode` view (the legacy borrowing accessors):
+    /// decoded on first use, dropped by [`Self::touch`] on any mutation.
+    #[inline]
+    fn legacy(&self) -> &[AstNode] {
+        self.legacy.get_or_init(|| {
+            (0..self.words.len())
+                .map(|i| self.decode(self.words[i]))
+                .collect()
+        })
+    }
+
+    #[inline]
+    fn memory_usage(&self) -> usize {
+        self.words.capacity() * mem::size_of::<u64>()
+            + self.floats.capacity() * mem::size_of::<f64>()
+            + self.big_ints.capacity() * mem::size_of::<i64>()
+            + self.wide.capacity() * mem::size_of::<AstNode>()
+            + self
+                .legacy
+                .get()
+                .map_or(0, |view| view.len() * mem::size_of::<AstNode>())
+    }
 }
 
 /// The old→new pool-index maps `AstArena::compact` returns: the
@@ -117,10 +447,12 @@ pub struct AstArena {
     /// Hash map for O(1) string lookup (hash -> pool index)
     /// Only used when string_pool.len() >= 64
     string_hash: HashMap<u64, usize>,
-    /// Array pool - stores AST nodes
-    array_pool: Vec<ArrayPoolEntry>,
-    /// Hash pool - key-value pairs
-    hash_pool: Vec<HashPoolEntry>,
+    /// Array pool - packed 8-byte slots (see [`NodePool`])
+    array_pool: NodePool,
+    /// Hash pool values - packed 8-byte slots
+    hash_pool: NodePool,
+    /// Hash pool keys - string-pool indexes, one per hash value slot
+    hash_keys: Vec<u32>,
     /// Every `InputRef` stored in either pool as (offset, slot), the
     /// hash pool flagged in the slot's top bit: the incremental
     /// session's span shift walks THIS (8 bytes per leaf) instead of
@@ -202,18 +534,15 @@ static ARENA_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// [`AstArena::materialize_shifts`]).
 #[inline]
 fn set_pool_leaf_offset(
-    array_pool: &mut [ArrayPoolEntry],
-    hash_pool: &mut [HashPoolEntry],
+    array_pool: &mut NodePool,
+    hash_pool: &mut NodePool,
     slot: u32,
     offset: u32,
 ) {
-    let node = if slot & AstArena::INDEX_HASH != 0 {
-        &mut hash_pool[(slot & !AstArena::INDEX_HASH) as usize].value
+    if slot & AstArena::INDEX_HASH != 0 {
+        hash_pool.set_input_offset((slot & !AstArena::INDEX_HASH) as usize, offset);
     } else {
-        &mut array_pool[slot as usize].value
-    };
-    if let AstNode::InputRef { offset: at, .. } = node {
-        *at = offset;
+        array_pool.set_input_offset(slot as usize, offset);
     }
 }
 
@@ -401,7 +730,7 @@ impl AstArena {
             string_data: Vec::with_capacity(4096),
             string_pool: Vec::with_capacity(capacity),
             string_hash: HashMap::new(),
-            array_pool: Vec::with_capacity(capacity * 2),
+            array_pool: NodePool::with_capacity(capacity * 4),
             input_ref_index: Vec::new(),
             ref_index_sorted: 0,
             leaf_pos: HashMap::new(),
@@ -416,7 +745,8 @@ impl AstArena {
             containers_tracked: false,
             container_epoch: 0,
             structure_clock: 0,
-            hash_pool: Vec::with_capacity(capacity),
+            hash_pool: NodePool::with_capacity(capacity),
+            hash_keys: Vec::with_capacity(capacity),
             input: None,
             generation: 0,
             id: ARENA_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -449,9 +779,12 @@ impl AstArena {
         // The array pool's true demand is ~1.4 entries/byte on the
         // per-char corpora (the pool probe: doc3.json 151,823 B →
         // 216,954 entries); the /4-based seed doubled twice per parse,
-        // each growth a large-block realloc copy. Seed at 2x the input
-        // so the json-class corpora never grow (Phase 2, rs#574).
-        let array_capacity = input_len.saturating_mul(2).max(estimated_nodes * 2);
+        // each growth a large-block realloc copy. Seed at 4x the input
+        // in the packed 8-byte slots — the same bytes as the old 2x
+        // seed of 16-byte AstNodes — so the json-class corpora never
+        // grow (Phase 2, rs#574) and the EXPRESS VM's ~4 slots/byte
+        // (rs#1134) fits without a growth step either.
+        let array_capacity = input_len.saturating_mul(4).max(estimated_nodes * 4);
 
         // String data: estimate ~8 bytes per string on average
         let string_data_capacity = string_capacity * 8;
@@ -460,7 +793,7 @@ impl AstArena {
             string_data: Vec::with_capacity(string_data_capacity),
             string_pool: Vec::with_capacity(string_capacity),
             string_hash: HashMap::with_capacity(string_capacity),
-            array_pool: Vec::with_capacity(array_capacity),
+            array_pool: NodePool::with_capacity(array_capacity),
             input_ref_index: Vec::new(),
             ref_index_sorted: 0,
             leaf_pos: HashMap::new(),
@@ -475,7 +808,8 @@ impl AstArena {
             containers_tracked: false,
             container_epoch: 0,
             structure_clock: 0,
-            hash_pool: Vec::with_capacity(estimated_nodes),
+            hash_pool: NodePool::with_capacity(estimated_nodes),
+            hash_keys: Vec::with_capacity(estimated_nodes),
             input: None,
             id: ARENA_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             generation: 0,
@@ -557,6 +891,12 @@ impl AstArena {
         self.array_pool.capacity()
     }
 
+    /// The hash pool's capacity (the array pool's companion diagnostic).
+    #[inline]
+    pub fn hash_capacity(&self) -> usize {
+        self.hash_pool.capacity()
+    }
+
     /// The pool occupancy snapshot (array, hash, string-pool, string-data)
     /// — the tree-build sizing probes.
     #[inline]
@@ -624,6 +964,7 @@ impl AstArena {
         // Always clear the pools that grow per-parse
         self.array_pool.clear();
         self.hash_pool.clear();
+        self.hash_keys.clear();
         self.ref_index_sorted = 0;
         self.pending_shifts.clear();
         self.pending_min = u32::MAX;
@@ -669,6 +1010,7 @@ impl AstArena {
     pub fn rollback(&mut self, cp: ArenaCheckpoint) {
         self.array_pool.truncate(cp.array_pool_len);
         self.hash_pool.truncate(cp.hash_pool_len);
+        self.hash_keys.truncate(cp.hash_pool_len);
         // A container stored after the checkpoint is gone with its slot
         // range; every survivor was stored before the children it names.
         // The epoch separates the reuse of a truncated slot from the
@@ -764,16 +1106,12 @@ impl AstArena {
             self.array_pool.reserve(needed.max(8192));
         }
         let start = self.array_pool.len() as u32;
-        self.array_pool.push(ArrayPoolEntry {
-            value: AstNode::StringRef {
-                pool_index: tag_pool_index,
-            },
+        self.array_pool.push(&AstNode::StringRef {
+            pool_index: tag_pool_index,
         });
         for item in items {
             self.index_leaf(item, self.array_pool.len() as u32);
-            self.array_pool.push(ArrayPoolEntry {
-                value: item.clone(),
-            });
+            self.array_pool.push(item);
         }
         if self.containers_tracked {
             self.track_container(items.iter(), start + 1, start, items.len() as u32 + 1);
@@ -898,15 +1236,15 @@ impl AstArena {
         self.input_ref_index.clear();
         self.leaf_pos.clear();
         self.leaf_pos_exact = true;
-        for (i, entry) in self.array_pool.iter().enumerate() {
-            if let AstNode::InputRef { offset, .. } = &entry.value {
-                self.input_ref_index.push((*offset, i as u32));
+        for i in 0..self.array_pool.len() {
+            if let Some(offset) = self.array_pool.input_offset(i) {
+                self.input_ref_index.push((offset, i as u32));
             }
         }
-        for (i, entry) in self.hash_pool.iter().enumerate() {
-            if let AstNode::InputRef { offset, .. } = &entry.value {
+        for i in 0..self.hash_pool.len() {
+            if let Some(offset) = self.hash_pool.input_offset(i) {
                 self.input_ref_index
-                    .push((*offset, i as u32 | Self::INDEX_HASH));
+                    .push((offset, i as u32 | Self::INDEX_HASH));
             }
         }
         self.sort_input_ref_index();
@@ -996,9 +1334,10 @@ impl AstArena {
                     continue;
                 }
                 let end = (s + len as usize).min(n_h);
-                for (vis, entry) in vis_h[s..end].iter_mut().zip(self.hash_pool[s..end].iter()) {
+                for (vis, i) in vis_h[s..end].iter_mut().zip(s..end) {
                     *vis = true;
-                    push_container(&entry.value, &mut ranges);
+                    let node = self.hash_pool.get(i);
+                    push_container(&node, &mut ranges);
                 }
             } else {
                 let s = start as usize;
@@ -1009,9 +1348,10 @@ impl AstArena {
                     continue;
                 }
                 let end = (s + len as usize).min(n_a);
-                for (vis, entry) in vis_a[s..end].iter_mut().zip(self.array_pool[s..end].iter()) {
+                for (vis, i) in vis_a[s..end].iter_mut().zip(s..end) {
                     *vis = true;
-                    push_container(&entry.value, &mut ranges);
+                    let node = self.array_pool.get(i);
+                    push_container(&node, &mut ranges);
                 }
             }
         }
@@ -1021,25 +1361,20 @@ impl AstArena {
         // start or interior — resolves).
         let mut map_a: Vec<u32> = vec![UNMAPPED; n_a];
         let mut map_h: Vec<u32> = vec![UNMAPPED; n_h];
-        let mut new_a: Vec<ArrayPoolEntry> =
-            Vec::with_capacity(vis_a.iter().filter(|&&b| b).count());
-        for i in 0..n_a {
-            if vis_a[i] {
-                map_a[i] = new_a.len() as u32;
-                new_a.push(ArrayPoolEntry {
-                    value: self.array_pool[i].value.clone(),
-                });
+        let kept_a = vis_a.iter().filter(|&&b| b).count();
+        let kept_h = vis_h.iter().filter(|&&b| b).count();
+        let mut next = 0u32;
+        for (i, &vis) in vis_a.iter().enumerate() {
+            if vis {
+                map_a[i] = next;
+                next += 1;
             }
         }
-        let mut new_h: Vec<HashPoolEntry> =
-            Vec::with_capacity(vis_h.iter().filter(|&&b| b).count());
-        for i in 0..n_h {
-            if vis_h[i] {
-                map_h[i] = new_h.len() as u32;
-                new_h.push(HashPoolEntry {
-                    key_pool_index: self.hash_pool[i].key_pool_index,
-                    value: self.hash_pool[i].value.clone(),
-                });
+        next = 0;
+        for (i, &vis) in vis_h.iter().enumerate() {
+            if vis {
+                map_h[i] = next;
+                next += 1;
             }
         }
 
@@ -1066,14 +1401,28 @@ impl AstArena {
             }
             true
         };
-        for entry in &mut new_a {
-            if !rewrite(&mut entry.value) {
-                return None;
+        // Decode, rewrite, re-encode: the pushed slots are the compacted
+        // layout and the old escapes are not carried over.
+        let mut new_a = NodePool::with_capacity(kept_a);
+        for (i, &vis) in vis_a.iter().enumerate() {
+            if vis {
+                let mut node = self.array_pool.get(i);
+                if !rewrite(&mut node) {
+                    return None;
+                }
+                new_a.push(&node);
             }
         }
-        for entry in &mut new_h {
-            if !rewrite(&mut entry.value) {
-                return None;
+        let mut new_h = NodePool::with_capacity(kept_h);
+        let mut new_keys: Vec<u32> = Vec::with_capacity(kept_h);
+        for (i, &vis) in vis_h.iter().enumerate() {
+            if vis {
+                let mut node = self.hash_pool.get(i);
+                if !rewrite(&mut node) {
+                    return None;
+                }
+                new_h.push(&node);
+                new_keys.push(self.hash_keys[i]);
             }
         }
         for r in roots.iter_mut() {
@@ -1084,6 +1433,7 @@ impl AstArena {
 
         self.array_pool = new_a;
         self.hash_pool = new_h;
+        self.hash_keys = new_keys;
         if self.containers_tracked {
             let (slots, records) =
                 self.remapped_records(false, &map_a, &map_h, self.array_pool.len());
@@ -1211,7 +1561,7 @@ impl AstArena {
     pub fn set_array_slot(&mut self, slot: usize, node: AstNode) {
         self.materialize_before_write();
         self.ensure_leaf_pos();
-        let was_leaf = matches!(self.array_pool[slot].value, AstNode::InputRef { .. });
+        let was_leaf = self.array_pool.input_offset(slot).is_some();
         let new_offset = match &node {
             AstNode::InputRef { offset, .. } => Some(*offset),
             _ => None,
@@ -1219,7 +1569,7 @@ impl AstArena {
         let link = self
             .containers_tracked
             .then(|| self.slot_relink(slot as u32));
-        self.array_pool[slot].value = node;
+        self.array_pool.set(slot, &node);
         if let Some(link) = link.flatten() {
             self.relink_slot(link, slot as u32);
         }
@@ -1263,17 +1613,11 @@ impl AstArena {
     /// handle. False when the slot holds no leaf (the caller treats it
     /// as a refusal).
     pub fn set_leaf_length(&mut self, slot: u32, length: u32) -> bool {
-        let node = if slot & Self::INDEX_HASH != 0 {
-            &mut self.hash_pool[(slot & !Self::INDEX_HASH) as usize].value
+        if slot & Self::INDEX_HASH != 0 {
+            self.hash_pool
+                .set_input_length((slot & !Self::INDEX_HASH) as usize, length)
         } else {
-            &mut self.array_pool[slot as usize].value
-        };
-        match node {
-            AstNode::InputRef { length: at, .. } => {
-                *at = length;
-                true
-            }
-            _ => false,
+            self.array_pool.set_input_length(slot as usize, length)
         }
     }
 
@@ -1290,18 +1634,22 @@ impl AstArena {
         expected_offset: u32,
         length: u32,
     ) -> bool {
-        let node = if slot & Self::INDEX_HASH != 0 {
-            &mut self.hash_pool[(slot & !Self::INDEX_HASH) as usize].value
+        let (hash, index) = if slot & Self::INDEX_HASH != 0 {
+            (true, (slot & !Self::INDEX_HASH) as usize)
         } else {
-            match self.array_pool.get_mut(slot as usize) {
-                Some(entry) => &mut entry.value,
+            (false, slot as usize)
+        };
+        let stored = if hash {
+            match self.hash_pool.input_offset(index) {
+                Some(offset) => offset,
+                None => return false,
+            }
+        } else {
+            match self.array_pool.input_offset(index) {
+                Some(offset) => offset,
                 None => return false,
             }
         };
-        let AstNode::InputRef { offset, length: at } = node else {
-            return false;
-        };
-        let stored = *offset;
         let resolved = if stored < self.pending_min {
             stored
         } else {
@@ -1316,22 +1664,23 @@ impl AstArena {
         if resolved != expected_offset {
             return false;
         }
-        *at = length;
-        true
+        if hash {
+            self.hash_pool.set_input_length(index, length)
+        } else {
+            self.array_pool.set_input_length(index, length)
+        }
     }
 
     /// The offset of the leaf a slot holds (None when it holds none):
     /// the fast path's table-versus-arena coherence check.
     pub fn leaf_offset(&self, slot: u32) -> Option<u32> {
-        let node = if slot & Self::INDEX_HASH != 0 {
-            &self.hash_pool[(slot & !Self::INDEX_HASH) as usize].value
+        let stored = if slot & Self::INDEX_HASH != 0 {
+            self.hash_pool
+                .input_offset((slot & !Self::INDEX_HASH) as usize)?
         } else {
-            &self.array_pool.get(slot as usize)?.value
+            self.array_pool.input_offset(slot as usize)?
         };
-        match node {
-            AstNode::InputRef { offset, .. } => Some(self.resolve(*offset)),
-            _ => None,
-        }
+        Some(self.resolve(stored))
     }
 
     /// Drop one leaf-index entry, keeping the moved tail entry's
@@ -1357,9 +1706,7 @@ impl AstArena {
         let start = self.array_pool.len() as u32;
         for item in items {
             self.index_leaf(item, self.array_pool.len() as u32);
-            self.array_pool.push(ArrayPoolEntry {
-                value: item.clone(),
-            });
+            self.array_pool.push(item);
         }
         if self.containers_tracked {
             self.track_container(items.iter(), start, start, items.len() as u32);
@@ -1384,7 +1731,7 @@ impl AstArena {
     pub fn get_array(&self, start: usize, len: usize) -> Vec<AstNode> {
         let mut result = Vec::with_capacity(len);
         for i in 0..len {
-            result.push(self.resolve_node(&self.array_pool[start + i].value));
+            result.push(self.resolve_node(&self.array_pool.get(start + i)));
         }
         result
     }
@@ -1393,7 +1740,7 @@ impl AstArena {
     /// the raw `array_item`.
     #[inline]
     pub fn array_item_at(&self, start: usize, index: usize) -> AstNode {
-        self.resolve_node(&self.array_pool[start + index].value)
+        self.resolve_node(&self.array_pool.get(start + index))
     }
 
     /// An array node's items in order, leaf offsets resolved — the
@@ -1404,9 +1751,7 @@ impl AstArena {
         start: usize,
         len: usize,
     ) -> impl DoubleEndedIterator<Item = AstNode> + '_ {
-        self.array_pool[start..start + len]
-            .iter()
-            .map(move |e| self.resolve_node(&e.value))
+        (start..start + len).map(move |i| self.resolve_node(&self.array_pool.get(i)))
     }
 
     /// A hash node's values in order, leaf offsets resolved — the owned
@@ -1417,19 +1762,16 @@ impl AstArena {
         pool_index: usize,
         len: usize,
     ) -> impl DoubleEndedIterator<Item = AstNode> + '_ {
-        self.hash_pool[pool_index..pool_index + len]
-            .iter()
-            .map(move |e| self.resolve_node(&e.value))
+        (pool_index..pool_index + len).map(move |i| self.resolve_node(&self.hash_pool.get(i)))
     }
 
     /// One hash pair as `(key text, value)`, the value's leaf offset
     /// resolved — the owned counterpart of the raw `hash_item`.
     #[inline]
     pub fn hash_item_at(&self, pool_index: usize, index: usize) -> (&str, AstNode) {
-        let entry = &self.hash_pool[pool_index + index];
         (
-            self.get_string(entry.key_pool_index as usize),
-            self.resolve_node(&entry.value),
+            self.get_string(self.hash_keys[pool_index + index] as usize),
+            self.resolve_node(&self.hash_pool.get(pool_index + index)),
         )
     }
 
@@ -1446,7 +1788,7 @@ impl AstArena {
     /// containers only (their handles carry no offset).
     #[inline]
     pub fn array_item(&self, start: usize, index: usize) -> &AstNode {
-        &self.array_pool[start + index].value
+        &self.array_pool.legacy()[start + index]
     }
 
     /// Borrow an array node's items in order (`get_array` as an
@@ -1462,7 +1804,7 @@ impl AstArena {
         start: usize,
         len: usize,
     ) -> impl DoubleEndedIterator<Item = &AstNode> {
-        self.array_pool[start..start + len].iter().map(|e| &e.value)
+        self.array_pool.legacy()[start..start + len].iter()
     }
 
     /// Borrow a hash node's values in order (`get_hash_items` without
@@ -1477,9 +1819,7 @@ impl AstArena {
         pool_index: usize,
         len: usize,
     ) -> impl DoubleEndedIterator<Item = &AstNode> {
-        self.hash_pool[pool_index..pool_index + len]
-            .iter()
-            .map(|e| &e.value)
+        self.hash_pool.legacy()[pool_index..pool_index + len].iter()
     }
 
     /// Borrow the `index`-th hash pair as `(key text, value)` without
@@ -1491,8 +1831,10 @@ impl AstArena {
     /// [`Self::hash_item_at`] unless only the key is wanted.
     #[inline]
     pub fn hash_item(&self, pool_index: usize, index: usize) -> (&str, &AstNode) {
-        let entry = &self.hash_pool[pool_index + index];
-        (self.get_string(entry.key_pool_index as usize), &entry.value)
+        (
+            self.get_string(self.hash_keys[pool_index + index] as usize),
+            &self.hash_pool.legacy()[pool_index + index],
+        )
     }
 
     /// Copy a node (and everything it references) from another arena
@@ -1563,10 +1905,8 @@ impl AstArena {
             };
 
             self.index_leaf(value, self.hash_pool.len() as u32 | Self::INDEX_HASH);
-            self.hash_pool.push(HashPoolEntry {
-                key_pool_index,
-                value: value.clone(),
-            });
+            self.hash_keys.push(key_pool_index);
+            self.hash_pool.push(value);
         }
         if self.containers_tracked {
             let flagged = start | Self::INDEX_HASH;
@@ -1590,10 +1930,8 @@ impl AstArena {
         let start = self.hash_pool.len() as u32;
         self.index_leaf(&value, start | Self::INDEX_HASH);
         let tracked = self.containers_tracked.then(|| value.clone());
-        self.hash_pool.push(HashPoolEntry {
-            key_pool_index,
-            value,
-        });
+        self.hash_keys.push(key_pool_index);
+        self.hash_pool.push(&value);
         if let Some(value) = tracked {
             let flagged = start | Self::INDEX_HASH;
             self.track_container(std::iter::once(&value), flagged, flagged, 1);
@@ -1607,9 +1945,10 @@ impl AstArena {
     pub fn get_hash_items(&self, pool_index: usize, len: usize) -> Vec<(String, AstNode)> {
         let mut result = Vec::with_capacity(len);
         for i in 0..len {
-            let entry = &self.hash_pool[pool_index + i];
-            let key = self.get_string(entry.key_pool_index as usize).to_string();
-            result.push((key, self.resolve_node(&entry.value)));
+            let key = self
+                .get_string(self.hash_keys[pool_index + i] as usize)
+                .to_string();
+            result.push((key, self.resolve_node(&self.hash_pool.get(pool_index + i))));
         }
         result
     }
@@ -1624,8 +1963,10 @@ impl AstArena {
     pub fn get_hash_pairs_indexed(&self, pool_index: usize, len: usize) -> Vec<(u32, AstNode)> {
         let mut result = Vec::with_capacity(len);
         for i in 0..len {
-            let entry = &self.hash_pool[pool_index + i];
-            result.push((entry.key_pool_index, self.resolve_node(&entry.value)));
+            result.push((
+                self.hash_keys[pool_index + i],
+                self.resolve_node(&self.hash_pool.get(pool_index + i)),
+            ));
         }
         result
     }
@@ -1637,10 +1978,8 @@ impl AstArena {
         let start = self.hash_pool.len() as u32;
         for (key_pool_index, value) in pairs {
             self.index_leaf(value, self.hash_pool.len() as u32 | Self::INDEX_HASH);
-            self.hash_pool.push(HashPoolEntry {
-                key_pool_index: *key_pool_index,
-                value: value.clone(),
-            });
+            self.hash_keys.push(*key_pool_index);
+            self.hash_pool.push(value);
         }
         if self.containers_tracked {
             let flagged = start | Self::INDEX_HASH;
@@ -1716,8 +2055,9 @@ impl AstArena {
     pub fn memory_usage(&self) -> usize {
         self.string_data.capacity()
             + self.string_pool.capacity() * mem::size_of::<StringPoolEntry>()
-            + self.array_pool.capacity() * mem::size_of::<ArrayPoolEntry>()
-            + self.hash_pool.capacity() * mem::size_of::<HashPoolEntry>()
+            + self.array_pool.memory_usage()
+            + self.hash_pool.memory_usage()
+            + self.hash_keys.capacity() * mem::size_of::<u32>()
             + (self.array_rec.capacity() + self.hash_rec.capacity()) * mem::size_of::<u32>()
             + (self.array_records.capacity() + self.hash_records.capacity())
                 * mem::size_of::<ContainerRecord>()
@@ -1866,20 +2206,26 @@ impl AstArena {
     }
 
     #[inline]
-    fn node_at(&self, hash: bool, slot: u32) -> &AstNode {
-        let node = if hash {
-            self.hash_pool.get(slot as usize).map(|e| &e.value)
+    fn node_at(&self, hash: bool, slot: u32) -> AstNode {
+        let index = slot as usize;
+        if hash {
+            if index < self.hash_pool.len() {
+                self.hash_pool.get(index)
+            } else {
+                AstNode::Nil
+            }
+        } else if index < self.array_pool.len() {
+            self.array_pool.get(index)
         } else {
-            self.array_pool.get(slot as usize).map(|e| &e.value)
-        };
-        node.unwrap_or(&AstNode::Nil)
+            AstNode::Nil
+        }
     }
 
     /// (offset, length) of the leaf a slot holds; none when it holds
     /// something else or no slot at all.
     fn leaf_span_at(&self, slot: u32) -> Option<(u32, u32)> {
         match self.node_at(slot & Self::INDEX_HASH != 0, slot & !Self::INDEX_HASH) {
-            AstNode::InputRef { offset, length } => Some((self.resolve(*offset), *length)),
+            AstNode::InputRef { offset, length } => Some((self.resolve(offset), length)),
             _ => None,
         }
     }
@@ -1925,7 +2271,7 @@ impl AstArena {
         let pool_len = self.rec_slots(hash).len();
         let end = ((start + len) as usize).min(pool_len);
         let items: Vec<AstNode> = (start as usize..end)
-            .map(|i| self.node_at(hash, i as u32).clone())
+            .map(|i| self.node_at(hash, i as u32))
             .collect();
         items
     }
@@ -2050,7 +2396,7 @@ impl AstArena {
             let i = if last { len as usize - 1 - k } else { k };
             let child_slot = (start + i as u32) | flag;
             let child = self.node_at(hash, child_slot & !Self::INDEX_HASH);
-            self.leaf_slot_in(child, child_slot, last)
+            self.leaf_slot_in(&child, child_slot, last)
         })
     }
 
@@ -2113,7 +2459,7 @@ impl AstArena {
         if let Some(i) = owner {
             self.trusted_extremes(false, i);
         }
-        let old = self.node_at(false, slot).clone();
+        let old = self.node_at(false, slot);
         let from = self.measured_extremes(&old, slot);
         Some(SlotRelink { owner, old, from })
     }
@@ -2129,7 +2475,7 @@ impl AstArena {
             old,
             mut from,
         } = link;
-        let new = self.node_at(false, slot).clone();
+        let new = self.node_at(false, slot);
         let mut to = self.measured_extremes(&new, slot);
         // The container whose handle left the slot is nobody's child there;
         // the one arriving answers to the list.
@@ -2287,12 +2633,12 @@ impl AstArena {
             return None;
         }
         let mut found = None;
-        for (i, entry) in self.array_pool[start..end].iter().enumerate() {
-            if entry.value == want {
+        for i in start..end {
+            if self.array_pool.get(i) == want {
                 if found.is_some() {
                     return None;
                 }
-                found = Some((start + i) as u32);
+                found = Some(i as u32);
             }
         }
         found
@@ -2304,9 +2650,8 @@ impl AstArena {
         let s = start as usize;
         let e = s.checked_add(len as usize)?;
         (e <= self.array_pool.len()).then(|| {
-            self.array_pool[s..e]
-                .iter()
-                .map(|e| self.resolve_node(&e.value))
+            (s..e)
+                .map(|i| self.resolve_node(&self.array_pool.get(i)))
                 .collect()
         })
     }
@@ -3405,5 +3750,240 @@ mod tests {
         assert_eq!(arena.container_span(&other), ContainerSpan::Span(9, 2));
         assert_eq!(assert_spans_exact(&mut arena, &root), 4);
         assert_eq!(assert_spans_exact(&mut arena, &other), 3);
+    }
+
+    /// Every AstNode shape the public API can express round-trips through
+    /// the packed 8-byte pool slots exactly — the 61-bit packed field
+    /// (Nil/Bool/StringRef/Array/Hash/InputRef/small Int) and every
+    /// escape (f64, over-wide Int, over-long handle).
+    #[test]
+    fn packed_pool_round_trips_every_node_shape() {
+        let items = vec![
+            AstNode::Nil,
+            AstNode::Bool(false),
+            AstNode::Bool(true),
+            AstNode::Int(0),
+            AstNode::Int(-1),
+            AstNode::Int(42),
+            AstNode::Int(MAX_PACKED_INT),
+            AstNode::Int(MIN_PACKED_INT),
+            AstNode::Int(MAX_PACKED_INT + 1),
+            AstNode::Int(MIN_PACKED_INT - 1),
+            AstNode::Int(i64::MAX),
+            AstNode::Int(i64::MIN),
+            AstNode::Float(1.5),
+            AstNode::Float(-2.25),
+            AstNode::Float(f64::MAX),
+            AstNode::Float(f64::MIN_POSITIVE),
+            AstNode::StringRef { pool_index: 0 },
+            AstNode::StringRef {
+                pool_index: u32::MAX,
+            },
+            AstNode::InputRef {
+                offset: 0,
+                length: 0,
+            },
+            AstNode::InputRef {
+                offset: u32::MAX,
+                length: MAX_PACKED_LEN,
+            },
+            AstNode::InputRef {
+                offset: 7,
+                length: MAX_PACKED_LEN + 1,
+            },
+            AstNode::InputRef {
+                offset: 9,
+                length: u32::MAX,
+            },
+            AstNode::Array {
+                pool_index: u32::MAX,
+                length: MAX_PACKED_LEN,
+            },
+            AstNode::Array {
+                pool_index: 0,
+                length: MAX_PACKED_LEN + 1,
+            },
+            AstNode::Hash {
+                pool_index: 5,
+                length: 3,
+            },
+            AstNode::Hash {
+                pool_index: u32::MAX,
+                length: MAX_PACKED_LEN + 1,
+            },
+        ];
+        let mut arena = AstArena::new();
+        let (start, len) = arena.store_array(&items);
+        assert_eq!(arena.get_array(start as usize, len as usize), items);
+        // The borrowed legacy view decodes the same shapes.
+        for (i, item) in items.iter().enumerate() {
+            assert_eq!(arena.array_item(start as usize, i), item);
+        }
+        assert_eq!(
+            arena.array_iter(start as usize, len as usize).count(),
+            items.len()
+        );
+        // A hash pool carries its values identically and keeps its keys
+        // aligned across appends.
+        let k3 = arena.intern_string_index("k3");
+        let k7 = arena.intern_string_index("k7");
+        let k9 = arena.intern_string_index("k9");
+        let (h1, l1) = arena.store_hash(&[("k1", items[13].clone()), ("k2", items[10].clone())]);
+        let (h2, _) = arena.store_hash_indexed_key(k3, items[20].clone());
+        let (h3, l3) = arena.store_hash_indexed(&[(k7, items[23].clone()), (k9, items[7].clone())]);
+        assert_eq!(h1 + l1, h2);
+        assert_eq!(h2 + 1, h3);
+        let got = arena.get_hash_items(h1 as usize, l1 as usize);
+        assert_eq!(got[0].0, "k1");
+        assert_eq!(got[0].1, items[13]);
+        assert_eq!(got[1].0, "k2");
+        assert_eq!(got[1].1, items[10]);
+        assert_eq!(
+            arena.hash_item_at(h2 as usize, 0),
+            ("k3", items[20].clone())
+        );
+        assert_eq!(arena.hash_item(h2 as usize, 0).1, &items[20]);
+        let got3 = arena.get_hash_pairs_indexed(h3 as usize, l3 as usize);
+        assert_eq!(got3[0], (k7, items[23].clone()));
+        assert_eq!(got3[1], (k9, items[7].clone()));
+        // The legacy hash ref view materialized over both pools.
+        let (key, value) = arena.hash_item(h1 as usize, 1);
+        assert_eq!((key, value), ("k2", &items[10]));
+    }
+
+    /// The borrowed `&AstNode` view never serves a stale node: every
+    /// mutation — push, in-place set, length write, offset shift and
+    /// rollback — drops it and the next borrow decodes the pool.
+    #[test]
+    fn legacy_borrow_view_rebuilds_after_mutations() {
+        let mut arena = AstArena::new();
+        let (a, _) = arena.store_array(&[AstNode::Int(1)]);
+        assert_eq!(*arena.array_item(a as usize, 0), AstNode::Int(1));
+        // Push after the view was materialized.
+        let (b, _) = arena.store_array(&[AstNode::InputRef {
+            offset: 4,
+            length: 1,
+        }]);
+        assert_eq!(
+            *arena.array_item(b as usize, 0),
+            AstNode::InputRef {
+                offset: 4,
+                length: 1
+            }
+        );
+        // In-place slot write.
+        arena.set_array_slot(a as usize, AstNode::Int(9));
+        assert_eq!(*arena.array_item(a as usize, 0), AstNode::Int(9));
+        // Leaf length write.
+        assert!(arena.set_leaf_length(b, 6));
+        assert_eq!(
+            *arena.array_item(b as usize, 0),
+            AstNode::InputRef {
+                offset: 4,
+                length: 6
+            }
+        );
+        // Rollback drops the truncated slots: the view must see the
+        // slot's new occupant, not the pre-rollback node.
+        let cp = arena.checkpoint();
+        let (c, _) = arena.store_array(&[AstNode::Bool(true)]);
+        assert_eq!(*arena.array_item(c as usize, 0), AstNode::Bool(true));
+        arena.rollback(cp);
+        let (c2, _) = arena.store_array(&[AstNode::Int(77)]);
+        assert_eq!(c2, c);
+        assert_eq!(*arena.array_item(c2 as usize, 0), AstNode::Int(77));
+        // Hash view.
+        let (h, _) = arena.store_hash(&[("k", AstNode::Float(2.5))]);
+        assert_eq!(arena.hash_item(h as usize, 0).1, &AstNode::Float(2.5));
+        let (h2, _) = arena.store_hash(&[("k", AstNode::Float(3.5))]);
+        assert_eq!(arena.hash_item(h2 as usize, 0).1, &AstNode::Float(3.5));
+    }
+
+    /// The 2^29 length boundary: a leaf length crosses from the packed
+    /// 29-bit field into the wide escape, and a span shift writes the
+    /// escaped leaf's offset through the side table.
+    #[test]
+    fn packed_length_boundary_and_wide_shift() {
+        let mut arena = AstArena::new();
+        let (start, _) = arena.store_array(&[AstNode::InputRef {
+            offset: 0,
+            length: 1,
+        }]);
+        let wide_len = MAX_PACKED_LEN + 10;
+        assert!(arena.set_leaf_length(start, wide_len));
+        assert_eq!(arena.leaf_offset(start), Some(0));
+        assert_eq!(
+            arena.get_array(start as usize, 1),
+            vec![AstNode::InputRef {
+                offset: 0,
+                length: wide_len
+            }]
+        );
+        // A pending shift materializes through the escaped slot.
+        arena.shift_input_refs(0, 5);
+        arena.store_array(&[]); // materialize_before_write
+        assert_eq!(arena.leaf_offset(start), Some(5));
+        assert_eq!(
+            arena.get_array(start as usize, 1),
+            vec![AstNode::InputRef {
+                offset: 5,
+                length: wide_len
+            }]
+        );
+        // And back into the packed field.
+        assert!(arena.set_leaf_length(start, 3));
+        assert_eq!(
+            arena.get_array(start as usize, 1),
+            vec![AstNode::InputRef {
+                offset: 5,
+                length: 3
+            }]
+        );
+    }
+
+    /// Compaction keeps escaped nodes intact, rewrites their container
+    /// handles and drops the dead slots.
+    #[test]
+    fn compact_keeps_escaped_nodes() {
+        let mut arena = AstArena::new();
+        let inner_items = vec![
+            AstNode::Float(2.5),
+            AstNode::Int(i64::MIN),
+            AstNode::InputRef {
+                offset: 1,
+                length: MAX_PACKED_LEN + 1,
+            },
+        ];
+        let (ia, il) = arena.store_array(&inner_items);
+        let outer_items = vec![
+            AstNode::Array {
+                pool_index: ia,
+                length: il,
+            },
+            AstNode::Bool(true),
+        ];
+        let (a, al) = arena.store_array(&outer_items);
+        let (dead, _) = arena.store_array(&[AstNode::Nil, AstNode::Nil]);
+        let mut root = AstNode::Array {
+            pool_index: a,
+            length: al,
+        };
+        let remap = arena
+            .compact(std::slice::from_mut(&mut root))
+            .expect("compacts");
+        assert_eq!(remap.array[dead as usize], u32::MAX, "dead run dropped");
+        assert_eq!(remap.array[ia as usize], 0, "inner run moved to the front");
+        let AstNode::Array { pool_index, length } = root else {
+            panic!("root stays an array");
+        };
+        let outer = arena.get_array(pool_index as usize, length as usize);
+        let AstNode::Array { pool_index, length } = outer[0] else {
+            panic!("inner stays an array");
+        };
+        assert_eq!(
+            arena.get_array(pool_index as usize, length as usize),
+            inner_items
+        );
+        assert_eq!(outer[1], AstNode::Bool(true));
     }
 }
