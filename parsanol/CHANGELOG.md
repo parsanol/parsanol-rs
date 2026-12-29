@@ -109,6 +109,10 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.35 ([#1152](https://github.com/parsanol/parsanol-rs/pull/1152))
+- Lower the lexer token layer in the constrained-decoding export ([#1159](https://github.com/parsanol/parsanol-rs/pull/1159))
+- The keystroke step's ASCII chunk scan and 16-byte leaf-index buckets (rs#1099) ([#1161](https://github.com/parsanol/parsanol-rs/pull/1161))
+- Release v1.8.34 ([#1151](https://github.com/parsanol/parsanol-rs/pull/1151))
 - Lower the lexer token layer in the constrained-decoding export ([#1159](https://github.com/parsanol/parsanol-rs/pull/1159))
 - The keystroke step's ASCII chunk scan and 16-byte leaf-index buckets (rs#1099) ([#1161](https://github.com/parsanol/parsanol-rs/pull/1161))
 - Release v1.8.34 ([#1151](https://github.com/parsanol/parsanol-rs/pull/1151))
