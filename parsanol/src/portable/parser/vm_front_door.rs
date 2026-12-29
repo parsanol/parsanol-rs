@@ -264,7 +264,7 @@ mod tests {
     use crate::portable::ast::AstNode;
     use crate::portable::grammar::Grammar;
     use crate::portable::parser::PortableParser;
-    use crate::portable::parser_dsl::{re, GrammarBuilder};
+    use crate::portable::parser_dsl::{dynamic, re, ref_, seq, str, GrammarBuilder, ParsletExt};
     use crate::portable::visitor::{walk, Visitor};
     use std::fmt::Write as _;
 
@@ -607,5 +607,41 @@ mod tests {
                 "the tree diverged for {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_capture_loop_keeps_its_tree_across_the_warm_up() {
+        let grammar = GrammarBuilder::new()
+            .rule(
+                "root",
+                dynamic(ref_("item").repeat(1, None).label("subpart")),
+            )
+            .rule(
+                "item",
+                seq(vec![
+                    dynamic(str("-")),
+                    dynamic(re("[0-9]").repeat(1, None).label("subpart_number")),
+                ]),
+            )
+            .build();
+        let input = "-01-2".repeat(200);
+        let collapsed_tree = || {
+            let mut arena = AstArena::new();
+            let parsed = PortableParser::new(&grammar, &input, &mut arena)
+                .parse_with_end_pos()
+                .expect("the input parses");
+            let tree = crate::ffi::shared::collapse_ast(&parsed.value, &mut arena);
+            materialize(&tree, &arena, &input)
+        };
+        assert!(!cached_program_ready(&grammar));
+        let cold_tree = collapsed_tree();
+        let parses_to_warm_up = (0..1024)
+            .position(|_| {
+                collapsed_tree();
+                cached_program_ready(&grammar)
+            })
+            .expect("the warm-up compiles the program");
+        assert!(parses_to_warm_up > 0);
+        assert_eq!(collapsed_tree(), cold_tree);
     }
 }
