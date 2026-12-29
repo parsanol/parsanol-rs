@@ -141,6 +141,16 @@ impl ReadMarks {
         if start >= end {
             return false;
         }
+        // A keystroke's edit span is a byte or three: resolve it byte by
+        // byte through the pending list. The interval decomposition
+        // below zeroes two `2 * PENDING_MAX + 1`-pair stack arrays (~1 KB)
+        // before walking the pending list; at one byte the per-byte walk
+        // is one reverse pass and one array read (rs#1099: the splice
+        // measured ~250 ns per step for exactly this).
+        const SMALL: usize = 8;
+        if end - start <= SMALL {
+            return (start..end).any(|p| self.raw_at(p) != 0);
+        }
         const CAP: usize = 2 * ReadMarks::PENDING_MAX + 1;
         let mut cur = [(0usize, 0usize); CAP];
         let mut scratch = [(0usize, 0usize); CAP];
