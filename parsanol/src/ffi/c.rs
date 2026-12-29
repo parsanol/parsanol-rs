@@ -2257,6 +2257,23 @@ pub unsafe extern "C" fn parsanol_mask_free(mask: *mut ParsanolMask) {
     }
 }
 
+/// Shut down the calling thread's reusable parser worker and join it
+/// (parsanol-rs#1106, parsanol-ruby#790).
+///
+/// The portable parse entries dispatch on a per-thread reusable worker;
+/// at process teardown its thread-local destructor can only detach it,
+/// which on Windows races the DLL unload. Hosts call this at a safe
+/// point before exit (a Ruby end proc) so the worker is joined while the
+/// loader lock is free; the next dispatch on the thread spawns a fresh
+/// worker. A thread with no worker, or a second call, is a no-op.
+///
+/// # Safety
+/// Takes no pointers; safe to call from any thread at any time.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_c_shutdown_parser_worker() {
+    crate::portable::parser::shutdown_parser_worker();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
