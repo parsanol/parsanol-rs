@@ -109,6 +109,9 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Lower the lexer token layer in the constrained-decoding export ([#1159](https://github.com/parsanol/parsanol-rs/pull/1159))
+- The keystroke step's ASCII chunk scan and 16-byte leaf-index buckets (rs#1099) ([#1161](https://github.com/parsanol/parsanol-rs/pull/1161))
+- Release v1.8.34 ([#1151](https://github.com/parsanol/parsanol-rs/pull/1151))
 - Release v1.8.34 ([#1148](https://github.com/parsanol/parsanol-rs/pull/1148))
 - Keep the parse_fresh failure rollback off in session parsers ([#1150](https://github.com/parsanol/parsanol-rs/pull/1150))
 - Pin the BSI spaced adopted-chain capture on the Rust engine (rs#1119) ([#1147](https://github.com/parsanol/parsanol-rs/pull/1147))
