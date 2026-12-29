@@ -14,7 +14,7 @@
 //! reverse, never silently dropped.
 //!
 //! The lexer token layer (`Tokens` / `Token` atoms, rs#1105) lowers
-//! through the analysis in [`super::export_tokens`] (rs#1154): the
+//! through the analysis in the `export_tokens` module (rs#1154): the
 //! token rules inline as their language when the maximal-munch lexer
 //! contest cannot change what the parser sees, and reject naming the
 //! construct otherwise.
@@ -180,7 +180,7 @@ impl<'a> Lowering<'a> {
     /// and the parser over token references, plan the token bodies, and
     /// lower the parser body under that plan with the leading hidden
     /// star. Constructs the target alphabet cannot carry reject naming
-    /// the construct (see [`export_tokens`]).
+    /// the construct (see the `export_tokens` module).
     fn lower_tokens(
         &self,
         atoms: &[Value],
