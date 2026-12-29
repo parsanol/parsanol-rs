@@ -72,10 +72,19 @@ pub struct VMResult {
 /// never stored — the failure entries drained the table's cap (they
 /// were 93% of entries and ~never hit), saturating it so the
 /// successes that do hit could no longer be stored.
+///
+/// `read_hi` is the exclusive upper bound of input positions the
+/// rule's outcome depended on (the consumed span plus every lookahead
+/// probe). It is only maintained in edit-aware session mode
+/// (rs#1155): an edit-aware session keeps an entry across an edit
+/// only when the edit starts at or after `read_hi` (a prefix entry)
+/// or the entry starts at or after the edit's old end (a suffix
+/// entry, re-keyed by the edit delta).
 #[derive(Debug, Clone)]
-struct MemoEntry {
-    end_pos: u32,
-    value: AstNode,
+pub(crate) struct MemoEntry {
+    pub(crate) end_pos: u32,
+    pub(crate) read_hi: u32,
+    pub(crate) value: AstNode,
 }
 
 /// Rule-call memoization counters (rs#1134): the measurement hook for
@@ -145,7 +154,7 @@ pub(crate) fn memo_key(rule_pc: usize, pos: usize) -> u64 {
 /// op plus the un-pre-sized table's rehash churn); only key identity
 /// matters here, never avalanche quality or iteration order.
 #[derive(Default)]
-struct MemoHasher(u64);
+pub(crate) struct MemoHasher(u64);
 
 impl MemoHasher {
     #[inline]
@@ -181,7 +190,7 @@ impl std::hash::Hasher for MemoHasher {
 }
 
 #[derive(Clone, Default)]
-struct MemoBuild;
+pub(crate) struct MemoBuild;
 
 impl std::hash::BuildHasher for MemoBuild {
     type Hasher = MemoHasher;
@@ -190,7 +199,7 @@ impl std::hash::BuildHasher for MemoBuild {
     }
 }
 
-type MemoMap = std::collections::HashMap<u64, MemoEntry, MemoBuild>;
+pub(crate) type MemoMap = std::collections::HashMap<u64, MemoEntry, MemoBuild>;
 
 /// The executor-side routed-element plan (tranche 6, envelopes in
 /// tranche 7): the compiler's descriptor tree with hash names resolved
@@ -500,6 +509,11 @@ struct BacktrackFrame {
     /// rs#1010: the rule body pc this Call entered, for rule-path
     /// diagnostics. Set on every Call frame (memoized or not).
     rule_pc: Option<usize>,
+    /// Session mode only (rs#1155): the exclusive upper bound of input
+    /// positions this rule call's derivation has read so far. Reads
+    /// update the innermost active Return frame's value; a completed
+    /// call stores it in its memo entry (`MemoEntry::read_hi`).
+    read_hi: u32,
 }
 
 /// One in-flight lazy repetition (parsanol-ruby#641): the iteration
@@ -657,6 +671,24 @@ pub struct BytecodeVM<'a> {
     /// simply disabled.
     memo_pos_fits: bool,
 
+    /// Edit-aware session mode (rs#1155): track each rule call's read
+    /// extent (`MemoEntry::read_hi`) and never let the adaptive gate
+    /// suppress a memo store (the session reuses the success across
+    /// edits). Off for ordinary parses, which pay no extent cost.
+    memo_session: bool,
+
+    /// Session mode only: indices into `backtrack_stack` of the active
+    /// `FrameKind::Return` frames, innermost last. Reads extend the
+    /// innermost frame's `read_hi`.
+    call_frames: Vec<usize>,
+
+    /// Session mode outcome counters for the parse that just ran
+    /// (rs#1155): memo lookups answered, lookups that ran a body, and
+    /// successes stored.
+    session_hits: u64,
+    session_misses: u64,
+    session_stores: u64,
+
     /// Per-opcode execution counts (parsanol-rs#100 item 2): None
     /// until `enable_profiling`.
     opcode_counts: Option<Box<[u64]>>,
@@ -751,6 +783,11 @@ impl<'a> BytecodeVM<'a> {
             memo_gate: vec![0u16; program.instruction_count()],
             memo_enabled: !program.has_invoke_dynamic(),
             memo_pos_fits: input.len() <= u32::MAX as usize,
+            memo_session: false,
+            call_frames: Vec::new(),
+            session_hits: 0,
+            session_misses: 0,
+            session_stores: 0,
             opcode_counts: None,
             memo_stats: None,
             memo_per_rule: None,
@@ -785,6 +822,95 @@ impl<'a> BytecodeVM<'a> {
         }
         let (pool_index, length) = arena.store_tagged_array_indexed(tag, items);
         AstNode::Array { pool_index, length }
+    }
+
+    /// Construct a VM that seeds its rule-call memo from `memo` and
+    /// runs in edit-aware session mode (rs#1155): every rule call's
+    /// read extent is tracked (`MemoEntry::read_hi`) and the adaptive
+    /// memo gate never suppresses a store, so the session can carry the
+    /// table across edits. The caller takes the updated table back with
+    /// [`Self::into_session_memo`] after the run.
+    pub(crate) fn new_session(
+        program: &'a Program,
+        input: &'a str,
+        arena: &'a mut AstArena,
+        config: VMConfig,
+        memo: MemoMap,
+    ) -> Self {
+        let mut vm = Self::new(program, input, arena, config);
+        vm.memo = memo;
+        vm.memo_session = true;
+        vm.call_frames.clear();
+        vm
+    }
+
+    /// Consume the VM and return its rule-call memo table (session mode).
+    pub(crate) fn into_session_memo(self) -> MemoMap {
+        self.memo
+    }
+
+    /// Session-mode counters of the parse that just ran:
+    /// `(hits, misses, stores)`.
+    pub(crate) fn session_counters(&self) -> (u64, u64, u64) {
+        (self.session_hits, self.session_misses, self.session_stores)
+    }
+
+    /// Extend the innermost active rule call's read extent to the
+    /// exclusive bound `end` (session mode only; no-op otherwise).
+    #[inline]
+    fn note_read(&mut self, end: usize) {
+        if self.memo_session {
+            if let Some(&idx) = self.call_frames.last() {
+                let end = end.min(u32::MAX as usize) as u32;
+                if end > self.backtrack_stack[idx].read_hi {
+                    self.backtrack_stack[idx].read_hi = end;
+                }
+            }
+        }
+    }
+
+    /// Note the current position as read (session mode only).
+    #[inline]
+    fn note_position(&mut self) {
+        if self.memo_session {
+            let end = self.position.min(u32::MAX as usize) as u32;
+            if let Some(&idx) = self.call_frames.last() {
+                if end > self.backtrack_stack[idx].read_hi {
+                    self.backtrack_stack[idx].read_hi = end;
+                }
+            }
+        }
+    }
+
+    /// Track a pushed `FrameKind::Return` frame as the innermost active
+    /// rule call (session mode only).
+    #[inline]
+    fn note_call_pushed(&mut self) {
+        if self.memo_session {
+            self.call_frames.push(self.backtrack_stack.len() - 1);
+        }
+    }
+
+    /// Pop the top backtrack frame, keeping the active-call stack in
+    /// sync and propagating a returned call's read extent to its
+    /// enclosing call (session mode only).
+    #[inline]
+    fn pop_frame(&mut self) -> Option<BacktrackFrame> {
+        let frame = self.backtrack_stack.pop()?;
+        if self.memo_session && frame.kind == FrameKind::Return {
+            let expected = self.backtrack_stack.len();
+            // Bind the pop before the assertion: `debug_assert_eq!` is
+            // compiled out in release, and the pop is real work.
+            let popped = self.call_frames.pop();
+            debug_assert_eq!(popped, Some(expected));
+            if let Some(&idx) = self.call_frames.last() {
+                let hi = frame.read_hi;
+                if hi > self.backtrack_stack[idx].read_hi {
+                    self.backtrack_stack[idx].read_hi = hi;
+                }
+            }
+        }
+        Some(frame)
     }
 
     /// Number of backtracks performed during the run.
@@ -888,6 +1014,11 @@ impl<'a> BytecodeVM<'a> {
                     max_depth: self.config.max_recursion_depth,
                 });
             }
+
+            // Session mode (rs#1155): the position reached since the
+            // last dispatch is a read the innermost active rule call
+            // depended on. No-op on ordinary parses.
+            self.note_position();
 
             // Fetch instruction
             // Fetch instruction. `program` is a shared `&'a` reference, so
@@ -1304,6 +1435,7 @@ impl<'a> BytecodeVM<'a> {
             kind,
             memo_rule: None,
             rule_pc: None,
+            read_hi: self.position as u32,
         }
     }
 
@@ -1319,6 +1451,7 @@ impl<'a> BytecodeVM<'a> {
             kind: FrameKind::Return,
             memo_rule: Some(memo_rule),
             rule_pc: Some(memo_rule),
+            read_hi: self.position as u32,
         }
     }
 
@@ -1617,6 +1750,12 @@ impl<'a> BytecodeVM<'a> {
                 None => break,
             }
         }
+        // Session mode: the walk's stop position (the non-matching
+        // byte or EOF it probed) is part of this call's read extent —
+        // note it BEFORE any rewind to the last accept boundary.
+        if self.memo_session {
+            self.note_read(self.position.saturating_add(1));
+        }
         if envelope_mode {
             // The PEG's no-partial rule: the walk ending mid-body
             // rewinds to the last iteration boundary, dropping the
@@ -1704,6 +1843,12 @@ impl<'a> BytecodeVM<'a> {
                 reg.stalled = false;
             }
         }
+        // Session mode: the stopping probe (the byte that failed the
+        // class test or EOF) is part of the read extent; the decode may
+        // have inspected up to 4 bytes of a multibyte char.
+        if self.memo_session {
+            self.note_read(self.position.saturating_add(4));
+        }
         Ok(ExecutionResult::Continue)
     }
 
@@ -1723,6 +1868,20 @@ impl<'a> BytecodeVM<'a> {
         let max_count = max as usize;
         let mut count = 0usize;
         while count < max_count && self.position < input_bytes.len() {
+            if self.memo_session {
+                // The probes below read the delimiter and term prefixes
+                // at `position`; a delimiter that matched is a read too.
+                let probe = delims
+                    .iter()
+                    .map(|d| d.len())
+                    .max()
+                    .unwrap_or(0)
+                    .max(match term {
+                        NegTerm::Lit(s) => s.len(),
+                        _ => 4,
+                    });
+                self.note_read(self.position.saturating_add(probe));
+            }
             if delims
                 .iter()
                 .any(|d| input_str[self.position..].starts_with(d.as_str()))
@@ -1781,6 +1940,10 @@ impl<'a> BytecodeVM<'a> {
             }
             count += 1;
         }
+        // Session mode: the stop probe (EOF or the unmatched byte).
+        if self.memo_session {
+            self.note_read(self.position.saturating_add(1));
+        }
         Ok(ExecutionResult::Continue)
     }
 
@@ -1802,6 +1965,9 @@ impl<'a> BytecodeVM<'a> {
             Ok(end) => {
                 self.position = end;
                 self.push_span_value(start);
+                if self.memo_session {
+                    self.note_read(end.saturating_add(1));
+                }
                 Ok(ExecutionResult::Continue)
             }
             Err(break_pos) => {
@@ -1831,6 +1997,9 @@ impl<'a> BytecodeVM<'a> {
         let start = self.position;
         let input = self.input;
         let slice = &input[start..];
+        if self.memo_session {
+            self.note_read(input.len().saturating_add(1));
+        }
         match crate::portable::bytecode::lr_table::lr_run(table, slice) {
             Ok((value, end)) => {
                 let node = self.lr_value_to_node(value, start)?;
@@ -1924,10 +2093,16 @@ impl<'a> BytecodeVM<'a> {
                         self.push_span_value(start);
                         Ok(ExecutionResult::Continue)
                     } else {
+                        if self.memo_session {
+                            self.note_read(self.position.saturating_add(4 * n + 1));
+                        }
                         self.track_failure_with_context();
                         Ok(ExecutionResult::Fail)
                     }
                 } else {
+                    if self.memo_session {
+                        self.note_read(self.position.saturating_add(4 * n + 1));
+                    }
                     self.track_failure_with_context();
                     Ok(ExecutionResult::Fail)
                 }
@@ -1985,6 +2160,9 @@ impl<'a> BytecodeVM<'a> {
                     self.push_span_value(start);
                     Ok(ExecutionResult::Continue)
                 } else {
+                    if self.memo_session {
+                        self.note_read(self.position.saturating_add(s_bytes.len() + 1));
+                    }
                     self.track_failure_with_context();
                     Ok(ExecutionResult::Fail)
                 }
@@ -2040,6 +2218,11 @@ impl<'a> BytecodeVM<'a> {
                         self.push_span_value(start);
                         return Ok(ExecutionResult::Continue);
                     }
+                    // Session mode: the membership test decoded the
+                    // char at `position` (up to 4 bytes), which failed.
+                    if self.memo_session {
+                        self.note_read(self.position.saturating_add(4));
+                    }
                     self.track_failure();
                     return Ok(ExecutionResult::Fail);
                 }
@@ -2052,9 +2235,19 @@ impl<'a> BytecodeVM<'a> {
                     let start = self.position;
                     self.position = end;
                     self.push_span_value(start);
+                    if self.memo_session {
+                        // The regex engine does not report how far it
+                        // read; the stopping probe at the match end is
+                        // the bound the walker's incremental cache also
+                        // assumes (rs#1155).
+                        self.note_read(end.saturating_add(1));
+                    }
                     return Ok(ExecutionResult::Continue);
                 }
 
+                if self.memo_session {
+                    self.note_read(self.input.len().saturating_add(1));
+                }
                 self.track_failure();
                 Ok(ExecutionResult::Fail)
             }
@@ -2112,6 +2305,9 @@ impl<'a> BytecodeVM<'a> {
                         return Ok(ExecutionResult::Continue);
                     }
                 }
+                if self.memo_session {
+                    self.note_read(self.position.saturating_add(4 * n + 1));
+                }
                 self.track_failure();
                 Ok(ExecutionResult::Jump(*offset))
             }
@@ -2138,7 +2334,7 @@ impl<'a> BytecodeVM<'a> {
                 // position, so the probes and stores are pure cost.
                 let can_memo = self.memo_pos_fits
                     && (self.memo_enabled || self.program.is_rule_memoizable(target))
-                    && self.memo_gate[target] != MEMO_GATE_OFF;
+                    && (self.memo_session || self.memo_gate[target] != MEMO_GATE_OFF);
                 if can_memo {
                     if self.memo_per_rule.is_some() {
                         if let Some(r) = self
@@ -2150,6 +2346,9 @@ impl<'a> BytecodeVM<'a> {
                         }
                     }
                     if let Some(entry) = self.memo.get(&memo_key(target, pos)) {
+                        let entry_end = entry.end_pos as usize;
+                        let entry_hi = entry.read_hi as usize;
+                        let entry_value = entry.value.clone();
                         self.memo_gate[target] = 0;
                         if let Some(s) = self.memo_stats.as_deref_mut() {
                             s.lookups += 1;
@@ -2164,49 +2363,68 @@ impl<'a> BytecodeVM<'a> {
                                 r.hits += 1;
                             }
                         }
-                        self.position = entry.end_pos as usize;
-                        self.value_stack.push(entry.value.clone());
+                        // Session mode: the replayed subtree's read
+                        // extent is part of the enclosing call's.
+                        if self.memo_session {
+                            self.note_read(entry_hi);
+                            self.session_hits += 1;
+                        }
+                        self.position = entry_end;
+                        self.value_stack.push(entry_value);
                         Ok(ExecutionResult::Continue)
                     } else {
-                        let miss = self.memo_gate[target].saturating_add(1);
-                        self.memo_gate[target] = if miss >= MEMO_GATE_MISSES {
-                            MEMO_GATE_OFF
-                        } else {
-                            miss
-                        };
+                        if !self.memo_session {
+                            let miss = self.memo_gate[target].saturating_add(1);
+                            self.memo_gate[target] = if miss >= MEMO_GATE_MISSES {
+                                MEMO_GATE_OFF
+                            } else {
+                                miss
+                            };
+                        }
                         if let Some(s) = self.memo_stats.as_deref_mut() {
                             s.lookups += 1;
                             s.misses += 1;
                         }
+                        if self.memo_session {
+                            self.session_misses += 1;
+                        }
                         self.backtrack_stack
                             .push(self.return_frame(self.ip + 1, target));
+                        self.note_call_pushed();
                         Ok(ExecutionResult::Jump(*offset))
                     }
                 } else {
                     let mut frame = self.frame_snapshot(self.ip + 1, FrameKind::Return);
                     frame.rule_pc = Some(target);
                     self.backtrack_stack.push(frame);
+                    self.note_call_pushed();
                     Ok(ExecutionResult::Jump(*offset))
                 }
             }
 
             Instruction::Return => {
                 // Pop return frame
-                if let Some(frame) = self.backtrack_stack.pop() {
+                if let Some(frame) = self.pop_frame() {
                     if frame.kind == FrameKind::Return {
                         if let Some(rule_pc) = frame.memo_rule {
-                            if self.memo_gate[rule_pc] != MEMO_GATE_OFF {
+                            if self.memo_session || self.memo_gate[rule_pc] != MEMO_GATE_OFF {
                                 let value =
                                     self.value_stack.last().cloned().unwrap_or(AstNode::Nil);
+                                let end_pos = self.position as u32;
+                                let read_hi = frame.read_hi.max(end_pos);
                                 let inserted = self.memo_store(
                                     rule_pc,
                                     frame.position,
                                     MemoEntry {
-                                        end_pos: self.position as u32,
+                                        end_pos,
+                                        read_hi,
                                         value,
                                     },
                                 );
                                 self.note_memo_store(rule_pc, inserted);
+                                if inserted && self.memo_session {
+                                    self.session_stores += 1;
+                                }
                             }
                         }
                         self.ip = frame.return_ip;
@@ -2240,7 +2458,7 @@ impl<'a> BytecodeVM<'a> {
 
             Instruction::Commit { offset } => {
                 // Pop the choice point
-                self.backtrack_stack.pop();
+                let _ = self.pop_frame();
                 Ok(ExecutionResult::Jump(*offset))
             }
 
@@ -2253,7 +2471,7 @@ impl<'a> BytecodeVM<'a> {
                     .last()
                     .is_some_and(|frame| frame.position == self.position)
                 {
-                    self.backtrack_stack.pop();
+                    let _ = self.pop_frame();
                     return Ok(ExecutionResult::Continue);
                 }
                 // Update the choice point with current position and the
@@ -2271,7 +2489,7 @@ impl<'a> BytecodeVM<'a> {
 
             Instruction::BackCommit { offset } => {
                 // Pop frame, restore position, then jump
-                if let Some(frame) = self.backtrack_stack.pop() {
+                if let Some(frame) = self.pop_frame() {
                     self.position = frame.position;
                     self.truncate_to(&frame);
                 }
@@ -2286,7 +2504,7 @@ impl<'a> BytecodeVM<'a> {
             Instruction::FailTwice => {
                 self.track_failure();
                 // Pop one frame first, discarding its side effects
-                if let Some(frame) = self.backtrack_stack.pop() {
+                if let Some(frame) = self.pop_frame() {
                     self.truncate_to(&frame);
                 }
                 Ok(ExecutionResult::Fail)
@@ -2764,6 +2982,9 @@ impl<'a> BytecodeVM<'a> {
                         message: format!("Invalid dispatch table index: {table_idx}"),
                     }
                 })?;
+                if self.memo_session {
+                    self.note_read(self.position.saturating_add(1));
+                }
                 if self.position >= self.input.len() {
                     self.track_failure_with_context();
                     return Ok(ExecutionResult::Fail);
@@ -2909,7 +3130,7 @@ impl<'a> BytecodeVM<'a> {
             }
 
             Instruction::RecordCapture { name_idx } => {
-                if let Some(frame) = self.backtrack_stack.pop() {
+                if let Some(frame) = self.pop_frame() {
                     if frame.kind != FrameKind::Mark {
                         return Err(ParseError::Internal {
                             message: "RecordCapture without CapMark".to_string(),
@@ -2923,7 +3144,7 @@ impl<'a> BytecodeVM<'a> {
             }
 
             Instruction::ScopeEnd => {
-                if let Some(frame) = self.backtrack_stack.pop() {
+                if let Some(frame) = self.pop_frame() {
                     if frame.kind != FrameKind::Mark {
                         return Err(ParseError::Internal {
                             message: "ScopeEnd without CapMark".to_string(),
@@ -2990,8 +3211,13 @@ impl<'a> BytecodeVM<'a> {
             }
 
             Instruction::LazyRepExit { maybe, check_full } => {
-                if *check_full && self.position != self.input.len() {
-                    return Ok(ExecutionResult::Fail);
+                if *check_full {
+                    if self.memo_session {
+                        self.note_read(self.position.saturating_add(1));
+                    }
+                    if self.position != self.input.len() {
+                        return Ok(ExecutionResult::Fail);
+                    }
                 }
                 let (values, min_ok) = match self.lazy_frames.last() {
                     Some(frame) => (frame.values.clone(), frame.values.len() >= frame.min),
@@ -3031,15 +3257,15 @@ impl<'a> BytecodeVM<'a> {
 
             Instruction::LazyEpochEnd => {
                 let mut epoch_lazy_height = None;
-                while let Some(frame) = self.backtrack_stack.last() {
-                    match frame.kind {
+                while let Some(kind) = self.backtrack_stack.last().map(|f| f.kind) {
+                    match kind {
                         FrameKind::Epoch => {
-                            epoch_lazy_height = Some(frame.lazy_height);
-                            self.backtrack_stack.pop();
+                            epoch_lazy_height = self.backtrack_stack.last().map(|f| f.lazy_height);
+                            let _ = self.pop_frame();
                             break;
                         }
                         FrameKind::Choice => {
-                            self.backtrack_stack.pop();
+                            let _ = self.pop_frame();
                         }
                         _ => break,
                     }
@@ -3073,7 +3299,7 @@ impl<'a> BytecodeVM<'a> {
                 });
             }
 
-            let frame = self.backtrack_stack.pop().unwrap();
+            let frame = self.pop_frame().unwrap();
 
             // Restore state
             self.position = frame.position;
@@ -3112,6 +3338,9 @@ impl<'a> BytecodeVM<'a> {
     /// Also records what was expected at this position
     #[inline]
     fn track_failure(&mut self) {
+        if self.memo_session {
+            self.note_read(self.position + 1);
+        }
         if self.position > self.furthest_failure {
             self.furthest_failure = self.position;
             if self.has_rule_names {
@@ -3123,6 +3352,9 @@ impl<'a> BytecodeVM<'a> {
     /// Track a failure with context about what was expected
     #[inline]
     fn track_failure_with_context(&mut self) {
+        if self.memo_session {
+            self.note_read(self.position + 1);
+        }
         // Hot path: record (position, ip) only. The Expected label
         // construction (format!/char-set scans) is deferred to
         // `materialize_deferred_failures` — on a successful parse it

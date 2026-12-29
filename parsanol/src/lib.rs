@@ -109,6 +109,8 @@ pub use portable::{
     ParseDiagnostic,
     ParseError,
     PortableParser,
+    SessionStats,
+    VmSession,
 };
 
 // Backward compatibility: Re-export Ruby FFI at crate root

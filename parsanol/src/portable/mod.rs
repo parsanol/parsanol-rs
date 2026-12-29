@@ -245,5 +245,6 @@ pub use bytecode::{
     compiler::{compile as compile_bytecode, CompileError, Compiler},
     instruction::{CaptureKind, Instruction, Opcode},
     program::{CharSet, Program},
+    session::{SessionStats, VmSession},
     vm::{parse_with_vm, BytecodeVM, VMConfig, VMResult},
 };
