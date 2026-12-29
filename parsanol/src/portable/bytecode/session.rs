@@ -42,6 +42,20 @@
 //! cold-parse fallback: the session still works, every edit is a full
 //! parse.
 //!
+//! # Cost model
+//!
+//! The parse derivation after an edit is O(changed region): untouched
+//! rule calls answer from the carried memo in one lookup each, and only
+//! the edited region re-executes. Around it the session does two linear
+//! bookkeeping passes, both independent of the edited region's size:
+//! the memo table translation (one pass over the carried entries, to
+//! re-key the suffix and drop the met entries) and the arena's bulk
+//! span shift (the pooled `InputRef` leaves at or after the old edit
+//! end, which [`AstArena::shift_input_refs`] would otherwise run on the
+//! first fresh store). On the 408 KB EXPRESS schema at 1.8.34 both
+//! together are a few milliseconds against a ~153 ms full VM parse;
+//! `PARSANOL_SESSION_DIAG=1` prints the per-phase microseconds.
+//!
 //! Memory: the arena and the memo table are compacted when the arena's
 //! pools grow past twice the live size measured at the previous
 //! compaction (plus a fixed slack), keeping repeated edits bounded.
@@ -221,15 +235,23 @@ impl VmSession {
         if old_len as i64 + delta != input.len() as i64 {
             return self.parse(input);
         }
+        let diag = diag_enabled().then(std::time::Instant::now);
+        let mut t = diag.map(|_| std::time::Instant::now());
         // Bring the arena's stored input and pooled spans into the new
         // coordinate system. `patch_input` refuses a span that is not
         // in the stored buffer (fall back to a cold parse).
         if !self.arena.patch_input(edit.offset, old_end, delta, input) {
             return self.parse(input);
         }
+        let input_us = phase_us(&mut t);
         if delta != 0 {
             self.arena.shift_input_refs(old_end as u32, delta);
+            // Materialize the pending span shift eagerly: the first
+            // fresh store of the VM parse would run the same pass.
+            // Doing it here keeps the phase measurable.
+            self.arena.materialize_shifts();
         }
+        let shift_us = phase_us(&mut t);
 
         // Translate the carried memo table.
         let old_memo = std::mem::take(&mut self.memo);
@@ -281,10 +303,13 @@ impl VmSession {
             }
         }
         self.memo = memo;
+        let translate_us = phase_us(&mut t);
         let compacted = self.maybe_compact();
+        let compact_us = phase_us(&mut t);
 
         let memo = std::mem::take(&mut self.memo);
         let (result, memo, counters) = self.run_vm(input, memo);
+        let run_us = phase_us(&mut t);
         let entries = memo.len();
         self.memo = memo;
         self.input_len = input.len();
@@ -304,6 +329,11 @@ impl VmSession {
             cold: false,
             compacted,
         };
+        if diag.is_some() {
+            eprintln!(
+                "SESSION-EDIT input={input_us}us shift={shift_us}us translate={translate_us}us compact={compact_us}us({compacted}) run={run_us}us kept={kept_prefix} shifted={shifted_suffix} dropped={dropped} hits={hits} misses={misses} entries={entries}"
+            );
+        }
         result
     }
 
@@ -390,6 +420,27 @@ impl VmSession {
         self.compactions += 1;
         self.live_pool = self.pool_entries();
         true
+    }
+}
+
+/// Whether the session phase diagnostics (`PARSANOL_SESSION_DIAG`) are
+/// on: each edit prints its input-patch, span-shift, memo-translation,
+/// compaction and VM-run microseconds to stderr.
+fn diag_enabled() -> bool {
+    static DIAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DIAG.get_or_init(|| std::env::var("PARSANOL_SESSION_DIAG").is_ok())
+}
+
+/// Microseconds since `t` (advancing the timer) when diagnostics are on.
+fn phase_us(t: &mut Option<std::time::Instant>) -> u128 {
+    match t.as_mut() {
+        Some(start) => {
+            let now = std::time::Instant::now();
+            let us = now.duration_since(*start).as_micros();
+            *start = now;
+            us
+        }
+        None => 0,
     }
 }
 

@@ -125,7 +125,7 @@ fn session_tree(session: &mut VmSession, input: &str) -> String {
         .unwrap_or_else(|e| panic!("session parse: {e:?}"));
     assert_eq!(result.end_pos, input.len(), "session short match");
     let root = to_parslet_compatible(&result.value, session.arena_mut(), input);
-    materialize(&root, &session.arena(), input)
+    materialize(&root, session.arena(), input)
 }
 
 fn session_edit_tree(session: &mut VmSession, input: &str, edit: Edit) -> String {
@@ -134,7 +134,7 @@ fn session_edit_tree(session: &mut VmSession, input: &str, edit: Edit) -> String
         .unwrap_or_else(|e| panic!("session edit parse: {e:?}"));
     assert_eq!(result.end_pos, input.len(), "session edit short match");
     let root = to_parslet_compatible(&result.value, session.arena_mut(), input);
-    materialize(&root, &session.arena(), input)
+    materialize(&root, session.arena(), input)
 }
 
 /// Apply `edit` to `text`, returning the edited text (the caller's edit
