@@ -40,6 +40,7 @@ pub mod optimizer;
 pub mod packrat_differential;
 pub mod pattern_analysis;
 pub mod program;
+pub mod session;
 pub mod vm;
 
 pub use backend::{Backend, GrammarAnalysis, Parser};
@@ -50,6 +51,7 @@ pub use instruction::{CaptureKind, Instruction, Opcode};
 pub use optimizer::{OptimizationPass, PeepholeOptimizer};
 pub use pattern_analysis::{FixedLenAnalysis, NullableAnalysis, PatternLength, PatternNullability};
 pub use program::{CharSet, Program};
+pub use session::{SessionStats, VmSession};
 pub use vm::{
     parse_with_vm, parse_with_vm_capped, parse_with_vm_diag, parse_with_vm_structured, BytecodeVM,
     MemoStats, RuleMemoStat, VMConfig, VMResult, VmCappedOutcome,

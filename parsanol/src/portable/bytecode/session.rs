@@ -1,0 +1,417 @@
+//! Edit-aware bytecode-VM parse sessions (parsanol-rs#1155).
+//!
+//! A [`VmSession`] keeps the bytecode VM's rule-call memo and its arena
+//! alive between parses so that an edit re-parses only the changed
+//! region instead of the whole document.
+//!
+//! # How reuse is kept sound
+//!
+//! A PEG rule call's outcome at position `pos` is a function of the
+//! input from `pos` onward (the VM memo is success-only and its
+//! dynamic/host-call gating is unchanged). Session mode additionally
+//! records each memo entry's **read extent** (`MemoEntry::read_hi`): an
+//! exclusive upper bound covering the consumed span and every lookahead
+//! probe the rule's derivation made. On an edit replacing the old span
+//! `[offset, old_end)` with a `delta`-longer span:
+//!
+//! - an entry wholly **before** the edit (`read_hi <= offset`) already
+//!   read only unchanged bytes and is kept verbatim;
+//! - an entry wholly **after** the edit (`pos >= old_end`) depends only
+//!   on the byte-identical suffix: it is re-keyed by `delta`
+//!   (`pos`, `end_pos`, `read_hi` and any direct `InputRef` value all
+//!   move), and the arena's pooled `InputRef` leaves move lazily with
+//!   [`AstArena::shift_input_refs`];
+//! - every other entry (its span or its probes met the edit) is
+//!   dropped, and the re-parse re-derives it.
+//!
+//! Re-running the VM from the root with the translated table replays
+//! every untouched subtree in one memo lookup per rule call and derives
+//! only the edited region plus the lookahead that re-synchronizes to the
+//! suffix. The tree returned is the tree a fresh parse produces (same
+//! node shapes and values; pool indices may differ).
+//!
+//! The adaptive per-rule memo gate (rs#1134) is disabled in session
+//! mode: its purpose is to stop probing rules that never re-enter at
+//! the same position within one parse, but a session reuses those
+//! successes across parses, so every success is stored.
+//!
+//! Programs whose instructions read outside the `[pos, end]` window
+//! (`Lookbehind`, `WordBoundary`, `Behind`), whose LR-table run may
+//! read unreported lookahead (`LrRun`), or whose host callbacks make
+//! outcomes context-dependent (`Custom`, `InvokeDynamic`) keep the
+//! cold-parse fallback: the session still works, every edit is a full
+//! parse.
+//!
+//! Memory: the arena and the memo table are compacted when the arena's
+//! pools grow past twice the live size measured at the previous
+//! compaction (plus a fixed slack), keeping repeated edits bounded.
+
+use super::instruction::Instruction;
+use super::program::Program;
+use super::vm::{memo_key, BytecodeVM, MemoMap, VMConfig};
+use crate::portable::arena::AstArena;
+use crate::portable::ast::{AstNode, ParseError, ParseResult};
+use crate::portable::incremental::Edit;
+
+/// Outcome counters of the session's most recent parse (rs#1155).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionStats {
+    /// Memo lookups answered from a carried or freshly stored entry.
+    pub hits: u64,
+    /// Memo lookups that ran the rule body.
+    pub misses: u64,
+    /// Successful rule outcomes stored.
+    pub stores: u64,
+    /// Memo entries after the parse.
+    pub entries: usize,
+    /// Carried entries kept verbatim (wholly before the edit).
+    pub kept_prefix: usize,
+    /// Carried entries re-keyed by the edit delta (wholly after it).
+    pub shifted_suffix: usize,
+    /// Carried entries dropped because the edit met their span or probes.
+    pub dropped: usize,
+    /// The parse ran cold (full parse, no reuse).
+    pub cold: bool,
+    /// Arena compactions performed before this parse.
+    pub compacted: bool,
+}
+
+/// The arena pool size above which a session compacts before parsing
+/// (twice the live size at the previous compaction, plus this slack).
+const COMPACT_SLACK_ENTRIES: usize = 65_536;
+
+/// An edit-aware bytecode-VM parse session: the compiled program's
+/// rule-call memo and its own parse arena persist across
+/// [`parse_with_edit`](Self::parse_with_edit) calls so an edit
+/// re-parses only the changed region.
+///
+/// The root [`ParseResult`] returned by a parse borrows the session's
+/// arena semantically: it stays valid until the next `parse` /
+/// `parse_with_edit` call (the same contract as the retained
+/// incremental family).
+pub struct VmSession {
+    program: Program,
+    arena: AstArena,
+    memo: MemoMap,
+    input_len: usize,
+    /// The program's instructions make cross-edit reuse sound (no
+    /// lookbehind/word-boundary/host-call instructions).
+    reusable: bool,
+    /// The last parse succeeded; a failed parse makes the next edit a
+    /// cold parse (the same recovery contract as the walker session).
+    has_tree: bool,
+    stats: SessionStats,
+    /// Pool entries measured at the previous compaction (or first
+    /// parse): the compaction budget's baseline.
+    live_pool: usize,
+    compactions: usize,
+}
+
+impl VmSession {
+    /// Create a session over a compiled program. The session owns the
+    /// program and its parse arena.
+    pub fn new(program: Program) -> Self {
+        let reusable = program_is_reusable(&program);
+        Self {
+            program,
+            arena: AstArena::new(),
+            memo: MemoMap::default(),
+            input_len: 0,
+            reusable,
+            has_tree: false,
+            stats: SessionStats::default(),
+            live_pool: 0,
+            compactions: 0,
+        }
+    }
+
+    /// The compiled program the session parses with.
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+
+    /// The arena the current tree lives in.
+    pub fn arena(&self) -> &AstArena {
+        &self.arena
+    }
+
+    /// Mutable access to the arena (for tree normalization / model
+    /// extraction over the current root).
+    pub fn arena_mut(&mut self) -> &mut AstArena {
+        &mut self.arena
+    }
+
+    /// Number of memo entries the session currently carries.
+    pub fn memo_len(&self) -> usize {
+        self.memo.len()
+    }
+
+    /// The length of the input the session's tree currently reflects.
+    pub fn input_len(&self) -> usize {
+        self.input_len
+    }
+
+    /// Whether the session holds a tree (false after a failed parse).
+    pub fn has_tree(&self) -> bool {
+        self.has_tree
+    }
+
+    /// Counters of the most recent parse.
+    pub fn last_stats(&self) -> SessionStats {
+        self.stats
+    }
+
+    /// Number of arena compactions performed so far.
+    pub fn compactions(&self) -> usize {
+        self.compactions
+    }
+
+    /// Parse `input` from scratch (cold parse), keeping the memo and
+    /// arena for later edits.
+    pub fn parse(&mut self, input: &str) -> Result<ParseResult, ParseError> {
+        self.has_tree = false;
+        self.input_len = 0;
+        self.arena = AstArena::for_input(input.len());
+        self.arena.set_input(input.to_string());
+        let mut memo = MemoMap::default();
+        if input.len() <= u32::MAX as usize {
+            memo.reserve((input.len() / 4).clamp(64, 1_000_000));
+        }
+        let (result, memo, counters) = self.run_vm(input, memo);
+        let entries = memo.len();
+        self.memo = memo;
+        self.input_len = input.len();
+        self.has_tree = result.is_ok();
+        self.live_pool = self.pool_entries();
+        let (hits, misses, stores) = counters;
+        self.stats = SessionStats {
+            hits,
+            misses,
+            stores,
+            entries,
+            cold: true,
+            ..SessionStats::default()
+        };
+        result
+    }
+
+    /// Apply one edit — replace the byte span `[edit.offset,
+    /// edit.offset + edit.old_length)` of the session's current input
+    /// with `edit.new_length` bytes to produce `input` — and re-parse,
+    /// reusing every memo entry the edit did not touch.
+    ///
+    /// `input` must be the session's current input with exactly that
+    /// span replaced; an edit that does not fit the session's current
+    /// input (or a session without a tree, or a program outside the
+    /// reusable class) falls back to a cold parse of `input`.
+    pub fn parse_with_edit(&mut self, input: &str, edit: Edit) -> Result<ParseResult, ParseError> {
+        if !self.reusable
+            || !self.has_tree
+            || self.input_len > u32::MAX as usize
+            || input.len() > u32::MAX as usize
+        {
+            return self.parse(input);
+        }
+        let old_len = self.input_len;
+        let old_end = match edit.offset.checked_add(edit.old_length) {
+            Some(end) if end <= old_len => end,
+            _ => return self.parse(input),
+        };
+        let delta = edit.new_length as i64 - edit.old_length as i64;
+        if old_len as i64 + delta != input.len() as i64 {
+            return self.parse(input);
+        }
+        // Bring the arena's stored input and pooled spans into the new
+        // coordinate system. `patch_input` refuses a span that is not
+        // in the stored buffer (fall back to a cold parse).
+        if !self.arena.patch_input(edit.offset, old_end, delta, input) {
+            return self.parse(input);
+        }
+        if delta != 0 {
+            self.arena.shift_input_refs(old_end as u32, delta);
+        }
+
+        // Translate the carried memo table.
+        let old_memo = std::mem::take(&mut self.memo);
+        let mut memo = MemoMap::default();
+        memo.reserve(old_memo.len());
+        let mut kept_prefix = 0usize;
+        let mut shifted_suffix = 0usize;
+        let mut dropped = 0usize;
+        for (key, mut entry) in old_memo {
+            let pos = (key & 0xFFFF_FFFF) as u32;
+            let rule_pc = (key >> 32) as usize;
+            if pos as usize >= old_end {
+                // Wholly in the byte-identical suffix: re-key by delta.
+                let npos = pos as i64 + delta;
+                let nend = entry.end_pos as i64 + delta;
+                let nread = entry.read_hi as i64 + delta;
+                if let AstNode::InputRef { offset, length } = entry.value {
+                    let no = offset as i64 + delta;
+                    if no < 0 || no > u32::MAX as i64 {
+                        dropped += 1;
+                        continue;
+                    }
+                    entry.value = AstNode::InputRef {
+                        offset: no as u32,
+                        length,
+                    };
+                }
+                if npos < 0
+                    || npos > u32::MAX as i64
+                    || nend < 0
+                    || nend > u32::MAX as i64
+                    || nread < 0
+                    || nread > u32::MAX as i64
+                {
+                    dropped += 1;
+                    continue;
+                }
+                entry.end_pos = nend as u32;
+                entry.read_hi = nread as u32;
+                memo.insert(memo_key(rule_pc, npos as usize), entry);
+                shifted_suffix += 1;
+            } else if entry.read_hi as usize <= edit.offset {
+                // Wholly before the edit: unchanged bytes, unchanged keys.
+                memo.insert(key, entry);
+                kept_prefix += 1;
+            } else {
+                // The edit met the entry's span or one of its probes.
+                dropped += 1;
+            }
+        }
+        self.memo = memo;
+        let compacted = self.maybe_compact();
+
+        let memo = std::mem::take(&mut self.memo);
+        let (result, memo, counters) = self.run_vm(input, memo);
+        let entries = memo.len();
+        self.memo = memo;
+        self.input_len = input.len();
+        self.has_tree = result.is_ok();
+        if self.live_pool == 0 {
+            self.live_pool = self.pool_entries();
+        }
+        let (hits, misses, stores) = counters;
+        self.stats = SessionStats {
+            hits,
+            misses,
+            stores,
+            entries,
+            kept_prefix,
+            shifted_suffix,
+            dropped,
+            cold: false,
+            compacted,
+        };
+        result
+    }
+
+    /// The arena's array + hash pool entries.
+    fn pool_entries(&self) -> usize {
+        let (arrays, hashes) = self.arena.pool_lens();
+        arrays + hashes
+    }
+
+    /// Run one VM parse in session mode over the session arena.
+    fn run_vm(
+        &mut self,
+        input: &str,
+        memo: MemoMap,
+    ) -> (Result<ParseResult, ParseError>, MemoMap, (u64, u64, u64)) {
+        let mut vm = BytecodeVM::new_session(
+            &self.program,
+            input,
+            &mut self.arena,
+            VMConfig::default(),
+            memo,
+        );
+        let outcome = vm.run();
+        let counters = vm.session_counters();
+        let memo = vm.into_session_memo();
+        let result = outcome.and_then(|value| {
+            // A parse that stops short of the whole input is a broken
+            // document for the session (the same consume-all contract
+            // the walker session enforces): report it as an error so the
+            // session drops its tree and the next edit re-seeds.
+            if value.end_pos < input.len() {
+                return Err(ParseError::Incomplete {
+                    expected: input.len(),
+                    actual: value.end_pos,
+                });
+            }
+            Ok(ParseResult {
+                value: value.value,
+                end_pos: value.end_pos,
+                capture_state: None,
+            })
+        });
+        (result, memo, counters)
+    }
+
+    /// Compact the arena and remap the memo when the pools grew past
+    /// the budget (twice the live size at the previous compaction plus
+    /// a fixed slack). Returns whether a compaction ran.
+    fn maybe_compact(&mut self) -> bool {
+        let pool = self.pool_entries();
+        let budget = self
+            .live_pool
+            .saturating_mul(2)
+            .saturating_add(COMPACT_SLACK_ENTRIES);
+        if pool <= budget {
+            return false;
+        }
+        // The memo entries' container values are the roots that keep
+        // the arena reachable.
+        let mut roots: Vec<AstNode> = Vec::with_capacity(self.memo.len());
+        for entry in self.memo.values() {
+            if matches!(entry.value, AstNode::Array { .. } | AstNode::Hash { .. }) {
+                roots.push(entry.value.clone());
+            }
+        }
+        let Some(remap) = self.arena.compact(&mut roots) else {
+            return false;
+        };
+        for entry in self.memo.values_mut() {
+            match &mut entry.value {
+                AstNode::Array { pool_index, .. } => {
+                    if let Some(&new) = remap.array.get(*pool_index as usize) {
+                        *pool_index = new;
+                    }
+                }
+                AstNode::Hash { pool_index, .. } => {
+                    if let Some(&new) = remap.hash.get(*pool_index as usize) {
+                        *pool_index = new;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.compactions += 1;
+        self.live_pool = self.pool_entries();
+        true
+    }
+}
+
+/// Whether the program's instructions keep cross-edit memo reuse
+/// sound: no lookbehind/word-boundary/backward moves (which read
+/// before the call position), no LR-table run (its lookahead is not
+/// reported), and no host callbacks (context-dependent outcomes).
+fn program_is_reusable(program: &Program) -> bool {
+    if program.has_invoke_dynamic() {
+        return false;
+    }
+    (0..program.instruction_count()).all(|pc| {
+        !matches!(
+            program.get_instruction(pc),
+            Some(
+                Instruction::Lookbehind { .. }
+                    | Instruction::WordBoundary { .. }
+                    | Instruction::Behind { .. }
+                    | Instruction::LrRun { .. }
+                    | Instruction::Custom { .. }
+                    | Instruction::InvokeDynamic { .. }
+            )
+        )
+    })
+}
