@@ -306,7 +306,35 @@ dozen 0.1–1.5 µs phases) that ledger edits no longer move measurably.
 Receipt:
 [the keystroke-step bookkeeping](../benchmarks/sota/results/2026-12-27-keystroke-bookkeeping.md).
 
-Receipts: [the same-host head-to-head (2026-12-27)](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md),
+The 2026-12-29 keystroke-step frame diet (rs#1099 round 2) attacks
+the bookkeeping receipt's §7 list: the edit frame's two `PieceShift`
+axes stage their breakpoint lists per registration and build the
+bucket arrays lazily (at `get_framed`/`insert`/retention/compaction —
+one refill per batch instead of two per registration); the per-step
+deferred-edit drain is replaced by registering the log at its bound
+(32) or at a consult, so the median step pays no frame work; the
+read-marks query resolves spans ≤ 8 bytes byte-wise (no 1 KB stack
+arrays per splice); the leaf-table index buckets shrink 256 → 64 bytes;
+the own-slot coherence folds into the length write and the
+next-boundary scan reuses the resolved end; the diag clocks are gated
+off the fast path. An incremental composition of the axes from the
+previous breakpoint list was bounded and **reverted**: collapsed
+deletions break every position-local rule against the record-key
+layout (see the receipt §4). Interleaved process-CPU A/B against
+origin/main `f833626` (identity 0 in every run, fast-path tier 200/200
+on all four documents): doc0 pooled 6 legs × 200 steps per arm wall p50
+**10.4 → 7.2 µs** (cpu 10.0 → 7.0, −30%), p25 5.2 → 3.5, steps ≤ 6 µs
+30% → 43%; doc3 **24/22 → 14/14 µs cpu p50** (−36% to −42%) — **under
+the 20 µs box**; doc1 22 → 16 µs, doc2 4 → 3 µs cpu p50. The doc0
+≤ 6 µs box is **not** met on this host: the quiet-step phase sum is
+2.5 µs (lookup 0.7, pred 0.8, patch 0.5, marks 0.3, nex 0.1) and the
+host (10 cores, 96 users, load 25-52 throughout) adds 2-3× scheduling
+and memory interference to both arms (base read 9.2 µs when briefly
+quiet, 12.3 µs an hour later, same binary). Receipt:
+[the keystroke-step frame diet](../benchmarks/sota/results/2026-12-29-keystroke-step-frame-lazy.md).
+
+Receipts: [the keystroke-step frame diet (2026-12-29)](../benchmarks/sota/results/2026-12-29-keystroke-step-frame-lazy.md),
+[the same-host head-to-head (2026-12-27)](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md),
 [the keystroke-step bookkeeping](../benchmarks/sota/results/2026-12-27-keystroke-bookkeeping.md),
 [the arena anchor shift](../benchmarks/sota/results/2026-12-27-arena-anchor-shift.md),
 [the fast-path band](../benchmarks/sota/results/2026-12-14-deferred-frame-band.md),

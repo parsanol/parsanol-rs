@@ -638,7 +638,13 @@ impl DenseCache {
         generation: u32,
         consume_all: bool,
     ) -> Option<&CacheEntry> {
-        let frame = self.frame.as_ref()?;
+        let frame = self.frame.as_mut()?;
+        // A consult: build the axes' buckets if a registration left
+        // them stale (rs#1099: the fast path stages edits without
+        // refilling; the next consult pays the one refill for the
+        // whole batch).
+        frame.materialize();
+        let frame: &EditFrame = frame;
         let key_pos = frame.to_frame(pos);
         let key_atom = atom_id ^ if consume_all { 0x8000u16 } else { 0 };
         let mut slot = Self::hash_static(key_pos, key_atom, self.capacity);
@@ -722,7 +728,9 @@ impl DenseCache {
                 // frame's kill bounds are entry indices. Re-key first.
                 self.compact_frame();
             } else {
-                entry = self.frame.as_ref().expect("frame").frame_entry(entry);
+                let frame = self.frame.as_mut().expect("frame");
+                frame.materialize();
+                entry = frame.frame_entry(entry);
             }
         }
         if self.entries.len() >= self.max_entries {
@@ -1381,11 +1389,6 @@ impl DenseCache {
             .is_some_and(|frame| frame.at_budget(self.entries.len()))
     }
 
-    /// Whether a sliced frame compaction is in progress.
-    pub(crate) fn frame_compaction_active(&self) -> bool {
-        self.compaction.is_some()
-    }
-
     /// The frame's edit count (0 when the table is in current
     /// coordinates).
     pub fn frame_edits(&self) -> usize {
@@ -1454,6 +1457,9 @@ impl DenseCache {
         A: FnMut(&AstNode) -> AstNode,
     {
         self.finish_frame_compaction();
+        if let Some(frame) = self.frame.as_mut() {
+            frame.materialize();
+        }
         // The retention only examines the parse tail. Every entry
         // BELOW the tail was vetted before the parse (`below ||
         // shiftable` in the shift prune, `end < cutoff` in the plain

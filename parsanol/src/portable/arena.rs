@@ -1277,6 +1277,49 @@ impl AstArena {
         }
     }
 
+    /// [`Self::set_leaf_length`] with the fast path's N coherence check
+    /// folded in: rewrite the leaf's length only when the slot holds an
+    /// InputRef whose (resolved) offset is `expected_offset`. The check
+    /// and the write are one pool read (rs#1099: the step read the same
+    /// slot twice, once to compare and once to write). False when the
+    /// slot names no leaf or another offset — the caller refuses, as it
+    /// did on the separate compare.
+    pub(crate) fn set_leaf_length_at_offset(
+        &mut self,
+        slot: u32,
+        expected_offset: u32,
+        length: u32,
+    ) -> bool {
+        let node = if slot & Self::INDEX_HASH != 0 {
+            &mut self.hash_pool[(slot & !Self::INDEX_HASH) as usize].value
+        } else {
+            match self.array_pool.get_mut(slot as usize) {
+                Some(entry) => &mut entry.value,
+                None => return false,
+            }
+        };
+        let AstNode::InputRef { offset, length: at } = node else {
+            return false;
+        };
+        let stored = *offset;
+        let resolved = if stored < self.pending_min {
+            stored
+        } else {
+            let mut o = stored as i64;
+            for &(cutoff, delta) in &self.pending_shifts {
+                if o >= cutoff as i64 {
+                    o = (o + delta).max(0);
+                }
+            }
+            o as u32
+        };
+        if resolved != expected_offset {
+            return false;
+        }
+        *at = length;
+        true
+    }
+
     /// The offset of the leaf a slot holds (None when it holds none):
     /// the fast path's table-versus-arena coherence check.
     pub fn leaf_offset(&self, slot: u32) -> Option<u32> {

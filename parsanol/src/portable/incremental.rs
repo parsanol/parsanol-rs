@@ -1106,12 +1106,17 @@ struct FpSub {
     patch: u128,
     /// The bookkeeping: the item-bound shift and the root clone.
     bounds: u128,
+    /// The fast-path step's frame maintenance
+    /// (`advance_frame_compaction_on_fastpath`: the sliced compaction
+    /// advance; the deferred registrations run in
+    /// `retain_suffix_shift`'s batch drain, untimed).
+    frame: u128,
 }
 
 impl FpSub {
     #[inline]
     fn add(field: &mut u128, elapsed: std::time::Duration) {
-        *field += elapsed.as_micros();
+        *field += elapsed.as_nanos();
     }
 }
 
@@ -2141,27 +2146,22 @@ impl<'a> IncrementalParser<'a> {
     }
 
     /// The fast path's share of the memo frame's maintenance, on the
-    /// fast-path step itself:
-    ///
-    /// 1. A sliced frame compaction in progress advances by one bounded
-    ///    slice (a quarter of the entries by default, >= 2k; the
-    ///    `PARG_FRAME_SLICE_DIV` lever changes the divisor).
-    /// 2. When the frame's queued edits (registered + still deferred)
-    ///    reach the drain watermark, one deferred edit is registered
-    ///    into the frame in exact edit order per fast-path step, so the
-    ///    frame's budget is reached on a fast-path step and never inside
-    ///    the next consulting step's drain (rs#1099: one per step, not
-    ///    two per alternating step -- every edit registers exactly once,
-    ///    so the total is the same and the per-step cost is uniform
-    ///    instead of a double registration on half the trace). Below
-    ///    the watermark the log stays deferred (the fast path's own win).
-    /// 3. If the frame is at budget (the last registration filled it),
-    ///    its compaction starts and takes the first slice here.
-    ///
-    /// The deferred log's order is preserved (one front pop per edit);
-    /// any step that consults the memo still drains the remainder first
-    /// (`register_deferred_frame_edits` -> `begin_edit`, which finishes
-    /// an in-progress compaction before the first lookup).
+    /// fast-path step itself (rs#1099 round 2): a sliced frame
+    /// compaction in progress advances by one bounded slice (a quarter
+    /// of the entries by default, >= 2k; the `PARG_FRAME_SLICE_DIV`
+    /// lever changes the divisor), and one that reached its budget
+    /// starts here. The deferred edits stay deferred until the log hits
+    /// the frame's own edit budget (`DEFERRED_FRAME_EDITS_MAX`)
+    /// or a step consults the memo (`register_deferred_frame_edits`):
+    /// the per-step watermark drain of the previous round kept the
+    /// frame continuously registered for a consult that usually never
+    /// came, and since the lazy refill made a batch of registrations
+    /// cheap (the breakpoint lists are staged per edit; the bucket
+    /// build is paid once at the consult), registering the whole log
+    /// at its bound is the cheaper distribution — the median step pays
+    /// nothing, every edit still registers exactly once, in order, and
+    /// the frame's budget is still reached on a fast-path step (the
+    /// overflow step) so the compaction stays sliced.
     fn advance_frame_compaction_on_fastpath(&mut self) {
         fn slice_div() -> usize {
             static DIV: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -2173,31 +2173,8 @@ impl<'a> IncrementalParser<'a> {
                     .unwrap_or(4)
             })
         }
-        const FRAME_DRAIN_RATE: usize = 1;
-        const FRAME_DRAIN_WATERMARK: usize = 24;
         let slice = |n: usize| (n / slice_div()).max(2048);
         self.cache.advance_frame_compaction(slice(self.cache.len()));
-        if self.cache.frame_compaction_active() {
-            return;
-        }
-        let queued = self.cache.frame_edits() + self.deferred_frame_edits.len();
-        if queued < FRAME_DRAIN_WATERMARK {
-            return;
-        }
-        let root_atom = self.grammar.root as u16;
-        let mut moved = 0usize;
-        while moved < FRAME_DRAIN_RATE
-            && !self.deferred_frame_edits.is_empty()
-            && !self.cache.frame_at_budget()
-        {
-            let edit = self.deferred_frame_edits.remove(0);
-            self.cache.begin_edit(edit, root_atom);
-            moved += 1;
-        }
-        if self.cache.frame_at_budget() {
-            let slice = (self.cache.len() / slice_div()).max(2048);
-            self.cache.advance_frame_compaction(slice);
-        }
     }
 
     /// The no-shift edit's invalidation: every entry ending at or after
@@ -2823,27 +2800,36 @@ impl<'a> IncrementalParser<'a> {
         let __nex_t = sub.as_ref().map(|_| std::time::Instant::now());
         // N: the edited row's slot and the next row's each hold a leaf
         // at the offset the table names (a stale slot after a
-        // compaction, or a diverged table, refuses here).
-        let next = self.leaf_table.effective_row_after(index);
+        // compaction, or a diverged table, refuses here). The edited
+        // row's end is already resolved (`row`), so the next-boundary
+        // scan reads it without a second key pass; the edited row's own
+        // half of N folds into the length write below (one pool read).
+        let next = self
+            .leaf_table
+            .effective_row_after_end(index, row.offset + row.length);
         let coherent = |row: crate::portable::token_leaf::LeafRow| {
             self.output_arena.leaf_offset(row.slot) == Some(row.offset)
         };
-        let coherent_own = coherent(row);
         let coherent_next = next.map(coherent);
         if let (Some(sub), Some(__t)) = (sub.as_deref_mut(), __nex_t) {
             FpSub::add(&mut sub.nex, __t.elapsed());
         }
-        if !coherent_own || coherent_next.is_some_and(|ok| !ok) {
+        if coherent_next.is_some_and(|ok| !ok) {
             if fastpath_diag() {
-                eprintln!(
-                    "FASTPATH-REFUSE es={es} delta={delta} N:slot own={coherent_own:?} next={coherent_next:?}"
-                );
+                eprintln!("FASTPATH-REFUSE es={es} delta={delta} N:slot next={coherent_next:?}");
             }
             return None;
         }
-        // The patch.
+        // The patch (checking the edited slot's leaf offset as it
+        // rewrites the length: the own-slot coherence).
         let __patch_t = sub.as_ref().map(|_| std::time::Instant::now());
-        if !self.output_arena.set_leaf_length(plan.slot, plan.length) {
+        if !self
+            .output_arena
+            .set_leaf_length_at_offset(plan.slot, row.offset, plan.length)
+        {
+            if fastpath_diag() {
+                eprintln!("FASTPATH-REFUSE es={es} delta={delta} N:slot own=false");
+            }
             return None;
         }
         if !self.output_arena.patch_input(es, ee, delta, input) {
@@ -3612,7 +3598,11 @@ impl<'a> IncrementalParser<'a> {
         let mut __prune_us: u128 = 0;
         let mut __compact_us: u128 = 0;
         let mut __frame_compact_us: u128 = 0;
-        let __inv_t0 = std::time::Instant::now();
+        // The phase clocks run only under the diag switch: six
+        // unconditional `Instant::now` pairs (and their elapsed reads)
+        // were ~0.3 us on every fast-path step (rs#1099).
+        let __timing = fastpath_diag();
+        let __inv_t0 = __timing.then(std::time::Instant::now);
         // Budget guard first: a persistent output arena past the cap
         // is reset wholesale (retention with it) instead of growing
         // without bound across an edit session. Resetting BEFORE the
@@ -3634,8 +3624,8 @@ impl<'a> IncrementalParser<'a> {
             self.pool_live_estimate = 0;
         }
 
-        __guard_us = __inv_t0.elapsed().as_micros();
-        let __p0 = std::time::Instant::now();
+        __guard_us = __inv_t0.map_or(0, |t| t.elapsed().as_micros());
+        let __p0 = __timing.then(std::time::Instant::now);
         // The fast path's sub-phase timers (`PARG_FASTPATH_DIAG=2`).
         let mut fp_sub = fastpath_sub().then(FpSub::default);
         let before = self.cache.len();
@@ -3664,7 +3654,7 @@ impl<'a> IncrementalParser<'a> {
         self.prev_input_len = input.len();
 
         // Same pre-parse invalidation as the snapshot tier.
-        let __prune_t = std::time::Instant::now();
+        let __prune_t = __timing.then(std::time::Instant::now);
         if fresh {
             // Nothing to invalidate: seal the parse tail only.
             self.cache.seal_retained();
@@ -3696,12 +3686,12 @@ impl<'a> IncrementalParser<'a> {
             }
         }
 
-        __prune_us = __prune_t.elapsed().as_micros();
+        __prune_us = __prune_t.map_or(0, |t| t.elapsed().as_micros());
         let __compact_ns = self.cache.take_last_frame_compact_ns();
         if __compact_ns > 0 {
             __frame_compact_us += __compact_ns as u128 / 1000;
         }
-        let __compact_t = std::time::Instant::now();
+        let __compact_t = __timing.then(std::time::Instant::now);
         // Pool reclamation (the lazy-span-shift's bounded follow-up):
         // the splice stores fresh nodes per edit and nothing else
         // frees the superseded ones — the dead entries make the span
@@ -3790,7 +3780,7 @@ impl<'a> IncrementalParser<'a> {
             }
         }
 
-        __compact_us = __compact_t.elapsed().as_micros();
+        __compact_us = __compact_t.map_or(0, |t| t.elapsed().as_micros());
         // The graft diet (rs#528): shift the arena's stored spans
         // IN PLACE before the plan/parse — then the splice re-references
         // the suffix items' handles instead of deep-restoring every
@@ -3803,10 +3793,10 @@ impl<'a> IncrementalParser<'a> {
         if single_region && !fresh {
             let delta = input.len() as i64 - old_len as i64;
             if delta != 0 {
-                let __t = std::time::Instant::now();
+                let __t = __timing.then(std::time::Instant::now);
                 self.output_arena.shift_input_refs(cutoff as u32, delta);
-                if let (Some(sub), Some(__a)) = (fp_sub.as_mut(), Some(__t)) {
-                    FpSub::add(&mut sub.ashift, __a.elapsed());
+                if let (Some(sub), Some(a)) = (fp_sub.as_mut(), __t) {
+                    FpSub::add(&mut sub.ashift, a.elapsed());
                 }
                 let __t2 = fp_sub.as_ref().map(|_| std::time::Instant::now());
                 if self.token_fastpath && self.leaf_table_exact {
@@ -3815,7 +3805,7 @@ impl<'a> IncrementalParser<'a> {
                 if let (Some(sub), Some(__b)) = (fp_sub.as_mut(), __t2) {
                     FpSub::add(&mut sub.tshift, __b.elapsed());
                 }
-                __shift_us = __t.elapsed().as_micros();
+                __shift_us = __t.map_or(0, |t| t.elapsed().as_micros());
                 if phases_level() == 3 {
                     let (pa, ph) = self.output_arena.pool_lens();
                     eprintln!(
@@ -3843,43 +3833,54 @@ impl<'a> IncrementalParser<'a> {
         }
         if self.token_fastpath && single_region && !fresh && self.leaf_table_exact {
             if let Some((es, ee, delta)) = self.last_edit {
-                let __t = std::time::Instant::now();
+                let __t = __timing.then(std::time::Instant::now);
                 if let Some(root) =
                     self.try_fastpath(input, es, ee as usize, delta, fp_sub.as_mut())
                 {
+                    // The step's frame share (the sliced compaction's
+                    // advance; a batch registration happens in
+                    // `retain_suffix_shift`, before the fast-path try).
+                    let __frame_t = fp_sub.as_ref().map(|_| std::time::Instant::now());
+                    self.advance_frame_compaction_on_fastpath();
+                    if let (Some(sub), Some(__t)) = (fp_sub.as_mut(), __frame_t) {
+                        FpSub::add(&mut sub.frame, __t.elapsed());
+                    }
                     if fastpath_diag() {
                         eprintln!(
                             "FASTPATH-STEP total={}us guard={}us compact={}us invalidate={}us try={}us shift={}us es={es} delta={delta}",
-                            __inv_t0.elapsed().as_micros(),
+                            __inv_t0.map_or(0, |t| t.elapsed().as_micros()),
                             __guard_us,
                             __compact_us,
-                            __p0.elapsed().as_micros(),
-                            __t.elapsed().as_micros(),
+                            __p0.map_or(0, |t| t.elapsed().as_micros()),
+                            __t.map_or(0, |t| t.elapsed().as_micros()),
                             __shift_us
                         );
                     }
                     if let Some(sub) = fp_sub.as_ref() {
+                        // Tenths of a microsecond: the fast-path phases
+                        // are all sub-microsecond now (rs#1099).
+                        let us = |ns: u128| ns as f64 / 1000.0;
                         eprintln!(
-                            "FASTPATH-SUB cutoff={} marks={} begin_edit={} | ashift={} tshift={} | lookup={} pred={} nex={} patch={} bounds={} | es={es} delta={delta}",
-                            sub.cutoff,
-                            sub.marks,
-                            sub.begin_edit,
-                            sub.ashift,
-                            sub.tshift,
-                            sub.lookup,
-                            sub.pred,
-                            sub.nex,
-                            sub.patch,
-                            sub.bounds
+                            "FASTPATH-SUB cutoff={:.1} marks={:.1} begin_edit={:.1} | ashift={:.1} tshift={:.1} | lookup={:.1} pred={:.1} nex={:.1} patch={:.1} bounds={:.1} frame={:.1} | es={es} delta={delta}",
+                            us(sub.cutoff),
+                            us(sub.marks),
+                            us(sub.begin_edit),
+                            us(sub.ashift),
+                            us(sub.tshift),
+                            us(sub.lookup),
+                            us(sub.pred),
+                            us(sub.nex),
+                            us(sub.patch),
+                            us(sub.bounds),
+                            us(sub.frame)
                         );
                     }
                     if phases_level() >= 1 {
                         eprintln!(
                             "FASTPATH {}us es={es} delta={delta}",
-                            __t.elapsed().as_micros()
+                            __t.map_or(0, |t| t.elapsed().as_micros())
                         );
                     }
-                    self.advance_frame_compaction_on_fastpath();
                     return (Ok(root), before, self.cache.len());
                 }
             }
@@ -3895,7 +3896,7 @@ impl<'a> IncrementalParser<'a> {
         // (in edit order), then register its deferred memo edits.
         self.flush_bound_edits();
         self.register_deferred_frame_edits();
-        let __invalidate_us = __p0.elapsed().as_micros();
+        let __invalidate_us = __p0.map_or(0, |t| t.elapsed().as_micros());
         let __p1 = std::time::Instant::now();
         let mut __probe_us: u128 = 0;
         // The parse-remainder decomposition (the bridge-parse lever's
@@ -5908,7 +5909,7 @@ impl<'a> IncrementalParser<'a> {
         // patch/assembly/cache slice = the probe phase's end minus the
         // retention's start; the assembly slice = the total minus every
         // named phase (the floor the L2 diets attack).
-        let __total_us = __p0.elapsed().as_micros();
+        let __total_us = __p0.map_or(0, |t| t.elapsed().as_micros());
         if phases_level() == 1 && !fresh {
             let __patch_assembly = __mid_us.saturating_sub(__probe_us);
             let __named =

@@ -32,11 +32,28 @@ const BUCKET: u32 = 1 << BUCKET_SHIFT;
 /// `off[b]..off[b + 1]` being bucket `b`'s — a rebuild is two
 /// allocations, whatever the bucket count (one Vec per bucket was a
 /// hundred mallocs per keystroke).
+///
+/// The breakpoint list `points` is the authority (rs#1099): a rebuild
+/// stages the new list and leaves the bucket arrays stale; the buckets
+/// are rebuilt only when a consult asks for them (`materialize`, at the
+/// cache's lookups/inserts/retention/compaction), and while stale `at`
+/// binary-searches the list. The fast path registers an edit per step
+/// but consults the frame rarely, so the two bucket refills per
+/// registration were the step's largest phase and are now paid once per
+/// batch of registrations instead.
 #[derive(Debug, Clone)]
 struct PieceShift {
     base: Vec<i32>,
     off: Vec<u32>,
     splits: Vec<(u32, i32)>,
+    /// The breakpoint list `(pos, value)` — the absolute value that
+    /// holds from `pos` on — sorted by position; the later of two
+    /// breakpoints at one position wins.
+    points: Vec<(u32, i32)>,
+    /// The axis length the bucket arrays cover.
+    axis_len: u32,
+    /// Whether `base`/`off`/`splits` match `points` at `axis_len`.
+    built: bool,
 }
 
 impl PieceShift {
@@ -44,17 +61,46 @@ impl PieceShift {
         (axis_len >> BUCKET_SHIFT) as usize + 2
     }
 
+    fn empty() -> Self {
+        Self {
+            base: Vec::new(),
+            off: Vec::new(),
+            splits: Vec::new(),
+            points: Vec::new(),
+            axis_len: 0,
+            built: false,
+        }
+    }
+
     /// Build from the breakpoints `(pos, value)` — the absolute value
     /// that holds from `pos` on — sorted by position; the later of two
     /// breakpoints at one position wins.
     fn build(points: &[(u32, i32)], axis_len: u32) -> Self {
-        let mut out = Self {
-            base: Vec::new(),
-            off: Vec::new(),
-            splits: Vec::new(),
-        };
-        out.refill(points, axis_len);
+        let mut out = Self::empty();
+        out.stage(points, axis_len);
+        out.materialize();
         out
+    }
+
+    /// Stage a new breakpoint list; the bucket arrays go stale and are
+    /// rebuilt at the next [`Self::materialize`].
+    fn stage(&mut self, points: &[(u32, i32)], axis_len: u32) {
+        self.points.clear();
+        self.points.extend_from_slice(points);
+        self.axis_len = axis_len;
+        self.built = false;
+    }
+
+    /// Rebuild the bucket arrays from the staged breakpoint list if it
+    /// changed (a no-op when they already match).
+    fn materialize(&mut self) {
+        if self.built {
+            return;
+        }
+        let points = std::mem::take(&mut self.points);
+        self.refill(&points, self.axis_len);
+        self.points = points;
+        self.built = true;
     }
 
     /// [`Self::build`] over buffers the axis already owns. A rebuild was
@@ -115,8 +161,17 @@ impl PieceShift {
         self.off[n] = self.splits.len() as u32;
     }
 
+    /// The delta at `p`: from the buckets when they are current, else a
+    /// binary search over the staged breakpoint list (the same value:
+    /// the last breakpoint at or before `p`, 0 before the first). The
+    /// stale form keeps a registration from forcing the bucket build
+    /// just to ask where the edit starts.
     #[inline]
     fn at(&self, p: u32) -> i32 {
+        if !self.built || self.base.is_empty() {
+            let idx = self.points.partition_point(|q| q.0 <= p);
+            return if idx == 0 { 0 } else { self.points[idx - 1].1 };
+        }
         let b = ((p >> BUCKET_SHIFT) as usize).min(self.base.len() - 1);
         let mut d = self.base[b];
         for &(s, add) in &self.splits[self.off[b] as usize..self.off[b + 1] as usize] {
@@ -475,7 +530,7 @@ impl EditFrame {
             self.points.sort_by_key(|p| p.0);
         }
         let axis_len = (input_len + 1).max(self.high_water);
-        self.to_frame.refill(&self.points, axis_len);
+        self.to_frame.stage(&self.points, axis_len);
 
         let key_frame = |r: &EditRec| (r.c_f, r.e_f);
         self.sorted.clear();
@@ -509,7 +564,7 @@ impl EditFrame {
         }
         self.merge_ov_points();
         let axis_len = self.high_water + 1;
-        self.to_cur.refill(&self.points, axis_len);
+        self.to_cur.stage(&self.points, axis_len);
     }
 
     /// Merge the frame-axis pass's overflow breakpoints (each insertion
@@ -536,6 +591,15 @@ impl EditFrame {
             }
             d -= 1;
         }
+    }
+
+    /// Build both axes' bucket arrays if a registration left them stale
+    /// (a no-op when they are current). Called at the consult entry
+    /// points (`get_framed`, `insert`, the retention, the compaction's
+    /// dense fill): one refill for a whole batch of registrations.
+    pub(super) fn materialize(&mut self) {
+        self.to_frame.materialize();
+        self.to_cur.materialize();
     }
 
     /// Current -> frame.
@@ -735,6 +799,7 @@ impl EditFrame {
     /// per compaction, and the per-position scalar fill a second pass
     /// over it.
     pub(super) fn fill_dense_to_cur(&mut self, dense: &mut Vec<i32>) {
+        self.to_cur.materialize();
         let n = self.high_water.saturating_add(2) as usize;
         dense.resize(n, 0);
         self.points.clear();
@@ -843,8 +908,12 @@ impl EditFrame {
     }
 
     pub(super) fn memory_usage(&self) -> usize {
-        let shift_mem =
-            |p: &PieceShift| p.base.capacity() * 4 + p.off.capacity() * 4 + p.splits.capacity() * 8;
+        let shift_mem = |p: &PieceShift| {
+            p.base.capacity() * 4
+                + p.off.capacity() * 4
+                + p.splits.capacity() * 8
+                + p.points.capacity() * 8
+        };
         shift_mem(&self.to_frame)
             + shift_mem(&self.to_cur)
             + self.edits.capacity() * std::mem::size_of::<EditRec>()
@@ -934,6 +1003,9 @@ mod tests {
             base: Vec::with_capacity(n),
             off: Vec::with_capacity(n + 1),
             splits: Vec::with_capacity(points.len()),
+            points: Vec::new(),
+            axis_len,
+            built: true,
         };
         let mut current = 0i32;
         let mut pi = 0usize;
@@ -1239,5 +1311,60 @@ mod tests {
         assert!(!f.touches(7, 7));
         assert!(!f.touches(2, 4));
         assert!(!f.touches(8, 9));
+    }
+
+    /// The staged (stale) axes answer every position exactly as the
+    /// materialized (bucketed) form: the lazy bucket build is a cache of
+    /// the same breakpoint list, not a different layout. Runs mixed
+    /// stale reads, fresh materializations and stale-after-built
+    /// registrations over randomized edits.
+    #[test]
+    fn the_staged_axes_answer_as_the_materialized_ones() {
+        let mut seed: u64 = 0x5EED_1099_0B0C_4E77;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..200 {
+            let len0 = 6 + (next() % 100) as usize;
+            let mut f = EditFrame::new(len0, 0);
+            let mut cur_len = len0 as u32;
+            for step in 0..16 {
+                let x = (next() % cur_len.max(1) as u64) as u32;
+                let old = (next() % 4) as u32;
+                let y = (x + old).min(cur_len);
+                let new_len = (next() % 4) as u32;
+                if f.touches(x, y) {
+                    continue;
+                }
+                let delta = new_len as i64 - (y - x) as i64;
+                let new_total = (cur_len as i64 + delta).max(0) as usize;
+                if !f.register(frame_edit(x, y, delta, new_total, delta != 0, false), 0, 0) {
+                    continue;
+                }
+                cur_len = new_total as u32;
+                let mut g = f.clone();
+                g.materialize();
+                for p in 0..=cur_len {
+                    assert_eq!(
+                        f.to_frame(p),
+                        g.to_frame(p),
+                        "case {case} step {step} to_frame({p})"
+                    );
+                }
+                for q in 0..=f.high_water() {
+                    assert_eq!(
+                        f.to_cur(q),
+                        g.to_cur(q),
+                        "case {case} step {step} to_cur({q})"
+                    );
+                }
+                if step % 4 == 3 {
+                    f.materialize();
+                }
+            }
+        }
     }
 }

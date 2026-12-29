@@ -1,7 +1,7 @@
 {
   "schema": "parsanol-bench-budgets/v1",
   "issue": "parsanol/parsanol-rs#1011",
-  "updated": "2026-12-18",
+  "updated": "2026-12-29",
   "measured_receipt": "benchmarks/receipts/2026-12-18.json",
   "comparator": "process CPU (getrusage) for load/parse/incremental/recovery; wall-clock minimum recorded alongside",
   "headroom_policy": "Ceilings are ~5x (or more for fixed-overhead load) the 2026-12-18 measured value; throughput floors are ~1/5 the measured value; correctness metrics (identity_failures, recovery coverage/diagnostics) are pinned directly. Shared-runner variance is expected to be several-fold, so these gate catastrophic regressions rather than small fluctuations.",
@@ -105,14 +105,14 @@
     {
       "metric": "incremental.doc0.cpu_p50_us",
       "direction": "max",
-      "limit": 60.0,
-      "basis": "measured 16.0 us CPU p50 before the pending span shift, 10.0 us after it, 13.0 us on the loaded rs#1099 A/B host (base 13.0 there; the 1.8.26 CI receipts runner read 9.0); ceiling ~5x the post-diet A/B read"
+      "limit": 50.0,
+      "basis": "measured 10.0 us pooled CPU p50 on the loaded rs#1099-2 A/B host (base 10.0 there; 9.0-12.5 across the legs, host-interference-bound: the quiet-step phase sum is 2.5 us; the 1.8.26 CI receipts runner read 9.0); ceiling ~5x the post-diet A/B read"
     },
     {
       "metric": "incremental.doc0.cpu_p95_us",
       "direction": "max",
-      "limit": 400.0,
-      "basis": "measured 66 us after the pending span shift, 80 us on the loaded rs#1099 A/B host (base 92 there; the deferred pass lands on one step in eight); ceiling ~5x"
+      "limit": 375.0,
+      "basis": "measured 60 us after the pending span shift, 75 us pooled on the rs#1099-2 A/B host (base 60 there; the deferred materializations and the frame's batch+slice cycle land on one step in eight / thirty-two); ceiling ~5x"
     },
     {
       "metric": "incremental.doc0.identity_failures",
@@ -123,14 +123,14 @@
     {
       "metric": "incremental.doc3.cpu_p50_us",
       "direction": "max",
-      "limit": 115.0,
-      "basis": "measured 30 us after the pending span shift, 23.0 us on the loaded rs#1099 A/B host (base 31.0 there; the 1.8.26 CI receipts runner read 22.0); ceiling ~5x"
+      "limit": 75.0,
+      "basis": "measured 30 us after the pending span shift, 14.0 us after the 2026-12-29 frame diet on the loaded rs#1099-2 A/B host (base 22-24 there); ceiling ~5x"
     },
     {
       "metric": "incremental.doc3.cpu_p95_us",
       "direction": "max",
-      "limit": 2000.0,
-      "basis": "measured 366-377 us after the pending span shift, 464 us on the loaded rs#1099 A/B host (base 527 there); ~4.3x headroom"
+      "limit": 1500.0,
+      "basis": "measured 366-377 us after the pending span shift, 445-477 us after the frame diet on the loaded rs#1099 A/B host (base 381-518 there); ~3.3x headroom"
     },
     {
       "metric": "incremental.doc3.identity_failures",

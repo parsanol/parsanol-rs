@@ -78,7 +78,11 @@ pub struct LeafTable {
 }
 
 /// Bytes per bucket of the coarse row index (see [`LeafTable::index`]).
-const INDEX_SHIFT: u32 = 8;
+/// 64-byte buckets halve the in-bucket binary search's cold probes
+/// (~80 rows to ~20 on doc0, ~73 to ~18 on doc3) at 4x the index size
+/// (576 B on doc0, 9.5 KB on doc3 — the index shares the rows' cache
+/// budget, not the step's) (rs#1099).
+const INDEX_SHIFT: u32 = 6;
 const INDEX_BUCKET: u32 = 1 << INDEX_SHIFT;
 
 /// Apply a slice of pending shifts to an offset (the same rule as
@@ -1003,6 +1007,13 @@ impl LeafTable {
     /// boundary check reads.
     pub fn effective_row_after(&self, index: usize) -> Option<LeafRow> {
         let end = self.key(&self.rows[index]) + self.rows[index].length;
+        self.effective_row_after_end(index, end)
+    }
+
+    /// [`Self::effective_row_after`] with the edited row's current end
+    /// handed in: the fast path resolved that row already, so the key
+    /// pass over the pending shifts and the row read are not repeated.
+    pub(crate) fn effective_row_after_end(&self, index: usize, end: u32) -> Option<LeafRow> {
         self.rows[index + 1..]
             .iter()
             .filter(|row| !is_tombstone(row))
