@@ -677,6 +677,13 @@ pub struct BytecodeVM<'a> {
     tag_rep: Option<u32>,
     tag_maybe: Option<u32>,
     name_pool: Vec<Option<u32>>,
+    /// The canonical node of an EMPTY tagged array per tag pool index
+    /// (`[:sequence]` / `[:repetition]` / `[:maybe]`): an empty tagged
+    /// array is the same value wherever it is built, so the VM stores
+    /// it once and reuses the handle instead of writing a fresh dead
+    /// slot pair at every zero-match repetition (rs#1134: ~40k of the
+    /// 21 KB schema's 123k array slots).
+    empty_tagged: Vec<(u32, AstNode)>,
 }
 
 fn vm_success_traced() -> bool {
@@ -751,7 +758,33 @@ impl<'a> BytecodeVM<'a> {
             tag_rep: None,
             tag_maybe: None,
             name_pool: vec![None; program.string_count()],
+            empty_tagged: Vec::new(),
         }
+    }
+
+    /// Store a tagged array node. An EMPTY tagged array (`[:tag]`) is a
+    /// constant value: the first one stored for a tag is kept and every
+    /// later empty array reuses its handle — no dead pool write (the
+    /// zero-match repetition case, rs#1134). Non-empty arrays store as
+    /// usual.
+    #[inline]
+    fn tagged_array(
+        arena: &mut AstArena,
+        empty: &mut Vec<(u32, AstNode)>,
+        tag: u32,
+        items: &[AstNode],
+    ) -> AstNode {
+        if items.is_empty() {
+            if let Some((_, node)) = empty.iter().find(|(t, _)| *t == tag) {
+                return node.clone();
+            }
+            let (pool_index, length) = arena.store_tagged_array_indexed(tag, items);
+            let node = AstNode::Array { pool_index, length };
+            empty.push((tag, node.clone()));
+            return node;
+        }
+        let (pool_index, length) = arena.store_tagged_array_indexed(tag, items);
+        AstNode::Array { pool_index, length }
     }
 
     /// Number of backtracks performed during the run.
@@ -1017,11 +1050,7 @@ impl<'a> BytecodeVM<'a> {
                 tag_rep,
             ));
         }
-        let (pool_idx, length) = self.arena.store_tagged_array_indexed(tag_seq, &vals);
-        let array = AstNode::Array {
-            pool_index: pool_idx,
-            length,
-        };
+        let array = Self::tagged_array(self.arena, &mut self.empty_tagged, tag_seq, &vals);
         match named_idx {
             None => self.value_stack.push(array),
             Some(key_idx) => {
@@ -1081,11 +1110,7 @@ impl<'a> BytecodeVM<'a> {
                         self.assemble_node(child, cuts, cursor, prev, tag_seq, inner_cuts, tag_rep),
                     );
                 }
-                let (pool_idx, length) = self.arena.store_tagged_array_indexed(tag_seq, &vals);
-                AstNode::Array {
-                    pool_index: pool_idx,
-                    length,
-                }
+                Self::tagged_array(self.arena, &mut self.empty_tagged, tag_seq, &vals)
             }
             AsmNode::HashNested(key, children) => {
                 let mut vals: Vec<AstNode> = Vec::with_capacity(children.len());
@@ -1094,11 +1119,7 @@ impl<'a> BytecodeVM<'a> {
                         self.assemble_node(child, cuts, cursor, prev, tag_seq, inner_cuts, tag_rep),
                     );
                 }
-                let (pool_idx, length) = self.arena.store_tagged_array_indexed(tag_seq, &vals);
-                let array = AstNode::Array {
-                    pool_index: pool_idx,
-                    length,
-                };
+                let array = Self::tagged_array(self.arena, &mut self.empty_tagged, tag_seq, &vals);
                 let (hpool, hlen) = self.arena.store_hash_indexed_key(*key, array);
                 AstNode::Hash {
                     pool_index: hpool,
@@ -1124,11 +1145,7 @@ impl<'a> BytecodeVM<'a> {
                 if let Some(&last) = env.last() {
                     *prev = last;
                 }
-                let (pool_idx, length) = self.arena.store_tagged_array_indexed(tag_rep, &vals);
-                AstNode::Array {
-                    pool_index: pool_idx,
-                    length,
-                }
+                Self::tagged_array(self.arena, &mut self.empty_tagged, tag_rep, &vals)
             }
             AsmNode::HashEnvelope(key, ordinal) => {
                 let env_start = *prev;
@@ -1142,11 +1159,7 @@ impl<'a> BytecodeVM<'a> {
                 if let Some(&last) = env.last() {
                     *prev = last;
                 }
-                let (pool_idx, length) = self.arena.store_tagged_array_indexed(tag_rep, &vals);
-                let array = AstNode::Array {
-                    pool_index: pool_idx,
-                    length,
-                };
+                let array = Self::tagged_array(self.arena, &mut self.empty_tagged, tag_rep, &vals);
                 let (hpool, hlen) = self.arena.store_hash_indexed_key(*key, array);
                 AstNode::Hash {
                     pool_index: hpool,
@@ -1251,11 +1264,7 @@ impl<'a> BytecodeVM<'a> {
                     idx
                 }
             };
-            let (pool_idx, length) = self.arena.store_tagged_array_indexed(tag, &[span]);
-            AstNode::Array {
-                pool_index: pool_idx,
-                length,
-            }
+            Self::tagged_array(self.arena, &mut self.empty_tagged, tag, &[span])
         } else {
             span
         };
@@ -1634,14 +1643,14 @@ impl<'a> BytecodeVM<'a> {
                     idx
                 }
             };
-            let (pool_idx, len) = self
-                .arena
-                .store_tagged_array_indexed(tag, &self.value_stack[entry_len..]);
+            let node = Self::tagged_array(
+                self.arena,
+                &mut self.empty_tagged,
+                tag,
+                &self.value_stack[entry_len..],
+            );
             self.value_stack.truncate(entry_len);
-            self.value_stack.push(AstNode::Array {
-                pool_index: pool_idx,
-                length: len,
-            });
+            self.value_stack.push(node);
             return Ok(ExecutionResult::Continue);
         }
         match last_accept {
@@ -1761,13 +1770,9 @@ impl<'a> BytecodeVM<'a> {
                     idx
                 }
             };
-            let (pool_idx, slen) = self
-                .arena
-                .store_tagged_array_indexed(tag, &[AstNode::Nil, t]);
-            self.value_stack.push(AstNode::Array {
-                pool_index: pool_idx,
-                length: slen,
-            });
+            let node =
+                Self::tagged_array(self.arena, &mut self.empty_tagged, tag, &[AstNode::Nil, t]);
+            self.value_stack.push(node);
             self.position += len;
             if let Some(reg) = self.rep_registers.last_mut() {
                 reg.count += 1;
@@ -1866,11 +1871,7 @@ impl<'a> BytecodeVM<'a> {
                         idx
                     }
                 };
-                let (pool_idx, len) = self.arena.store_tagged_array_indexed(tag, &nodes);
-                AstNode::Array {
-                    pool_index: pool_idx,
-                    length: len,
-                }
+                Self::tagged_array(self.arena, &mut self.empty_tagged, tag, &nodes)
             }
             LrValue::Rep(children) => {
                 let nodes = children
@@ -1885,11 +1886,7 @@ impl<'a> BytecodeVM<'a> {
                         idx
                     }
                 };
-                let (pool_idx, len) = self.arena.store_tagged_array_indexed(tag, &nodes);
-                AstNode::Array {
-                    pool_index: pool_idx,
-                    length: len,
-                }
+                Self::tagged_array(self.arena, &mut self.empty_tagged, tag, &nodes)
             }
             LrValue::Named { name, inner } => {
                 let node = self.lr_value_to_node(*inner, base)?;
@@ -2797,14 +2794,14 @@ impl<'a> BytecodeVM<'a> {
                         idx
                     }
                 };
-                let (pool_idx, len) = self
-                    .arena
-                    .store_tagged_array_indexed(tag, &self.value_stack[start..]);
+                let node = Self::tagged_array(
+                    self.arena,
+                    &mut self.empty_tagged,
+                    tag,
+                    &self.value_stack[start..],
+                );
                 self.value_stack.truncate(start);
-                self.value_stack.push(AstNode::Array {
-                    pool_index: pool_idx,
-                    length: len,
-                });
+                self.value_stack.push(node);
                 Ok(ExecutionResult::Continue)
             }
 
@@ -2862,14 +2859,14 @@ impl<'a> BytecodeVM<'a> {
                         }
                     };
                     let start = self.value_stack.len() - n;
-                    let (pool_idx, len) = self
-                        .arena
-                        .store_tagged_array_indexed(tag, &self.value_stack[start..]);
+                    let node = Self::tagged_array(
+                        self.arena,
+                        &mut self.empty_tagged,
+                        tag,
+                        &self.value_stack[start..],
+                    );
                     self.value_stack.truncate(start);
-                    self.value_stack.push(AstNode::Array {
-                        pool_index: pool_idx,
-                        length: len,
-                    });
+                    self.value_stack.push(node);
                 }
                 Ok(ExecutionResult::Continue)
             }
@@ -3020,11 +3017,7 @@ impl<'a> BytecodeVM<'a> {
                             idx
                         }
                     };
-                    let (pool_idx, len) = self.arena.store_tagged_array_indexed(tag, &values);
-                    AstNode::Array {
-                        pool_index: pool_idx,
-                        length: len,
-                    }
+                    Self::tagged_array(self.arena, &mut self.empty_tagged, tag, &values)
                 };
                 self.value_stack.push(node);
                 Ok(ExecutionResult::Continue)
@@ -3654,5 +3647,38 @@ mod tests {
 
         // Clean up
         unregister_custom_atom(id);
+    }
+
+    /// An EMPTY tagged array is a constant value per tag: the VM stores
+    /// it once and every later empty array of that tag reuses the
+    /// handle (rs#1134: the zero-match repetition arrays were ~40k dead
+    /// pool slots on the 21 KB EXPRESS schema). Non-empty arrays stay
+    /// fresh per call, and the stored node's content is the walker's
+    /// `[:tag]` shape.
+    #[test]
+    fn tagged_array_shares_empty_arrays_per_tag() {
+        let mut arena = AstArena::new();
+        let mut empty: Vec<(u32, AstNode)> = Vec::new();
+        let rep = arena.intern_string_index(":repetition");
+        let seq_tag = arena.intern_string_index(":sequence");
+        let a = BytecodeVM::tagged_array(&mut arena, &mut empty, rep, &[]);
+        let b = BytecodeVM::tagged_array(&mut arena, &mut empty, rep, &[]);
+        assert_eq!(a, b, "empty tagged arrays share one handle");
+        assert_eq!(arena.pool_stats().0, 1, "one tag slot stored");
+        let AstNode::Array { pool_index, length } = a else {
+            panic!("a tagged array");
+        };
+        assert_eq!(
+            arena.get_array(pool_index as usize, length as usize),
+            vec![AstNode::StringRef { pool_index: rep }]
+        );
+        let c = BytecodeVM::tagged_array(&mut arena, &mut empty, seq_tag, &[]);
+        assert_ne!(a, c, "different tags have distinct canonical nodes");
+        assert_eq!(arena.pool_stats().0, 2);
+        let d = BytecodeVM::tagged_array(&mut arena, &mut empty, rep, &[AstNode::Nil]);
+        let e = BytecodeVM::tagged_array(&mut arena, &mut empty, rep, &[AstNode::Nil]);
+        assert_ne!(a, d, "a non-empty array is not the empty canonical node");
+        assert_ne!(d, e, "non-empty arrays are stored fresh per call");
+        assert_eq!(arena.pool_stats().0, 6, "two slots per stored array");
     }
 }

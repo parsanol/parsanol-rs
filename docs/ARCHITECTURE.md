@@ -241,12 +241,18 @@ pub struct AstArena {
     string_data: Vec<u8>,      // String content pool
     string_pool: Vec<StringPoolEntry>,  // String metadata
     string_hash: HashMap<u64, usize>,   // String interning lookup
-    array_pool: Vec<ArrayPoolEntry>,    // Array elements
-    hash_pool: Vec<HashPoolEntry>,      // Hash key-value pairs
+    array_pool: NodePool,      // Packed 8-byte node slots
+    hash_pool: NodePool,       // Packed 8-byte hash values
+    hash_keys: Vec<u32>,       // Hash keys (string-pool indexes)
 }
 ```
 
 **Key Features:**
+- Packed pool slots (`rs#1134`): one 8-byte word per slot — 3-bit tag
+  plus 61-bit payload — with escape side tables for `f64`, `Int` outside
+  `[-2^60, 2^60)` and handles whose length reaches 2^29. Hash entries
+  are 12 B (4-byte key + 8-byte value) against the 24 B the `AstNode`
+  struct pair cost.
 - String interning for memory efficiency
 - Zero-copy input references (`InputRef`)
 - O(1) reset for reuse
