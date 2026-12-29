@@ -69,6 +69,31 @@ fn in_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
     ranges.iter().any(|&(lo, hi)| cp >= lo && cp <= hi)
 }
 
+/// The ASCII chunk scan's word arithmetic (rs#1099 round 3): per-byte
+/// high-bit masks over eight bytes at a time. Every helper requires the
+/// word's bytes to have their high bit clear (the scan tests that
+/// first); the results are nonzero iff some byte meets the test.
+const SWAR_ONES: u64 = 0x0101_0101_0101_0101;
+const SWAR_HIGH: u64 = 0x8080_8080_8080_8080;
+
+/// Bit 7 of each byte set where the byte is zero.
+#[inline]
+fn swar_zero(x: u64) -> u64 {
+    x.wrapping_sub(SWAR_ONES) & !x & SWAR_HIGH
+}
+
+/// Bit 7 of each byte set where the byte is below `n` (n <= 127).
+#[inline]
+fn swar_less(x: u64, n: u32) -> u64 {
+    x.wrapping_sub(SWAR_ONES.wrapping_mul(u64::from(n))) & !x & SWAR_HIGH
+}
+
+/// Bit 7 of each byte set where the byte is above `n` (n <= 127).
+#[inline]
+fn swar_more(x: u64, n: u32) -> u64 {
+    (x.wrapping_add(SWAR_ONES.wrapping_mul(u64::from(127 - n))) | x) & SWAR_HIGH
+}
+
 /// Decode the codepoint at `pos`. None = truncated/invalid sequence.
 #[inline]
 fn decode_at(input: &[u8], pos: usize) -> Option<(u32, usize)> {
@@ -122,6 +147,51 @@ impl StringSpanSpec {
         let quote = self.quote;
         let esc_byte = escape.filter(|_| ascii_path).map(|e| e.byte as u8);
         let interior = self.interior.as_slice();
+        // rs#1099 round 3: the ASCII path's chunk scan. Eight bytes at a
+        // time while the chunk has its high bits clear, no quote, no
+        // escape byte, and every byte inside the interior's ASCII union
+        // (the ranges clamped to 0x00-0x7F); the first chunk that does
+        // not, and the tail, fall to the byte loop below, which decides
+        // the exact stop offset and the Err position as before. The
+        // budget is the 8-byte chunk's operands (one word, the clamped
+        // range list); a wider range list takes the byte loop.
+        if ascii_path {
+            let mut ranges = [(0u32, 0u32); 8];
+            let mut nr = 0usize;
+            let mut fits = true;
+            for &(lo, hi) in interior {
+                if lo > 127 {
+                    continue;
+                }
+                if nr == ranges.len() {
+                    fits = false;
+                    break;
+                }
+                ranges[nr] = (lo, hi.min(127));
+                nr += 1;
+            }
+            if fits && nr > 0 {
+                let quote_pat = SWAR_ONES.wrapping_mul(u64::from(quote));
+                let esc_pat = esc_byte.map(|e| SWAR_ONES.wrapping_mul(u64::from(e)));
+                while pos + 8 <= input.len() {
+                    let w = u64::from_le_bytes(input[pos..pos + 8].try_into().unwrap());
+                    if w & SWAR_HIGH != 0 || swar_zero(w ^ quote_pat) != 0 {
+                        break;
+                    }
+                    if esc_pat.is_some_and(|p| swar_zero(w ^ p) != 0) {
+                        break;
+                    }
+                    let mut bad = SWAR_HIGH;
+                    for &(lo, hi) in &ranges[..nr] {
+                        bad &= swar_less(w, lo) | swar_more(w, hi);
+                    }
+                    if bad != 0 {
+                        break;
+                    }
+                    pos += 8;
+                }
+            }
+        }
         loop {
             let b = match input.get(pos) {
                 Some(&b) => b,
@@ -528,6 +598,122 @@ mod tests {
         assert_eq!(spec.scan(s, 0), Ok(s.len()));
         // Scan from an offset.
         assert_eq!(spec.scan(b"x\"y\"z", 1), Ok(4));
+    }
+
+    /// rs#1099 round 3: the ASCII chunk scan answers exactly what the
+    /// byte loop does — every stop position, the Err offset, and the
+    /// escape/multibyte handling. A reference scan (the byte rules over
+    /// the same spec) is compared on clean runs closing at every length,
+    /// every special byte at every position of a long run, and
+    /// randomized buffers over each spec's alphabet.
+    #[test]
+    fn the_ascii_chunk_scan_matches_the_byte_loop() {
+        fn reference(spec: &StringSpanSpec, input: &[u8], start: usize) -> Result<usize, usize> {
+            let (cp, len) = decode_at(input, start).ok_or(start)?;
+            if cp != spec.quote {
+                return Err(start);
+            }
+            let mut pos = start + len;
+            loop {
+                let (cp, len) = decode_at(input, pos).ok_or(pos)?;
+                if cp == spec.quote {
+                    return Ok(pos + len);
+                }
+                if let Some(esc) = &spec.escape {
+                    if cp == esc.byte {
+                        pos = spec.scan_escape(input, pos + len, esc)?;
+                        continue;
+                    }
+                }
+                if in_ranges(cp, &spec.interior) {
+                    pos += len;
+                    continue;
+                }
+                return Err(pos);
+            }
+        }
+        let (g, body) = json_string_grammar();
+        let json = detect(&g, body).unwrap();
+        // A single-range spec without an escape.
+        let narrow = StringSpanSpec {
+            quote: u32::from(b'"'),
+            interior: vec![(u32::from(b'a'), u32::from(b'z'))],
+            escape: None,
+        };
+        // Three disjoint ASCII ranges plus an escape pair (the chunk
+        // test's per-range AND), and a spec whose interior is entirely
+        // above ASCII.
+        let multi = StringSpanSpec {
+            quote: u32::from(b'\''),
+            interior: vec![(0x30, 0x39), (0x41, 0x5A), (0x61, 0x7A)],
+            escape: Some(EscapeSpec {
+                byte: 0x5C,
+                literals: vec![u32::from(b'n')],
+                counted: None,
+            }),
+        };
+        let high_only = StringSpanSpec {
+            quote: u32::from(b'"'),
+            interior: vec![(0x100, 0x200)],
+            escape: None,
+        };
+        let specs: [(&StringSpanSpec, &[u8]); 4] = [
+            (
+                &json,
+                &[b'a', b'"', b'\\', 0x01, 0xC3, 0xA9, b'u', b'0', 0x7F],
+            ),
+            (&narrow, &[b'a', b'z', b'"', b'0', 0x01, 0x7F, 0x80]),
+            (&multi, &[b'A', b'0', b'a', b'\'', b'\\', b'n', b'#', 0x7F]),
+            (&high_only, &[b'a', b'"', 0xC3, 0xA9, 0x80, 0x7F]),
+        ];
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for (spec, alphabet) in specs {
+            let q = char::from_u32(spec.quote).unwrap() as u8;
+            for len in 0..40usize {
+                // A clean interior run? Use the alphabet's first byte
+                // (an interior byte of each spec) then close.
+                let mut buf = vec![q];
+                buf.extend(std::iter::repeat_n(alphabet[0], len));
+                buf.push(q);
+                assert_eq!(spec.scan(&buf, 0), reference(spec, &buf, 0), "clean {len}");
+                // The same run with one special byte at each position.
+                for pos in 0..len {
+                    for &b in &alphabet[1..] {
+                        let mut buf = vec![q];
+                        buf.extend(std::iter::repeat_n(alphabet[0], len));
+                        buf[pos + 1] = b;
+                        buf.push(q);
+                        assert_eq!(
+                            spec.scan(&buf, 0),
+                            reference(spec, &buf, 0),
+                            "special {b:#x} at {pos} of {len}"
+                        );
+                    }
+                }
+            }
+            for _ in 0..400 {
+                let len = (next() % 48) as usize;
+                let mut buf = vec![q];
+                for _ in 0..len {
+                    let b = alphabet[(next() as usize) % alphabet.len()];
+                    buf.push(b);
+                }
+                if next() % 2 == 0 {
+                    buf.push(q);
+                }
+                assert_eq!(
+                    spec.scan(&buf, 0),
+                    reference(spec, &buf, 0),
+                    "random {buf:?}"
+                );
+            }
+        }
     }
 
     /// rs#1111: the kernel is probed at raw byte offsets (the recovery

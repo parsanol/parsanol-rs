@@ -333,7 +333,32 @@ and memory interference to both arms (base read 9.2 µs when briefly
 quiet, 12.3 µs an hour later, same binary). Receipt:
 [the keystroke-step frame diet](../benchmarks/sota/results/2026-12-29-keystroke-step-frame-lazy.md).
 
-Receipts: [the keystroke-step frame diet (2026-12-29)](../benchmarks/sota/results/2026-12-29-keystroke-step-frame-lazy.md),
+The 2026-12-30 keystroke-step scan and index round (rs#1099 round 3)
+re-decomposes the quiet step at nanosecond granularity and lands its
+two phases above the clock floor: `StringSpanSpec::scan`'s ASCII path
+walks 8-byte SWAR chunks (no high bit, no quote, no escape byte, every
+byte inside the interior's ASCII union; the first other chunk and the
+tail fall to the existing byte loop, stop offset and `Err` position
+unchanged), and the leaf-table index buckets shrink 64 → 16 bytes
+(~5 rows per bucket instead of ~20; index 3.3 KB doc0 / 38 KB doc3).
+Instrumented paired reads: the re-lex scan 0.38 → 0.12 µs, the bucket
+probe 0.25 → 0.08 µs; quiet-step work ~1 µs. Interleaved process-CPU
+A/B against origin/main `74bf4f6` (identity 0 in every run, fast-path
+tier 200/200 on all four documents): doc0 pooled 10 legs × 200 steps
+per arm (load 57–68) wall p50 **4.25 → 3.38 µs**, cpu p50 **4.0 →
+3.0 µs** (−25%), p10 1.71 → 1.46, p25 2.17 → 1.83, steps ≤ 6 µs
+56.8% → 60.3% (new won 8 of 10 paired legs); doc1 15.7 → 16.4 µs and
+doc2 **1.29 → 1.04 µs** cpu p50; doc3 flat within host variance
+(12.2 vs 11.6–12.9 µs at the quieter window, under the 20 µs box;
+20–22 µs for **both** arms in a noisier window). The doc0 ≤ 6 µs box
+is **met in the pooled A/B** (3.38 / 3.0 µs); the residual swing
+(per-leg p50 2.2–6.6 µs for the unchanged base arm, the previous
+receipt's 7.2 reading of this code, vs 2.9–3.0 in one quiet window) is
+host state, not code. Receipt:
+[the keystroke-step scan and buckets](../benchmarks/sota/results/2026-12-30-keystroke-step-scan-buckets.md).
+
+Receipts: [the keystroke-step scan and buckets (2026-12-30)](../benchmarks/sota/results/2026-12-30-keystroke-step-scan-buckets.md),
+[the keystroke-step frame diet (2026-12-29)](../benchmarks/sota/results/2026-12-29-keystroke-step-frame-lazy.md),
 [the same-host head-to-head (2026-12-27)](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md),
 [the keystroke-step bookkeeping](../benchmarks/sota/results/2026-12-27-keystroke-bookkeeping.md),
 [the arena anchor shift](../benchmarks/sota/results/2026-12-27-arena-anchor-shift.md),
