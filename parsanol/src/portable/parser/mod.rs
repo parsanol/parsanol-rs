@@ -6463,6 +6463,15 @@ impl<'a> PortableParser<'a> {
         let (start, end, after) = match lookup {
             Ok(found) => found,
             Err(fail_pos) => {
+                // A probe prefix that fails on a token reference can be
+                // extended in ways the local byte-set model cannot name
+                // (a longer lexer match, a new visible token, hidden
+                // spans walked before the next one): record the
+                // conservative frontier so the mask does not treat the
+                // extension as dead (rs#1154).
+                if let Some(p) = &mut self.probe {
+                    p.mark_eof_all();
+                }
                 self.note_terminal_failure(fail_pos, name);
                 return Err(ParseError::Failed { position: fail_pos });
             }

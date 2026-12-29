@@ -144,6 +144,19 @@ pub fn export_text_envelope(envelope: &Value, format: TextFormat) -> Result<Stri
                 format.dialect()
             ),
         })?;
+    if carries_token_layer(envelope) {
+        // The token-layer lowering is the constrained-decoding export's
+        // lane (#1154); this text document renders the rule structure
+        // only, and a `tokens` block's rules are not PARG rules. Reject
+        // naming the construct rather than blame an undefined reference.
+        return Err(ExportError {
+            message: format!(
+                "{}: a lexer token layer (a `tokens {{ … }}` block) has no {} equivalent",
+                format.dialect(),
+                format.label()
+            ),
+        });
+    }
     let parsed = parser::parse_grammar_mode_glue(source)
         .map_err(|e| ExportError {
             message: format!(
@@ -1223,6 +1236,28 @@ fn parse_wire_class(pattern: &str) -> Option<Vec<(u32, u32)>> {
 }
 
 // ---- the wire walk (imported rules render from their entry grammar) ----
+
+/// Whether any entry's compiled grammar reaches a lexer token-layer
+/// atom (`Tokens` wrapper or `Token` reference, #1105).
+fn carries_token_layer(envelope: &Value) -> bool {
+    envelope
+        .get("entries")
+        .and_then(Value::as_object)
+        .is_some_and(|entries| {
+            entries.values().any(|meta| {
+                meta.get("grammar")
+                    .and_then(|g| g.get("atoms"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|atoms| {
+                        atoms.iter().any(|atom| {
+                            atom.as_object().is_some_and(|fields| {
+                                fields.contains_key("Tokens") || fields.contains_key("Token")
+                            })
+                        })
+                    })
+            })
+        })
+}
 
 fn root_wire_name(atoms: &[Value], index: usize) -> Option<String> {
     let atom = atoms.get(index)?;

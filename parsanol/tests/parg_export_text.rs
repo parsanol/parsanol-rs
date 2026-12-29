@@ -190,7 +190,7 @@ fn the_quoted_string_idiom_subtracts_through_a_builtin() {
 /// dialect prefix — never a silent drop, never a panic.
 #[test]
 fn unsupported_constructs_reject_naming_themselves() {
-    let cases: [(&str, &str); 3] = [
+    let cases: [(&str, &str); 4] = [
         // A positive lookahead has no spelling in either dialect.
         (
             r#"grammar P version "1.0.0" edition "v2" {
@@ -217,6 +217,19 @@ fn unsupported_constructs_reject_naming_themselves() {
 }
 "#,
             "unicode category %p{L}",
+        ),
+        // A lexer token layer's `tokens` block is not a rule structure
+        // the normative text carries (#1154).
+        (
+            r#"grammar P version "1.0.0" edition 2 {
+  tokens {
+    WORD = "ab"
+  }
+  x = WORD EOF
+  entry main: x
+}
+"#,
+            "lexer token layer",
         ),
     ];
     for (source, expected) in cases {
