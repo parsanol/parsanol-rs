@@ -109,6 +109,10 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.33 ([#1144](https://github.com/parsanol/parsanol-rs/pull/1144))
+- The mask step's merged class-leaf Alternative and class-leaf repetition bulk scan (rs#1079) ([#1141](https://github.com/parsanol/parsanol-rs/pull/1141))
+- Success-only VM memo, the adaptive rule gate, and the memo table diet (rs#1134) ([#1143](https://github.com/parsanol/parsanol-rs/pull/1143))
+- The frame's lazy axis refill, batch registration, the small-span marks query (rs#1099) ([#1142](https://github.com/parsanol/parsanol-rs/pull/1142))
 - The mask step's merged class-leaf Alternative and class-leaf repetition bulk scan (rs#1079) ([#1141](https://github.com/parsanol/parsanol-rs/pull/1141))
 - Success-only VM memo, the adaptive rule gate, and the memo table diet (rs#1134) ([#1143](https://github.com/parsanol/parsanol-rs/pull/1143))
 - The frame's lazy axis refill, batch registration, the small-span marks query (rs#1099) ([#1142](https://github.com/parsanol/parsanol-rs/pull/1142))
