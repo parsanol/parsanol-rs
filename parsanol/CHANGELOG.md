@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Keep the parse_fresh failure rollback off in session parsers ([#1150](https://github.com/parsanol/parsanol-rs/pull/1150))
+- Pin the BSI spaced adopted-chain capture on the Rust engine (rs#1119) ([#1147](https://github.com/parsanol/parsanol-rs/pull/1147))
 - The mask step's merged class-leaf Alternative and class-leaf repetition bulk scan (rs#1079) ([#1141](https://github.com/parsanol/parsanol-rs/pull/1141))
 - Success-only VM memo, the adaptive rule gate, and the memo table diet (rs#1134) ([#1143](https://github.com/parsanol/parsanol-rs/pull/1143))
 - The frame's lazy axis refill, batch registration, the small-span marks query (rs#1099) ([#1142](https://github.com/parsanol/parsanol-rs/pull/1142))
