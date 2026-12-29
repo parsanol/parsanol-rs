@@ -12,11 +12,18 @@
 //! express — lookaround, behind-guards, custom atoms, fold groups —
 //! is rejected NAMING the construct: the importer philosophy in
 //! reverse, never silently dropped.
+//!
+//! The lexer token layer (`Tokens` / `Token` atoms, rs#1105) lowers
+//! through the analysis in [`super::export_tokens`] (rs#1154): the
+//! token rules inline as their language when the maximal-munch lexer
+//! contest cannot change what the parser sees, and reject naming the
+//! construct otherwise.
 
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use super::export_tokens::{self, TokenPlan};
 use super::{PargError, SUPPORTED_SHAPE};
 
 /// The constrained-decoding export targets.
@@ -88,6 +95,7 @@ pub fn export_envelope(
         recovery,
         memo: RefCell::new(HashMap::new()),
         in_progress: RefCell::new(HashSet::new()),
+        token_plans: RefCell::new(HashMap::new()),
     }
     .run()
 }
@@ -110,6 +118,10 @@ struct Lowering<'a> {
     // fixture pins both behaviors byte-exact against the Ruby oracle.
     memo: RefCell<HashMap<(usize, usize), String>>,
     in_progress: RefCell<HashSet<(usize, usize)>>,
+    // The lexer token-layer plans (#1154), keyed by the entry's atoms
+    // array: one per grammar that carries a `Tokens` wrapper. A `Token`
+    // atom lowers against the plan of its own atoms array.
+    token_plans: RefCell<HashMap<usize, TokenPlan>>,
 }
 
 impl<'a> Lowering<'a> {
@@ -155,10 +167,84 @@ impl<'a> Lowering<'a> {
     }
 
     fn render_entry(&self, entry: &str, body: &str) -> String {
+        // The empty body is the epsilon-only language (a bare
+        // end-of-stream token layer, #1154): the empty literal spells it.
+        let body = if body.is_empty() { "\"\"" } else { body };
         match self.target {
             ExportTarget::Xgrammar => format!("{entry}_entry ::= {body}"),
             ExportTarget::Llguidance => format!("{entry}_entry: {body}"),
         }
+    }
+
+    /// Lower a `Tokens` wrapper (#1154): analyze the lexer token layer
+    /// and the parser over token references, plan the token bodies, and
+    /// lower the parser body under that plan with the leading hidden
+    /// star. Constructs the target alphabet cannot carry reject naming
+    /// the construct (see [`export_tokens`]).
+    fn lower_tokens(
+        &self,
+        atoms: &[Value],
+        index: usize,
+        fields: &Value,
+    ) -> Result<String, ExportError> {
+        let layer = fields.get("layer").ok_or_else(|| ExportError {
+            message: format!("atom {index}: lexer token layer without a layer body"),
+        })?;
+        let body = fields
+            .get("atom")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| ExportError {
+                message: format!("atom {index}: lexer token layer without a body"),
+            })? as usize;
+        let dialect = self.dialect();
+        let unsupported = |what: &str| self.unsupported(what);
+        let mut lower_body = |rule_atom: usize| self.lower(atoms, rule_atom);
+        let star = |body: &str| self.suffix(body, 0, None);
+        let plan = export_tokens::build_plan(
+            atoms,
+            layer,
+            body,
+            &mut lower_body,
+            &star,
+            dialect,
+            &unsupported,
+        )?;
+        let hidden_star = plan.hidden_star.clone();
+        self.token_plans
+            .borrow_mut()
+            .insert(atoms.as_ptr() as usize, plan);
+        let inner = self.lower(atoms, body)?;
+        Ok(match hidden_star {
+            Some(hidden) if inner.is_empty() => hidden,
+            Some(hidden) => format!("{hidden} {inner}"),
+            None => inner,
+        })
+    }
+
+    /// Lower a `Token` reference (#1154): the emitted type's rule
+    /// bodies followed by the hidden star (the token match consumes the
+    /// hidden spans that follow). The reserved `EOF` token is zero-width
+    /// and matches at the end of the input, so it lowers to epsilon.
+    fn lower_token(&self, atoms: &[Value], fields: &Value) -> Result<String, ExportError> {
+        let name = fields.get("name").and_then(Value::as_str).unwrap_or("");
+        let plans = self.token_plans.borrow();
+        let Some(plan) = plans.get(&(atoms.as_ptr() as usize)) else {
+            return Err(self.unsupported(&format!(
+                "a token reference {name:?} with no lexer token layer"
+            )));
+        };
+        if name == crate::portable::grammar::EOF_TOKEN_NAME {
+            return Ok(String::new());
+        }
+        let body = plan.types.get(name).ok_or_else(|| {
+            self.unsupported(&format!(
+                "a token reference {name:?} that no lexer rule of the active mode emits"
+            ))
+        })?;
+        Ok(match &plan.hidden_star {
+            Some(hidden) => format!("{body} {hidden}"),
+            None => body.clone(),
+        })
     }
 
     fn label(&self) -> &'static str {
@@ -312,18 +398,37 @@ impl<'a> Lowering<'a> {
             }
             "Sequence" => {
                 let children = children(fields)?;
-                let parts = children
-                    .iter()
-                    .map(|&c| self.lower(atoms, c))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut parts = Vec::with_capacity(children.len());
+                for &c in &children {
+                    let lowered = self.lower(atoms, c)?;
+                    // The empty lowering is epsilon (an end-of-stream
+                    // token reference at tail position, #1154): it
+                    // contributes nothing to the sequence.
+                    if !lowered.is_empty() {
+                        parts.push(lowered);
+                    }
+                }
                 Ok(parts.join(" "))
             }
             "Alternative" => {
                 let children = children(fields)?;
-                let parts = children
-                    .iter()
-                    .map(|&c| self.lower(atoms, c))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut parts = Vec::with_capacity(children.len());
+                for &c in &children {
+                    parts.push(self.lower(atoms, c)?);
+                }
+                if parts.iter().any(String::is_empty) {
+                    let nonempty: Vec<String> =
+                        parts.into_iter().filter(|p| !p.is_empty()).collect();
+                    if nonempty.is_empty() {
+                        return Ok(String::new());
+                    }
+                    let alt = if nonempty.len() == 1 {
+                        nonempty[0].clone()
+                    } else {
+                        format!("( {} )", nonempty.join(" | "))
+                    };
+                    return self.suffix(&alt, 0, Some(1));
+                }
                 Ok(format!("( {} )", parts.join(" | ")))
             }
             "Repetition" => {
@@ -340,6 +445,9 @@ impl<'a> Lowering<'a> {
                     .and_then(Value::as_u64)
                     .map(|m| m as usize);
                 let body = self.lower(atoms, child)?;
+                if body.is_empty() {
+                    return Ok(String::new());
+                }
                 self.suffix(&body, min, max)
             }
             "Maybe" => {
@@ -351,6 +459,9 @@ impl<'a> Lowering<'a> {
                             message: format!("atom {index}: maybe without a body"),
                         })? as usize;
                 let body = self.lower(atoms, child)?;
+                if body.is_empty() {
+                    return Ok(String::new());
+                }
                 self.suffix(&body, 0, Some(1))
             }
             "Named" | "Entity" => {
@@ -361,8 +472,14 @@ impl<'a> Lowering<'a> {
                         .ok_or_else(|| ExportError {
                             message: format!("atom {index}: {tag} without a body"),
                         })? as usize;
-                Ok(format!("( {} )", self.lower(atoms, child)?))
+                let body = self.lower(atoms, child)?;
+                if body.is_empty() {
+                    return Ok(String::new());
+                }
+                Ok(format!("( {body} )"))
             }
+            "Tokens" => self.lower_tokens(atoms, index, fields),
+            "Token" => self.lower_token(atoms, fields),
             "Lookahead" => Err(self.unsupported("lookahead (!x / &x)")),
             "LazyRepetition" => Err(self.unsupported("lazy repetition (*? / +? / ?? / [? x ])")),
             "BehindGuard" => Err(self.unsupported("behind-guard (!<x / &<x)")),
