@@ -366,21 +366,22 @@ re-keyed by the edit delta (pooled `InputRef` leaves move through the
 arena's span shift) and entries the edit met are dropped, so the
 re-run from the root replays untouched subtrees in one memo lookup per
 rule call. On the 408 KB `geometric_model_schema.exp`: full VM parse
-153-155 ms (the walker session edit+wire was 0.89-0.91 s; full
-`ParsedTree` parse+norm+wire 228-262 ms); **edit parse 4.1-12.8 ms
-(12-39×, median ~26×, target ≥ 10×)** — 2,720 memo hits and 350-371
-re-executed rule bodies against 1.86 M misses on a cold session parse
-— with byte-identical model wire after every edit (25 edits across
-offset-0/middle insert, entity rename, 20 repeated same-region edits,
-prepend/append), plus a 4-test tree-parity suite (120 same-region and
-600 grow/shrink edits, compaction, error recovery). The parse step is
-no longer the edit's bottleneck: the consumer's O(n) normalize+wire
-(87-95 + 29-31 ms) now dominates the 124-135 ms end-to-end edit; the
-memo translation (~2 ms) and arena span shift (~1.4 ms) are linear
-bookkeeping passes. Memory: 200 pure-edit steps grow the arena 39%
-(no compaction); normalize-into-the-session-arena adds ~180 k pool
-entries per call and compactions bound it at ~2× live. Cold open is
-~1.18× a plain VM parse (gate-off lookups and stores). Receipt:
+139 ms at 1.8.35 (153-155 ms at 1.8.34; the walker session edit+wire
+was 0.89-0.91 s; full `ParsedTree` parse+norm+wire 228-262 ms);
+**edit parse 3.1-5.4 ms (25-45×, target ≥ 10×)** — 2,720 memo hits
+and 350-371 re-executed rule bodies against 1.86 M misses on a cold
+session parse — with byte-identical model wire after every edit (25
+edits across offset-0/middle insert, entity rename, 20 repeated
+same-region edits, prepend/append), plus a 4-test tree-parity suite
+(120 same-region and 600 grow/shrink edits, compaction, error
+recovery). The parse step is no longer the edit's bottleneck: the
+consumer's O(n) normalize+wire (77-100 + 27-34 ms) now dominates the
+108-129 ms end-to-end edit; the memo translation (~2 ms) and arena
+span shift (~0.8 ms) are linear bookkeeping passes. Memory: 200
+pure-edit steps grow the arena 47% (no compaction);
+normalize-into-the-session-arena adds ~180 k pool entries per call
+and compactions bound it at ~2× live. Cold open is ~1.2-1.3× a plain
+VM parse (gate-off lookups and stores). Receipt:
 [the edit-aware VM session](../benchmarks/sota/results/2026-12-30-incremental-vm-reuse.md).
 
 Receipts: [the edit-aware VM session (2026-12-30)](../benchmarks/sota/results/2026-12-30-incremental-vm-reuse.md),
