@@ -701,6 +701,27 @@ impl AstArena {
         self.generation
     }
 
+    /// Whether the pools hold nothing past `cp` — a rollback to it
+    /// would be a no-op (the VM's per-frame arena rollback skips the
+    /// truncate and the generation bump then, rs#1134).
+    #[inline]
+    pub fn is_at_checkpoint(&self, cp: ArenaCheckpoint) -> bool {
+        self.array_pool.len() == cp.array_pool_len && self.hash_pool.len() == cp.hash_pool_len
+    }
+
+    /// Trim the pools' spare capacity to their used lengths (rs#1134).
+    ///
+    /// The growth reserve leaves up to 2x headroom on top of the slots
+    /// a finished parse actually stored, and the arena lives as long
+    /// as the tree it serves — the bytecode VM calls this once at the
+    /// end of a successful parse. Slot indices do not change.
+    pub fn shrink_to_fit(&mut self) {
+        self.string_data.shrink_to_fit();
+        self.string_pool.shrink_to_fit();
+        self.array_pool.shrink_to_fit();
+        self.hash_pool.shrink_to_fit();
+    }
+
     /// Intern a string and return a reference to it
     ///
     /// If the same string has been interned before, returns a reference

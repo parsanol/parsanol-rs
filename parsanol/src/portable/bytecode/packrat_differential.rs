@@ -2486,3 +2486,97 @@ fn vm_memo_does_not_store_failures() {
     assert_eq!(stats.hits_success, 0, "a failure is never replayed");
     assert_eq!(stats.lookups, 2, "the failing rule is re-executed in arm 2");
 }
+
+// ---------------------------------------------------------------------------
+// rs#1134: arena rollback on discarded branches.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn vm_arena_rollback_reclaims_a_failed_branch() {
+    // Arm 1 builds a 1,000-element repetition inline and then fails at
+    // "x"; arm 2 rebuilds it and succeeds at "y". No rule call (and so
+    // no memo store) happens inside the branch, so the choice's
+    // rollback truncates the failed arm's pool entries.
+    let json = GrammarBuilder::new()
+        .rule(
+            "root",
+            choice(vec![
+                dynamic(seq(vec![
+                    dynamic(re("a").many1()),
+                    dynamic(parser_dsl::str("x")),
+                ])),
+                dynamic(seq(vec![
+                    dynamic(re("a").many1()),
+                    dynamic(parser_dsl::str("y")),
+                ])),
+            ]),
+        )
+        .build()
+        .to_json()
+        .unwrap();
+    let input = format!("{}y", "a".repeat(1000));
+    let grammar = Grammar::from_json(&json).unwrap();
+    let program = compile_bytecode(grammar.clone()).unwrap();
+    assert_agree_compiled(&grammar, &program, &input);
+
+    let mut arena = AstArena::new();
+    let result = parse_with_vm(&program, &input, &mut arena).unwrap();
+    assert_eq!(result.end_pos, input.len());
+    let (arrays, hashes) = arena.pool_lens();
+    // The live tree is the successful arm's repetition envelope
+    // (1 tag + 1,000 items) plus the outer sequence wrapper — the
+    // failed arm's 1,001 + 1 entries are gone.
+    assert!(
+        arrays < 1_100,
+        "the failed arm's array entries were reclaimed: {arrays}"
+    );
+    assert!(hashes <= 2, "no hash garbage: {hashes}");
+}
+
+#[test]
+fn vm_arena_rollback_skips_a_branch_that_stored_a_memo_entry() {
+    // Arm 1 calls `run`, a memoized rule: its Return stores an entry
+    // whose value references pool slots written inside the branch. The
+    // backtracking choice must NOT roll the arena back past them — the
+    // entry stays valid and arm 2 replays it (a hit), and the tree
+    // still agrees with the packrat walker.
+    let json = GrammarBuilder::new()
+        .rule(
+            "root",
+            choice(vec![
+                dynamic(seq(vec![
+                    dynamic(ref_("run")),
+                    dynamic(parser_dsl::str("x")),
+                ])),
+                dynamic(seq(vec![
+                    dynamic(ref_("run")),
+                    dynamic(parser_dsl::str("y")),
+                ])),
+            ]),
+        )
+        .rule("run", re("a").many1())
+        .build()
+        .to_json()
+        .unwrap();
+    let input = format!("{}y", "a".repeat(1000));
+    let grammar = Grammar::from_json(&json).unwrap();
+    let program = compile_bytecode(grammar.clone()).unwrap();
+    assert_agree_compiled(&grammar, &program, &input);
+
+    let mut arena = AstArena::new();
+    let result = parse_with_vm(&program, &input, &mut arena).unwrap();
+    assert_eq!(result.end_pos, input.len());
+    let (arrays, _hashes) = arena.pool_lens();
+    // The memoized repetition is built once (arm 1) and replayed in
+    // arm 2: one 1,001-entry repetition envelope + arm 2's sequence
+    // wrapper. A rollback would have truncated arm 1's slots.
+    assert!(
+        arrays < 1_100,
+        "the store-guarded branch is not rolled back: {arrays}"
+    );
+
+    let (stats, parsed) = vm_memo_run(&program, &input);
+    assert!(parsed.is_ok());
+    assert_eq!(stats.hits_success, 1, "arm 2 replays arm 1's memo entry");
+    assert_eq!(stats.stores_success, 1);
+}

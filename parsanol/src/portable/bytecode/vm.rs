@@ -7,7 +7,7 @@ use super::capture::{CaptureFrame, CaptureProcessor};
 use super::error::{instruction_to_expected, ErrorTracker};
 use super::instruction::Instruction;
 use super::program::{NegTerm, Program};
-use crate::portable::arena::AstArena;
+use crate::portable::arena::{ArenaCheckpoint, AstArena};
 use crate::portable::ast::{AstNode, ParseError, ParseResult};
 use crate::portable::capture_state::CaptureState;
 use crate::portable::char_class::utf8_char_len;
@@ -500,6 +500,14 @@ struct BacktrackFrame {
     /// rs#1010: the rule body pc this Call entered, for rule-path
     /// diagnostics. Set on every Call frame (memoized or not).
     rule_pc: Option<usize>,
+    /// Arena checkpoint at frame creation (rs#1134): the array/hash
+    /// pool lengths to roll back to when this frame's branch is
+    /// discarded (backtrack, BackCommit, FailTwice).
+    arena_cp: ArenaCheckpoint,
+    /// `BytecodeVM::memo_stores` at frame creation: the rollback is
+    /// skipped when a memo entry was stored since (its value may
+    /// reference a pool slot the rollback would truncate).
+    memo_stores_at: u64,
 }
 
 /// One in-flight lazy repetition (parsanol-ruby#641): the iteration
@@ -641,6 +649,12 @@ pub struct BytecodeVM<'a> {
     /// memo lookups for the rest of the parse.
     memo_gate: Vec<u16>,
 
+    /// Count of memo entries stored this parse (rs#1134 arena
+    /// rollback): a frame remembers it at creation; a rollback that
+    /// would truncate slots a memo entry stored since could reference
+    /// is skipped instead (the entries themselves stay valid).
+    memo_stores: u64,
+
     /// Budget for parse_with_vm_capped; None = unlimited.
     backtrack_budget: Option<u64>,
 
@@ -742,6 +756,7 @@ impl<'a> BytecodeVM<'a> {
                 MemoBuild,
             ),
             memo_gate: vec![0u16; program.instruction_count()],
+            memo_stores: 0,
             memo_enabled: !program.has_invoke_dynamic(),
             memo_pos_fits: input.len() <= u32::MAX as usize,
             opcode_counts: None,
@@ -955,6 +970,10 @@ impl<'a> BytecodeVM<'a> {
                             self.value_stack.len()
                         );
                     }
+                    // Trim the growth reserve to the slots this parse
+                    // stored: the arena outlives the parse with the
+                    // tree it serves (rs#1134).
+                    self.arena.shrink_to_fit();
                     return Ok(VMResult {
                         value,
                         end_pos: self.position,
@@ -1271,7 +1290,8 @@ impl<'a> BytecodeVM<'a> {
         }
     }
 
-    /// Restore all stacks to a frame's recorded heights
+    /// Restore all stacks to a frame's recorded heights and discard the
+    /// arena slots the failed branch wrote (rs#1134).
     #[inline]
     fn truncate_to(&mut self, frame: &BacktrackFrame) {
         self.capture_stack.truncate(frame.capture_height);
@@ -1279,6 +1299,21 @@ impl<'a> BytecodeVM<'a> {
         self.rep_registers.truncate(frame.reg_height);
         self.recorded_captures.truncate(frame.caps_height);
         self.lazy_frames.truncate(frame.lazy_height);
+        // Arena rollback (rs#1134): the pool entries a discarded branch
+        // wrote are garbage and stay in the append-only arena for the
+        // rest of the parse. Truncate them back to the frame's
+        // checkpoint unless a memo entry was stored since the frame
+        // went up — such an entry's value may reference a slot the
+        // rollback would cut, and dropping the entry instead costs far
+        // more (the memo entries carry the hot rules' hits: dropping
+        // them regressed the 21 KB fixture parse ~1.7x). Skipping is
+        // exact: entries stored before the frame reference slots below
+        // its checkpoint.
+        if self.memo_stores == frame.memo_stores_at
+            && !self.arena.is_at_checkpoint(frame.arena_cp)
+        {
+            self.arena.rollback(frame.arena_cp);
+        }
     }
 
     /// Capture a snapshot frame of the current state
@@ -1295,6 +1330,8 @@ impl<'a> BytecodeVM<'a> {
             kind,
             memo_rule: None,
             rule_pc: None,
+            arena_cp: self.arena.checkpoint(),
+            memo_stores_at: self.memo_stores,
         }
     }
 
@@ -1310,6 +1347,8 @@ impl<'a> BytecodeVM<'a> {
             kind: FrameKind::Return,
             memo_rule: Some(memo_rule),
             rule_pc: Some(memo_rule),
+            arena_cp: self.arena.checkpoint(),
+            memo_stores_at: self.memo_stores,
         }
     }
 
@@ -1370,6 +1409,10 @@ impl<'a> BytecodeVM<'a> {
     fn memo_store(&mut self, rule_pc: usize, pos: usize, entry: MemoEntry) -> bool {
         if self.memo.len() < MEMO_MAX {
             self.memo.insert(memo_key(rule_pc, pos), entry);
+            // An arena rollback to a checkpoint taken before this store
+            // is skipped from now on: the entry's value may reference
+            // the slots it would truncate (rs#1134).
+            self.memo_stores += 1;
             true
         } else {
             false
@@ -2262,12 +2305,19 @@ impl<'a> BytecodeVM<'a> {
                 // Update the choice point with current position and the
                 // completed iterations' side effects, so a later failure
                 // keeps them and only discards the failing iteration.
+                // The arena checkpoint follows the side effects: the
+                // completed iterations' slots and memo entries sit
+                // below it (rs#1134).
+                let cp = self.arena.checkpoint();
+                let stores_at = self.memo_stores;
                 if let Some(frame) = self.backtrack_stack.last_mut() {
                     frame.position = self.position;
                     frame.capture_height = self.capture_stack.len();
                     frame.value_height = self.value_stack.len();
                     frame.reg_height = self.rep_registers.len();
                     frame.caps_height = self.recorded_captures.len();
+                    frame.arena_cp = cp;
+                    frame.memo_stores_at = stores_at;
                 }
                 Ok(ExecutionResult::Jump(*offset))
             }
