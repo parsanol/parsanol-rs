@@ -464,6 +464,16 @@ pub struct LoopDfa {
     pub inner_accepts: Vec<Option<u8>>,
 }
 
+impl LoopDfa {
+    pub(crate) fn leaf_slot_count(&self) -> usize {
+        self.element_accepts
+            .iter()
+            .flatten()
+            .max()
+            .map_or(0, |&last_slot| last_slot as usize + 1)
+    }
+}
+
 /// Build the envelope-aware loop table for `body_idx`, or `None`
 /// when the atom tree carries something the byte-level builder
 /// refuses (predicates, recursion, non-chainable bodies, unbounded
@@ -1261,6 +1271,20 @@ fn determinize_marked(
             .any(|n| !restart_region.contains(n) && has_byte_edge[*n as usize])
     };
 
+    let ambiguous_boundary = |subset: &[u32]| -> bool {
+        let mut boundaries = subset
+            .iter()
+            .filter(|n| elements.contains_key(n) || inner.contains_key(n));
+        let Some(&boundary) = boundaries.next() else {
+            return false;
+        };
+        let continuation = &closures[boundary as usize];
+        boundaries.next().is_some()
+            || subset
+                .iter()
+                .any(|n| has_byte_edge[*n as usize] && continuation.binary_search(n).is_err())
+    };
+
     let initial = close(&[start]);
     ids.insert(initial.clone(), 0);
     subsets.push(initial);
@@ -1313,6 +1337,10 @@ fn determinize_marked(
             };
             transitions[(worklist - 1) * 256 + byte as usize] = next;
         }
+    }
+
+    if subsets.iter().any(|subset| ambiguous_boundary(subset)) {
+        return None;
     }
 
     if !marked.is_empty() {

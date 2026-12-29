@@ -116,7 +116,8 @@ fn assert_agree_collapsed(grammar_json: &str, input: &str) {
     let program = compile_bytecode(grammar.clone()).expect("VM compiles grammar");
 
     let mut packrat_arena = AstArena::new();
-    let packrat = PortableParser::new(&grammar, input, &mut packrat_arena).parse_with_end_pos();
+    let packrat =
+        PortableParser::new_reference(&grammar, input, &mut packrat_arena).parse_with_end_pos();
     let mut vm_arena = AstArena::new();
     let vm = parse_with_vm(&program, input, &mut vm_arena);
 
@@ -2342,6 +2343,207 @@ fn differential_dfa_routed_choice_bodies_with_ref_arms_match_the_walker() {
             "the per-arm slot iteration values: {shape}"
         );
     }
+}
+
+#[test]
+fn differential_loops_over_a_referenced_choice_match_the_walker() {
+    let choice_loop = |leading: Vec<parser_dsl::ErasedParslet>, min: usize| {
+        let mut elements = leading;
+        elements.push(dynamic(re("[0-9]").label("digit")));
+        GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(seq(elements).repeat(min, None)),
+                    dynamic(parser_dsl::str(";")),
+                ])
+                .label("closed"),
+            )
+            .rule(
+                "sign",
+                choice(vec![
+                    dynamic(parser_dsl::str("+")),
+                    dynamic(parser_dsl::str("-")),
+                ]),
+            )
+            .build()
+            .to_json()
+            .unwrap()
+    };
+    let inline_choice = || {
+        dynamic(choice(vec![
+            dynamic(parser_dsl::str("a")),
+            dynamic(parser_dsl::str("b")),
+        ]))
+    };
+    for min in [0, 1] {
+        let referenced = choice_loop(vec![dynamic(ref_("sign"))], min);
+        let named = choice_loop(vec![dynamic(ref_("sign").label("sign"))], min);
+        let mixed = choice_loop(vec![inline_choice(), dynamic(ref_("sign"))], min);
+        for input in ["+1;", "+1-2;", "-1+2-3;", ";", "+1-;"] {
+            assert_agree_collapsed(&referenced, input);
+            assert_agree_collapsed(&named, input);
+        }
+        for input in ["a+1;", "b-1a+2;", ";", "a1;"] {
+            assert_agree_collapsed(&mixed, input);
+        }
+    }
+}
+
+#[test]
+fn differential_loops_with_an_inline_inner_capture_keep_the_captures() {
+    let closed_loop = |body: Vec<parser_dsl::ErasedParslet>, min: usize| {
+        GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(seq(body).repeat(min, None)),
+                    dynamic(parser_dsl::str(";")),
+                ])
+                .label("closed"),
+            )
+            .build()
+            .to_json()
+            .unwrap()
+    };
+    let item = || {
+        seq(vec![
+            dynamic(parser_dsl::str("-")),
+            dynamic(re("[0-9]").label("digit")),
+        ])
+    };
+    let dot = || dynamic(parser_dsl::str("."));
+    for min in [0, 1, 2] {
+        let nested = closed_loop(vec![dynamic(item().repeat(1, None)), dot()], min);
+        let optional = closed_loop(vec![dynamic(item().optional()), dot()], min);
+        for input in ["-1.;", "-1-2.-3-4.;", ".-1.;", ".;", ";", "-1-2;"] {
+            assert_agree_collapsed(&nested, input);
+            assert_agree_collapsed(&optional, input);
+        }
+    }
+    let overlapping = closed_loop(
+        vec![
+            dynamic(parser_dsl::str("a").label("first").optional()),
+            dynamic(parser_dsl::str("c").label("second").optional()),
+            dynamic(
+                seq(vec![
+                    dynamic(parser_dsl::str("a")),
+                    dynamic(parser_dsl::str("c")),
+                    dynamic(parser_dsl::str("b")),
+                ])
+                .label("third"),
+            ),
+        ],
+        1,
+    );
+    for input in ["acb;", "acacb;", "aacb;", "cacb;", ";"] {
+        assert_agree_collapsed(&overlapping, input);
+    }
+}
+
+#[test]
+fn differential_loops_with_overlapping_elements_match_the_walker() {
+    let closed_loop = |body: Vec<parser_dsl::ErasedParslet>| {
+        GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(seq(body).repeat(1, None)),
+                    dynamic(parser_dsl::str(";")),
+                ])
+                .label("closed"),
+            )
+            .build()
+            .to_json()
+            .unwrap()
+    };
+    let greedy_run = closed_loop(vec![
+        dynamic(parser_dsl::str("b").repeat(1, None).label("run")),
+        dynamic(choice(vec![
+            dynamic(parser_dsl::str("c")),
+            dynamic(parser_dsl::str("b")),
+        ])),
+        dynamic(parser_dsl::str("a").label("last")),
+    ]);
+    let optional_prefix = closed_loop(vec![
+        dynamic(parser_dsl::str("a").optional()),
+        dynamic(parser_dsl::str("ab").label("last")),
+    ]);
+    for input in ["bca;", "bbca;", "bba;", "bcabbca;", ";"] {
+        assert_agree_collapsed(&greedy_run, input);
+    }
+    for input in ["ab;", "aab;", "abaab;", "aabaab;"] {
+        assert_agree_collapsed(&optional_prefix, input);
+    }
+}
+
+fn dashed_number_loop(root: parser_dsl::ErasedParslet) -> String {
+    GrammarBuilder::new()
+        .rule("root", root)
+        .rule(
+            "subpart",
+            dynamic(
+                dynamic(ref_("subpart_item"))
+                    .repeat(1, None)
+                    .label("subpart"),
+            ),
+        )
+        .rule(
+            "subpart_item",
+            seq(vec![
+                dynamic(parser_dsl::str("-")),
+                dynamic(re("[0-9]").repeat(1, None).label("subpart_number")),
+            ]),
+        )
+        .build()
+        .to_json()
+        .unwrap()
+}
+
+#[test]
+fn differential_lr_loops_over_capturing_refs_keep_the_captures() {
+    let item = || dynamic(ref_("subpart_item"));
+    let closed = |iterations: parser_dsl::ErasedParslet| {
+        dynamic(
+            seq(vec![
+                dynamic(parser_dsl::str("x")),
+                iterations,
+                dynamic(parser_dsl::str(";")),
+            ])
+            .label("closed"),
+        )
+    };
+    let subpart = dashed_number_loop(dynamic(ref_("subpart")));
+    let closed_plus = dashed_number_loop(closed(dynamic(item().repeat(1, None))));
+    let closed_star = dashed_number_loop(closed(dynamic(item().many())));
+    let choice_arm = dashed_number_loop(closed(dynamic(
+        choice(vec![item(), dynamic(parser_dsl::str("a"))]).repeat(1, None),
+    )));
+    let nested_loop = dashed_number_loop(closed(dynamic(
+        dynamic(seq(vec![
+            dynamic(item().repeat(1, None)),
+            dynamic(parser_dsl::str(".")),
+        ]))
+        .repeat(1, None),
+    )));
+    for (grammar_json, inputs) in [
+        (&subpart, &["-01", "-01-2", "-01-2-33", "", "-", "x"][..]),
+        (&closed_plus, &["x-01;", "x-01-2;", "x;", "x-01-;"][..]),
+        (&closed_star, &["x;", "x-01;", "x-01-2;", "x-;"][..]),
+        (&choice_arm, &["x-1a-22;", "xaa;", "xa-1;", "x;"][..]),
+        (&nested_loop, &["x-1-2.;", "x-1.-2-3.;", "x-1;"][..]),
+    ] {
+        for input in inputs {
+            assert_agree_collapsed(grammar_json, input);
+        }
+    }
+
+    let grammar = Grammar::from_json(&subpart).unwrap();
+    let program = compile_bytecode(grammar).unwrap();
+    let mut arena = AstArena::new();
+    let parsed = parse_with_vm(&program, "-01-2", &mut arena).unwrap();
+    let tree = materialize(&parsed.value, &arena, "-01-2");
+    assert_eq!(tree.matches("\"subpart_number\"->").count(), 2, "{tree}");
 }
 
 // ---------------------------------------------------------------------------

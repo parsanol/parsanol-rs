@@ -231,6 +231,9 @@ pub(crate) fn element_plan_tree9(
             tag: RepetitionTag::Repetition | RepetitionTag::Maybe,
             ..
         } => {
+            if super::lr_table::reaches_named_capture(grammar, *body) {
+                return None;
+            }
             // The tranche-7 envelope lane, mirrored: the
             // envelope occupies NO leaf slot.
             let inner = element_plan_tree9(grammar, *body, depth + 1)?;
@@ -1680,6 +1683,9 @@ impl Compiler {
                         tag: RepetitionTag::Repetition | RepetitionTag::Maybe,
                         ..
                     } => {
+                        if super::lr_table::reaches_named_capture(grammar, *body) {
+                            return None;
+                        }
                         let inner_ok =
                             |idx: usize, depth: u8| -> Option<super::dfa_table::ElementPlanTree> {
                                 if depth > 64 {
@@ -1910,7 +1916,54 @@ impl Compiler {
                 }
             }
             if let Some((seq_wrapped, named)) = body_shape {
-                let loop_dfa = super::dfa_build::build_loop_dfa_envelopes(&self.grammar, atom_idx);
+                // Tranche 9: the per-arm CHOICE plan trees — ONLY
+                // for the shapes whose iterations ride the
+                // assembly AND only when tranche 8's flat plan
+                // cannot express the body: a bare-arm choice root
+                // keeps the flat lane (its per-iteration value is
+                // ONE bare span — the whole-span push is cheaper
+                // than the per-arm pick, and the json A/B measured
+                // the hijack as a ~50% regression). The executor
+                // prefers this registry when present.
+                let unwrapped_body = {
+                    let mut cur = atom_idx;
+                    for _ in 0..16 {
+                        match self.grammar.get_atom(cur) {
+                            Some(Atom::Entity { atom }) | Some(Atom::Named { atom, .. }) => {
+                                cur = *atom
+                            }
+                            _ => break,
+                        }
+                    }
+                    cur
+                };
+                let flat8 = element_plan(&self.grammar, unwrapped_body, 0).is_some();
+                let is_choice_root = matches!(
+                    self.grammar.get_atom(unwrapped_body),
+                    Some(Atom::Alternative { .. })
+                );
+                let elements9: Option<Vec<super::dfa_table::ElementPlanTree9>> = if flat8 {
+                    None
+                } else {
+                    match self.grammar.get_atom(unwrapped_body) {
+                        Some(Atom::Sequence { atoms }) => atoms
+                            .iter()
+                            .map(|&c| element_plan_tree9(&self.grammar, c, 0))
+                            .collect::<Option<Vec<_>>>(),
+                        Some(Atom::Alternative { .. }) => {
+                            element_plan_tree9(&self.grammar, unwrapped_body, 0).map(|p| vec![p])
+                        }
+                        _ => None,
+                    }
+                };
+                let loop_dfa = super::dfa_build::build_loop_dfa_envelopes(&self.grammar, atom_idx)
+                    .filter(|loop_dfa| {
+                        elements9.as_ref().is_none_or(|trees9| {
+                            let planned_slots: usize =
+                                trees9.iter().map(|tree| tree.leaf_count() as usize).sum();
+                            planned_slots == loop_dfa.leaf_slot_count()
+                        })
+                    });
                 if std::env::var("PARG_ROUTE_DIAG").as_deref() == Ok("1") && loop_dfa.is_none() {
                     eprintln!("ROUTE-DIAG build REFUSED (the envelope builder)");
                 }
@@ -1955,47 +2008,6 @@ impl Compiler {
                             }
                         }
                         _ => None,
-                    };
-                    // Tranche 9: the per-arm CHOICE plan trees — ONLY
-                    // for the shapes whose iterations ride the
-                    // assembly AND only when tranche 8's flat plan
-                    // cannot express the body: a bare-arm choice root
-                    // keeps the flat lane (its per-iteration value is
-                    // ONE bare span — the whole-span push is cheaper
-                    // than the per-arm pick, and the json A/B measured
-                    // the hijack as a ~50% regression). The executor
-                    // prefers this registry when present.
-                    let unwrapped_body = {
-                        let mut cur = atom_idx;
-                        for _ in 0..16 {
-                            match self.grammar.get_atom(cur) {
-                                Some(Atom::Entity { atom }) | Some(Atom::Named { atom, .. }) => {
-                                    cur = *atom
-                                }
-                                _ => break,
-                            }
-                        }
-                        cur
-                    };
-                    let flat8 = element_plan(&self.grammar, unwrapped_body, 0).is_some();
-                    let is_choice_root = matches!(
-                        self.grammar.get_atom(unwrapped_body),
-                        Some(Atom::Alternative { .. })
-                    );
-                    let elements9: Option<Vec<super::dfa_table::ElementPlanTree9>> = if flat8 {
-                        None
-                    } else {
-                        match self.grammar.get_atom(unwrapped_body) {
-                            Some(Atom::Sequence { atoms }) => atoms
-                                .iter()
-                                .map(|&c| element_plan_tree9(&self.grammar, c, 0))
-                                .collect::<Option<Vec<_>>>(),
-                            Some(Atom::Alternative { .. }) => {
-                                element_plan_tree9(&self.grammar, unwrapped_body, 0)
-                                    .map(|p| vec![p])
-                            }
-                            _ => None,
-                        }
                     };
                     if let Some(trees9) = elements9 {
                         self.program.mark_dfa_loop_plan_trees9(idx, trees9);

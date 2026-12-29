@@ -369,6 +369,27 @@ fn fold_literal_symbols(pattern: &str) -> Option<Vec<Symbol>> {
     Some(out)
 }
 
+pub(crate) fn reaches_named_capture(grammar: &Grammar, atom_idx: usize) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    let mut pending = vec![atom_idx];
+    while let Some(idx) = pending.pop() {
+        if !visited.insert(idx) {
+            continue;
+        }
+        match grammar.get_atom(idx) {
+            Some(Atom::Named { .. }) => return true,
+            Some(Atom::Sequence { atoms }) | Some(Atom::Alternative { atoms }) => {
+                pending.extend(atoms)
+            }
+            Some(Atom::Entity { atom }) | Some(Atom::Repetition { atom, .. }) => {
+                pending.push(*atom)
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 impl Lowering {
     fn new_nt(&mut self) -> u32 {
         let nt = self.nonterminal_count as u32;
@@ -470,6 +491,11 @@ impl Lowering {
                 }
                 if max.is_some_and(|m| m.saturating_sub(*min) > 8) {
                     return Err(self.refuse(idx, "unroll"));
+                }
+                let merges_into_one_span =
+                    max.is_none() && *min <= 1 && matches!(tag, RepetitionTag::Repetition);
+                if merges_into_one_span && reaches_named_capture(grammar, *atom) {
+                    return Err(self.refuse(idx, "capture-loop"));
                 }
                 // The class-run law (the classic's merged Span run): a
                 // `*`/`+`-form repetition over a SINGLE terminal body
@@ -1834,5 +1860,73 @@ mod tests {
         assert!(PortableParser::new(&grammar, "ab", &mut arena)
             .parse()
             .is_ok());
+    }
+
+    fn loop_over_reference(target: Atom, min: usize) -> (Grammar, usize) {
+        let mut grammar = Grammar::new();
+        let digit = grammar.add_atom(Atom::Re {
+            pattern: "[0-9]".to_string(),
+        });
+        assert_eq!(digit, 0);
+        let referenced = grammar.add_atom(target);
+        let reference = grammar.add_atom(Atom::Entity { atom: referenced });
+        let iterations = grammar.add_atom(Atom::Repetition {
+            atom: reference,
+            min,
+            max: None,
+            tag: RepetitionTag::Repetition,
+        });
+        (grammar, iterations)
+    }
+
+    #[test]
+    fn a_loop_over_a_capturing_reference_refuses() {
+        for min in [0, 1] {
+            let (grammar, iterations) = loop_over_reference(
+                Atom::Named {
+                    name: "number".to_string(),
+                    atom: 0,
+                },
+                min,
+            );
+            assert_eq!(
+                build_lr_table_shift_preference(&grammar, iterations).unwrap_err(),
+                LrBuildError("capture-loop".into())
+            );
+        }
+    }
+
+    #[test]
+    fn a_loop_over_a_captureless_reference_still_merges_into_one_span() {
+        let (grammar, iterations) = loop_over_reference(Atom::Entity { atom: 0 }, 1);
+        let table =
+            build_lr_table_shift_preference(&grammar, iterations).expect("the digit run lowers");
+        assert_eq!(
+            lr_run(&table, b"123"),
+            Ok((LrValue::Span { start: 0, end: 3 }, 3))
+        );
+    }
+
+    #[test]
+    fn the_capture_search_terminates_on_a_recursive_rule() {
+        let mut grammar = Grammar::new();
+        let open = grammar.add_atom(Atom::Str {
+            pattern: "(".to_string(),
+        });
+        let close = grammar.add_atom(Atom::Str {
+            pattern: ")".to_string(),
+        });
+        let reference = grammar.add_atom(Atom::Entity { atom: 4 });
+        let iterations = grammar.add_atom(Atom::Repetition {
+            atom: reference,
+            min: 0,
+            max: None,
+            tag: RepetitionTag::Repetition,
+        });
+        let nested = grammar.add_atom(Atom::Sequence {
+            atoms: vec![open, iterations, close],
+        });
+        assert_eq!(nested, 4);
+        assert!(!reaches_named_capture(&grammar, nested));
     }
 }
