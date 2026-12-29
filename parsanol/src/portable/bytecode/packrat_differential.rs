@@ -2343,3 +2343,146 @@ fn differential_dfa_routed_choice_bodies_with_ref_arms_match_the_walker() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// rs#1134: success-only memoization + the adaptive per-rule memo gate.
+// ---------------------------------------------------------------------------
+
+fn vm_memo_run(
+    program: &crate::portable::bytecode::Program,
+    input: &str,
+) -> (
+    crate::portable::bytecode::MemoStats,
+    Result<crate::portable::ast::ParseResult, crate::portable::ast::ParseError>,
+) {
+    use crate::portable::bytecode::vm::{BytecodeVM, VMConfig};
+    let mut arena = AstArena::new();
+    let mut vm = BytecodeVM::new(program, input, &mut arena, VMConfig::default());
+    vm.enable_profiling();
+    let result = vm
+        .run()
+        .map(|r| crate::portable::ast::ParseResult::new(r.value, r.end_pos));
+    (vm.memo_stats().expect("profiling enabled"), result)
+}
+
+#[test]
+fn memo_key_packs_rule_pc_and_position() {
+    use crate::portable::bytecode::vm::memo_key;
+    for &(rule, pos) in &[
+        (0usize, 0usize),
+        (1, 1),
+        (41_000, 123_456),
+        (u32::MAX as usize, u32::MAX as usize),
+    ] {
+        let key = memo_key(rule, pos);
+        assert_eq!((key >> 32) as usize, rule);
+        assert_eq!((key & 0xffff_ffff) as usize, pos);
+    }
+}
+
+#[test]
+fn vm_memo_gate_retires_a_never_hitting_rule() {
+    // `a` is called at a fresh position on every iteration — every
+    // (rule, pos) key is new, so the lookups never hit. After
+    // MEMO_GATE_MISSES consecutive misses the VM stops probing the
+    // rule; the parse is unchanged.
+    let json = GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![dynamic(ref_("a")), dynamic(re("b*"))]).many1(),
+        )
+        .rule("a", parser_dsl::str("a"))
+        .build()
+        .to_json()
+        .unwrap();
+    let input = "ab".repeat(300);
+    let grammar = Grammar::from_json(&json).unwrap();
+    let program = compile_bytecode(grammar.clone()).unwrap();
+    assert_agree_compiled(&grammar, &program, &input);
+
+    let gate = u64::from(crate::portable::bytecode::vm::MEMO_GATE_MISSES);
+    let (stats, parsed) = vm_memo_run(&program, &input);
+    assert!(parsed.is_ok());
+    assert_eq!(
+        stats.hits_success, 0,
+        "the rule never re-enters at a position"
+    );
+    assert_eq!(stats.gated_rules, 1, "the rule's memo gate closed");
+    assert_eq!(stats.lookups, gate, "lookups stop once the gate closes");
+    assert_eq!(
+        stats.stores_success,
+        gate - 1,
+        "no store once the gate closes"
+    );
+}
+
+#[test]
+fn vm_memo_successes_replay_and_keep_a_hitting_rule_live() {
+    // Two alternatives call `w` at the same position; the second call
+    // replays the stored success (memo hit) and the rule stays live.
+    let json = GrammarBuilder::new()
+        .rule(
+            "root",
+            choice(vec![
+                dynamic(seq(vec![dynamic(ref_("w")), dynamic(parser_dsl::str("x"))])),
+                dynamic(seq(vec![dynamic(ref_("w")), dynamic(parser_dsl::str("y"))])),
+            ]),
+        )
+        .rule("w", parser_dsl::str("a"))
+        .build()
+        .to_json()
+        .unwrap();
+    let grammar = Grammar::from_json(&json).unwrap();
+    let program = compile_bytecode(grammar.clone()).unwrap();
+    assert_agree_compiled(&grammar, &program, "ay");
+
+    let (stats, parsed) = vm_memo_run(&program, "ay");
+    assert!(parsed.is_ok());
+    assert_eq!(
+        stats.hits_success, 1,
+        "the second arm re-enters `w` at pos 0"
+    );
+    assert!(stats.stores_success >= 1);
+    assert_eq!(stats.gated_rules, 0);
+}
+
+#[test]
+fn vm_memo_does_not_store_failures() {
+    // `ab` fails at pos 0 in both arms. Failures are never memoized
+    // (rs#1134): the second arm re-executes the rule rather than
+    // replaying a stored failure.
+    let json = GrammarBuilder::new()
+        .rule(
+            "root",
+            choice(vec![
+                dynamic(seq(vec![
+                    dynamic(ref_("ab")),
+                    dynamic(parser_dsl::str("x")),
+                ])),
+                dynamic(seq(vec![
+                    dynamic(ref_("ab")),
+                    dynamic(parser_dsl::str("y")),
+                ])),
+            ]),
+        )
+        .rule(
+            "ab",
+            seq(vec![
+                dynamic(parser_dsl::str("a")),
+                dynamic(parser_dsl::str("b")),
+            ]),
+        )
+        .build()
+        .to_json()
+        .unwrap();
+    let input = "ac";
+    let grammar = Grammar::from_json(&json).unwrap();
+    let program = compile_bytecode(grammar.clone()).unwrap();
+    assert_agree_compiled(&grammar, &program, input);
+
+    let (stats, parsed) = vm_memo_run(&program, input);
+    assert!(parsed.is_err());
+    assert_eq!(stats.stores_success, 0, "a failed rule body is not stored");
+    assert_eq!(stats.hits_success, 0, "a failure is never replayed");
+    assert_eq!(stats.lookups, 2, "the failing rule is re-executed in arm 2");
+}
