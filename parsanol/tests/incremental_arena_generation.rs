@@ -5,7 +5,9 @@
 //! whose pool slots the outer rollback truncated) still carried — they then
 //! hit and produced trees that pointed at recycled pool slots (cycles /
 //! runaway-depth trees in the incremental snapshot tier's first parse,
-//! where `rollback_on_failure` is on).
+//! where `rollback_on_failure` was on until the session parsers
+//! explicitly keep it off — see
+//! `incremental_first_parse_does_not_roll_back_the_arena`).
 
 use parsanol::portable::incremental::IncrementalParser;
 use parsanol::portable::parser::{PortableParser, StackDispatch};
@@ -203,5 +205,30 @@ fn incremental_first_parse_after_nested_rollback_matches_fresh_parse() {
         digest(&inc_tree, &inc_arena),
         digest(&fresh_tree, &fresh_arena),
         "incremental first-parse tree must equal the fresh parse"
+    );
+}
+
+/// The session's first parse must not walk with the parse_fresh failure
+/// rollback on. The rollback advances the arena generation, which
+/// invalidates every memo entry pointing into the rolled-back pool
+/// range: with a fresh (empty) session cache the `cache.is_empty()`
+/// heuristic switched it on, so the EXPRESS grammar's backtracking
+/// re-derived its own memo (20-48 s for the 398 KB schema against
+/// 0.7-0.8 s for the plain walker — expressir-rs#254).
+#[test]
+fn incremental_first_parse_does_not_roll_back_the_arena() {
+    let g = grammar();
+    let input = "abc";
+
+    let mut inc_arena = AstArena::for_input(input.len());
+    let mut inc = IncrementalParser::owned(g);
+    let _ = inc.parse(input, &mut inc_arena).expect("incremental parse");
+
+    assert_eq!(
+        inc_arena.generation(),
+        0,
+        "the session's first parse must not roll back the arena (rollback_on_failure \
+         off): every rollback advances the generation and invalidates the memo entries \
+         of the failed branches"
     );
 }

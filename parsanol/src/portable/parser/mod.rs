@@ -1209,6 +1209,7 @@ impl<'a> PortableParser<'a> {
             Some(analysis),
             None,
         )
+        .session_rollback_off()
     }
 
     /// Create a parser whose snapshot-marked cache entries reference
@@ -1226,6 +1227,7 @@ impl<'a> PortableParser<'a> {
         cache: DenseCache,
     ) -> Self {
         Self::with_cache_impl(grammar, input, arena, cache, None, true, None, None)
+            .session_rollback_off()
     }
 
     /// The session-owned variant (rs#528's splice diet): the caller
@@ -1251,6 +1253,23 @@ impl<'a> PortableParser<'a> {
             Some(analysis),
             None,
         )
+        .session_rollback_off()
+    }
+
+    /// A session parser memoizes into its cache across parses: the
+    /// parse_fresh failure rollback is wrong for it. A rollback bumps
+    /// the arena generation, which invalidates every memo entry that
+    /// points into the rolled-back pool range — and on the session's
+    /// first parse the fresh cache is still empty, so the
+    /// `cache.is_empty()` heuristic would switch the rollback on and
+    /// the walker's backtracking would re-derive its own memo (20-48 s
+    /// on the 398 KB `geometric_model_schema` against 0.7-0.8 s for
+    /// the plain walker — expressir-rs#254).
+    #[inline]
+    fn session_rollback_off(mut self) -> Self {
+        self.rollback_on_failure = false;
+        self.strict_rollback_on_failure = false;
+        self
     }
 
     /// The constrained-decoding session's per-step parser (rs#1079): the
