@@ -488,6 +488,34 @@ stateless `TokenOracle` recovery path (non-ASCII-leading tokens) is
 recorded in the receipt, not fixed here. Receipt:
 [the residual-diet receipt](../benchmarks/sota/results/2026-12-27-mask-residual-diet.md).
 
+The 2026-12-29 merged class-leaf round (rs#1079, after the residual
+diet) instruments the remaining step and **bounds every named lever
+before building**: the merged char-class-alternative leaf and the
+class-leaf repetition bulk scan land; per-step parser reuse is bounded
+at ~240 ns but blocked (the `PortableParser<'a>` borrows the step's
+`&str` input and the session's `&mut AstArena` — holding it across
+steps is a self-referential borrow), and the wire zero-fill (83 ns),
+trie walk (42 ns) and 0–42 ns fixed phases have no material exact
+lever. The machine now evaluates a certified `Alternative` whose
+branches all resolve to one-byte ASCII class `Re`s as **one bitmap
+leaf** (the union of the branches' probe marks, the same memo entry),
+and a `Repetition` whose body resolves to such a class as **one bulk
+scan** reproducing the general loop's probe observations. Dispatches/
+step **23.11 → 16.18** (direct 10.29 → 3.71; the ws-class branch
+dispatches and Alternative frame are gone). Alternating same-host A/B
+(wire byte-identical every step): **32k 1.08 → 0.83 µs/token Rust core
+(1.30×)**, **128k 1.21 → 1.02 (1.18×)**; the same-process C-ABI
+`mask_step_into` cell 3.50 → 3.17 µs (32k; CPU 3.19 → 2.85) and
+4.31 → 3.46 (128k; CPU 4.04 → 3.12); the official bench cell (installed
+1.8.26.0 binding, ~2.3 µs per-call constant) 5.90 → 4.54 µs (32k) and
+7.81 → 5.63 (128k) on this loaded host (preemption spikes in one leg
+per vocab). The engine-core acceptance is met with margin; the
+official ≤ 2 µs cell is **not** reachable engine-side on this host —
+the binding's per-call constant alone exceeds it, so the cell target
+needs the compiled Python binding (an owner requirements decision).
+Receipt:
+[the merged class-leaf receipt](../benchmarks/sota/results/2026-12-29-mask-class-leaf.md).
+
 ## Ruby Thread and Ractor scaling — the GVL released around the native parse (2026-12-26)
 
 parsanol-ruby#773: the magnus extension held Ruby's GVL for the whole
@@ -611,6 +639,7 @@ These rounds landed on the 1.8.19/1.8.20 line without a section above; the files
 - [2026-12-27-mask-frontier-resume.md](../benchmarks/sota/results/2026-12-27-mask-frontier-resume.md) — the constrained-decoding boundary-frontier resume: the explicit-stack parse state at the first EOF observation persisted across steps (rs#1079).
 - [2026-12-27-same-host-headtohead.md](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md) — the same-host head-to-head: every competitor and both parsanol engines measured in one session on one host, with explicit per-axis verdicts (rs#1101).
 - [2026-12-27-mask-residual-diet.md](../benchmarks/sota/results/2026-12-27-mask-residual-diet.md) — the constrained-decoding mask residual diet: the verified-definitive alternative-tail skip, the wire filled in place, the session tables moved (rs#1079).
+- [2026-12-29-mask-class-leaf.md](../benchmarks/sota/results/2026-12-29-mask-class-leaf.md) — the constrained-decoding mask step's merged class-leaf Alternative and class-leaf repetition bulk scan (rs#1079).
 
 ## Reproducing
 

@@ -460,6 +460,24 @@ struct LazySpine {
     names: Vec<String>,
 }
 
+/// A one-byte ASCII class leaf (rs#1079): the merged bitmap of a `Re`
+/// class or of an `Alternative` whose branches all resolve to one-byte
+/// ASCII class `Re`s. The mask machine evaluates such an alternative as
+/// one leaf (a bitmap membership test) and a `Repetition` whose body
+/// resolves to one as a single bulk scan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClassLeaf {
+    /// ASCII membership bits: bit `b` of word `b / 64` = byte `b` allowed.
+    pub(crate) ascii: [u64; 2],
+}
+
+impl ClassLeaf {
+    #[inline]
+    pub(crate) fn matches(&self, b: u8) -> bool {
+        b < 128 && (self.ascii[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+    }
+}
+
 /// The constrained-decoding session's precomputed per-atom tables
 /// (rs#1079). The session oracle builds them once at open time and hands
 /// them to every per-step parser it constructs, so a step pays neither
@@ -479,6 +497,11 @@ pub(crate) struct SessionTables {
     /// The per-atom dispatch policy (the OR of the [`PROBE_*`] flags): one
     /// byte replaces the five per-atom table probes on the dispatch path.
     pub probe_policy: std::sync::Arc<Vec<u8>>,
+    /// The per-atom single-byte ASCII class leaves (rs#1079): a `Re`
+    /// whose pattern is a one-byte ASCII class, or an `Alternative` whose
+    /// branches all resolve to such classes (the merged bitmap). Built
+    /// once by the session oracle; empty on parsers without the table.
+    pub probe_class_leaf: std::sync::Arc<Vec<Option<ClassLeaf>>>,
     /// The grammar's per-atom analysis, and the diagnostics sentinels a
     /// construction defaults to (rs#1079): the session owns them and
     /// MOVES them into each per-step parser (`into_session_parts` hands
@@ -504,6 +527,7 @@ impl SessionTables {
             probe_fixed: std::sync::Arc::new(Vec::new()),
             probe_alias: std::sync::Arc::new(Vec::new()),
             probe_policy: std::sync::Arc::new(Vec::new()),
+            probe_class_leaf: std::sync::Arc::new(Vec::new()),
             dynamic_dependent: std::sync::Arc::clone(&analysis.dynamic_dependent),
             terminal_direct: std::sync::Arc::clone(&analysis.terminal_direct),
             state_write_dependent: std::sync::Arc::clone(&analysis.state_write_dependent),
@@ -548,6 +572,9 @@ pub(crate) const PROBE_DYNAMIC_DEPENDENT: u8 = 1 << 2;
 pub(crate) const PROBE_STATE_WRITE_DEPENDENT: u8 = 1 << 3;
 /// The atom's capture writes must re-execute (memo skipped).
 pub(crate) const PROBE_CAPTURE_WRITE_DEPENDENT: u8 = 1 << 4;
+/// The atom is a merged single-byte ASCII class `Alternative` leaf
+/// (rs#1079): the mask machine evaluates it as one bitmap test.
+pub(crate) const PROBE_MERGED_CLASS: u8 = 1 << 5;
 
 /// The recursive-descent packrat engine: one grammar + one input,
 /// memoized per (position, atom), producing arena-backed trees.
@@ -831,6 +858,11 @@ pub struct PortableParser<'a> {
     /// five per-atom table probes of the dispatch path as one byte.
     /// `None` on parsers without the table.
     probe_policy: Option<std::sync::Arc<Vec<u8>>>,
+
+    /// The session's precomputed single-byte ASCII class leaves
+    /// (rs#1079): a `Re` class or a merged class `Alternative` bitmap.
+    /// `None` on parsers without the table.
+    probe_class_leaf: Option<std::sync::Arc<Vec<Option<ClassLeaf>>>>,
 
     /// Stable arena backing snapshot-marked cache entries (incremental
     /// reparsing, TODO.perf/4). Hits on snapshot entries adopt their
@@ -1263,6 +1295,7 @@ impl<'a> PortableParser<'a> {
             probe_fixed,
             probe_alias,
             probe_policy,
+            probe_class_leaf,
             dynamic_dependent,
             terminal_direct,
             state_write_dependent,
@@ -1278,6 +1311,8 @@ impl<'a> PortableParser<'a> {
             probe_fixed: probe_fixed.expect("a session-step parser carries the probe tables"),
             probe_alias: probe_alias.expect("a session-step parser carries the probe tables"),
             probe_policy: probe_policy.expect("a session-step parser carries the probe tables"),
+            probe_class_leaf: probe_class_leaf
+                .expect("a session-step parser carries the probe tables"),
             dynamic_dependent,
             terminal_direct,
             state_write_dependent,
@@ -1390,6 +1425,7 @@ impl<'a> PortableParser<'a> {
             probe_fixed,
             probe_alias,
             probe_policy,
+            probe_class_leaf,
             dynamic_dependent,
             terminal_direct,
             state_write_dependent,
@@ -1404,6 +1440,7 @@ impl<'a> PortableParser<'a> {
                 Some(t.probe_fixed),
                 Some(t.probe_alias),
                 Some(t.probe_policy),
+                Some(t.probe_class_leaf),
                 t.dynamic_dependent,
                 t.terminal_direct,
                 t.state_write_dependent,
@@ -1424,6 +1461,7 @@ impl<'a> PortableParser<'a> {
                 };
                 (
                     StringShapeMemo::default(),
+                    None,
                     None,
                     None,
                     None,
@@ -1513,6 +1551,7 @@ impl<'a> PortableParser<'a> {
             probe_fixed,
             probe_alias,
             probe_policy,
+            probe_class_leaf,
             snapshot_arena,
             snapshots_in_live,
             dispatch_counts: None,
@@ -1657,6 +1696,7 @@ impl<'a> PortableParser<'a> {
             probe_fixed: None,
             probe_alias: None,
             probe_policy: None,
+            probe_class_leaf: None,
             snapshot_arena: None,
             snapshots_in_live: false,
             dispatch_counts: None,

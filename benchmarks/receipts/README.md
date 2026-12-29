@@ -51,6 +51,12 @@ and exits non-zero on any budget regression. Set `CARGO` to use a wrapper
   By default the budgeted run uses the 30-case doc0+doc2 subset (13 KB and
   1.5 KB documents — every corruption class and depth over two sizes) to
   stay lightweight on shared runners; `--full-recovery` runs all 60 cases.
+- **Constrained-decoding mask** — the stateful `SessionOracle` mask step
+  over the official 28-step JSON trajectory at the 32k vocabulary shape
+  (`constrained_decode_bench.py`'s vocab: all 256 single-character tokens
+  plus `zzNNNNNN` fillers). Process CPU min-of-rounds per token is the
+  comparator; the step wall median and the session-open time are recorded
+  alongside, and an all-zero mask fails the lane.
 
 ### Tokens
 

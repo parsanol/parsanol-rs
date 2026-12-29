@@ -939,16 +939,17 @@ fn probe_alias_table(grammar: &crate::portable::grammar::Grammar) -> Vec<u16> {
         .collect()
 }
 
-/// The probe parses' per-atom dispatch policy (rs#1079): the five
-/// per-atom facts the dispatch path reads, OR'ed into one byte. Built
-/// from the same sources the branches consult, so a parser carrying the
-/// table takes exactly the branch a table-less parser would.
+/// The probe parses' per-atom dispatch policy (rs#1079): the per-atom
+/// facts the dispatch path reads, OR'ed into one byte. Built from the
+/// same sources the branches consult, so a parser carrying the table
+/// takes exactly the branch a table-less parser would.
 fn probe_policy_table(
     grammar: &crate::portable::grammar::Grammar,
     analysis: &std::sync::Arc<crate::portable::parser_analysis::ParserAnalysis>,
+    class_leaf: &[Option<crate::portable::parser::ClassLeaf>],
 ) -> Vec<u8> {
     use crate::portable::parser::{
-        PROBE_CAPTURE_WRITE_DEPENDENT, PROBE_DYNAMIC_DEPENDENT, PROBE_NO_CACHE,
+        PROBE_CAPTURE_WRITE_DEPENDENT, PROBE_DYNAMIC_DEPENDENT, PROBE_MERGED_CLASS, PROBE_NO_CACHE,
         PROBE_STATE_WRITE_DEPENDENT, PROBE_TERMINAL_DIRECT,
     };
     (0..grammar.atoms.len())
@@ -956,6 +957,13 @@ fn probe_policy_table(
             let mut p = 0u8;
             if analysis.terminal_direct.get(atom).is_some_and(|&d| d) {
                 p |= PROBE_TERMINAL_DIRECT;
+            }
+            if matches!(
+                grammar.get_atom(atom),
+                Some(crate::portable::grammar::Atom::Alternative { .. })
+            ) && class_leaf.get(atom).is_some_and(|entry| entry.is_some())
+            {
+                p |= PROBE_MERGED_CLASS;
             }
             if grammar.is_no_cache(atom) {
                 p |= PROBE_NO_CACHE;
@@ -976,6 +984,108 @@ fn probe_policy_table(
             p
         })
         .collect()
+}
+
+/// The mask machine's single-byte ASCII class-leaf table (rs#1079): for
+/// every atom that is semantically exactly a one-byte ASCII membership
+/// test — a `Re` whose pattern is a single-character ASCII-only class,
+/// or an `Alternative` whose branches all resolve (through the probe
+/// alias table) to such `Re`s — its merged ASCII bitmap. The recursive
+/// walker remains the reference path for the same decision; the machine
+/// evaluates the merged alternative as one leaf and a `Repetition`
+/// whose body resolves to one as one bulk scan.
+fn class_leaf_table(
+    grammar: &crate::portable::grammar::Grammar,
+    probe_fixed: &crate::portable::probe_regex::FixedTable,
+    probe_alias: &[u16],
+) -> Vec<Option<crate::portable::parser::ClassLeaf>> {
+    use crate::portable::char_class::{CharRanges, CharacterPattern};
+    // A single-byte ASCII class that every `parse_re` probe path agrees
+    // on. `CharRanges::from_pattern` must decode the pattern as one
+    // Unicode class (or a singleton literal) with no non-ASCII members;
+    // the fixed-regex analysis, when present, must be one position with
+    // the same ASCII set and no non-ASCII fold; and a `CharacterPattern`
+    // fast path, when present, must agree with the bitmap across all
+    // 256 bytes (so no non-ASCII byte can match). Under those checks
+    // every path: matches exactly the bitmap bytes below the input end
+    // (leaving the probe state untouched otherwise), and at the input
+    // end records `mark_eof_set(bitmap, false)` + `mark_complete_ascii
+    // (bitmap)` — the pair the merged leaf reproduces.
+    let single_class = |atom: usize| -> Option<[u64; 2]> {
+        let crate::portable::grammar::Atom::Re { pattern } = grammar.get_atom(atom)? else {
+            return None;
+        };
+        let class = CharRanges::from_pattern(pattern)?;
+        let ascii_only = class.ascii_only()?;
+        let mut bitmap = [0u64; 2];
+        for (b, &on) in ascii_only.iter().enumerate() {
+            if on {
+                bitmap[b >> 6] |= 1u64 << (b & 63);
+            }
+        }
+        if let Some(fixed) = probe_fixed.get(atom).and_then(|entry| entry.as_deref()) {
+            if fixed.len() != 1 {
+                return None;
+            }
+            match fixed.start_set() {
+                Some((set, non_ascii)) if set == bitmap && !non_ascii => {}
+                _ => return None,
+            }
+        }
+        if let Some(cp) = CharacterPattern::from_pattern(pattern) {
+            for b in 0..256u16 {
+                let want = b < 128 && ascii_only[b as usize];
+                if cp.matches(b as u8) != want {
+                    return None;
+                }
+            }
+        }
+        Some(bitmap)
+    };
+    let mut table = vec![None; grammar.atoms.len()];
+    for (atom, slot) in table.iter_mut().enumerate() {
+        match grammar.get_atom(atom) {
+            Some(crate::portable::grammar::Atom::Re { .. }) => {
+                *slot =
+                    single_class(atom).map(|ascii| crate::portable::parser::ClassLeaf { ascii });
+            }
+            Some(crate::portable::grammar::Atom::Alternative { atoms }) if !atoms.is_empty() => {
+                let mut union = [0u64; 2];
+                let mut ok = true;
+                for &branch in atoms {
+                    let resolved = probe_alias
+                        .get(branch)
+                        .copied()
+                        .map_or(branch, |r| r as usize);
+                    // The machine resolves a branch through the alias
+                    // table before dispatch; the merge is exact only when
+                    // it lands on a one-byte ASCII class `Re`.
+                    if !matches!(
+                        grammar.get_atom(resolved),
+                        Some(crate::portable::grammar::Atom::Re { .. })
+                    ) {
+                        ok = false;
+                        break;
+                    }
+                    match single_class(resolved) {
+                        Some(bitmap) => {
+                            union[0] |= bitmap[0];
+                            union[1] |= bitmap[1];
+                        }
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    *slot = Some(crate::portable::parser::ClassLeaf { ascii: union });
+                }
+            }
+            _ => {}
+        }
+    }
+    table
 }
 
 /// Stateful constrained-decoding mask oracle (rs#743): decodes the artifact
@@ -1135,16 +1245,20 @@ impl SessionOracle {
         // the dispatch policy are functions of the immutable grammar, so
         // the session computes them once instead of per dispatch.
         let probe_alias = probe_alias_table(&decoded.grammar);
-        let probe_policy = probe_policy_table(&decoded.grammar, &decoded.analysis);
+        let probe_class_leaf = class_leaf_table(&decoded.grammar, &probe_fixed, &probe_alias);
+        let probe_policy =
+            probe_policy_table(&decoded.grammar, &decoded.analysis, &probe_class_leaf);
         // The frontier-resume gate (rs#1079): the certified combinator
         // class (`leaf_certificate`), every atom memoizable under the
         // probe path's own policy, and every alias chain resolving off
         // the `Entity` wrapper — the machine dispatches the resolved atom
         // exactly as `try_atom_impl`'s probe path does.
         let machine_eligible = leaf_certificate
-            && probe_policy
-                .iter()
-                .all(|&p| p & !crate::portable::parser::PROBE_TERMINAL_DIRECT == 0)
+            && probe_policy.iter().all(|&p| {
+                p & !(crate::portable::parser::PROBE_TERMINAL_DIRECT
+                    | crate::portable::parser::PROBE_MERGED_CLASS)
+                    == 0
+            })
             && (0..decoded.grammar.atoms.len()).all(|i| {
                 !matches!(
                     decoded.grammar.get_atom(probe_alias[i] as usize),
@@ -1157,6 +1271,7 @@ impl SessionOracle {
         tables.probe_fixed = probe_fixed;
         tables.probe_alias = probe_alias;
         tables.probe_policy = probe_policy;
+        tables.probe_class_leaf = std::sync::Arc::new(probe_class_leaf);
         Ok(Self {
             artifact,
             entry: entry.to_string(),
@@ -3253,5 +3368,151 @@ mod tests {
             let again = session.mask_for(switch).to_wire();
             assert_eq!(again, want, "the replay at {switch:?} diverged");
         }
+    }
+
+    /// Differential pin (rs#1079): the merged char-class leaf and the
+    /// class-leaf repetition bulk scan. The json artifact's `ws` atom is
+    /// an `Alternative` of four one-byte ASCII class `Re`s, its `ws*`
+    /// repetition resolves through a body `Alternative`, and the number
+    /// and `\uXXXX` grammars carry the `e/E`, `+/-` and hex-digit class
+    /// alternatives. The machine evaluates the class `Alternative`s as
+    /// one bitmap leaf (`frontier.class_leaves`) and the
+    /// class-leaf-bodied repetitions as one bulk scan
+    /// (`frontier.class_rep_bulks`); the wire must stay byte-identical
+    /// to the stateless oracle's and to the recursive walker's at every
+    /// step, across rewinds, branch switches and replays.
+    #[test]
+    fn the_merged_class_leaf_matches_the_stateless_wire() {
+        let artifact = artifact("json");
+        let entry = artifact.entry_names()[0].to_string();
+        let texts = [
+            "",
+            "{",
+            "}",
+            "[",
+            "]",
+            "\"",
+            ":",
+            ",",
+            " ",
+            "\\",
+            "k",
+            "e",
+            "y",
+            "v",
+            "a",
+            "l",
+            "u",
+            "1",
+            "0",
+            "-",
+            ".",
+            "+",
+            "t",
+            "r",
+            "f",
+            "s",
+            "n",
+            "true",
+            "false",
+            "null",
+            "2",
+            "3",
+            "key",
+            "\"key\"",
+            "value",
+            "\\\"",
+            "\\u0041\"",
+            "\u{00e9}\"",
+            "\u{4e2d}\"",
+            "\u{1F600}\"",
+            "zz000000",
+        ];
+        let vocab: Vec<Token> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Token {
+                id: 1 + i as u64,
+                text: (*text).to_string(),
+            })
+            .collect();
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        assert!(
+            session.machine_eligible,
+            "the json artifact takes the machine"
+        );
+        let mut walker =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        walker.machine_eligible = false;
+
+        // The trajectory: the ws* repetition (a merged class Alternative
+        // body) is bulk-scanned on every step, and the frontier resumes.
+        let mut prefix = String::new();
+        let bulks0 = session.frontier.class_rep_bulks;
+        for (step, ch) in BENCH_DOC.chars().take(40).enumerate() {
+            let want = stateless.mask_for(&prefix).to_wire();
+            let got = session.mask_for(&prefix).to_wire();
+            let walked = walker.mask_for(&prefix).to_wire();
+            assert_eq!(
+                got, want,
+                "the merged-leaf wire diverged at step {step} ({prefix:?})"
+            );
+            assert_eq!(
+                got, walked,
+                "the merged-leaf wire diverged from the walker at step {step} ({prefix:?})"
+            );
+            prefix.push(ch);
+        }
+        assert!(
+            session.frontier.class_rep_bulks > bulks0,
+            "the trajectory bulk-scans the ws* class repetition"
+        );
+        assert!(
+            session.machine_resumes > 0,
+            "the trajectory resumes from the frontier"
+        );
+
+        // Exponent and escape prefixes reach the merged Alternative
+        // leaves that are not repetition bodies (`e/E`; the hex-digit
+        // run), plus the number sign `Maybe` repetition; rewinds and
+        // branch switches drop the frontier and must agree throughout.
+        let switches = [
+            "1e",
+            "1e+",
+            "1.5E-2",
+            "1e+05",
+            "{\"k\": 1e",
+            "\"\\u00",
+            "{\"key\": 1, \"value\": [10, 20",
+            "{\"key\": 2",
+            "{\"key\": t",
+            "1E+",
+            "1e5",
+            "-1.5e-3",
+            "",
+            "{",
+            "{\"key\": 1",
+        ];
+        for switch in switches {
+            let want = stateless.mask_for(switch).to_wire();
+            let got = session.mask_for(switch).to_wire();
+            let walked = walker.mask_for(switch).to_wire();
+            assert_eq!(
+                got, want,
+                "the merged-leaf wire diverged after a switch at {switch:?}"
+            );
+            assert_eq!(
+                got, walked,
+                "the merged-leaf wire diverged from the walker at {switch:?}"
+            );
+            let again = session.mask_for(switch).to_wire();
+            assert_eq!(again, want, "the replay at {switch:?} diverged");
+        }
+        assert!(
+            session.frontier.class_leaves > 0,
+            "an exponent prefix evaluates a merged Alternative leaf"
+        );
     }
 }

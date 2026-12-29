@@ -31,7 +31,7 @@
 //! observation (`ProbeState::mark_eof_*`). All such observations happen
 //! in the leaf evaluations, which are the only snapshot points.
 
-use super::{ParserCompatibility, PortableParser};
+use super::{ClassLeaf, ParserCompatibility, PortableParser};
 use crate::portable::ast::{AstNode, ParseError};
 use crate::portable::cache::{CacheEntry, RETAINED_PERSISTENT_BIT};
 use crate::portable::char_class::CharacterPattern;
@@ -101,6 +101,11 @@ pub(crate) struct MaskFrontier {
     /// Diagnostic (rs#1079): the alternative tails the machine skipped
     /// on a verified-definitive dead suffix.
     pub(crate) tail_skips: u64,
+    /// Diagnostic (rs#1079): the merged char-class alternative leaves
+    /// evaluated as one bitmap test instead of the branch dispatches.
+    pub(crate) class_leaves: u64,
+    /// Diagnostic (rs#1079): the class-leaf repetition bulk scans.
+    pub(crate) class_rep_bulks: u64,
 }
 
 impl MaskFrontier {
@@ -418,6 +423,74 @@ impl<'a> PortableParser<'a> {
         Ok(cur_pos)
     }
 
+    /// The class-leaf bitmap of a repetition's body when the general
+    /// loop's body evaluations can run as one bulk scan (rs#1079): the
+    /// body resolves (through the probe alias table) to a one-byte ASCII
+    /// class leaf — a `Re` class, or a merged class `Alternative`. The
+    /// raw-body `Re` case the `CharacterPattern` bulk branch above
+    /// handles is excluded so that branch keeps its own pinned probe
+    /// observations.
+    #[inline]
+    fn merged_rep_leaf(&self, body: usize) -> Option<ClassLeaf> {
+        if let Some(Atom::Re { pattern }) = self.grammar.get_atom(body) {
+            if CharacterPattern::from_pattern(pattern).is_some() {
+                return None;
+            }
+        }
+        let table = self.probe_class_leaf.as_ref()?;
+        let resolved = match &self.probe_alias {
+            Some(alias) => alias.get(body).copied().unwrap_or(body as u16),
+            None => body as u16,
+        };
+        table.get(resolved as usize).copied().flatten()
+    }
+
+    /// The bulk scan of a repetition whose body is a one-byte ASCII
+    /// class leaf (rs#1079). Each body evaluation of the general loop
+    /// consumes exactly one matching byte, so the run is the maximal
+    /// bitmap-matching prefix (clipped to `max`). The probe observations
+    /// are the general loop's: the body leaf is evaluated once at the
+    /// input end unless the loop stopped at `max`, and its EOF mark is
+    /// the union frontier set plus the completion set; the outcome
+    /// mirrors `rep_finish` (min, consume_all).
+    fn machine_class_repetition_bulk(
+        &mut self,
+        bitmap: [u64; 2],
+        min: usize,
+        max: Option<usize>,
+        pos: usize,
+        consume_all: bool,
+    ) -> MOut {
+        let bytes = self.input_bytes;
+        let n = self.input.len();
+        let mut i = pos;
+        while i < n {
+            let b = bytes[i];
+            if b >= 128 || bitmap[(b >> 6) as usize] & (1u64 << (b & 63)) == 0 {
+                break;
+            }
+            i += 1;
+        }
+        let run = i - pos;
+        let count = max.map_or(run, |m| run.min(m));
+        let end = pos + count;
+        if i == n && max.is_none_or(|m| run < m) {
+            if let Some(p) = &mut self.probe {
+                p.mark_eof_set(bitmap, false);
+                p.mark_complete_ascii(bitmap);
+            }
+        }
+        if count < min || (consume_all && end != n) {
+            // The body's successful iterations updated `max_end_pos`
+            // before the repetition's own failure.
+            if count > 0 && end > self.max_end_pos {
+                self.max_end_pos = end;
+            }
+            return Err(MErr::Fail);
+        }
+        Ok(end as u32)
+    }
+
     /// The explicit-stack frontier parse (rs#1079). `extend` is whether
     /// the current input extends the previous step's prefix; when it
     /// does and a frontier is held, the machine resumes from the saved
@@ -518,6 +591,74 @@ impl<'a> PortableParser<'a> {
                     if let Some(out) = self.machine_memo_hit(atom, pos, consume_all) {
                         state = Step::Ret(out);
                         continue;
+                    }
+                    // The merged char-class alternative leaf (rs#1079):
+                    // an `Alternative` whose branches all resolve to
+                    // one-byte ASCII class `Re`s (a table entry built by
+                    // `class_leaf_table`) is one bitmap test. Every
+                    // branch below the input end either matches the byte
+                    // (one byte, no probe observation) or fails without
+                    // consulting the end; at the input end each branch
+                    // records the same `mark_eof_set`/`mark_complete`
+                    // pair, so the union bitmap records their union.
+                    // The atom's own memo entry (success or definitive
+                    // failure) is the frame path's own `machine_finish`.
+                    if policy & super::PROBE_MERGED_CLASS != 0 {
+                        if let Some(leaf) = self
+                            .probe_class_leaf
+                            .as_ref()
+                            .and_then(|t| t.get(atom as usize))
+                            .copied()
+                            .flatten()
+                        {
+                            frontier.class_leaves += 1;
+                            let out: MOut = if (pos as usize) < self.input.len() {
+                                let b = self.input_bytes[pos as usize];
+                                if leaf.matches(b) {
+                                    let end = pos + 1;
+                                    if consume_all && end as usize != self.input.len() {
+                                        Err(MErr::Fail)
+                                    } else {
+                                        // The direct-terminal lane's
+                                        // consume_all tail mark.
+                                        if consume_all {
+                                            if let Some(p) = &mut self.probe {
+                                                p.mark_eof_all();
+                                            }
+                                        }
+                                        Ok(end)
+                                    }
+                                } else {
+                                    Err(MErr::Fail)
+                                }
+                            } else {
+                                if let Some(p) = &mut self.probe {
+                                    p.mark_eof_set(leaf.ascii, false);
+                                    p.mark_complete_ascii(leaf.ascii);
+                                }
+                                Err(MErr::Fail)
+                            };
+                            // The first EOF observation snapshots the
+                            // stack plus this leaf call, re-executed on
+                            // the next extension.
+                            if snap_call.is_none() && self.probe_eof_events() != 0 {
+                                copy_frames(&mut snap_buf, &stack);
+                                snap_call = Some(PendingCall {
+                                    atom,
+                                    pos,
+                                    consume_all,
+                                });
+                            }
+                            state = Step::Ret(self.machine_finish(
+                                atom,
+                                pos,
+                                consume_all,
+                                eof_entry,
+                                out,
+                                &AstNode::Nil,
+                            ));
+                            continue;
+                        }
                     }
                     // A miss: decompose by atom kind. Every leaf arm
                     // snapshots at the first EOF observation, exactly as
@@ -670,6 +811,35 @@ impl<'a> PortableParser<'a> {
                                     eof_entry,
                                     out,
                                     &node,
+                                ));
+                            } else if let Some(leaf) = self.merged_rep_leaf(*body) {
+                                // A repetition whose body resolves to a
+                                // merged class leaf (rs#1079): one bulk
+                                // scan with the general loop's probe
+                                // observations.
+                                frontier.class_rep_bulks += 1;
+                                let out = self.machine_class_repetition_bulk(
+                                    leaf.ascii,
+                                    *min,
+                                    *max,
+                                    pos as usize,
+                                    consume_all,
+                                );
+                                if snap_call.is_none() && self.probe_eof_events() != 0 {
+                                    copy_frames(&mut snap_buf, &stack);
+                                    snap_call = Some(PendingCall {
+                                        atom,
+                                        pos,
+                                        consume_all,
+                                    });
+                                }
+                                state = Step::Ret(self.machine_finish(
+                                    atom,
+                                    pos,
+                                    consume_all,
+                                    eof_entry,
+                                    out,
+                                    &AstNode::Nil,
                                 ));
                             } else {
                                 stack.push(Frame {

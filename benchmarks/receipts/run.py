@@ -667,6 +667,16 @@ def render_markdown(receipt: dict) -> str:
     add(f"- recovery throughput (process CPU): {rec['bytes_per_second'] / 1e6:.2f} MB/s, "
         f"{rec['tokens_per_second']:,.0f} tokens/s")
     add("")
+    mask = receipt.get("constrained", {}).get("mask_32k")
+    if mask:
+        add("## Constrained-decoding mask (stateful session mask step)")
+        add("")
+        add(f"- vocab {mask['vocab_size']:,}, {mask['steps']}-step JSON trajectory, "
+            f"{mask['rounds']} rounds; session open {mask['compile_ns'] / 1e6:.0f} ms")
+        add(f"- mask step: process CPU min-of-rounds "
+            f"{mask['cpu_ns_per_token_min'] / 1000:.2f} µs/token; "
+            f"wall median {mask['wall_ns_per_token_median'] / 1000:.2f} µs/token")
+        add("")
     add("## Per-engine matrix (best effort; missing runtimes skipped)")
     add("")
     add("| runtime | status | version | load JSON ms | JSON tokens/s | EXPRESS tokens/s | note |")
@@ -724,6 +734,7 @@ def main() -> int:
     parser.add_argument("--parse-rounds", type=int, default=5)
     parser.add_argument("--load-legs", type=int, default=3)
     parser.add_argument("--recovery-rounds", type=int, default=2)
+    parser.add_argument("--mask-rounds", type=int, default=5)
     parser.add_argument("--no-identity", action="store_true")
     parser.add_argument("--no-matrix", action="store_true")
     parser.add_argument("--full-recovery", action="store_true")
@@ -1131,6 +1142,25 @@ def main() -> int:
             "peak_rss_mb": recovery_raw.get("maxrss_kb", 0) / 1024.0,
         }
 
+        # ---- Constrained-decoding mask lane (rs#1079) ---------------------
+        mask_raw = run_json_command(
+            [
+                str(runner),
+                "mask",
+                str(json_artifact),
+                "main",
+                "32768",
+                "28",
+                str(args.mask_rounds),
+            ],
+            timeout=600,
+        )
+        mask_receipt = {
+            **mask_raw,
+            "cpu_us_per_token": mask_raw["cpu_ns_per_token_min"] / 1000.0,
+            "wall_us_per_token_median": mask_raw["wall_ns_per_token_median"] / 1000.0,
+        }
+
         # ---- Per-engine matrix --------------------------------------------
         matrix_receipt = {"rust": {}}
         if not args.no_matrix:
@@ -1199,6 +1229,7 @@ def main() -> int:
         "linearity": linearity,
         "incremental": incremental_receipt,
         "recovery": {"corrupted_json": recovery_receipt},
+        "constrained": {"mask_32k": mask_receipt},
         "matrix": matrix_receipt,
     }
 
@@ -1233,6 +1264,8 @@ def main() -> int:
         "recovery.corrupted_json.diag_distance_mean_bytes": recovery_receipt["diag_distance_mean_bytes"],
         "recovery.corrupted_json.bytes_per_second": recovery_receipt["bytes_per_second"],
         "recovery.corrupted_json.tokens_per_second": recovery_receipt["tokens_per_second"],
+        "constrained.mask_32k.cpu_us_per_token": mask_receipt["cpu_us_per_token"],
+        "constrained.mask_32k.wall_us_per_token_median": mask_receipt["wall_us_per_token_median"],
     }
     receipt["metrics"] = metrics
 

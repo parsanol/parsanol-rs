@@ -30,7 +30,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let Some(command) = args.get(1) else {
         eprintln!(
-            "usage: parsanol-receipts <gen-fixtures|pack|parse-corpus|parse-file|incremental|recovery> ..."
+            "usage: parsanol-receipts <gen-fixtures|pack|parse-corpus|parse-file|incremental|recovery|mask> ..."
         );
         std::process::exit(2);
     };
@@ -81,6 +81,14 @@ fn main() {
             let manifest = PathBuf::from(arg(&args, 4, "manifest.json"));
             let rounds: usize = arg(&args, 5, "rounds").parse().unwrap_or(2);
             harness::recovery_run(&artifact, &corrupted, &manifest, rounds)
+        }
+        "mask" => {
+            let artifact = PathBuf::from(arg(&args, 2, "artifact"));
+            let entry = arg(&args, 3, "entry");
+            let vocab_size: usize = arg(&args, 4, "vocab-size").parse().unwrap_or(32768);
+            let steps: usize = arg(&args, 5, "steps").parse().unwrap_or(28);
+            let rounds: usize = arg(&args, 6, "rounds").parse().unwrap_or(5);
+            harness::mask_run(&artifact, &entry, vocab_size, steps, rounds)
         }
         other => Err(format!("unknown command: {other}")),
     };

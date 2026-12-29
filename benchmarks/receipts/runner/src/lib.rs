@@ -983,3 +983,87 @@ pub fn recovery_run(
         "maxrss_kb": max_rss_kb(),
     }))
 }
+
+/// The constrained-decoding mask lane (rs#1079): the stateful session
+/// mask step over the official 28-step JSON trajectory at the given
+/// vocabulary size (the `constrained_decode_bench.py` vocabulary shape:
+/// all 256 single-character tokens plus `zzNNNNNN` fillers). The
+/// comparator is process CPU: each round's total CPU over the trajectory
+/// steps divided by the step count, min over rounds; the per-step wall
+/// median is recorded alongside. `mask_for` returns the mask wire in the
+/// same id-indexed form the benchmark binding emits, and an all-zero
+/// mask fails the lane.
+pub fn mask_run(
+    artifact_path: &Path,
+    entry: &str,
+    vocab_size: usize,
+    steps: usize,
+    rounds: usize,
+) -> Result<Value, String> {
+    use parsanol::constrain::{SessionOracle, Token};
+    let raw = std::fs::read_to_string(artifact_path).map_err(|e| format!("read artifact: {e}"))?;
+    let artifact = parsanol::PargArtifact::from_json(&raw).map_err(|e| format!("artifact: {e}"))?;
+    let mut vocab: Vec<Token> = Vec::with_capacity(vocab_size);
+    for b in 0..256u32 {
+        vocab.push(Token {
+            id: b as u64,
+            text: char::from_u32(b)
+                .ok_or_else(|| format!("invalid scalar {b}"))?
+                .to_string(),
+        });
+    }
+    let mut i = 0usize;
+    while vocab.len() < vocab_size {
+        vocab.push(Token {
+            id: vocab.len() as u64,
+            text: format!("zz{i:06}"),
+        });
+        i += 1;
+    }
+    const DOC: &str = "{\"key\": 1, \"value\": [10, 20, 30], \"alpha\": {\"id\": 7, \"deep\": [true, null]}, \"beta\": \"text\"}";
+    let traj: Vec<char> = DOC.chars().take(steps).collect();
+    let t0 = Instant::now();
+    let mut session =
+        SessionOracle::new(artifact, entry, vocab).map_err(|e| format!("session open: {e}"))?;
+    let compile_ns = t0.elapsed().as_nanos() as u128;
+    // Warm: the first traversal pays the cold regex compiles.
+    let mut warm = String::new();
+    for ch in &traj {
+        let _ = session.mask_for(&warm);
+        warm.push(*ch);
+    }
+    let mut round_cpu_ns: Vec<u128> = Vec::with_capacity(rounds);
+    let mut step_wall_ns: Vec<u128> = Vec::with_capacity(rounds * traj.len());
+    for _ in 0..rounds {
+        let mut prefix = String::new();
+        let cpu0 = cpu_time_ns();
+        for ch in &traj {
+            let w0 = Instant::now();
+            let mask = session.mask_for(&prefix);
+            step_wall_ns.push(w0.elapsed().as_nanos() as u128);
+            if !mask.words.iter().any(|&w| w != 0) {
+                return Err(format!("empty mask at step prefix {prefix:?}"));
+            }
+            prefix.push(*ch);
+        }
+        let cpu = cpu_time_ns().saturating_sub(cpu0);
+        round_cpu_ns.push(cpu / traj.len().max(1) as u128);
+    }
+    let cpu_min = round_cpu_ns.iter().copied().min().unwrap_or(0);
+    step_wall_ns.sort_unstable();
+    let wall_median = if step_wall_ns.is_empty() {
+        0
+    } else {
+        step_wall_ns[step_wall_ns.len() / 2]
+    };
+    Ok(json!({
+        "vocab_size": vocab_size,
+        "steps": traj.len(),
+        "rounds": rounds,
+        "compile_ns": compile_ns,
+        "cpu_ns_per_token_min": cpu_min,
+        "cpu_ns_per_token_rounds": round_cpu_ns,
+        "wall_ns_per_token_median": wall_median,
+        "maxrss_kb": max_rss_kb(),
+    }))
+}
