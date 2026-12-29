@@ -71,18 +71,21 @@ pub struct LeafTable {
     /// (`index[last] == rows.len()`). Valid while `sorted` holds;
     /// rebuilt on the passes that move row starts (the same passes that
     /// re-claim the order). A lookup's predecessor probe then searches
-    /// one bucket of ~100 rows instead of binary-searching the whole
+    /// one bucket of a few rows instead of binary-searching the whole
     /// row array (rs#1099: 47k rows = 1.9 MB on doc3, 16 cache-cold
     /// probes per step).
     index: Vec<u32>,
 }
 
 /// Bytes per bucket of the coarse row index (see [`LeafTable::index`]).
-/// 64-byte buckets halve the in-bucket binary search's cold probes
-/// (~80 rows to ~20 on doc0, ~73 to ~18 on doc3) at 4x the index size
-/// (576 B on doc0, 9.5 KB on doc3 — the index shares the rows' cache
-/// budget, not the step's) (rs#1099).
-const INDEX_SHIFT: u32 = 6;
+/// 16-byte buckets cut the in-bucket binary search to a few rows
+/// (~5 rows on both doc0 and doc3, whose leaves run ~3 bytes each; the
+/// 64-byte buckets rs#1099 round 2 landed left ~20, ~4-5 cold row
+/// probes per step — 0.25 us median on the doc0 step, vs 0.08 at 16
+/// bytes, and the bucket probe and the binary search are both L1/L2
+/// reads at this width: 3.3 KB on doc0, 38 KB on doc3, still well
+/// under the rows' 176 KB / 1.9 MB) (rs#1099 round 3).
+const INDEX_SHIFT: u32 = 4;
 const INDEX_BUCKET: u32 = 1 << INDEX_SHIFT;
 
 /// Apply a slice of pending shifts to an offset (the same rule as
