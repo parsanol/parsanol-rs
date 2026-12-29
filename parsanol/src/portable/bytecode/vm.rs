@@ -1309,8 +1309,7 @@ impl<'a> BytecodeVM<'a> {
         // them regressed the 21 KB fixture parse ~1.7x). Skipping is
         // exact: entries stored before the frame reference slots below
         // its checkpoint.
-        if self.memo_stores == frame.memo_stores_at
-            && !self.arena.is_at_checkpoint(frame.arena_cp)
+        if self.memo_stores == frame.memo_stores_at && !self.arena.is_at_checkpoint(frame.arena_cp)
         {
             self.arena.rollback(frame.arena_cp);
         }
