@@ -67,22 +67,83 @@ pub struct VMResult {
     pub end_pos: usize,
 }
 
-/// Packrat memo entry for a rule call: (rule pc, position) -> outcome.
+/// Packrat memo entry for a rule call: the end position and the value
+/// the rule produced. Success-only (rs#1134): a failed rule body is
+/// never stored — the failure entries drained the table's cap (they
+/// were 93% of entries and ~never hit), saturating it so the
+/// successes that do hit could no longer be stored.
 #[derive(Debug, Clone)]
 struct MemoEntry {
-    success: bool,
-    end_pos: usize,
-    value: Option<AstNode>,
+    end_pos: u32,
+    value: AstNode,
+}
+
+/// Rule-call memoization counters (rs#1134): the measurement hook for
+/// the selective-memoization work. Accumulated only after
+/// [`BytecodeVM::enable_profiling`] (the same opt-in as the opcode
+/// histogram), so an ordinary parse pays one `None` check per call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoStats {
+    /// Rule calls that consulted the memo (`can_memo` true).
+    pub lookups: u64,
+    /// Lookups answered from a stored success.
+    pub hits_success: u64,
+    /// Lookups that missed (the rule body runs).
+    pub misses: u64,
+    /// Successful outcomes stored.
+    pub stores_success: u64,
+    /// Stores skipped because the table already held the cap.
+    pub stores_skipped: u64,
+    /// The table's high-water mark in entries.
+    pub max_entries: usize,
+    /// The table's entry count when queried.
+    pub final_entries: usize,
+    /// The table's capacity at the moment profiling was enabled.
+    pub initial_capacity: usize,
+    /// Rules whose adaptive memo gate closed during the parse.
+    pub gated_rules: usize,
+}
+
+/// Per-rule memo outcome counters (rs#1134 profiling): one slot per
+/// instruction pc, indexed by the rule body pc a `Call` targets.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuleMemoStat {
+    /// Calls that consulted the memo for this rule.
+    pub calls: u64,
+    /// Lookups answered from the memo.
+    pub hits: u64,
+    /// Outcomes stored for this rule.
+    pub stores: u64,
 }
 
 /// The memo entry-count cap (see `memo_store`).
 const MEMO_MAX: usize = 2_000_000;
 
-/// Multiply-xor hasher for the memo's `(rule pc, position)` keys. The
-/// packrat writes and reads on every rule call, and the default sip
-/// hasher showed as the hot loop's largest block (hash per op plus the
-/// un-pre-sized table's rehash churn); only key identity matters here,
-/// never avalanche quality or iteration order.
+/// Adaptive selective memoization (rs#1134): a rule whose memo lookups
+/// have missed this many times in a row (without a single hit) stops
+/// being memoized for the rest of the parse. Such a rule is not being
+/// re-entered at the same position — every lookup missed and the body
+/// re-ran anyway — so the map probe and the outcome store are pure
+/// cost for it. A rule that hits resets its counter.
+pub(crate) const MEMO_GATE_MISSES: u16 = 256;
+
+/// The `memo_gate` value marking a rule as no longer memoized.
+const MEMO_GATE_OFF: u16 = u16::MAX;
+
+/// The memo's key: the rule body pc and the input position packed into
+/// one word (the VM only enables the memo for inputs that fit u32
+/// positions, so both halves are exact).
+#[inline]
+pub(crate) fn memo_key(rule_pc: usize, pos: usize) -> u64 {
+    ((rule_pc as u64) << 32) | (pos as u32 as u64)
+}
+
+/// Multiply-xor hasher for the memo's packed `(rule pc, position)`
+/// keys. The packrat writes and reads on every rule call, and the
+/// default sip hasher showed as the hot loop's largest block (hash per
+/// op plus the un-pre-sized table's rehash churn); only key identity
+/// matters here, never avalanche quality or iteration order.
 #[derive(Default)]
 struct MemoHasher(u64);
 
@@ -129,7 +190,7 @@ impl std::hash::BuildHasher for MemoBuild {
     }
 }
 
-type MemoMap = std::collections::HashMap<(usize, usize), MemoEntry, MemoBuild>;
+type MemoMap = std::collections::HashMap<u64, MemoEntry, MemoBuild>;
 
 /// The executor-side routed-element plan (tranche 6, envelopes in
 /// tranche 7): the compiler's descriptor tree with hash names resolved
@@ -569,11 +630,16 @@ pub struct BytecodeVM<'a> {
     /// Backtrack count (diagnostics/budgeting)
     backtracks: u64,
 
-    /// Rule-call memoization: (rule body pc, position) -> outcome.
-    /// PEG parse results are context-free at a call boundary (Dynamic
-    /// atoms are gated out of VM programs), so successes and failures
-    /// alike are memoizable.
+    /// Rule-call memoization: (rule body pc, position) -> the rule's
+    /// successful outcome. PEG parse results are context-free at a
+    /// call boundary (Dynamic atoms are gated out of VM programs), so
+    /// successes are memoizable.
     memo: MemoMap,
+
+    /// Per-rule adaptive memo gate (rs#1134): consecutive no-hit
+    /// lookup count per rule body pc; `MEMO_GATE_OFF` stops the rule's
+    /// memo lookups for the rest of the parse.
+    memo_gate: Vec<u16>,
 
     /// Budget for parse_with_vm_capped; None = unlimited.
     backtrack_budget: Option<u64>,
@@ -586,9 +652,22 @@ pub struct BytecodeVM<'a> {
     /// which the memo key ignores.
     memo_enabled: bool,
 
+    /// Whether input positions fit the memo key's u32 half (see
+    /// [`memo_key`]); false only above 4 GiB inputs, where the memo is
+    /// simply disabled.
+    memo_pos_fits: bool,
+
     /// Per-opcode execution counts (parsanol-rs#100 item 2): None
     /// until `enable_profiling`.
     opcode_counts: Option<Box<[u64]>>,
+
+    /// Rule-call memoization counters (rs#1134): None until
+    /// `enable_profiling`.
+    memo_stats: Option<Box<MemoStats>>,
+
+    /// Per-rule memo counters (rs#1134 profiling): None until
+    /// `enable_profiling`.
+    memo_per_rule: Option<Box<[RuleMemoStat]>>,
 
     /// Interned pool indexes for the shape tags and the program's
     /// BuildHash names — per-program constants whose re-intern probe
@@ -653,13 +732,21 @@ impl<'a> BytecodeVM<'a> {
             memo: MemoMap::with_capacity_and_hasher(
                 // Pre-size against the store cap: the raw table otherwise
                 // grows through repeated rehash cycles on any real corpus
-                // (the profiled malloc/madvise churn). Rule calls land at
-                // roughly one to three positions per input byte.
-                (input.len().saturating_mul(2)).clamp(64, MEMO_MAX),
+                // (the profiled malloc/madvise churn). With success-only
+                // outcomes and the per-rule gate the stored entries land
+                // at ~0.1-0.2 per input byte (JSON docs, EXPRESS
+                // schemas; the short 21 KB fixture peaks at 0.7), so a
+                // quarter of the input is a floor that still holds a
+                // dense short parse without a runaway table.
+                (input.len() / 4).clamp(64, MEMO_MAX),
                 MemoBuild,
             ),
+            memo_gate: vec![0u16; program.instruction_count()],
             memo_enabled: !program.has_invoke_dynamic(),
+            memo_pos_fits: input.len() <= u32::MAX as usize,
             opcode_counts: None,
+            memo_stats: None,
+            memo_per_rule: None,
             tag_seq: None,
             tag_rep: None,
             tag_maybe: None,
@@ -673,16 +760,45 @@ impl<'a> BytecodeVM<'a> {
     }
 
     /// Start counting executed instructions per opcode discriminant
-    /// (parsanol-rs#100): one counter per opcode value. Off by
-    /// default; a single counted branch on the dispatch loop.
+    /// (parsanol-rs#100): one counter per opcode value, plus the
+    /// rule-call [`MemoStats`] counters (rs#1134). Off by default; a
+    /// single counted branch on the dispatch loop.
     pub fn enable_profiling(&mut self) {
         self.opcode_counts = Some(vec![0u64; 256].into_boxed_slice());
+        self.memo_stats = Some(Box::new(MemoStats {
+            initial_capacity: self.memo.capacity(),
+            ..MemoStats::default()
+        }));
+        self.memo_per_rule = Some(
+            vec![RuleMemoStat::default(); self.program.instruction_count()].into_boxed_slice(),
+        );
+    }
+
+    /// Per-rule memo counters when [`Self::enable_profiling`] was called
+    /// (rs#1134): indexed by rule body pc.
+    #[doc(hidden)]
+    pub fn memo_per_rule(&self) -> Option<&[RuleMemoStat]> {
+        self.memo_per_rule.as_deref()
     }
 
     /// Per-opcode execution counts, indexed by the instruction's
     /// opcode discriminant (see `Instruction::opcode`).
     pub fn opcode_counts(&self) -> Option<&[u64]> {
         self.opcode_counts.as_deref()
+    }
+
+    /// Rule-call memoization counters, when [`Self::enable_profiling`]
+    /// was called (rs#1134).
+    pub fn memo_stats(&self) -> Option<MemoStats> {
+        self.memo_stats.as_deref().map(|s| MemoStats {
+            final_entries: self.memo.len(),
+            gated_rules: self
+                .memo_gate
+                .iter()
+                .filter(|&&g| g == MEMO_GATE_OFF)
+                .count(),
+            ..*s
+        })
     }
 
     /// Whether any terminal failure was tracked during the run.
@@ -1248,11 +1364,35 @@ impl<'a> BytecodeVM<'a> {
     /// Record a memo outcome unless the entry pool is saturated.
     /// Callers only reach this with `memo_rule` set, which happens
     /// only for eligible rules (all rules in dynamic-free programs,
-    /// dynamic-free subtrees otherwise).
+    /// dynamic-free subtrees otherwise). Returns whether the entry was
+    /// inserted.
     #[inline]
-    fn memo_store(&mut self, rule_pc: usize, pos: usize, entry: MemoEntry) {
+    fn memo_store(&mut self, rule_pc: usize, pos: usize, entry: MemoEntry) -> bool {
         if self.memo.len() < MEMO_MAX {
-            self.memo.insert((rule_pc, pos), entry);
+            self.memo.insert(memo_key(rule_pc, pos), entry);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Count a memo store result into the profiling counters (rs#1134).
+    #[inline]
+    fn note_memo_store(&mut self, rule_pc: usize, inserted: bool) {
+        if let Some(s) = self.memo_stats.as_deref_mut() {
+            if inserted {
+                s.stores_success += 1;
+                s.max_entries = s.max_entries.max(self.memo.len());
+            } else {
+                s.stores_skipped += 1;
+            }
+        }
+        if inserted {
+            if let Some(per) = self.memo_per_rule.as_deref_mut() {
+                if let Some(r) = per.get_mut(rule_pc) {
+                    r.stores += 1;
+                }
+            }
         }
     }
 
@@ -1994,19 +2134,53 @@ impl<'a> BytecodeVM<'a> {
                 // dynamic-free transitive rule subtrees — the memo
                 // key ignores capture state, and replaying a tainted
                 // rule would skip host side effects.
-                let can_memo = self.memo_enabled || self.program.is_rule_memoizable(target);
+                //
+                // rs#1134: the per-rule adaptive gate retires a rule
+                // after MEMO_GATE_MISSES consecutive no-hit lookups —
+                // the rule is not being re-entered at the same
+                // position, so the probes and stores are pure cost.
+                let can_memo = self.memo_pos_fits
+                    && (self.memo_enabled || self.program.is_rule_memoizable(target))
+                    && self.memo_gate[target] != MEMO_GATE_OFF;
                 if can_memo {
-                    if let Some(entry) = self.memo.get(&(target, pos)) {
-                        if entry.success {
-                            let value = entry.value.clone().unwrap_or(AstNode::Nil);
-                            self.position = entry.end_pos;
-                            self.value_stack.push(value);
-                            Ok(ExecutionResult::Continue)
-                        } else {
-                            self.track_failure();
-                            Ok(ExecutionResult::Fail)
+                    if self.memo_per_rule.is_some() {
+                        if let Some(r) = self
+                            .memo_per_rule
+                            .as_deref_mut()
+                            .and_then(|v| v.get_mut(target))
+                        {
+                            r.calls += 1;
                         }
+                    }
+                    if let Some(entry) = self.memo.get(&memo_key(target, pos)) {
+                        self.memo_gate[target] = 0;
+                        if let Some(s) = self.memo_stats.as_deref_mut() {
+                            s.lookups += 1;
+                            s.hits_success += 1;
+                        }
+                        if self.memo_per_rule.is_some() {
+                            if let Some(r) = self
+                                .memo_per_rule
+                                .as_deref_mut()
+                                .and_then(|v| v.get_mut(target))
+                            {
+                                r.hits += 1;
+                            }
+                        }
+                        self.position = entry.end_pos as usize;
+                        self.value_stack.push(entry.value.clone());
+                        Ok(ExecutionResult::Continue)
                     } else {
+                        let miss = self.memo_gate[target].saturating_add(1);
+                        self.memo_gate[target] = if miss >= MEMO_GATE_MISSES {
+                            MEMO_GATE_OFF
+                        } else {
+                            miss
+                        };
+                        if let Some(s) = self.memo_stats.as_deref_mut() {
+                            s.lookups += 1;
+                            s.misses += 1;
+                        }
                         self.backtrack_stack
                             .push(self.return_frame(self.ip + 1, target));
                         Ok(ExecutionResult::Jump(*offset))
@@ -2024,16 +2198,19 @@ impl<'a> BytecodeVM<'a> {
                 if let Some(frame) = self.backtrack_stack.pop() {
                     if frame.kind == FrameKind::Return {
                         if let Some(rule_pc) = frame.memo_rule {
-                            let value = self.value_stack.last().cloned();
-                            self.memo_store(
-                                rule_pc,
-                                frame.position,
-                                MemoEntry {
-                                    success: true,
-                                    end_pos: self.position,
-                                    value,
-                                },
-                            );
+                            if self.memo_gate[rule_pc] != MEMO_GATE_OFF {
+                                let value =
+                                    self.value_stack.last().cloned().unwrap_or(AstNode::Nil);
+                                let inserted = self.memo_store(
+                                    rule_pc,
+                                    frame.position,
+                                    MemoEntry {
+                                        end_pos: self.position as u32,
+                                        value,
+                                    },
+                                );
+                                self.note_memo_store(rule_pc, inserted);
+                            }
                         }
                         self.ip = frame.return_ip;
                         return Ok(ExecutionResult::Jump(-1)); // -1 because we'll add 1 in the main loop
@@ -2909,31 +3086,15 @@ impl<'a> BytecodeVM<'a> {
             self.position = frame.position;
             self.truncate_to(&frame);
 
-            // A failed memoized rule body records its failure — unless
-            // the budget tripped, in which case the unwind is an abort,
-            // not a parse outcome.
-            if frame.kind == FrameKind::Return {
-                if let Some(rule_pc) = frame.memo_rule {
-                    if !self.budget_exceeded && std::env::var("PARSANOL_VM_NO_FAIL_MEMO").is_err() {
-                        self.memo_store(
-                            rule_pc,
-                            frame.position,
-                            MemoEntry {
-                                success: false,
-                                end_pos: frame.position,
-                                value: None,
-                            },
-                        );
-                    }
-                }
-                continue;
-            }
-
+            // rs#1134: a failed rule body is NOT memoized. Failure
+            // entries were 93% of a saturated table (2M cap), ~never
+            // hit, and their saturation evicted the successful
+            // outcomes that do hit (the EXPRESS/SRL long-forms ran
+            // 2.5x slower than with success-only memoization).
             match frame.kind {
                 // These frames have no alternative: continue backtracking.
                 // Predicate/mark frames only bound a region whose side
-                // effects are already truncated; Return frames had their
-                // failure memoized above.
+                // effects are already truncated.
                 FrameKind::Return | FrameKind::Predicate | FrameKind::Mark | FrameKind::Epoch => {
                     continue
                 }

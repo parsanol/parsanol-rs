@@ -52,5 +52,5 @@ pub use pattern_analysis::{FixedLenAnalysis, NullableAnalysis, PatternLength, Pa
 pub use program::{CharSet, Program};
 pub use vm::{
     parse_with_vm, parse_with_vm_capped, parse_with_vm_diag, parse_with_vm_structured, BytecodeVM,
-    VMConfig, VMResult, VmCappedOutcome,
+    MemoStats, RuleMemoStat, VMConfig, VMResult, VmCappedOutcome,
 };
