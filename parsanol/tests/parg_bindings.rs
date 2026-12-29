@@ -659,3 +659,41 @@ fn any_binding_reduces_to_the_plain_shape() {
         })
     );
 }
+
+/// parsanol-rs#1119: the space-separated adopted chain the BSI catalogue
+/// prints (`BS ISO IEC 80079-34:2020`, `BS EN IEC IEEE 60534-1:2016`)
+/// and the three-body family, spaced or slashed, parse on the Rust engine
+/// with the `adopted_string` capture the Ruby reference produces
+/// (pubid#934). The bsi artifact's embedded suite carries the attested
+/// spellings too; this pins the capture on the same artifact.
+#[test]
+fn bsi_spaced_adopted_chain_matches_the_ruby_capture() {
+    let Some(dir) = baked_artifacts_dir() else {
+        eprintln!("skipping: baked artifacts not present (set PARG_ARTIFACT_DIR)");
+        return;
+    };
+    let path = dir.join("bsi.json");
+    if !path.is_file() {
+        eprintln!("skipping: {} not present", path.display());
+        return;
+    }
+    let artifact = PargArtifact::from_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let entry = artifact.default_entry().unwrap_or("identifier");
+    for (input, adopted) in [
+        ("BS ISO IEC 80079-34:2020", "ISO IEC 80079-34:2020"),
+        ("BS EN IEC IEEE 60534-1:2016", "EN IEC IEEE 60534-1:2016"),
+        ("BS ISO/IEC 80079-34:2020", "ISO/IEC 80079-34:2020"),
+        ("BS EN IEC/IEEE 60534-1:2016", "EN IEC/IEEE 60534-1:2016"),
+        ("BS ISO IEC IEEE 24765:2010", "ISO IEC IEEE 24765:2010"),
+        ("BS ISO/IEC IEEE 24765:2010", "ISO/IEC IEEE 24765:2010"),
+    ] {
+        let shape = artifact
+            .parse_shape(entry, input)
+            .unwrap_or_else(|err| panic!("{input}: rejected: {err}"));
+        let bound = artifact
+            .apply_bindings(entry, &shape)
+            .unwrap_or_else(|err| panic!("{input}: bindings failed: {err}"));
+        assert_eq!(bound["publisher"], "BS", "{input}");
+        assert_eq!(bound["adopted_string"], adopted, "{input}");
+    }
+}
