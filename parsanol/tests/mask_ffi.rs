@@ -7,9 +7,9 @@
 
 use parsanol::constrain::{MaskEmitter, Token, TokenOracle};
 use parsanol::ffi::c::{
-    parsanol_c_last_error, parsanol_mask_free, parsanol_mask_open, parsanol_mask_step,
-    parsanol_mask_step_into, parsanol_parg_free, ParsanolMask, PARSANOL_ERROR_BUFFER_TOO_SMALL,
-    PARSANOL_OK,
+    parsanol_c_last_error, parsanol_mask_advance_into, parsanol_mask_free, parsanol_mask_open,
+    parsanol_mask_step, parsanol_mask_step_into, parsanol_parg_free, ParsanolMask,
+    PARSANOL_ERROR_BUFFER_TOO_SMALL, PARSANOL_OK,
 };
 use parsanol::parg::PargArtifact;
 use std::ffi::{CStr, CString};
@@ -398,4 +398,138 @@ fn c_mask_step_into_matches_step_and_reports_short_buffers() {
         );
     }
     unsafe { parsanol_mask_free(handle) };
+}
+
+/// rs#1168: `parsanol_mask_advance_into` appends the chosen token to the
+/// session's own prefix — the wire equals `parsanol_mask_step_into` on the
+/// accumulated prefix at every step. A short or zero-length buffer is
+/// refused WITHOUT advancing the prefix (the retry with the full buffer is
+/// the mask at prefix + token), and a rewind through `step_into` followed by
+/// advancing agrees again.
+#[test]
+fn c_mask_advance_into_matches_step_into_and_refuses_short_buffers_atomically() {
+    let artifact_raw = CString::new(fixture("json")).expect("no NUL");
+    let entry_c = CString::new("main").expect("no NUL");
+    let vocab = json_vocab();
+    let vocab_c = vocab_wire(&vocab);
+    // The reference handle steps whole prefixes; the advance handle only
+    // ever sees the chosen tokens (its own prefix is the session's).
+    let ref_handle =
+        unsafe { parsanol_mask_open(artifact_raw.as_ptr(), entry_c.as_ptr(), vocab_c.as_ptr()) };
+    assert!(!ref_handle.is_null(), "mask_open failed: {}", last_error());
+    let handle =
+        unsafe { parsanol_mask_open(artifact_raw.as_ptr(), entry_c.as_ptr(), vocab_c.as_ptr()) };
+    assert!(!handle.is_null(), "mask_open failed: {}", last_error());
+
+    // c_step allocates and frees its own wire; the prefix is the whole
+    // accumulated text.
+    let mut prefix = String::new();
+    for token in ["{", "\"", "a", "\"", ":", "1", "}"] {
+        let mut next = prefix.clone();
+        next.push_str(token);
+        let want = c_step(ref_handle, &next);
+        let n = want.len();
+
+        // A zero-length sizing call reports the wire length and does not
+        // advance.
+        let mut len = 0usize;
+        let rc = unsafe {
+            parsanol_mask_advance_into(
+                handle,
+                token.as_ptr().cast::<c_char>(),
+                token.len(),
+                std::ptr::null_mut(),
+                0,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, PARSANOL_ERROR_BUFFER_TOO_SMALL);
+        assert_eq!(len, n, "the sizing call reports the wire length");
+
+        // A short buffer is refused, untouched, and does not advance.
+        let mut short = vec![0xAAu8; n - 1];
+        let mut len = 0usize;
+        let rc = unsafe {
+            parsanol_mask_advance_into(
+                handle,
+                token.as_ptr().cast::<c_char>(),
+                token.len(),
+                short.as_mut_ptr(),
+                short.len(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, PARSANOL_ERROR_BUFFER_TOO_SMALL);
+        assert_eq!(len, n);
+        assert!(
+            short.iter().all(|&b| b == 0xAA),
+            "a short buffer is not touched"
+        );
+
+        // The retry with the full buffer is the mask at prefix + token (the
+        // two refused calls above must not have moved the prefix).
+        let mut buf = vec![0u8; n];
+        let mut len = 0usize;
+        let rc = unsafe {
+            parsanol_mask_advance_into(
+                handle,
+                token.as_ptr().cast::<c_char>(),
+                token.len(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, PARSANOL_OK, "advance failed: {}", last_error());
+        assert_eq!(len, n);
+        assert_eq!(buf, want, "advance wire diverged at {next:?}");
+        prefix = next;
+    }
+
+    // Rewind through the whole-prefix step, then advance from the rewound
+    // prefix: the session's own prefix is the rewound text again.
+    let rewind = "{\"key\": ";
+    let want = c_step(ref_handle, rewind);
+    let n = want.len();
+    let mut buf = vec![0u8; n];
+    let mut len = 0usize;
+    let rc = unsafe {
+        parsanol_mask_step_into(
+            handle,
+            rewind.as_ptr().cast::<c_char>(),
+            rewind.len(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut len,
+        )
+    };
+    assert_eq!(rc, PARSANOL_OK, "rewind step failed: {}", last_error());
+    assert_eq!(buf, want);
+    let token = "1";
+    let next = format!("{rewind}{token}");
+    let want = c_step(ref_handle, &next);
+    let mut buf = vec![0u8; want.len()];
+    let mut len = 0usize;
+    let rc = unsafe {
+        parsanol_mask_advance_into(
+            handle,
+            token.as_ptr().cast::<c_char>(),
+            token.len(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut len,
+        )
+    };
+    assert_eq!(
+        rc,
+        PARSANOL_OK,
+        "advance after rewind failed: {}",
+        last_error()
+    );
+    assert_eq!(buf, want, "the wire after a rewind + advance diverged");
+
+    unsafe {
+        parsanol_mask_free(handle);
+        parsanol_mask_free(ref_handle);
+    }
 }

@@ -619,6 +619,33 @@ remaining ~0.75 µs is binding/wire overhead plus the core floor,
 tracked in rs#1168. Receipt:
 [the PyO3 official-cell receipt](../benchmarks/sota/results/2026-12-30-mask-pyo3-official-cell.md).
 
+## Constrained decoding — the incremental mask step and the cell diet (2026-12-30)
+
+The token-delta contract of rs#1168 (this round, engine + parsanol-python
+binding):
+
+- `mask_advance(handle, token)` (C ABI `parsanol_mask_advance_into`,
+  `SessionOracle::mask_advance_into`) appends the chosen token to the
+  session's own prefix and returns the next-step wire — byte-identical to
+  `mask_step(handle, previous_prefix + token)`; a short buffer is refused
+  without advancing the prefix; `mask_step(handle, prefix)` still rewinds.
+  The advance path also brought the lazy probe-scratch seeding, the O(delta)
+  `rollback_tail` retention, and a resumable named-string-span scan.
+- **Per-step cost is flat in the prefix length** (`parsanol-python`
+  `benchmarks/pyo3_mask_flat.py`, 4,000-step JSON-string generation, 32k
+  vocab, median wall per step by prefix quartile): advance **0.67 → 0.71
+  µs** across the four quartiles (whole-prefix `mask_step` 0.88 → 1.29 µs;
+  before the string-span resume the advance grew 1.1 → 3.3 µs). Array and
+  object documents are flat too (1.58 → 1.62; 1.38 → 1.25 µs).
+- **The cell moved, the ≤ 1.0 / ≤ 1.3 boxes are not met yet**: official
+  `constrained_decode_bench.py` candidate legs (loaded host, load 159)
+  32k min **1.50 µs** (was 1.58 on 1.8.36.0), 128k min **1.79 µs** (was
+  2.04); calling-thread CPU A/B at the official call: 32k 1041 → 1000 ns
+  min, 128k 1333 → 1166 ns min. What remains is the per-step engine core
+  (`PortableParser` lifecycle ~240 ns, wire zero + trie walk ~125 ns) and
+  the Python call frame. Receipt:
+  [the incremental-mask-step receipt](../benchmarks/sota/results/2026-12-30-mask-advance-contract.md).
+
 ## Ruby Thread and Ractor scaling — the GVL released around the native parse (2026-12-26)
 
 parsanol-ruby#773: the magnus extension held Ruby's GVL for the whole
@@ -743,6 +770,7 @@ These rounds landed on the 1.8.19/1.8.20 line without a section above; the files
 - [2026-12-27-same-host-headtohead.md](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md) — the same-host head-to-head: every competitor and both parsanol engines measured in one session on one host, with explicit per-axis verdicts (rs#1101).
 - [2026-12-27-mask-residual-diet.md](../benchmarks/sota/results/2026-12-27-mask-residual-diet.md) — the constrained-decoding mask residual diet: the verified-definitive alternative-tail skip, the wire filled in place, the session tables moved (rs#1079).
 - [2026-12-29-mask-class-leaf.md](../benchmarks/sota/results/2026-12-29-mask-class-leaf.md) — the constrained-decoding mask step's merged class-leaf Alternative and class-leaf repetition bulk scan (rs#1079).
+- [2026-12-30-mask-advance-contract.md](../benchmarks/sota/results/2026-12-30-mask-advance-contract.md) — the incremental mask step (token delta, flat advance) and the PyO3 cell diet (rs#1168).
 
 ## Reproducing
 
