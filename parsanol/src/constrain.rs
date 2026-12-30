@@ -1135,6 +1135,13 @@ struct ArenaOwner(*mut crate::portable::arena::AstArena);
 // second thread can reach the arena.
 unsafe impl Send for ArenaOwner {}
 
+// SAFETY: a shared `&ArenaOwner` exposes nothing — the pointer is read
+// only in `Drop::drop(&mut self)` and through the parser's `&mut` borrow,
+// which is reachable only through `&mut SessionOracle` methods. Sharing
+// `&SessionOracle` across threads therefore cannot reach the arena, and
+// `SessionOracle` stays `Sync` as it was when the arena was owned inline.
+unsafe impl Sync for ArenaOwner {}
+
 impl Drop for ArenaOwner {
     fn drop(&mut self) {
         // SAFETY: the pointer came from `Box::into_raw` in
@@ -1223,6 +1230,15 @@ pub struct SessionOracle {
     /// Diagnostic: the prefix parses that resumed from a held frontier.
     machine_resumes: u64,
 }
+
+/// `SessionOracle` keeps the auto traits it had before the persistent
+/// parser (rs#1168, semver `auto_trait_impl_removed`): the parser's
+/// stored `&mut AstArena` is the one `!UnwindSafe` field, an internal
+/// implementation detail. The session exposes no `&self` access to the
+/// arena and every mutating method takes `&mut self`, so a
+/// `&mut SessionOracle` crossing `catch_unwind` is exactly as safe as it
+/// was when the arena was owned inline.
+impl std::panic::UnwindSafe for SessionOracle {}
 
 impl SessionOracle {
     /// Build the session oracle over one artifact entry (the decode +
@@ -2217,6 +2233,15 @@ impl SessionOracle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The persistent parser's internal arena borrow must not change the
+    /// public oracle's auto traits (semver: `SessionOracle` stayed
+    /// `Send + Sync + UnwindSafe + RefUnwindSafe`).
+    #[test]
+    fn session_oracle_keeps_its_auto_traits() {
+        fn assert_auto<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        assert_auto::<SessionOracle>();
+    }
 
     /// The official constrained-decoding benchmark's vocabulary shape
     /// (`benchmarks/sota/constrained_decode_bench.py::build_vocab`): all

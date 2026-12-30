@@ -110,10 +110,14 @@ the frontier parse's EOF evaluations.
 
 ## Verification
 
-- `cargo test -p parsanol --lib --release` 864 passed / 0 failed / 1
+- `cargo test -p parsanol --lib --release` 865 passed / 0 failed / 1
   ignored (all stateless-wire differential tests included — JSON,
-  escapes, advance/rewind, merged class, root index).
+  escapes, advance/rewind, merged class, root index — plus the
+  `SessionOracle` auto-trait static assert).
 - `cargo test -p parsanol --test mask_ffi --release` 7 passed.
+- `cargo semver-checks --baseline-rev origin/main -p parsanol`: 235
+  checks pass, 0 fail (`SessionOracle` stays `Send + Sync + UnwindSafe +
+  RefUnwindSafe`).
 - `cargo fmt --all -- --check` clean; `clippy -p parsanol --lib --tests
   -- -D warnings` clean.
 - The additive API is unchanged (`SessionOracle` public methods, the C
