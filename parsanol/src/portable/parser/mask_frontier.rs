@@ -34,7 +34,6 @@
 use super::{ClassLeaf, ParserCompatibility, PortableParser};
 use crate::portable::ast::{AstNode, ParseError};
 use crate::portable::cache::{CacheEntry, RETAINED_PERSISTENT_BIT};
-use crate::portable::char_class::CharacterPattern;
 use crate::portable::grammar::{Atom, Grammar};
 
 /// One leaf call to re-execute on resume: the atom, its start position
@@ -56,7 +55,7 @@ pub(crate) struct PendingCall {
 /// position, the consume_all bit it was called with, the `eof_events`
 /// counter at its entry (for the memo insert decision), and the
 /// combinator's own progress state.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Frame {
     atom: u16,
     start: u32,
@@ -65,7 +64,7 @@ struct Frame {
     kind: FrameKind,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum FrameKind {
     /// `Atom::Sequence`: `idx` is the index of the item being evaluated.
     Seq { idx: u16 },
@@ -262,6 +261,7 @@ impl<'a> PortableParser<'a> {
     /// The memo insert protocol of `try_atom_impl` for one completed
     /// atom of the machine's class (success or failure), plus the
     /// consume_all re-check. Returns the outcome the parent sees.
+    #[inline(always)]
     fn machine_finish(
         &mut self,
         atom: u16,
@@ -332,6 +332,7 @@ impl<'a> PortableParser<'a> {
     /// Evaluate a direct terminal (`policy` TERMINAL_DIRECT): the
     /// `parse_atom_uncached` call and the consume_all check of the
     /// direct branch in `try_atom_impl`. No memo traffic.
+    #[inline]
     fn machine_direct_terminal(
         &mut self,
         grammar: &'a Grammar,
@@ -438,7 +439,7 @@ impl<'a> PortableParser<'a> {
     #[inline]
     fn merged_rep_leaf(&self, body: usize) -> Option<ClassLeaf> {
         if let Some(Atom::Re { pattern }) = self.grammar.get_atom(body) {
-            if CharacterPattern::from_pattern(pattern).is_some() {
+            if self.char_pattern_for(body, pattern).is_some() {
                 return None;
             }
         }
@@ -506,6 +507,13 @@ impl<'a> PortableParser<'a> {
     /// input (the `PortableParser::parse` success contract); the probe
     /// observations are in the parser's `ProbeState`, and the memo
     /// inserts follow the recursive walker's protocol.
+    ///
+    /// `#[inline]` (rs#1168 floor): the single hot caller
+    /// (`SessionOracle::fill_mask_words_step`) inlines the machine so
+    /// its loop state stays in registers and the frame-snapshot copies
+    /// inline at the snapshot sites — the same shape a fat-LTO build
+    /// produces, without requiring LTO for the whole binding crate.
+    #[inline]
     pub(crate) fn parse_mask_frontier(
         &mut self,
         frontier: &mut MaskFrontier,
@@ -793,8 +801,8 @@ impl<'a> PortableParser<'a> {
                                 Some(Atom::Re { pattern }) => Some(pattern.as_str()),
                                 _ => None,
                             };
-                            if let Some(char_pattern) =
-                                bulk_pattern.and_then(CharacterPattern::from_pattern)
+                            if let Some(char_pattern) = bulk_pattern
+                                .and_then(|pattern| self.char_pattern_for(*body as usize, pattern))
                             {
                                 let r = self.parse_repetition_bulk(
                                     *body,

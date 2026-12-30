@@ -368,11 +368,19 @@ pub struct DenseCache {
     /// lookups translate; the straddlers of the frame's edits stay in
     /// the table masked. `begin_edit` opens it, `compact_frame`
     /// re-keys the table to current coordinates and closes it.
-    frame: Option<EditFrame>,
+    ///
+    /// Boxed (rs#1168 floor): the frame is a few hundred bytes of
+    /// incremental-edit state that the constrained-decoding session
+    /// never opens, and `DenseCache` is MOVED into and out of the
+    /// per-step parser on every mask step — the inline frame made that
+    /// move a ~1 KB copy per step.
+    frame: Option<Box<EditFrame>>,
 
     /// A frame compaction being advanced in slices (see
     /// [`Self::advance_frame_compaction`]).
-    compaction: Option<FrameCompaction>,
+    ///
+    /// Boxed for the same reason as `frame` (rs#1168 floor).
+    compaction: Option<Box<FrameCompaction>>,
 
     /// The dense translation buffer reused across frame compactions
     /// (moved into the compaction state while a sliced one runs).
@@ -1040,7 +1048,7 @@ impl DenseCache {
     pub fn memory_usage(&self) -> usize {
         self.slots.len() * std::mem::size_of::<i32>()
             + self.entries.capacity() * std::mem::size_of::<CacheEntry>()
-            + self.frame.as_ref().map_or(0, EditFrame::memory_usage)
+            + self.frame.as_ref().map_or(0, |f| f.memory_usage())
             + self.dense_buf.capacity() * std::mem::size_of::<i32>()
             + self.compaction.as_ref().map_or(0, |c| {
                 c.frame.memory_usage()
@@ -1241,7 +1249,7 @@ impl DenseCache {
         let mut before = self.entries.len();
         if !self
             .frame
-            .get_or_insert_with(|| EditFrame::new(frame_len, before))
+            .get_or_insert_with(|| Box::new(EditFrame::new(frame_len, before)))
             .register(edit, before, root_atom)
         {
             // The edit sits on an inserted byte: re-key, register afresh.
@@ -1250,14 +1258,14 @@ impl DenseCache {
             self.compact_frame();
             before = self.entries.len();
             self.frame
-                .get_or_insert_with(|| EditFrame::new(frame_len, before))
+                .get_or_insert_with(|| Box::new(EditFrame::new(frame_len, before)))
                 .register(edit, before, root_atom);
         }
         self.tail_base = before;
         if frame_diag() {
             eprintln!(
                 "FRAME edit cutoff {cutoff} end_old {end_old} delta {delta} ilc {input_len_changed} kill_to_end {kill_to_end}: edits {} kills {} entries {before} len {input_len}",
-                self.frame.as_ref().map_or(0, EditFrame::edits),
+                self.frame.as_ref().map_or(0, |f| f.edits()),
                 self.frame.as_ref().map_or(0, |f| f.kills_len()),
             );
         }
@@ -1275,7 +1283,7 @@ impl DenseCache {
         let dense = std::mem::take(&mut self.dense_buf);
         self.slots.fill(-1);
         let entries_len = self.entries.len();
-        self.compaction = Some(FrameCompaction::new(frame, dense, entries_len));
+        self.compaction = Some(Box::new(FrameCompaction::new(*frame, dense, entries_len)));
         self.finish_frame_compaction();
     }
 
@@ -1299,7 +1307,7 @@ impl DenseCache {
             let dense = std::mem::take(&mut self.dense_buf);
             let entries_len = self.entries.len();
             self.slots.fill(-1);
-            self.compaction = Some(FrameCompaction::new(frame, dense, entries_len));
+            self.compaction = Some(Box::new(FrameCompaction::new(*frame, dense, entries_len)));
         }
         let mut st = self.compaction.take().expect("compaction in progress");
         let t = std::time::Instant::now();
@@ -1392,7 +1400,7 @@ impl DenseCache {
     /// The frame's edit count (0 when the table is in current
     /// coordinates).
     pub fn frame_edits(&self) -> usize {
-        self.frame.as_ref().map_or(0, EditFrame::edits)
+        self.frame.as_ref().map_or(0, |f| f.edits())
     }
 
     /// The last frame compaction's wall cost (ns), taken (reset to 0) —

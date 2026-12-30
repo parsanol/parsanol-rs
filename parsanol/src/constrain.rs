@@ -1088,6 +1088,41 @@ fn class_leaf_table(
     table
 }
 
+/// Decode a vocabulary wire (`[{"id": u64, "text": str}, ...]`, ids
+/// unique) — the vocabulary format `parsanol_mask_open` and the compiled
+/// bindings accept.
+pub fn parse_token_wire(text: &str) -> Result<Vec<Token>, String> {
+    use serde_json::Value;
+    let value: Value =
+        serde_json::from_str(text).map_err(|e| format!("vocabulary json error: {e}"))?;
+    let items = value
+        .as_array()
+        .ok_or_else(|| "vocabulary json must be an array".to_string())?;
+    if items.is_empty() {
+        return Err("vocabulary json must be a non-empty array".into());
+    }
+    let mut vocab: Vec<Token> = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let id = item
+            .get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("vocabulary[{index}] lacks a u64 \"id\""))?;
+        let text = item
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("vocabulary[{index}] lacks a string \"text\""))?;
+        vocab.push(Token {
+            id,
+            text: text.to_string(),
+        });
+    }
+    vocab.sort_by_key(|t| t.id);
+    if vocab.windows(2).any(|pair| pair[0].id == pair[1].id) {
+        return Err("vocabulary json has duplicate token ids".into());
+    }
+    Ok(vocab)
+}
+
 /// Stateful constrained-decoding mask oracle (rs#743): decodes the artifact
 /// entry and indexes the vocabulary once at open time, then evaluates each
 /// `mask_for(prefix)` step over a grammar-equivalence quotient trie with
@@ -1241,6 +1276,48 @@ impl SessionOracle {
         let grammar_facts = crate::portable::parser::GrammarFacts::compute(&decoded.grammar);
         let root_index = RootIndex::build(&trie);
         let root_seen = vec![0u64; root_child_words(&trie)];
+        // The precomputed string-shape table (rs#1168 floor): the
+        // whole-string detection is a property of the immutable grammar,
+        // derived here once instead of on each session's first Named
+        // dispatch through the shared memo's lock.
+        let string_span_table = std::sync::Arc::new({
+            let mut table = vec![None; decoded.grammar.atoms.len()];
+            for atom in &decoded.grammar.atoms {
+                if let crate::portable::grammar::Atom::Named { atom: inner, .. } = atom {
+                    let index = *inner as usize;
+                    if table.get(index).is_some_and(Option::is_none) {
+                        table[index] =
+                            crate::portable::string_shape::detect(&decoded.grammar, index)
+                                .map(std::sync::Arc::new);
+                    }
+                }
+            }
+            table
+        });
+        // The per-Re-atom fast-path classification (rs#1168 floor):
+        // `parse_re` reads the `CharacterPattern` / decoded Unicode class
+        // by atom index instead of hashing the pattern string in the
+        // shared lookup maps on every terminal evaluation.
+        let re_class = std::sync::Arc::new(
+            decoded
+                .grammar
+                .atoms
+                .iter()
+                .map(|atom| match atom {
+                    crate::portable::grammar::Atom::Re { pattern } => {
+                        if let Some(cp) =
+                            crate::portable::char_class::CharacterPattern::from_pattern(pattern)
+                        {
+                            Some(crate::portable::parser::ReClass::Pattern(cp))
+                        } else {
+                            crate::portable::regex_cache::get_or_decode_class(pattern)
+                                .map(crate::portable::parser::ReClass::Ranges)
+                        }
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        );
         // The per-step parser's tables (rs#1079): the alias resolution and
         // the dispatch policy are functions of the immutable grammar, so
         // the session computes them once instead of per dispatch.
@@ -1268,6 +1345,8 @@ impl SessionOracle {
         let probe_alias = std::sync::Arc::new(probe_alias);
         let probe_policy = std::sync::Arc::new(probe_policy);
         let mut tables = crate::portable::parser::SessionTables::from_analysis(&decoded.analysis);
+        tables.string_span_table = Some(string_span_table);
+        tables.re_class = Some(re_class);
         tables.probe_fixed = probe_fixed;
         tables.probe_alias = probe_alias;
         tables.probe_policy = probe_policy;
@@ -1692,7 +1771,7 @@ impl SessionOracle {
     /// intermediate allocation. Returns the wire's full byte length; when
     /// `out` is shorter than that nothing is copied and the caller
     /// retries with `out.len() >=` the returned length.
-    pub(crate) fn mask_for_wire_into(&mut self, prefix: &str, out: &mut [u8]) -> usize {
+    pub fn mask_for_wire_into(&mut self, prefix: &str, out: &mut [u8]) -> usize {
         self.mask_for_wire_into_step(prefix, out, None)
     }
 
@@ -1704,7 +1783,7 @@ impl SessionOracle {
     /// runs, so the step is flat in the prefix length. A buffer shorter than
     /// the wire is refused WITHOUT advancing the prefix (a caller sizes with
     /// `out.len() == 0` and retries).
-    pub(crate) fn mask_advance_into(&mut self, token: &str, out: &mut [u8]) -> usize {
+    pub fn mask_advance_into(&mut self, token: &str, out: &mut [u8]) -> usize {
         let bytes = self.trie.word_count * 4;
         if out.len() < bytes {
             return bytes;
@@ -2075,6 +2154,47 @@ impl SessionOracle {
                 }
             }
         }
+    }
+
+    /// Open a session from the wire forms the C ABI and the compiled
+    /// bindings share: the artifact JSON, an optional entry name (`None`
+    /// selects the artifact's default entry — else its first entry), and an
+    /// optional vocabulary wire (`[{"id": u64, "text": str}, ...]`; `None`
+    /// derives the vocabulary from the artifact's terminals, ids 1..n in
+    /// sorted terminal order). The one open path behind
+    /// `parsanol_mask_open` and the native Python session.
+    pub fn open_wire(
+        artifact_json: &str,
+        entry: Option<&str>,
+        vocab_json: Option<&str>,
+    ) -> Result<Self, String> {
+        let artifact = PargArtifact::from_json(artifact_json).map_err(|e| e.to_string())?;
+        let entry = match entry {
+            Some(name) => {
+                if !artifact.entry_names().contains(&name) {
+                    return Err(format!("unknown entry {name:?}"));
+                }
+                name.to_string()
+            }
+            None => artifact
+                .default_entry()
+                .or_else(|| artifact.entry_names().first().copied())
+                .ok_or_else(|| "envelope has no entries".to_string())?
+                .to_string(),
+        };
+        let vocab = match vocab_json {
+            Some(text) => parse_token_wire(text)?,
+            None => artifact
+                .terminal_vocabulary()
+                .into_iter()
+                .enumerate()
+                .map(|(index, text)| Token {
+                    id: (index + 1) as u64,
+                    text,
+                })
+                .collect(),
+        };
+        SessionOracle::new(artifact, &entry, vocab).map_err(|e| e.to_string())
     }
 
     /// The artifact this oracle owns (checksum-provenance access for
@@ -3810,5 +3930,82 @@ mod tests {
             let want = stateless.mask_for(&prefix).to_wire();
             assert_eq!(out, want, "advance after rewind diverged at {prefix:?}");
         }
+    }
+
+    /// The shared open path (`SessionOracle::open_wire`) and the vocabulary
+    /// wire decoder (`parse_token_wire`): the C ABI and the compiled
+    /// bindings build the same session from the same wire forms (rs#1168
+    /// floor), with the C ABI's error messages kept.
+    #[test]
+    fn open_wire_and_parse_token_wire_build_the_same_session() {
+        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let vocab = bench_vocab(280);
+        let wire = serde_json::to_string(
+            &vocab
+                .iter()
+                .map(|t| serde_json::json!({"id": t.id, "text": t.text}))
+                .collect::<Vec<_>>(),
+        )
+        .expect("vocab wire encodes");
+        let mut from_wire =
+            SessionOracle::open_wire(raw, Some("main"), Some(&wire)).expect("opens from wire");
+        let artifact = PargArtifact::from_json(raw).expect("artifact");
+        let mut direct =
+            SessionOracle::new(artifact, "main", vocab.clone()).expect("opens directly");
+        for prefix in ["", "{", "{\"key\": 1, \"v", "{\"key\": 1, \"value\": [10, "] {
+            assert_eq!(
+                from_wire.mask_for(prefix).to_wire(),
+                direct.mask_for(prefix).to_wire(),
+                "the wire-open session diverged at {prefix:?}"
+            );
+        }
+
+        // The derived vocabulary (ids 1..n over the artifact's terminals)
+        // and the default entry.
+        let mut derived = SessionOracle::open_wire(raw, None, None).expect("derived opens");
+        let artifact = PargArtifact::from_json(raw).expect("artifact");
+        let default_entry = artifact
+            .default_entry()
+            .or_else(|| artifact.entry_names().first().copied())
+            .expect("entry")
+            .to_string();
+        let terminals: Vec<Token> = artifact
+            .terminal_vocabulary()
+            .into_iter()
+            .enumerate()
+            .map(|(index, text)| Token {
+                id: (index + 1) as u64,
+                text,
+            })
+            .collect();
+        let mut expected =
+            SessionOracle::new(artifact, &default_entry, terminals).expect("expected");
+        assert_eq!(
+            derived.mask_for("{\"key").to_wire(),
+            expected.mask_for("{\"key").to_wire()
+        );
+
+        // The C ABI's error strings.
+        assert_eq!(
+            parse_token_wire("{}").unwrap_err(),
+            "vocabulary json must be an array"
+        );
+        assert_eq!(
+            parse_token_wire("[]").unwrap_err(),
+            "vocabulary json must be a non-empty array"
+        );
+        assert_eq!(
+            parse_token_wire("[{\"id\": 1, \"text\": \"a\"}, {\"id\": 1, \"text\": \"b\"}]")
+                .unwrap_err(),
+            "vocabulary json has duplicate token ids"
+        );
+        assert_eq!(
+            parse_token_wire("[{\"id\": \"x\", \"text\": \"a\"}]").unwrap_err(),
+            "vocabulary[0] lacks a u64 \"id\""
+        );
+        assert!(SessionOracle::open_wire(raw, Some("nope"), None)
+            .err()
+            .is_some_and(|message| message.contains("unknown entry")));
+        assert!(SessionOracle::open_wire("not json", None, None).is_err());
     }
 }

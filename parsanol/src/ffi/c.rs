@@ -2479,39 +2479,6 @@ pub struct ParsanolMask {
     oracle: std::sync::Mutex<crate::constrain::SessionOracle>,
 }
 
-/// Decode the vocabulary wire: `[{"id": u64, "text": str}, ...]`, ids unique.
-fn c_parse_vocab(text: &str) -> Result<Vec<crate::constrain::Token>, String> {
-    use crate::constrain::Token;
-    let value: serde_json::Value =
-        serde_json::from_str(text).map_err(|e| format!("vocabulary json error: {e}"))?;
-    let items = value
-        .as_array()
-        .ok_or_else(|| "vocabulary json must be an array".to_string())?;
-    if items.is_empty() {
-        return Err("vocabulary json must be a non-empty array".into());
-    }
-    let mut vocab: Vec<Token> = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
-        let id = item
-            .get("id")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| format!("vocabulary[{index}] lacks a u64 \"id\""))?;
-        let text = item
-            .get("text")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| format!("vocabulary[{index}] lacks a string \"text\""))?;
-        vocab.push(Token {
-            id,
-            text: text.to_string(),
-        });
-    }
-    vocab.sort_by_key(|t| t.id);
-    if vocab.windows(2).any(|pair| pair[0].id == pair[1].id) {
-        return Err("vocabulary json has duplicate token ids".into());
-    }
-    Ok(vocab)
-}
-
 /// Open a mask-emitter handle over a checksum-verified artifact entry and
 /// a tokenizer vocabulary. `entry` may be NULL for the artifact's default
 /// entry. `vocab_json` may be NULL to derive the vocabulary from the
@@ -2537,40 +2504,25 @@ pub unsafe extern "C" fn parsanol_mask_open(
         let text = CStr::from_ptr(artifact_json)
             .to_str()
             .map_err(|_| "artifact is not valid UTF-8".to_string())?;
-        let artifact = crate::parg::PargArtifact::from_json(text).map_err(|e| e.to_string())?;
         let entry = if entry.is_null() {
-            artifact
-                .default_entry()
-                .or_else(|| artifact.entry_names().first().copied())
-                .ok_or_else(|| "envelope has no entries".to_string())?
-                .to_string()
+            None
         } else {
-            let name = CStr::from_ptr(entry)
-                .to_str()
-                .map_err(|_| "entry is not valid UTF-8".to_string())?;
-            if !artifact.entry_names().contains(&name) {
-                return Err(format!("unknown entry {name:?}"));
-            }
-            name.to_string()
+            Some(
+                CStr::from_ptr(entry)
+                    .to_str()
+                    .map_err(|_| "entry is not valid UTF-8".to_string())?,
+            )
         };
         let vocab = if vocab_json.is_null() {
-            artifact
-                .terminal_vocabulary()
-                .into_iter()
-                .enumerate()
-                .map(|(index, text)| crate::constrain::Token {
-                    id: (index + 1) as u64,
-                    text,
-                })
-                .collect()
+            None
         } else {
-            let vocab = CStr::from_ptr(vocab_json)
-                .to_str()
-                .map_err(|_| "vocabulary is not valid UTF-8".to_string())?;
-            c_parse_vocab(vocab)?
+            Some(
+                CStr::from_ptr(vocab_json)
+                    .to_str()
+                    .map_err(|_| "vocabulary is not valid UTF-8".to_string())?,
+            )
         };
-        let oracle = crate::constrain::SessionOracle::new(artifact, &entry, vocab)
-            .map_err(|e| e.to_string())?;
+        let oracle = crate::constrain::SessionOracle::open_wire(text, entry, vocab)?;
         Ok(ParsanolMask {
             oracle: std::sync::Mutex::new(oracle),
         })
