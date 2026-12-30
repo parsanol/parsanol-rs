@@ -689,4 +689,161 @@ mod tests {
         assert!(parses_to_warm_up > 0);
         assert_eq!(collapsed_tree(), cold_tree);
     }
+
+    /// Warm the front door for `grammar` (the cached program a 32 KiB
+    /// warm-up installs) and check every input against the reference
+    /// walker: acceptance, end position, and the tree.
+    fn assert_warm_matches_the_walker(grammar: &Grammar, inputs: &[&str]) {
+        let _program = cached_vm_program(grammar).expect("the grammar compiles");
+        for &input in inputs {
+            let mut walker_arena = AstArena::new();
+            let walk = PortableParser::new_reference(grammar, input, &mut walker_arena)
+                .parse_with_end_pos();
+            let mut arena = AstArena::new();
+            let front = PortableParser::new(grammar, input, &mut arena).parse_with_end_pos();
+            match (&walk, &front) {
+                (Ok(w), Ok(f)) => {
+                    assert_eq!(f.end_pos, w.end_pos, "end_pos diverged for {input:?}");
+                    // The bridge shape (class runs collapse to one span
+                    // on both engines, like the #1157 warm-up test).
+                    let f_tree = crate::ffi::shared::collapse_ast(&f.value, &mut arena);
+                    let w_tree = crate::ffi::shared::collapse_ast(&w.value, &mut walker_arena);
+                    assert_eq!(
+                        materialize(&f_tree, &arena, input),
+                        materialize(&w_tree, &walker_arena, input),
+                        "the warm tree diverged for {input:?}"
+                    );
+                    if cached_program_ready(grammar) {
+                        let mut gate_arena = AstArena::new();
+                        assert!(
+                            run_vm_front_door(grammar, input, &mut gate_arena).is_some(),
+                            "the warm VM must serve the accepted input {input:?}"
+                        );
+                    }
+                }
+                (Err(_), Err(_)) => {}
+                (w, f) => panic!(
+                    "acceptance diverged for {input:?}: walker={:?} front={:?}",
+                    w.as_ref().map(|r| r.end_pos).map_err(|e| format!("{e:?}")),
+                    f.as_ref().map(|r| r.end_pos).map_err(|e| format!("{e:?}"))
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn the_lr_loop_rewind_matches_the_walker_across_the_warm_up() {
+        // rs#1198 defect 1: `[1*("-" digit) as s] rest` on `-1-2-x` —
+        // the walker rewinds the failed `-x` iteration; the LR lane
+        // used to drop s and give rest the whole input.
+        let grammar = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(
+                        seq(vec![dynamic(str("-")), dynamic(re("[0-9]"))])
+                            .repeat(1, None)
+                            .label("s")
+                            .optional(),
+                    ),
+                    dynamic(re("[a-z0-9-]").repeat(1, None).label("rest")),
+                ]),
+            )
+            .build();
+        assert_warm_matches_the_walker(&grammar, &["-1-2-x", "-x", "-1-2", "x", ""]);
+    }
+
+    #[test]
+    fn bounded_lr_loops_keep_their_mandatory_iterations_across_the_warm_up() {
+        // rs#1198 defect 2: `"x" 2*2item ";"` — the bounded lowering
+        // dropped the mandatory copies (`x;` accepted, `x-1-2;`
+        // refused). The warm VM must refuse `x;` and accept `x-1-2;`.
+        let grammar = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(str("x")),
+                    dynamic(ref_("item").repeat(2, Some(2))),
+                    dynamic(str(";")),
+                ])
+                .label("closed"),
+            )
+            .rule(
+                "item",
+                seq(vec![dynamic(str("-")), dynamic(re("[0-9]").label("n"))]),
+            )
+            .build();
+        assert_warm_matches_the_walker(&grammar, &["x;", "x-1;", "x-1-2;", "x-1-2-3;"]);
+    }
+
+    #[test]
+    fn nested_lr_loops_keep_every_iteration_across_the_warm_up() {
+        // rs#1198 defect 3: `"x" 2*(2*item / "a") ";"` on
+        // `x-1-2a-3-4;` — the Repetition fold read the first `Rep`
+        // as the tail and kept only the `-1-2` captures.
+        let grammar = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(str("x")),
+                    dynamic(
+                        crate::portable::parser_dsl::choice(vec![
+                            dynamic(ref_("item").repeat(2, None)),
+                            dynamic(str("a")),
+                        ])
+                        .repeat(2, None),
+                    ),
+                    dynamic(str(";")),
+                ])
+                .label("closed"),
+            )
+            .rule(
+                "item",
+                seq(vec![dynamic(str("-")), dynamic(re("[0-9]").label("n"))]),
+            )
+            .build();
+        assert_warm_matches_the_walker(
+            &grammar,
+            &["x-1-2a-3-4;", "x-1-2;", "x-1-2a;", "x-1-2a-3;", "x;"],
+        );
+    }
+
+    #[test]
+    fn a_reused_lr_loop_keeps_its_memo_entry_across_the_warm_up() {
+        // rs#1198 defect 4: `R = 2*item` — the second R resolved to the
+        // 0+-iteration tail (`x12.;` and `x12.3;` accepted). Check
+        // both the capturing loop of the report (classic lowering) and
+        // the atomic loop that still builds the LR table.
+        let item = || {
+            dynamic(seq(vec![
+                dynamic(str("-")),
+                dynamic(re("[0-9]").label("n")),
+            ]))
+        };
+        let reused = |r_body: crate::portable::parser_dsl::ErasedParslet,
+                      item_rule: crate::portable::parser_dsl::ErasedParslet| {
+            GrammarBuilder::new()
+                .rule(
+                    "root",
+                    seq(vec![
+                        dynamic(str("x")),
+                        dynamic(ref_("R")),
+                        dynamic(str(".")),
+                        dynamic(ref_("R")),
+                        dynamic(str(";")),
+                    ])
+                    .label("closed"),
+                )
+                .rule("R", r_body)
+                .rule("item", item_rule)
+                .build()
+        };
+        let capturing = reused(dynamic(ref_("item").repeat(2, None)), item());
+        assert_warm_matches_the_walker(
+            &capturing,
+            &["x-1-2.;", "x-1-2.-3;", "x-1-2.-3-4;", "x-1-2.-3-4-5;"],
+        );
+        let atomic = reused(dynamic(re("[0-9]").repeat(2, None)), item());
+        assert_warm_matches_the_walker(&atomic, &["x12.;", "x12.3;", "x12.34;", "x1.23;"]);
+    }
 }
