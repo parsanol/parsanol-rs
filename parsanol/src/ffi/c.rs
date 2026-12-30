@@ -756,6 +756,362 @@ unsafe fn c_parse_input(handle: u64, input_str: &str, out: *mut u64, cap: usize)
     flat.len() as isize
 }
 
+// ---------------------------------------------------------------------------
+// Edit-aware bytecode-VM parse sessions (parsanol-ruby#809, rs#1155).
+// Additive to the handle + batch API above; the same flat-u64 batch
+// encoding. A session handle owns one `VmSession` over a compiled
+// static VM program; `parsanol_c_vm_session_new` answers 0 with the
+// last error `grammar has no static VM program` when the grammar does
+// not compile to the bytecode VM or invokes host callbacks during
+// parsing (dynamic / custom atoms), and the caller keeps its walker
+// path. A compiled program outside the reusable class (lookbehind,
+// LR-table runs) still opens a session; its edits cold-parse.
+//
+// The two-call buffer protocol is idempotent across the retry: when the
+// encoded batch does not fit the caller's buffer, the batch is held on
+// the session and the retry (same handle, `cap >= needed`) copies it out
+// without re-parsing and without re-applying the edit.
+// ---------------------------------------------------------------------------
+
+use crate::portable::bytecode::VmSession;
+use crate::portable::incremental::Edit;
+
+/// The last-error message `parsanol_c_vm_session_new` reports when the
+/// grammar has no static VM program (it does not compile to the
+/// bytecode VM, or it invokes host callbacks). The ffi tier matches on
+/// it to fall back to its non-session path.
+pub const PARSANOL_VM_SESSION_NO_PROGRAM: &str = "grammar has no static VM program";
+
+/// The last-error message the VM session entries report for a handle
+/// the session map does not hold.
+pub const PARSANOL_VM_SESSION_UNKNOWN: &str = "unknown vm session handle";
+
+/// The number of u64 cells `parsanol_c_vm_session_stats` writes.
+pub const PARSANOL_VM_SESSION_STATS_CELLS: usize = 14;
+
+struct CVmSession {
+    session: VmSession,
+    /// The encoded batch of a parse whose output did not fit the
+    /// caller's buffer: the retry copies it out instead of re-parsing.
+    pending: Option<Vec<u64>>,
+    /// Wall-clock microseconds of the most recent derivation.
+    last_derive_us: u64,
+}
+
+impl CVmSession {
+    fn new(session: VmSession) -> Self {
+        Self {
+            session,
+            pending: None,
+            last_derive_us: 0,
+        }
+    }
+}
+
+static C_VM_NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
+fn c_vm_session_map() -> &'static Mutex<HashMap<u64, CVmSession>> {
+    static MAP: std::sync::OnceLock<Mutex<HashMap<u64, CVmSession>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Puts a session back into the map when dropped: the parse path lifts
+/// the session out so the map lock is not held while the VM runs, and
+/// must return it on every exit (including a panic).
+struct CVmSessionSlot {
+    handle: u64,
+    session: Option<CVmSession>,
+}
+
+impl Drop for CVmSessionSlot {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            if let Ok(mut map) = c_vm_session_map().lock() {
+                map.insert(self.handle, session);
+            }
+        }
+    }
+}
+
+/// Compile a grammar on a big-stack thread: compilation recurses over the
+/// atom tree (the EXPRESS grammar is ~2,273 atoms) and can exceed the
+/// caller thread's stack guard.
+fn c_compile_vm_program(grammar: &Grammar) -> Option<crate::portable::bytecode::Program> {
+    let grammar = grammar.clone();
+    match std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(move || crate::portable::bytecode::compile_bytecode(grammar).ok())
+    {
+        Ok(handle) => handle.join().ok().flatten(),
+        Err(_) => None,
+    }
+}
+
+/// Open an edit-aware bytecode-VM parse session over a grammar JSON.
+/// Returns the session handle, or 0 on failure with the last error set
+/// (`grammar has no static VM program` for a grammar that does not
+/// compile to the bytecode VM or invokes host callbacks, `grammar json
+/// error: ...` for a malformed wire).
+///
+/// A compiled program outside the reusable class (lookbehind,
+/// LR-table runs) still opens a session: the engine's contract is a
+/// cold parse per edit for those.
+///
+/// # Safety
+///
+/// - `json` must be a valid null-terminated C string
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_c_vm_session_new(json: *const c_char) -> u64 {
+    if json.is_null() {
+        c_set_error("null grammar json");
+        return 0;
+    }
+    let json_str = match CStr::from_ptr(json).to_str() {
+        Ok(s) => s,
+        Err(_) => {
+            c_set_error("grammar json is not valid UTF-8");
+            return 0;
+        }
+    };
+    let grammar = match Grammar::from_json(json_str) {
+        Ok(grammar) => grammar,
+        Err(e) => {
+            c_set_error(&format!("grammar json error: {e}"));
+            return 0;
+        }
+    };
+    let key = crate::portable::bytecode::artifact_cache::grammar_key(json_str);
+    let program = match crate::portable::bytecode::artifact_cache::load(key) {
+        Some(program) => program,
+        None => match c_compile_vm_program(&grammar) {
+            Some(program) => {
+                crate::portable::bytecode::artifact_cache::store(key, &program);
+                program
+            }
+            None => {
+                c_set_error(PARSANOL_VM_SESSION_NO_PROGRAM);
+                return 0;
+            }
+        },
+    };
+    let session = VmSession::new(program);
+    if session.invokes_host() {
+        c_set_error(PARSANOL_VM_SESSION_NO_PROGRAM);
+        return 0;
+    }
+    let handle = C_VM_NEXT_SESSION.fetch_add(1, AtomicOrdering::Relaxed);
+    if let Ok(mut map) = c_vm_session_map().lock() {
+        map.insert(handle, CVmSession::new(session));
+        c_set_error("");
+        return handle;
+    }
+    c_set_error("internal: session map poisoned");
+    0
+}
+
+/// Parse within a VM session. `edit_offset < 0` runs a cold parse (the
+/// session's first call) and keeps the memo and arena; otherwise
+/// `(edit_offset, old_length, new_length)` describes the edit that
+/// produced `input` since the previous call.
+///
+/// `input` is explicit-length (`input_len` bytes, binary-safe). Writes
+/// the flat-u64 batch encoding into `out`.
+///
+/// Returns:
+/// - `> 0`: number of u64 cells written (parse succeeded)
+/// - `0`: parse failed or unknown handle; see `parsanol_c_last_error`
+///   (`unknown vm session handle` for a handle the map does not hold)
+/// - `< 0`: `-needed` — `out` is too small; retry with `cap >= needed`.
+///   The result is held on the session, so the retry does not re-parse
+///   and does not re-apply the edit.
+///
+/// # Safety
+///
+/// - `handle` must come from `parsanol_c_vm_session_new` and not be released
+/// - `input` must be valid for reads of `input_len` bytes
+/// - `out` must be valid for writes of `cap` u64 cells
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_c_vm_session_parse(
+    handle: u64,
+    input: *const c_char,
+    input_len: usize,
+    edit_offset: i64,
+    old_length: i64,
+    new_length: i64,
+    out: *mut u64,
+    cap: usize,
+) -> isize {
+    let input_str = if input.is_null() || input_len == 0 {
+        ""
+    } else {
+        match std::str::from_utf8(std::slice::from_raw_parts(input.cast::<u8>(), input_len)) {
+            Ok(s) => s,
+            Err(_) => {
+                c_set_error("input is not valid UTF-8");
+                return 0;
+            }
+        }
+    };
+
+    // A retry of a too-small-buffer parse is served from the held batch:
+    // the session already parsed and applied the edit once.
+    {
+        let mut map = match c_vm_session_map().lock() {
+            Ok(m) => m,
+            Err(_) => {
+                c_set_error("internal: session map poisoned");
+                return 0;
+            }
+        };
+        let Some(entry) = map.get_mut(&handle) else {
+            c_set_error(PARSANOL_VM_SESSION_UNKNOWN);
+            return 0;
+        };
+        if let Some(pending) = &entry.pending {
+            if pending.len() <= cap {
+                let pending = entry.pending.take().expect("pending checked");
+                if !pending.is_empty() {
+                    ptr::copy_nonoverlapping(pending.as_ptr(), out, pending.len());
+                }
+                c_set_error("");
+                return pending.len() as isize;
+            }
+            return -(pending.len() as isize);
+        }
+    }
+
+    let session = match c_vm_session_map().lock() {
+        Ok(mut map) => map.remove(&handle),
+        Err(_) => {
+            c_set_error("internal: session map poisoned");
+            return 0;
+        }
+    };
+    let Some(session) = session else {
+        c_set_error(PARSANOL_VM_SESSION_UNKNOWN);
+        return 0;
+    };
+    let mut slot = CVmSessionSlot {
+        handle,
+        session: Some(session),
+    };
+    let entry = slot.session.as_mut().expect("session slot set");
+    let started = std::time::Instant::now();
+    let outcome = if edit_offset < 0 {
+        entry.session.parse(input_str)
+    } else {
+        let edit = Edit::replace(
+            edit_offset.max(0) as usize,
+            old_length.max(0) as usize,
+            new_length.max(0) as usize,
+        );
+        entry.session.parse_with_edit(input_str, edit)
+    };
+    entry.last_derive_us = started.elapsed().as_micros() as u64;
+    let ast = match outcome {
+        Ok(result) => {
+            c_set_failure(None);
+            result.value
+        }
+        Err(e) => {
+            let message = format!("{e}");
+            c_set_error(&message);
+            c_set_failure(Some(&message));
+            return 0;
+        }
+    };
+
+    // Same pipeline as the handle parse above: collapse adjacent input
+    // refs, then flatten the RAW tagged tree.
+    let collapsed = collapse_ast(&ast, entry.session.arena_mut());
+    let mut flat: Vec<u64> = Vec::new();
+    flatten_ast_to_u64(&collapsed, entry.session.arena(), input_str, &mut flat);
+
+    if flat.len() > cap {
+        let needed = flat.len();
+        entry.pending = Some(flat);
+        // `slot` returns the session (with its held batch) to the map.
+        return -(needed as isize);
+    }
+    if !flat.is_empty() {
+        ptr::copy_nonoverlapping(flat.as_ptr(), out, flat.len());
+    }
+    c_set_error("");
+    flat.len() as isize
+}
+
+/// Release a VM session. Returns 1 when a handle was removed, 0
+/// otherwise (unknown handle or poisoned map).
+#[no_mangle]
+pub extern "C" fn parsanol_c_vm_session_release(handle: u64) -> c_int {
+    match c_vm_session_map().lock() {
+        Ok(mut map) => {
+            if map.remove(&handle).is_some() {
+                1
+            } else {
+                0
+            }
+        }
+        Err(_) => 0,
+    }
+}
+
+/// Session counters of the most recent parse. Writes
+/// [`PARSANOL_VM_SESSION_STATS_CELLS`] u64 cells into `out`, in order:
+/// `[hits, misses, stores, entries, kept_prefix, shifted_suffix,
+/// dropped, cold, compacted, reusable, memo_len, input_len,
+/// compactions, last_derive_us]`.
+///
+/// Returns the number written (14), 0 for an unknown handle (the last
+/// error is set), or `-14` when `cap` is too small.
+///
+/// # Safety
+///
+/// - `out` must be valid for writes of `min(cap, 14)` u64 cells
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_c_vm_session_stats(
+    handle: u64,
+    out: *mut u64,
+    cap: usize,
+) -> isize {
+    if cap < PARSANOL_VM_SESSION_STATS_CELLS {
+        return -(PARSANOL_VM_SESSION_STATS_CELLS as isize);
+    }
+    let values = {
+        let map = match c_vm_session_map().lock() {
+            Ok(m) => m,
+            Err(_) => {
+                c_set_error("internal: session map poisoned");
+                return 0;
+            }
+        };
+        let Some(entry) = map.get(&handle) else {
+            c_set_error(PARSANOL_VM_SESSION_UNKNOWN);
+            return 0;
+        };
+        let stats = entry.session.last_stats();
+        [
+            stats.hits,
+            stats.misses,
+            stats.stores,
+            stats.entries as u64,
+            stats.kept_prefix as u64,
+            stats.shifted_suffix as u64,
+            stats.dropped as u64,
+            stats.cold as u64,
+            stats.compacted as u64,
+            entry.session.is_reusable() as u64,
+            entry.session.memo_len() as u64,
+            entry.session.input_len() as u64,
+            entry.session.compactions() as u64,
+            entry.last_derive_us,
+        ]
+    };
+    ptr::copy_nonoverlapping(values.as_ptr(), out, PARSANOL_VM_SESSION_STATS_CELLS);
+    c_set_error("");
+    PARSANOL_VM_SESSION_STATS_CELLS as isize
+}
+
 // ============================================================================
 // PARG artifact C ABI (PN 2): parse an artifact entry, return the shaped tree
 // as JSON, or the structured failure wire. Owned returns are freed with
@@ -2612,5 +2968,319 @@ mod tests {
                 .unwrap(),
             ""
         );
+    }
+
+    /// The KV wire the Ruby `IncrementalSession` spec serializes: Entity
+    /// rule references (`doc`, `pair`, `key`, `value`) over Sequence /
+    /// Repetition / Re / Str, so the VM compiles Call/Return rule
+    /// boundaries the session memo can carry across edits.
+    const KV_GRAMMAR: &str = r#"{
+        "atoms": [
+            {"Entity": {"atom": 11}},
+            {"Entity": {"atom": 10}},
+            {"Entity": {"atom": 4}},
+            {"Re": {"pattern": "[a-z][a-z0-9]*"}},
+            {"Repetition": {"atom": 3, "min": 1, "max": null, "tag": "Repetition"}},
+            {"Str": {"pattern": "="}},
+            {"Entity": {"atom": 8}},
+            {"Re": {"pattern": "[0-9]"}},
+            {"Repetition": {"atom": 7, "min": 1, "max": null, "tag": "Repetition"}},
+            {"Str": {"pattern": "\n"}},
+            {"Sequence": {"atoms": [2, 5, 6, 9]}},
+            {"Repetition": {"atom": 1, "min": 0, "max": null, "tag": "Repetition"}}
+        ],
+        "root": 0
+    }"#;
+
+    /// Parse through a `parsanol_c_register` handle (the walker tier),
+    /// returning the flat-u64 batch encoding.
+    fn fresh_flat(grammar_json: &str, input: &str) -> Vec<u64> {
+        let json = CString::new(grammar_json).unwrap();
+        let handle = unsafe { parsanol_c_register(json.as_ptr()) };
+        assert_ne!(handle, 0);
+        let mut buf = vec![0u64; 4096];
+        let n = unsafe {
+            parsanol_c_parse_len(
+                handle,
+                input.as_ptr().cast::<c_char>(),
+                input.len(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert!(n > 0, "fresh parse failed");
+        parsanol_c_release(handle);
+        buf.truncate(n as usize);
+        buf
+    }
+
+    #[test]
+    fn vm_session_c_abi_reuses_the_memo_and_matches_a_fresh_parse() {
+        let json = CString::new(KV_GRAMMAR).unwrap();
+        let handle = unsafe { parsanol_c_vm_session_new(json.as_ptr()) };
+        assert_ne!(handle, 0, "session new failed: {:?}", unsafe {
+            CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
+        });
+
+        let doc: String = (0..200).map(|i| format!("key{i}={}\n", i * 3)).collect();
+        let mut buf = vec![0u64; 65536];
+        let n = unsafe {
+            parsanol_c_vm_session_parse(
+                handle,
+                doc.as_ptr().cast::<c_char>(),
+                doc.len(),
+                -1,
+                0,
+                0,
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert!(n > 0, "cold session parse failed: {:?}", unsafe {
+            CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
+        });
+        let cold = buf[..n as usize].to_vec();
+        assert_eq!(
+            cold,
+            fresh_flat(KV_GRAMMAR, &doc),
+            "the VM session's cold parse must equal a fresh walker parse"
+        );
+
+        // Edit `key50=150\n` -> `zed=9\n`: offset, old length, new length.
+        let old = "key50=150\n";
+        let new = "zed=9\n";
+        let offset = doc.find(old).unwrap();
+        let edited = doc.replacen(old, new, 1);
+        let n = unsafe {
+            parsanol_c_vm_session_parse(
+                handle,
+                edited.as_ptr().cast::<c_char>(),
+                edited.len(),
+                offset as i64,
+                old.len() as i64,
+                new.len() as i64,
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert!(n > 0, "edit session parse failed: {:?}", unsafe {
+            CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
+        });
+        let edited_flat = buf[..n as usize].to_vec();
+        assert_eq!(
+            edited_flat,
+            fresh_flat(KV_GRAMMAR, &edited),
+            "the edited tree must equal a fresh parse"
+        );
+
+        // The edit reused the carried memo: it was not a cold parse.
+        let mut stats = [0u64; PARSANOL_VM_SESSION_STATS_CELLS];
+        let written =
+            unsafe { parsanol_c_vm_session_stats(handle, stats.as_mut_ptr(), stats.len()) };
+        assert_eq!(written, PARSANOL_VM_SESSION_STATS_CELLS as isize);
+        let [hits, _misses, _stores, entries, kept_prefix, shifted_suffix, _dropped, cold_flag, _compacted, reusable, ..] =
+            stats;
+        assert_eq!(cold_flag, 0, "the edit must not be a cold parse");
+        assert_eq!(reusable, 1, "the KV program must be reusable");
+        assert!(entries > 0, "the carried memo must hold entries");
+        assert!(hits > 0, "the edit must answer from the carried memo");
+        assert!(
+            kept_prefix > 0 || shifted_suffix > 0,
+            "the edit must keep or shift carried entries: {stats:?}"
+        );
+
+        assert_eq!(parsanol_c_vm_session_release(handle), 1);
+        assert_eq!(parsanol_c_vm_session_release(handle), 0);
+        // A released handle is unknown.
+        assert_eq!(
+            unsafe { parsanol_c_vm_session_stats(handle, stats.as_mut_ptr(), stats.len()) },
+            0
+        );
+        assert_eq!(
+            unsafe { CStr::from_ptr(parsanol_c_last_error()) }
+                .to_str()
+                .unwrap(),
+            PARSANOL_VM_SESSION_UNKNOWN
+        );
+    }
+
+    #[test]
+    fn vm_session_c_abi_two_call_buffer_protocol_is_idempotent() {
+        let json = CString::new(KV_GRAMMAR).unwrap();
+        let handle = unsafe { parsanol_c_vm_session_new(json.as_ptr()) };
+        assert_ne!(handle, 0);
+
+        let doc = "ab=1\ncd=2\n";
+        let edited = "ab=1\ncd=2222\n";
+        let offset = doc.find("cd").unwrap();
+        let old_length = doc.len() - offset;
+        let new_length = edited.len() - offset;
+
+        // First call with cap 0 asks for the needed size; the session
+        // holds the batch.
+        let needed = unsafe {
+            parsanol_c_vm_session_parse(
+                handle,
+                edited.as_ptr().cast::<c_char>(),
+                edited.len(),
+                offset as i64,
+                old_length as i64,
+                new_length as i64,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(needed < 0, "expected -needed, got {needed}");
+        let cap = (-needed) as usize;
+        let mut buf = vec![0u64; cap];
+        let written = unsafe {
+            parsanol_c_vm_session_parse(
+                handle,
+                edited.as_ptr().cast::<c_char>(),
+                edited.len(),
+                offset as i64,
+                old_length as i64,
+                new_length as i64,
+                buf.as_mut_ptr(),
+                cap,
+            )
+        };
+        assert_eq!(written, cap as isize);
+        assert_eq!(
+            &buf[..cap],
+            fresh_flat(KV_GRAMMAR, edited).as_slice(),
+            "the held batch must be the edited tree"
+        );
+
+        // The session's state is the edited document's (the retry did
+        // not re-apply the edit): a second edit from `edited` reuses the
+        // memo instead of falling back to a cold parse.
+        let edited2 = "ab=1\ncd=2222\nzz=0\n";
+        let replacement2 = "zz=0\n";
+        let offset2 = edited.len();
+        let mut buf2 = vec![0u64; 4096];
+        let n = unsafe {
+            parsanol_c_vm_session_parse(
+                handle,
+                edited2.as_ptr().cast::<c_char>(),
+                edited2.len(),
+                offset2 as i64,
+                0,
+                replacement2.len() as i64,
+                buf2.as_mut_ptr(),
+                buf2.len(),
+            )
+        };
+        assert!(n > 0, "second edit failed: {:?}", unsafe {
+            CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
+        });
+        let mut stats = [0u64; PARSANOL_VM_SESSION_STATS_CELLS];
+        unsafe { parsanol_c_vm_session_stats(handle, stats.as_mut_ptr(), stats.len()) };
+        assert_eq!(stats[7], 0, "the second edit must not be a cold parse");
+        assert!(stats[0] > 0, "the second edit must answer from the memo");
+        assert_eq!(
+            &buf2[..n as usize],
+            fresh_flat(KV_GRAMMAR, edited2).as_slice()
+        );
+
+        parsanol_c_vm_session_release(handle);
+    }
+
+    #[test]
+    fn vm_session_c_abi_refuses_grammars_without_a_static_vm_program() {
+        // A Dynamic atom compiles to InvokeDynamic (a host callback):
+        // the derivation cannot release the host lock / reuse across
+        // edits, so `new` answers 0 with the documented message.
+        let dynamic =
+            CString::new(r#"{"root":0,"atoms":[{"Dynamic":{"callback_id":7}}]}"#).unwrap();
+        assert_eq!(unsafe { parsanol_c_vm_session_new(dynamic.as_ptr()) }, 0);
+        assert_eq!(
+            unsafe { CStr::from_ptr(parsanol_c_last_error()) }
+                .to_str()
+                .unwrap(),
+            PARSANOL_VM_SESSION_NO_PROGRAM
+        );
+
+        // Malformed grammar JSON is an error too.
+        let bad = CString::new("{not json").unwrap();
+        assert_eq!(unsafe { parsanol_c_vm_session_new(bad.as_ptr()) }, 0);
+        assert!(unsafe { CStr::from_ptr(parsanol_c_last_error()) }
+            .to_str()
+            .unwrap()
+            .starts_with("grammar json error"),);
+    }
+
+    /// The KV grammar with named captures: its Named rule bodies lower
+    /// through the LR lane (`LrRun`), so the program is outside the
+    /// reusable class — the session still opens and parses, with a cold
+    /// parse per edit (the engine's documented fallback).
+    const NAMED_KV_GRAMMAR: &str = r#"{"atoms":[{"Entity":{"atom":12}},{"Entity":{"atom":10}},{"Re":{"pattern":"[a-z][a-z0-9]*"}},{"Repetition":{"atom":2,"min":1,"max":null,"tag":"Repetition"}},{"Named":{"name":"key","atom":3}},{"Str":{"pattern":"="}},{"Re":{"pattern":"[0-9]"}},{"Repetition":{"atom":6,"min":1,"max":null,"tag":"Repetition"}},{"Named":{"name":"value","atom":7}},{"Str":{"pattern":"\n"}},{"Sequence":{"atoms":[4,5,8,9]}},{"Repetition":{"atom":1,"min":1,"max":null,"tag":"Repetition"}},{"Named":{"name":"pairs","atom":11}}],"root":0}"#;
+
+    #[test]
+    fn vm_session_c_abi_non_reusable_program_sessions_with_cold_edits() {
+        let json = CString::new(NAMED_KV_GRAMMAR).unwrap();
+        let handle = unsafe { parsanol_c_vm_session_new(json.as_ptr()) };
+        assert_ne!(
+            handle,
+            0,
+            "a named grammar must still open a session: {:?}",
+            unsafe { CStr::from_ptr(parsanol_c_last_error()).to_string_lossy() }
+        );
+
+        let doc = "ab=1\ncd=2\n";
+        let edited = "ab=1\ncd=2222\n";
+        let offset = doc.find("cd").unwrap();
+        let old_length = doc.len() - offset;
+        let new_length = edited.len() - offset;
+        let mut buf = vec![0u64; 4096];
+        let n = unsafe {
+            parsanol_c_vm_session_parse(
+                handle,
+                doc.as_ptr().cast::<c_char>(),
+                doc.len(),
+                -1,
+                0,
+                0,
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert!(n > 0, "cold parse failed: {:?}", unsafe {
+            CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
+        });
+        assert_eq!(
+            &buf[..n as usize],
+            fresh_flat(NAMED_KV_GRAMMAR, doc).as_slice()
+        );
+
+        let n = unsafe {
+            parsanol_c_vm_session_parse(
+                handle,
+                edited.as_ptr().cast::<c_char>(),
+                edited.len(),
+                offset as i64,
+                old_length as i64,
+                new_length as i64,
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert!(n > 0, "edit parse failed: {:?}", unsafe {
+            CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
+        });
+        assert_eq!(
+            &buf[..n as usize],
+            fresh_flat(NAMED_KV_GRAMMAR, edited).as_slice()
+        );
+
+        let mut stats = [0u64; PARSANOL_VM_SESSION_STATS_CELLS];
+        unsafe { parsanol_c_vm_session_stats(handle, stats.as_mut_ptr(), stats.len()) };
+        assert_eq!(stats[7], 1, "a non-reusable program cold-parses each edit");
+        assert_eq!(
+            stats[9], 0,
+            "the Named KV program is outside the reusable class"
+        );
+
+        parsanol_c_vm_session_release(handle);
     }
 }

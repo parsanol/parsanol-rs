@@ -10,7 +10,7 @@
 use parsanol::portable::arena::AstArena;
 use parsanol::portable::ast::{AstNode, ParseError};
 use parsanol::portable::parser_dsl::{
-    choice, dynamic, re, ref_, seq, str, GrammarBuilder, ParsletExt as _,
+    choice, dynamic, dynamic_with_id, re, ref_, seq, str, GrammarBuilder, ParsletExt as _,
 };
 use parsanol::portable::{compile_bytecode, to_parslet_compatible, Edit, Grammar, Program};
 use parsanol::VmSession;
@@ -327,4 +327,19 @@ fn failed_edit_then_recovery_matches_full_parse() {
     let got = session_edit_tree(&mut session, &repaired, Edit::insert(broken.len(), 1));
     assert_eq!(got, reference(&program, &repaired), "recovery");
     assert!(session.has_tree());
+}
+
+#[test]
+fn reusable_class_reports_through_is_reusable() {
+    let program = compile_bytecode(kv_grammar()).expect("compile");
+    assert!(VmSession::new(program).is_reusable());
+
+    // A Dynamic atom compiles to InvokeDynamic (a host callback): the
+    // session still parses it cold, but cross-edit reuse is unsound, so
+    // the program is outside the reusable class.
+    let dynamic_grammar = GrammarBuilder::new()
+        .rule("doc", dynamic_with_id(7))
+        .build();
+    let program = compile_bytecode(dynamic_grammar).expect("compile");
+    assert!(!VmSession::new(program).is_reusable());
 }

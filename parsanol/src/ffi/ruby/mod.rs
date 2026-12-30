@@ -32,6 +32,7 @@ mod export_text;
 mod init;
 mod normalize;
 mod parser;
+mod session;
 mod traits;
 mod transform;
 
@@ -50,6 +51,7 @@ pub use parser::{
     clear_grammar_cache, grammar_cache_capacity, grammar_cache_size, parse_batch,
     parse_with_builder,
 };
+pub use session::{vm_session_new, vm_session_parse, vm_session_release, vm_session_stats};
 pub use traits::RubyObject;
 pub use transform::transform_ast;
 
