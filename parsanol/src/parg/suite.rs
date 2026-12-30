@@ -13,7 +13,7 @@ use crate::portable::ast::{AstNode, ParseError};
 use crate::portable::capture_state::CaptureValue;
 use crate::portable::diagnostic::ParseDiagnostic;
 use crate::portable::grammar::{Atom, RepetitionTag};
-use crate::portable::parslet_transform::to_parslet_compatible;
+use crate::portable::parslet_transform::{to_parslet_compatible, to_parslet_compatible_compact};
 use crate::portable::{AstArena, Grammar, PortableParser};
 
 // High-level artifact parsing must reach its rule-recursion guard on native
@@ -690,7 +690,7 @@ impl PargArtifact {
         } else {
             None
         };
-        let shaped = to_parslet_compatible(&raw, &mut arena, input);
+        let shaped = to_parslet_compatible_compact(&raw, &mut arena, input);
         Ok((ast_to_value(&shaped, &arena, input), spans))
     }
 

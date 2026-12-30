@@ -358,6 +358,31 @@ fn remap_normalized_value(value: AstNode, remap: &PoolRemap) -> Option<AstNode> 
     }
 }
 
+/// [`to_parslet_compatible`] for the parse boundary: after normalizing,
+/// the arena's array pool is compacted to the normalized tree — the raw
+/// tree's array slots and the normalize pass's abandoned intermediates
+/// are reclaimed — and every pool's spare capacity is released. The
+/// hash pool's slots are kept (no second hash-pool rebuild).
+///
+/// The returned node is the normalized tree; every other handle into
+/// this arena (including the raw tree handed in) is invalid after the
+/// call. The string pool is kept (the normalized tree's `StringRef`s
+/// index it). Callers that discard the raw tree use this — the FFI
+/// tiers, `parse_with_builder`, the event/linearizer paths; the
+/// capture materializer, which keeps using the raw subtree, calls
+/// [`to_parslet_compatible`].
+pub fn to_parslet_compatible_compact(node: &AstNode, arena: &mut AstArena, input: &str) -> AstNode {
+    let mut shaped = to_parslet_compatible_in(node, arena, input, false, None);
+    // The normalized tree's array slots are compacted and the dead raw
+    // arrays are reclaimed; the hash pool keeps its slots (the parser
+    // already trimmed its dead arrays and the normalized tree writes a
+    // compact set), which stays well under the 45x boundary without a
+    // second hash-pool rebuild (rs#1170).
+    let _ = arena.compact_arrays(std::slice::from_mut(&mut shaped));
+    arena.shrink_to_fit();
+    shaped
+}
+
 /// [`to_parslet_compatible`] with ruby's `named` flag (rs#574): TRUE
 /// exactly at a hash value (each key's value is a Named capture's
 /// direct value), FALSE at sequence members and the root — the shallow
@@ -1232,6 +1257,38 @@ mod tests {
             other => panic!("expected pooled string, got {other:?}"),
         };
         assert_eq!(text, "ab");
+    }
+
+    #[test]
+    fn compact_boundary_reclaims_the_raw_tree_and_dead_intermediates() {
+        let grammar = GrammarBuilder::new()
+            .rule(
+                "schema",
+                seq(vec![
+                    dynamic(str("SCHEMA ")),
+                    dynamic(re("[a-z]+").label("name")),
+                    dynamic(str(";")),
+                ]),
+            )
+            .build();
+        let input = "SCHEMA test;";
+        let mut arena = AstArena::for_input(input.len());
+        let mut parser = PortableParser::new(&grammar, input, &mut arena);
+        let raw = parser.parse().unwrap();
+        let (raw_arr, raw_hash, _, _) = arena.pool_stats();
+        let shaped = to_parslet_compatible_compact(&raw, &mut arena, input);
+        let (arr, hash, _, _) = arena.pool_stats();
+        assert_eq!(arr, 0, "no raw array slot survives the normalize boundary");
+        assert!(raw_arr > arr, "the raw tree's array slots were reclaimed");
+        // The hash pool's slots are kept (no second hash-pool rebuild);
+        // the normalized tree's own one-pair hash is among them.
+        assert!(hash >= 1 && raw_hash <= hash);
+        let AstNode::Hash { pool_index, length } = shaped else {
+            panic!("expected the normalized hash");
+        };
+        let pairs = arena.get_hash_items(pool_index as usize, length as usize);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0, "name");
     }
 
     fn parse_and_transform(input: &str, grammar: &Grammar) -> (AstNode, AstArena) {

@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use parsanol::portable::{compile_bytecode, parse_with_vm, to_parslet_compatible};
+use parsanol::portable::{compile_bytecode, parse_with_vm, to_parslet_compatible_compact};
 use parsanol::portable::{AstArena, AstNode, Grammar, PortableParser};
 
 fn build_grammar(assets: &str) -> Grammar {
@@ -139,20 +139,6 @@ fn report(name: &str, a: &AstArena, root: &AstNode, input: usize) {
     );
 }
 
-fn report_compacted(name: &str, a: &mut AstArena, root: &mut AstNode, input: usize) {
-    let t = Instant::now();
-    let ok = a.compact(std::slice::from_mut(root)).is_some();
-    let dt = t.elapsed().as_secs_f64();
-    let (arr, hash, strs, strdata) = a.pool_stats();
-    let mem = a.memory_usage();
-    println!(
-        "{name} compacted({ok},{dt:.4}s): mem={mem}B ({:.1}x input) arr={arr}/cap{} hash={hash}/cap{} str={strs} strdata={strdata}",
-        mem as f64 / input as f64,
-        a.capacity(),
-        a.hash_capacity(),
-    );
-}
-
 fn main() {
     let mut args = std::env::args().skip(1);
     let assets = args
@@ -184,7 +170,7 @@ fn main() {
                 n,
             );
             let t1 = Instant::now();
-            let mut norm = to_parslet_compatible(&raw, &mut wa, &source);
+            let mut norm = to_parslet_compatible_compact(&raw, &mut wa, &source);
             let norm_t = t1.elapsed().as_secs_f64();
             report(
                 &format!("r{round} walker norm ({norm_t:.4}s)"),
@@ -192,7 +178,6 @@ fn main() {
                 &norm,
                 n,
             );
-            report_compacted(&format!("r{round} walker raw "), &mut wa, &mut raw, n);
             let _ = &mut norm;
         }
 
@@ -208,7 +193,7 @@ fn main() {
             n,
         );
         let t2 = Instant::now();
-        let mut norm = to_parslet_compatible(&res.value, &mut va, &source);
+        let mut norm = to_parslet_compatible_compact(&res.value, &mut va, &source);
         let norm_t = t2.elapsed().as_secs_f64();
         report(
             &format!("r{round} vm norm      ({norm_t:.4}s)"),
@@ -216,7 +201,6 @@ fn main() {
             &norm,
             n,
         );
-        report_compacted(&format!("r{round} vm raw "), &mut va, &mut res.value, n);
         let _ = &mut norm;
     }
 }

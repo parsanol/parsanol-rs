@@ -1224,8 +1224,9 @@ fn parse_prepared_inner(
     }
     match parser.parse() {
         Ok(raw) => {
-            let shaped =
-                crate::portable::parslet_transform::to_parslet_compatible(&raw, &mut arena, input);
+            let shaped = crate::portable::parslet_transform::to_parslet_compatible_compact(
+                &raw, &mut arena, input,
+            );
             let value = crate::parg::suite::ast_to_value(&shaped, &arena, input);
             shape_outcome(value, wire)
         }

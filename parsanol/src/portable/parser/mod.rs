@@ -2301,6 +2301,7 @@ impl<'a> PortableParser<'a> {
         if let Some(result) = self.vm_front_door_result() {
             if result.end_pos == self.input.len() {
                 log_debug!("Parse successful (VM front door)");
+                self.arena.shrink_to_fit();
                 return Ok(result.value);
             }
         }
@@ -2322,6 +2323,10 @@ impl<'a> PortableParser<'a> {
                     if let Some(p) = &mut self.probe {
                         p.mark_eof_all();
                     }
+                    // Trim the growth reserve as the VM parse does: the
+                    // arena outlives a plain parse with the tree it serves
+                    // (rs#1170).
+                    self.arena.shrink_to_fit();
                     log_debug!("Parse successful");
                     Ok(result.value)
                 } else {
@@ -2522,7 +2527,7 @@ impl<'a> PortableParser<'a> {
         &mut self,
         builder: &mut B,
     ) -> Result<B::Output, ParseError> {
-        use super::parslet_transform::to_parslet_compatible;
+        use super::parslet_transform::to_parslet_compatible_compact;
         use super::streaming_builder::walk_ast;
 
         builder
@@ -2532,7 +2537,7 @@ impl<'a> PortableParser<'a> {
             })?;
 
         let raw_ast = self.parse()?;
-        let transformed = to_parslet_compatible(&raw_ast, self.arena, self.input);
+        let transformed = to_parslet_compatible_compact(&raw_ast, self.arena, self.input);
 
         walk_ast(&transformed, self.arena, self.input, builder).map_err(|e| {
             ParseError::BuilderError {
@@ -5489,7 +5494,8 @@ impl<'a> PortableParser<'a> {
                         i
                     }
                 };
-                self.arena.store_tagged_array_indexed(interned, items)
+                self.arena
+                    .store_tagged_array_indexed_canonical(interned, items)
             }
             TagKind::Repetition => {
                 let interned = match self.tag_repetition_idx {
@@ -5500,7 +5506,8 @@ impl<'a> PortableParser<'a> {
                         i
                     }
                 };
-                self.arena.store_tagged_array_indexed(interned, items)
+                self.arena
+                    .store_tagged_array_indexed_canonical(interned, items)
             }
             TagKind::Maybe => {
                 let interned = match self.tag_maybe_idx {
@@ -5511,7 +5518,8 @@ impl<'a> PortableParser<'a> {
                         i
                     }
                 };
-                self.arena.store_tagged_array_indexed(interned, items)
+                self.arena
+                    .store_tagged_array_indexed_canonical(interned, items)
             }
         }
     }

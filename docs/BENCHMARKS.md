@@ -849,6 +849,38 @@ These rounds landed on the 1.8.19/1.8.20 line without a section above; the files
 - [2026-12-29-mask-class-leaf.md](../benchmarks/sota/results/2026-12-29-mask-class-leaf.md) — the constrained-decoding mask step's merged class-leaf Alternative and class-leaf repetition bulk scan (rs#1079).
 - [2026-12-30-mask-advance-contract.md](../benchmarks/sota/results/2026-12-30-mask-advance-contract.md) — the incremental mask step (token delta, flat advance) and the PyO3 cell diet (rs#1168).
 
+## Arena memory — the EXPRESS schema and the SRL corpus (2026-12-30)
+
+The arena memory round (rs#1170) lands every box without a per-frame
+rollback (which re-parsed dropped memo entries, +23% VM steps):
+
+| 21 KB `syntax.exp` (21,028 B) | base (a497085) | after | target |
+|---|---:|---:|---:|
+| VM normalized arena | 1,892,480 B (90.0x) | **406,625 B (19.3x)** | <=45x |
+| VM raw arena | 951,512 B (45.2x) | **615,785 B (29.3x)** | <=30x |
+| walker raw / normalized | 1,219,568 / 2,523,200 B | **694,153 / 402,465 B** | — |
+
+| 136-file SRL corpus (9,131,341 B) | base | after | target |
+|---|---:|---:|---:|
+| raw arena sum | 474,362,496 B (51.9x) | **297,786,409 B (32.6x)** | <=40x |
+| normalized arena sum | 550,766,656 B (60.3x) | **46,695,101 B (5.1x)** | <=35x |
+
+The packed key+value 8-byte hash pool, the arena-shared canonical empty
+arrays and empty hashes, the key-intern fix (9,538 -> 371 strings in the
+walker), the direct `InputRef` spans, and an array-only in-place
+bitset compaction at the VM parse end and the normalize boundary do
+the work. Content parity is 136/136 (raw and normalized, walker and
+VM); `cargo test -p parsanol --lib --release` is 855 passed (after the
+rebase onto `c51599f`). Timing verdict (interleaved A/B): on the 21 KB
+schema user CPU is equal or slightly faster (1.268 -> 1.232 s per 30
+rounds; normalize 9.07 -> 8.68 ms; raw min 17.32 -> 17.83 ms, the
+compaction), while the 136-file corpus has a **real parse-time
+regression** — thread-CPU total 6.07 -> 6.30 s (+3.7%; process user
+CPU +4.7%) from the ~0.13–0.20 s compaction traversal. The memory and
+parity boxes are met; the corpus no-regression clause is not, and that
+traversal is the next lever. Receipt:
+[the arena-memory receipt](../benchmarks/sota/results/2026-12-30-arena-memory-1170.md).
+
 ## Reproducing
 
 See [`benchmarks/sota/README.md`](../benchmarks/sota/README.md) — one
