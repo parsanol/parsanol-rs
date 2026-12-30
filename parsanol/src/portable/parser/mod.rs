@@ -1452,8 +1452,55 @@ impl<'a> PortableParser<'a> {
             self.perf = PerfCounters::default();
         }
 
-        // One probe box per session: rewritten in place, never freed
-        // between steps.
+        self.begin_probe_state(
+            boundary,
+            collect_frontier,
+            skip_eof_dependent,
+            retain_definitive_failures,
+        );
+    }
+
+    /// Start one machine-path session step (rs#1168): the certified
+    /// combinator class (`machine_eligible`) only runs
+    /// `parse_mask_frontier` and probe-state-gated walker probes. With a
+    /// probe installed, those paths write only the probe state,
+    /// `max_end_pos`, the memo cache and the arena (and rebuild the
+    /// failure-label scratch buffer); every diagnostic store, capture,
+    /// state slot, token table and watch surface the full reset restores
+    /// is gated off (`probe.is_some()` early returns, `value_free`, or
+    /// an atom kind the certified class excludes). The step therefore
+    /// pays a handful of stores instead of the ~90-field reset.
+    pub(crate) fn begin_machine_step(
+        &mut self,
+        boundary: usize,
+        collect_frontier: bool,
+        skip_eof_dependent: bool,
+        retain_definitive_failures: bool,
+    ) {
+        self.track_max_end = true;
+        self.defer_labels = false;
+        self.max_end_pos = 0;
+        self.dbg_depth = 0;
+        self.call_depth_limit_hit = false;
+        self.label_buf.clear();
+        self.begin_probe_state(
+            boundary,
+            collect_frontier,
+            skip_eof_dependent,
+            retain_definitive_failures,
+        );
+    }
+
+    /// Install a fresh probe state in the session's persistent probe box:
+    /// rewritten in place, never freed between steps (rs#1168).
+    #[inline]
+    fn begin_probe_state(
+        &mut self,
+        boundary: usize,
+        collect_frontier: bool,
+        skip_eof_dependent: bool,
+        retain_definitive_failures: bool,
+    ) {
         match &mut self.probe {
             Some(probe) => **probe = ProbeState::new(boundary, collect_frontier),
             slot @ None => *slot = Some(Box::new(ProbeState::new(boundary, collect_frontier))),
@@ -1484,7 +1531,8 @@ impl<'a> PortableParser<'a> {
         self.arena
     }
 
-    /// The step's probe state (installed by `begin_session_step`).
+    /// The step's probe state (installed by `begin_session_step` /
+    /// `begin_machine_step`).
     #[inline]
     pub(crate) fn session_probe(&self) -> &ProbeState {
         self.probe

@@ -1411,6 +1411,36 @@ impl SessionOracle {
         self.parser.session_cache_mut()
     }
 
+    /// Reset the persistent parser for one step (rs#1168). A
+    /// `machine_eligible` session only ever runs the frontier machine
+    /// and probe-state-gated walker probes over the certified combinator
+    /// class, whose per-step writes stay inside the machine reset's
+    /// small field set; every other session takes the full reset.
+    #[inline]
+    fn begin_step(
+        &mut self,
+        boundary: usize,
+        collect_frontier: bool,
+        skip_eof_dependent: bool,
+        retain_definitive_failures: bool,
+    ) {
+        if self.machine_eligible {
+            self.parser.begin_machine_step(
+                boundary,
+                collect_frontier,
+                skip_eof_dependent,
+                retain_definitive_failures,
+            );
+        } else {
+            self.parser.begin_session_step(
+                boundary,
+                collect_frontier,
+                skip_eof_dependent,
+                retain_definitive_failures,
+            );
+        }
+    }
+
     /// The memoized partial resume's retention: keep every live success
     /// strictly below `boundary` — terminals AND pool-backed structural
     /// entries (the arena stays alive, so their indices remain valid) —
@@ -1527,8 +1557,16 @@ impl SessionOracle {
         // Reset the persistent parser's per-parse state and install the
         // step's probe state (skip_eof_dependent, as the memoized partial
         // resume's prefix parse requires).
-        self.parser
-            .begin_session_step(usize::MAX, false, true, false);
+        // Direct field borrows (not `begin_step`): `text` borrows
+        // `self.scratch` across this point, so the whole-`self` helper
+        // would conflict.
+        if self.machine_eligible {
+            self.parser
+                .begin_machine_step(usize::MAX, false, true, false);
+        } else {
+            self.parser
+                .begin_session_step(usize::MAX, false, true, false);
+        }
         if !self.state_ok {
             self.last_text.clear();
             self.last_text.push_str(text);
@@ -1570,8 +1608,7 @@ impl SessionOracle {
         if !self.resume_structural {
             self.parser.session_arena().reset();
         }
-        self.parser
-            .begin_session_step(boundary, false, false, false);
+        self.begin_step(boundary, false, false, false);
         if !self.state_ok {
             self.rollback_probe_tail(base_mark, boundary, root_atom);
             if self.resume_structural {
@@ -1917,7 +1954,7 @@ impl SessionOracle {
         // it is not cached), and a pure-combinator grammar keeps a
         // failure whose derivation never consulted the input end — the
         // bytes before the end decide it (rs#972, rs#988).
-        self.parser.begin_session_step(
+        self.begin_step(
             boundary,
             true,
             self.resume_structural,
@@ -1951,8 +1988,7 @@ impl SessionOracle {
             self.frontier.clear();
             // The per-step construction's failed state install: a fresh
             // probe state at (boundary, false) rides to the next step.
-            self.parser
-                .begin_session_step(boundary, false, false, false);
+            self.begin_step(boundary, false, false, false);
             (false, true)
         };
         // Copy out the prefix parse's probe observations (the probe box
