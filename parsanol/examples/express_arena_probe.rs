@@ -161,7 +161,7 @@ fn main() {
             wa.set_input(source.clone());
             let t0 = Instant::now();
             let mut parser = PortableParser::new(&grammar, &source, &mut wa);
-            let mut raw = parser.parse().expect("walker parse");
+            let raw = parser.parse().expect("walker parse");
             let walk_t = t0.elapsed().as_secs_f64();
             report(
                 &format!("r{round} walker raw  ({walk_t:.4}s)"),
@@ -170,7 +170,7 @@ fn main() {
                 n,
             );
             let t1 = Instant::now();
-            let mut norm = to_parslet_compatible_compact(&raw, &mut wa, &source);
+            let norm = to_parslet_compatible_compact(&raw, &mut wa, &source);
             let norm_t = t1.elapsed().as_secs_f64();
             report(
                 &format!("r{round} walker norm ({norm_t:.4}s)"),
@@ -178,13 +178,12 @@ fn main() {
                 &norm,
                 n,
             );
-            let _ = &mut norm;
         }
 
         let mut va = AstArena::for_input(n);
         va.set_input(source.clone());
         let t1 = Instant::now();
-        let mut res = parse_with_vm(&program, &source, &mut va).expect("vm parse");
+        let res = parse_with_vm(&program, &source, &mut va).expect("vm parse");
         let vm_t = t1.elapsed().as_secs_f64();
         report(
             &format!("r{round} vm raw       ({vm_t:.4}s)"),
@@ -193,7 +192,7 @@ fn main() {
             n,
         );
         let t2 = Instant::now();
-        let mut norm = to_parslet_compatible_compact(&res.value, &mut va, &source);
+        let norm = to_parslet_compatible_compact(&res.value, &mut va, &source);
         let norm_t = t2.elapsed().as_secs_f64();
         report(
             &format!("r{round} vm norm      ({norm_t:.4}s)"),
@@ -201,6 +200,5 @@ fn main() {
             &norm,
             n,
         );
-        let _ = &mut norm;
     }
 }
