@@ -219,6 +219,40 @@ long long parsanol_c_parse_len(unsigned long long handle, const char *input,
                                size_t input_len, long long *out,
                                long long out_len);
 
+/* -------------------------------------------------------------------------
+ * Edit-aware bytecode-VM parse sessions (parsanol-ruby#809, rs#1155): the
+ * session carries the VM's rule-call memo and arena across edits. The
+ * grammar must compile to a static VM program that makes no host
+ * callbacks; otherwise parsanol_c_vm_session_new returns 0 with the
+ * last error "grammar has no static VM program". A compiled program
+ * outside the reusable class (lookbehind, LR-table runs) still opens a
+ * session whose edits cold-parse (stats cell 9 `reusable` is 0).
+ * ------------------------------------------------------------------------- */
+
+/* 0 on failure with the last error set. */
+unsigned long long parsanol_c_vm_session_new(const char *grammar_json);
+
+/* edit_offset < 0: cold parse (first call); otherwise the edit
+ * (offset, old_length, new_length) since the previous call. Same return
+ * contract as parsanol_c_parse_len; a `-needed` retry copies the held
+ * batch out without re-parsing or re-applying the edit. */
+long long parsanol_c_vm_session_parse(unsigned long long handle,
+                                      const char *input, size_t input_len,
+                                      long long edit_offset,
+                                      long long old_length,
+                                      long long new_length, long long *out,
+                                      size_t out_cap);
+
+/* 1 when a handle was removed, 0 otherwise. */
+int parsanol_c_vm_session_release(unsigned long long handle);
+
+/* Counters of the most recent parse: [hits, misses, stores, entries,
+ * kept_prefix, shifted_suffix, dropped, cold, compacted, reusable,
+ * memo_len, input_len, compactions, last_derive_us].
+ * Returns 14, 0 for an unknown handle, or -14 when out_cap < 14. */
+long long parsanol_c_vm_session_stats(unsigned long long handle,
+                                      long long *out, size_t out_cap);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

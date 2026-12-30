@@ -20,6 +20,7 @@ use super::parser::{
     parse_handle_prefix, parse_handle_reference, parse_handle_with_compatibility,
     parse_with_builder, parse_with_stats, register_grammar, release_grammar, set_cache_version,
 };
+use super::session::{vm_session_new, vm_session_parse, vm_session_release, vm_session_stats};
 use crate::portable::dynamic::{
     clear_dynamic_callbacks, dynamic_callback_count, get_dynamic_callback_description,
     has_dynamic_callback,
@@ -127,6 +128,13 @@ pub fn init(ruby: &Ruby) -> Result<(), Error> {
         .define_module_function("_incremental_release", function!(incremental_release, 1))?;
     native_module.define_module_function("_incremental_parse", function!(incremental_parse, 5))?;
     native_module.define_module_function("_incremental_stats", function!(incremental_stats, 1))?;
+    // Edit-aware bytecode-VM sessions (parsanol-ruby#809): the parse
+    // carries the VM's rule-call memo and arena across edits.
+    native_module.define_module_function("_vm_session_new", function!(vm_session_new, 1))?;
+    native_module.define_module_function("_vm_session_parse", function!(vm_session_parse, 5))?;
+    native_module
+        .define_module_function("_vm_session_release", function!(vm_session_release, 1))?;
+    native_module.define_module_function("_vm_session_stats", function!(vm_session_stats, 1))?;
     native_module.define_module_function("_parse_handle", function!(parse_handle, 2))?;
     native_module.define_module_function(
         "_parse_handle_with_compatibility",

@@ -180,6 +180,28 @@ impl VmSession {
         self.compactions
     }
 
+    /// Whether the session's program supports cross-edit memo reuse
+    /// (no lookbehind / word-boundary / behind moves, no LR-table run,
+    /// no host callbacks). A non-reusable program still parses through
+    /// the session, but `parse_with_edit` falls back to a cold parse.
+    pub fn is_reusable(&self) -> bool {
+        self.reusable
+    }
+
+    /// Whether the program can call back into the host while parsing
+    /// (`InvokeDynamic` / `Custom` instructions). A host that releases
+    /// its scheduling lock around the derivation (the Ruby GVL) may do
+    /// so only when this is false.
+    pub fn invokes_host(&self) -> bool {
+        self.program.has_invoke_dynamic()
+            || self.program.instructions().iter().any(|i| {
+                matches!(
+                    i,
+                    Instruction::Custom { .. } | Instruction::InvokeDynamic { .. }
+                )
+            })
+    }
+
     /// Parse `input` from scratch (cold parse), keeping the memo and
     /// arena for later edits.
     pub fn parse(&mut self, input: &str) -> Result<ParseResult, ParseError> {

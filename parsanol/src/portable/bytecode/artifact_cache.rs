@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 use super::compiler;
+use super::instruction::Instruction;
 use super::program::Program;
 use crate::portable::Grammar;
 
@@ -73,15 +74,43 @@ fn artifact_path(key: u64) -> Option<PathBuf> {
     cache_dir().map(|dir| dir.join(format!("{key:016x}.parsanol-program")))
 }
 
+/// Whether `program` round-trips through `to_artifact`/`from_artifact`.
+///
+/// The artifact format serializes strings, char sets, dispatch tables,
+/// regexes, keys, labels, instructions, the entry point and the rule
+/// addresses — not the side tables that `DfaRun`, `LrRun`, `ScanClass`,
+/// `ScanUntil` and `StringSpan` index into (DFA/LR tables, char
+/// ranges, neg-scan specs, string-span specs). A decoded copy of such
+/// a program would fail at execution ("Invalid DFA table index: 0"),
+/// so `load` treats it as a cache miss (the caller compiles the full
+/// program) and `store` does not persist it.
+fn artifact_cacheable(program: &Program) -> bool {
+    program.instructions().iter().all(|instruction| {
+        !matches!(
+            instruction,
+            Instruction::DfaRun { .. }
+                | Instruction::LrRun { .. }
+                | Instruction::ScanClass { .. }
+                | Instruction::ScanUntil { .. }
+                | Instruction::StringSpan { .. }
+        )
+    })
+}
+
 /// Load a cached program for `key`, verifying integrity. Any miss —
-/// absent, unreadable, corrupt, or from an incompatible format — is a
-/// cache miss: the caller compiles fresh. Cache failures never fail
-/// the parse.
+/// absent, unreadable, corrupt, from an incompatible format, or a
+/// program the artifact format cannot carry — is a cache miss: the
+/// caller compiles fresh. Cache failures never fail the parse.
 pub fn load(key: u64) -> Option<Program> {
     let path = artifact_path(key)?;
     let bytes = fs::read(path).ok()?;
     let (program, hash) = Program::from_artifact(&bytes)?;
-    (hash == key).then_some(program)
+    // The cacheable gate also rejects artifacts written before it
+    // existed: their side tables were dropped on the way out.
+    if hash != key || !artifact_cacheable(&program) {
+        return None;
+    }
+    Some(program)
 }
 
 /// Compile `grammar` and persist the artifact. Compile happens even
@@ -89,25 +118,40 @@ pub fn load(key: u64) -> Option<Program> {
 /// a program.
 pub fn compile_and_store(key: u64, grammar: &Grammar) -> Option<Program> {
     let program = compiler::compile(grammar.clone()).ok()?;
-    if let Some(path) = artifact_path(key) {
-        let _ = store_at(&path, &program, key);
+    if artifact_cacheable(&program) {
+        if let Some(path) = artifact_path(key) {
+            let _ = store_at(&path, &program, key);
+        }
     }
     Some(program)
 }
 
 /// Persist a program compiled by the caller (the FFI compiles on a
-/// dedicated big-stack thread). Storage failure is ignored.
+/// dedicated big-stack thread). Storage failure is ignored; a program
+/// the artifact format cannot round-trip is not stored.
 pub fn store(key: u64, program: &Program) {
+    if !artifact_cacheable(program) {
+        return;
+    }
     if let Some(path) = artifact_path(key) {
         let _ = store_at(&path, program, key);
     }
 }
 
+/// Unique temp names: two threads compiling the same grammar in one
+/// process share the pid, and a concurrent store must not truncate the
+/// file the other thread is about to rename into place.
+static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn store_at(path: &Path, program: &Program, key: u64) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let tmp = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     fs::write(&tmp, program.to_artifact(key))?;
     fs::rename(&tmp, path)
 }
@@ -168,6 +212,48 @@ mod tests {
         if let Some((_, key)) = Program::from_artifact(&flipped) {
             assert_ne!(key, 1);
         }
+    }
+
+    #[test]
+    fn non_cacheable_program_is_never_stored_or_loaded() {
+        // The rule-based key/value wire lowers its item loop to DfaRun /
+        // ScanClass instructions whose side tables the artifact format
+        // does not serialize: the cache must neither persist nor serve
+        // such a program (a served copy fails at execution with
+        // "Invalid DFA table index: 0").
+        let grammar = Grammar::from_json(
+            r#"{"atoms":[{"Entity":{"atom":11}},{"Entity":{"atom":10}},{"Entity":{"atom":4}},{"Re":{"pattern":"[a-z][a-z0-9]*"}},{"Repetition":{"atom":3,"min":1,"max":null,"tag":"Repetition"}},{"Str":{"pattern":"="}},{"Entity":{"atom":8}},{"Re":{"pattern":"[0-9]"}},{"Repetition":{"atom":7,"min":1,"max":null,"tag":"Repetition"}},{"Str":{"pattern":"\n"}},{"Sequence":{"atoms":[2,5,6,9]}},{"Repetition":{"atom":1,"min":0,"max":null,"tag":"Repetition"}}],"root":0}"#,
+        )
+        .expect("grammar wire");
+        let program = compiler::compile(grammar).expect("compile");
+        assert!(
+            !artifact_cacheable(&program),
+            "the KV grammar must not be artifact-cacheable"
+        );
+
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch_dir("non-cacheable");
+        std::env::set_var(ENV_DIR, &dir);
+        let key = grammar_key("{\"root\":1}");
+        let path = artifact_path(key).expect("dir");
+
+        // `store` refuses to persist it.
+        store(key, &program);
+        assert!(
+            !path.exists(),
+            "store must not write a non-cacheable artifact"
+        );
+
+        // An artifact written before the gate (store_at directly) is a
+        // cache miss on load: the caller recompiles the full program.
+        store_at(&path, &program, key).expect("force store");
+        assert!(
+            load(key).is_none(),
+            "a non-cacheable artifact must be a cache miss"
+        );
+
+        std::env::remove_var(ENV_DIR);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // The env-mutating tests share one lock: process env is global,

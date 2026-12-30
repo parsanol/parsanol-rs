@@ -143,7 +143,7 @@ fn cached_program(hash: u64, grammar: &Grammar) -> Option<Arc<Program>> {
 /// (the EXPRESS grammar is ~2,273 atoms) can exceed the Ruby thread's
 /// stack guard mid-call. Compiling on a dedicated thread with a large
 /// stack keeps registration safe; the program itself is plain data.
-fn compile_program_on_big_stack(grammar: &Grammar) -> Option<Program> {
+pub(super) fn compile_program_on_big_stack(grammar: &Grammar) -> Option<Program> {
     let grammar = grammar.clone();
     match std::thread::Builder::new()
         .stack_size(256 * 1024 * 1024)
@@ -254,7 +254,7 @@ fn hash_string(s: &str) -> u64 {
 
 /// Deserialize grammar from JSON, applying optimizations.
 /// The grammar is cached by hash after optimization.
-fn load_grammar(grammar_json: &str) -> Result<Grammar, serde_json::Error> {
+pub(super) fn load_grammar(grammar_json: &str) -> Result<Grammar, serde_json::Error> {
     Grammar::from_json(grammar_json)
 }
 
@@ -692,7 +692,7 @@ enum DerivationError {
 /// so other threads and Ractors parse in parallel (ruby#773). `work` must
 /// not call any Ruby API. A panic is caught at the C boundary and resumed
 /// here on the GVL-holding thread.
-fn without_gvl<F, T>(work: F) -> T
+pub(super) fn without_gvl<F, T>(work: F) -> T
 where
     F: FnOnce() -> T,
 {
