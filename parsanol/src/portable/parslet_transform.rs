@@ -80,7 +80,9 @@
 
 use std::collections::HashMap;
 
-use super::arena::AstArena;
+use ahash::AHashMap;
+
+use super::arena::{AstArena, PoolRemap};
 use super::ast::AstNode;
 
 /// Transform a raw AST to Parslet-compatible format
@@ -108,7 +110,252 @@ use super::ast::AstNode;
 /// // transformed: {:name => "test"} instead of ["SCHEMA ", {:name => "test"}, ";"]
 /// ```
 pub fn to_parslet_compatible(node: &AstNode, arena: &mut AstArena, input: &str) -> AstNode {
-    to_parslet_compatible_in(node, arena, input, false)
+    to_parslet_compatible_in(node, arena, input, false, None)
+}
+
+/// Counters of the most recent [`NormalizeCache::normalize`] call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NormalizeStats {
+    /// Raw container nodes answered from the cache (the whole subtree
+    /// skipped in one lookup).
+    pub hits: u64,
+    /// Raw container nodes normalized fresh.
+    pub misses: u64,
+    /// Cache entries after the call.
+    pub entries: usize,
+}
+
+/// The identity of a raw arena container node in the normalization
+/// cache: its pool kind, start index and length, plus the `named`
+/// transform context (the one flag the transform threads through).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct NormalizeKey {
+    pool_index: u32,
+    length: u32,
+    /// bit 0: hash container; bit 1: named context.
+    flags: u8,
+}
+
+impl NormalizeKey {
+    fn for_node(node: &AstNode, named: bool) -> Option<Self> {
+        let (pool_index, length, is_hash) = match node {
+            AstNode::Array { pool_index, length } => (*pool_index, *length, false),
+            AstNode::Hash { pool_index, length } => (*pool_index, *length, true),
+            _ => return None,
+        };
+        // Empty containers occupy no pool slots, so their pool index is
+        // not an identity; they normalize trivially anyway.
+        if length == 0 {
+            return None;
+        }
+        Some(Self {
+            pool_index,
+            length,
+            flags: u8::from(is_hash) | (u8::from(named) << 1),
+        })
+    }
+
+    fn remap(self, remap: &PoolRemap) -> Option<Self> {
+        let map = if self.flags & 1 != 0 {
+            &remap.hash
+        } else {
+            &remap.array
+        };
+        let new = *map.get(self.pool_index as usize)?;
+        if new == u32::MAX {
+            return None;
+        }
+        Some(Self {
+            pool_index: new,
+            ..self
+        })
+    }
+}
+
+/// A normalized-subtree cache keyed by the raw arena container's
+/// identity (`pool_index`, `length`, container kind, `named` flag) —
+/// parsanol-rs#1169.
+///
+/// [`NormalizeCache::normalize`] produces the same tree as
+/// [`to_parslet_compatible`], but answers every raw container whose
+/// subtree is unchanged since the previous call in one lookup. Over a
+/// [`crate::VmSession`] an edit keeps the untouched regions' raw arena
+/// identities (the rule-call memo carries them verbatim or re-keys them
+/// in place), so only the edited region and the containers on its path
+/// to the root re-normalize.
+///
+/// Soundness:
+/// - Cached normalized nodes live in the same arena and are shared
+///   between successive normalized roots; treat them as immutable.
+/// - Pooled `InputRef` leaves of cached subtrees move through
+///   [`AstArena::shift_input_refs`] like any other arena leaf.
+/// - The cache clears itself when the arena identity (`AstArena::id`)
+///   or its rollback generation (`AstArena::generation`) changes, or
+///   when the caller's input is not the arena's stored input.
+/// - Across [`AstArena::compact`], call [`NormalizeCache::remap`] with
+///   the returned [`PoolRemap`]; entries whose raw key or normalized
+///   output did not survive are dropped.
+#[derive(Debug, Default)]
+pub struct NormalizeCache {
+    arena_id: Option<usize>,
+    generation: u32,
+    /// Pool lengths after the last normalize call (a smaller pool means
+    /// an arena reset truncated the slots the cache keys point at);
+    /// `None` after a remap, whose new lengths the cache does not see.
+    pool_lens: Option<(usize, usize)>,
+    entries: AHashMap<NormalizeKey, AstNode>,
+    stats: NormalizeStats,
+}
+
+impl NormalizeCache {
+    /// An empty cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of cached raw-container identities.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the cache holds no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Counters of the most recent [`Self::normalize`] call.
+    pub fn stats(&self) -> NormalizeStats {
+        self.stats
+    }
+
+    /// Drop every cached subtree.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.stats = NormalizeStats::default();
+    }
+
+    /// Normalize `node` to Parslet-compatible shape in `arena`,
+    /// reusing cached normalized subtrees keyed by raw arena node
+    /// identity. Semantically identical to [`to_parslet_compatible`]
+    /// when the arena and input are unchanged; the returned tree may
+    /// share normalized subtrees with earlier results.
+    pub fn normalize(&mut self, node: &AstNode, arena: &mut AstArena, input: &str) -> AstNode {
+        let arena_id = arena.id();
+        let generation = arena.generation();
+        let lens = arena.pool_lens();
+        if self.arena_id != Some(arena_id)
+            || self.generation != generation
+            || self.pool_lens.is_some_and(|prev| lens.0 < prev.0 || lens.1 < prev.1)
+        {
+            self.entries.clear();
+            self.arena_id = Some(arena_id);
+            self.generation = generation;
+        }
+        // Offsets and slices in a cached normalized node were resolved
+        // against the stored input; a caller passing an input that
+        // differs from the arena's stored one cannot reuse them. (An
+        // arena with no stored input trusts the caller to pass the
+        // same input consistently.)
+        if !self.entries.is_empty() {
+            let stored = arena.get_input();
+            if !stored.is_empty() && stored != input {
+                self.entries.clear();
+            }
+        }
+        self.stats = NormalizeStats::default();
+        let out = to_parslet_compatible_in(node, arena, input, false, Some(self));
+        self.stats.entries = self.entries.len();
+        self.pool_lens = Some(arena.pool_lens());
+        out
+    }
+
+    /// Remap the cache across an [`AstArena::compact`]: keys and
+    /// normalized outputs move with the pools; entries whose raw node
+    /// or normalized output was dropped are removed.
+    pub fn remap(&mut self, remap: &PoolRemap) {
+        let mut entries = AHashMap::with_capacity(self.entries.len());
+        for (key, value) in self.entries.drain() {
+            let Some(key) = key.remap(remap) else {
+                continue;
+            };
+            let Some(value) = remap_normalized_value(value, remap) else {
+                continue;
+            };
+            entries.insert(key, value);
+        }
+        self.entries = entries;
+        self.stats.entries = self.entries.len();
+        self.pool_lens = None;
+    }
+
+    fn lookup(&mut self, node: &AstNode, named: bool) -> Option<AstNode> {
+        let key = NormalizeKey::for_node(node, named)?;
+        match self.entries.get(&key) {
+            Some(hit) => {
+                self.stats.hits += 1;
+                Some(hit.clone())
+            }
+            None => {
+                self.stats.misses += 1;
+                None
+            }
+        }
+    }
+
+    fn store(&mut self, node: &AstNode, named: bool, out: &AstNode) {
+        let Some(key) = NormalizeKey::for_node(node, named) else {
+            return;
+        };
+        // An inline `InputRef` result is not a pooled leaf, so the
+        // arena's span shift would not move its offset on a later edit.
+        // Skip caching it: such results are tiny to recompute.
+        if matches!(out, AstNode::InputRef { .. }) {
+            return;
+        }
+        self.entries.insert(key, out.clone());
+    }
+}
+
+/// Remap a cached normalized output across a pool compaction.
+/// Zero-length containers reference no slots and keep a canonical
+/// empty handle; a non-empty handle whose first slot did not survive
+/// drops the entry.
+fn remap_normalized_value(value: AstNode, remap: &PoolRemap) -> Option<AstNode> {
+    match value {
+        AstNode::Array { pool_index, length } => {
+            if length == 0 {
+                return Some(AstNode::Array {
+                    pool_index: 0,
+                    length: 0,
+                });
+            }
+            let new = *remap.array.get(pool_index as usize)?;
+            if new == u32::MAX {
+                return None;
+            }
+            Some(AstNode::Array {
+                pool_index: new,
+                length,
+            })
+        }
+        AstNode::Hash { pool_index, length } => {
+            if length == 0 {
+                return Some(AstNode::Hash {
+                    pool_index: 0,
+                    length: 0,
+                });
+            }
+            let new = *remap.hash.get(pool_index as usize)?;
+            if new == u32::MAX {
+                return None;
+            }
+            Some(AstNode::Hash {
+                pool_index: new,
+                length,
+            })
+        }
+        other => Some(other),
+    }
 }
 
 /// [`to_parslet_compatible`] with ruby's `named` flag (rs#574): TRUE
@@ -117,76 +364,121 @@ pub fn to_parslet_compatible(node: &AstNode, arena: &mut AstArena, input: &str) 
 /// thread of `CanFlatten#flatten`. Drives the zero-match repetition
 /// law: ruby's flatten_repetition returns [] under a Named wrapper and
 /// the plain empty string (the zero-join) elsewhere.
+///
+/// `cache` (parsanol-rs#1169) answers unchanged raw containers in one
+/// lookup; `None` is the plain non-incremental transform.
 fn to_parslet_compatible_in(
     node: &AstNode,
     arena: &mut AstArena,
     input: &str,
     named: bool,
+    mut cache: Option<&mut NormalizeCache>,
 ) -> AstNode {
-    match node {
+    if let Some(hit) = cache.as_deref_mut().and_then(|c| c.lookup(node, named)) {
+        return hit;
+    }
+    let out = match node {
         AstNode::Array { pool_index, length } => {
-            let items = arena.get_array(*pool_index as usize, *length as usize);
-
-            // Only the FIRST element can be a tag (":sequence",
-            // ":repetition", ":maybe"). Stripping ':'-prefixed strings
-            // anywhere else would eat literal colons from the input,
-            // which the Ruby transformer never does.
-            let (tag_kind, content): (Option<String>, Vec<AstNode>) = match items.split_first() {
-                Some((first, rest)) if is_tag_node(first, arena) => {
-                    (Some(tag_text(first, arena)), rest.to_vec())
-                }
-                _ => (None, items.clone()),
-            };
-
-            match tag_kind.as_deref() {
-                // A maybe flattens to its single value, never to an array.
-                Some(":maybe") => {
-                    if content.is_empty() {
-                        return arena.intern_string("");
-                    }
-                    return to_parslet_compatible_in(&content[0], arena, input, false);
-                }
-                // Repetitions keep their items (joined only when every
-                // item is a string); they never merge named captures.
-                // The EMPTY repetition is ruby's zero-match marker:
-                // [] under a Named wrapper, "" (the zero-join) elsewhere.
-                Some(":repetition") => {
-                    if content.is_empty() {
-                        if named {
-                            return store_array_node(&[], arena);
-                        }
-                        return arena.intern_string("");
-                    }
-                    let transformed_items: Vec<AstNode> = content
-                        .iter()
-                        .map(|item| to_parslet_compatible_in(item, arena, input, false))
-                        .collect();
-                    return flatten_repetition(&transformed_items, arena, input);
-                }
-                // An empty :sequence matched no content and flattens to
-                // "" (Ruby semantics; e.g. a labeled sequence of optional
-                // clauses with none present).
-                Some(tag) if tag != ":repetition" && tag != ":maybe" && content.is_empty() => {
-                    return arena.intern_string("");
-                }
-                Some(_) | None => {}
-            }
-
-            let transformed_items: Vec<AstNode> = content
-                .iter()
-                .map(|item| to_parslet_compatible_in(item, arena, input, false))
-                .collect();
-            flatten_sequence(&transformed_items, arena, input)
+            transform_array(*pool_index, *length, arena, input, named, &mut cache)
         }
         AstNode::Hash { pool_index, length } => {
-            let pairs = arena.get_hash_items(*pool_index as usize, *length as usize);
-            if pairs.len() == 1 {
-                transform_single_key_hash(&pairs[0], arena, input)
-            } else {
-                transform_multi_key_hash(&pairs, arena, input)
-            }
+            transform_hash(*pool_index, *length, arena, input, &mut cache)
         }
         other => other.clone(),
+    };
+    if let Some(c) = cache.as_deref_mut() {
+        c.store(node, named, &out);
+    }
+    out
+}
+
+/// The [`AstNode::Array`] arm of the transform: tag stripping,
+/// `:maybe` / `:repetition` handling, and the sequence/repetition
+/// flattening over the transformed items.
+fn transform_array(
+    pool_index: u32,
+    length: u32,
+    arena: &mut AstArena,
+    input: &str,
+    named: bool,
+    cache: &mut Option<&mut NormalizeCache>,
+) -> AstNode {
+    let items = arena.get_array(pool_index as usize, length as usize);
+
+    // Only the FIRST element can be a tag (":sequence",
+    // ":repetition", ":maybe"). Stripping ':'-prefixed strings
+    // anywhere else would eat literal colons from the input,
+    // which the Ruby transformer never does.
+    let (tag_kind, content): (Option<String>, Vec<AstNode>) = match items.split_first() {
+        Some((first, rest)) if is_tag_node(first, arena) => {
+            (Some(tag_text(first, arena)), rest.to_vec())
+        }
+        _ => (None, items.clone()),
+    };
+
+    match tag_kind.as_deref() {
+        // A maybe flattens to its single value, never to an array.
+        Some(":maybe") => {
+            if content.is_empty() {
+                return arena.intern_string("");
+            }
+            return to_parslet_compatible_in(&content[0], arena, input, false, cache.as_deref_mut());
+        }
+        // Repetitions keep their items (joined only when every
+        // item is a string); they never merge named captures.
+        // The EMPTY repetition is ruby's zero-match marker:
+        // [] under a Named wrapper, "" (the zero-join) elsewhere.
+        Some(":repetition") => {
+            if content.is_empty() {
+                if named {
+                    return store_array_node(&[], arena);
+                }
+                return arena.intern_string("");
+            }
+            let transformed_items: Vec<AstNode> = content
+                .iter()
+                .map(|item| {
+                    to_parslet_compatible_in(
+                        item,
+                        arena,
+                        input,
+                        false,
+                        cache.as_deref_mut(),
+                    )
+                })
+                .collect();
+            return flatten_repetition(&transformed_items, arena, input);
+        }
+        // An empty :sequence matched no content and flattens to
+        // "" (Ruby semantics; e.g. a labeled sequence of optional
+        // clauses with none present).
+        Some(tag) if tag != ":repetition" && tag != ":maybe" && content.is_empty() => {
+            return arena.intern_string("");
+        }
+        Some(_) | None => {}
+    }
+
+    let transformed_items: Vec<AstNode> = content
+        .iter()
+        .map(|item| to_parslet_compatible_in(item, arena, input, false, cache.as_deref_mut()))
+        .collect();
+    flatten_sequence(&transformed_items, arena, input)
+}
+
+/// The [`AstNode::Hash`] arm of the transform: single-key capture
+/// wrappers (the common case) vs multi-key merges.
+fn transform_hash(
+    pool_index: u32,
+    length: u32,
+    arena: &mut AstArena,
+    input: &str,
+    cache: &mut Option<&mut NormalizeCache>,
+) -> AstNode {
+    let pairs = arena.get_hash_items(pool_index as usize, length as usize);
+    if pairs.len() == 1 {
+        transform_single_key_hash(&pairs[0], arena, input, cache)
+    } else {
+        transform_multi_key_hash(&pairs, arena, input, cache)
     }
 }
 
@@ -368,6 +660,7 @@ fn transform_single_key_hash(
     pair: &(String, AstNode),
     arena: &mut AstArena,
     input: &str,
+    cache: &mut Option<&mut NormalizeCache>,
 ) -> AstNode {
     let (key, value) = pair;
     let key_str = key.as_str();
@@ -376,7 +669,7 @@ fn transform_single_key_hash(
     }
     // The key's value is the Named capture's direct value (named=true,
     // rs#574's shallow flag).
-    let transformed = to_parslet_compatible_in(value, arena, input, true);
+    let transformed = to_parslet_compatible_in(value, arena, input, true, cache.as_deref_mut());
 
     let is_tagged_repetition = is_tagged_with(value, ":repetition", arena);
     let is_raw_array_repetition = array_items_of(value, arena)
@@ -454,6 +747,7 @@ fn transform_multi_key_hash(
     pairs: &[(String, AstNode)],
     arena: &mut AstArena,
     input: &str,
+    cache: &mut Option<&mut NormalizeCache>,
 ) -> AstNode {
     // Transform values first, then collect references
     let transformed_owned: Vec<(String, AstNode)> = pairs
@@ -464,7 +758,7 @@ fn transform_multi_key_hash(
             } else {
                 // Each key's value is a Named capture's direct value
                 // (named=true, rs#574's shallow flag).
-                to_parslet_compatible_in(v, arena, input, true)
+                to_parslet_compatible_in(v, arena, input, true, cache.as_deref_mut())
             };
             (k.clone(), value)
         })

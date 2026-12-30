@@ -220,7 +220,7 @@ pub use source_map::{SourceMapBuilder, SourceMapCollection, SourceMapped};
 // Parslet Transform
 // ============================================================================
 
-pub use parslet_transform::to_parslet_compatible;
+pub use parslet_transform::{to_parslet_compatible, NormalizeCache, NormalizeStats};
 
 // ============================================================================
 // Parallel Parsing

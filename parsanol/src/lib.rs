@@ -106,6 +106,8 @@ pub use portable::{
     AstArena,
     AstNode,
     Grammar,
+    NormalizeCache,
+    NormalizeStats,
     ParseDiagnostic,
     ParseError,
     PortableParser,
