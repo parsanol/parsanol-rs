@@ -195,7 +195,8 @@ fn main() {
     // the running text).
     let mid = source.len() / 2;
     let mid_line = source[..mid].rfind('\n').map(|i| i + 1).unwrap_or(mid);
-    let mut scenarios: Vec<(&str, Vec<(usize, usize, String)>)> = Vec::new();
+    type EditSpec = (usize, usize, String);
+    let mut scenarios: Vec<(&str, Vec<EditSpec>)> = Vec::new();
     scenarios.push((
         "insert comment at offset 0",
         vec![(0, 0, String::from("-- incremental note\n"))],

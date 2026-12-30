@@ -388,7 +388,7 @@ fn to_parslet_compatible_in(
         }
         other => other.clone(),
     };
-    if let Some(c) = cache.as_deref_mut() {
+    if let Some(c) = cache {
         c.store(node, named, &out);
     }
     out
