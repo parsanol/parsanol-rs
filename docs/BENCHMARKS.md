@@ -16,13 +16,16 @@ tree-sitter on doc0 (10.5 vs 13.5 µs) and 3.27× below on doc3 (30.5 vs
 99.7 µs)**, and loads its artifact in **3.2 ms CPU — 2.44× below
 tree-sitter's verification-free `require` (7.8 ms) while still verifying
 the checksum** — with a typed AST, not a flat CST, in five runtimes. The
-disclosed loss, with the same prominence: xgrammar's constrained-decoding
-mask stays **6.3× below parsanol at 32k (1.08 vs 6.83 µs) and 13.0×
-below at 128k (1.42 vs 18.46 µs)**, while against llguidance parsanol is
-**1.89× faster at 32k (6.83 vs 12.92 µs) and 1.73× faster at 128k
-(18.46 vs 31.88 µs)** — all same-host, same session. Every competitor
-row below cites that receipt; the dated history of each lane stays in
-its own receipt.
+disclosed loss, with the same prominence: with the compiled PyO3 binding
+(the published 1.8.36.0 wheel), xgrammar's constrained-decoding mask
+still edges parsanol's official cell on quiet legs — **32k 1.04 vs
+1.58 µs, 128k 1.29 vs 2.04 µs** (min of 5 legs; parsanol's engine core
+leads at 0.83/1.02 µs/token) — while against llguidance parsanol is
+**4.6× faster at 32k (1.62 vs 7.50 µs median) and 9.9× faster at 128k
+(2.08 vs 20.67 µs)**
+([the 2026-12-30 official-cell receipt](../benchmarks/sota/results/2026-12-30-mask-pyo3-official-cell.md)).
+Every competitor row below cites its receipt; the dated history of each
+lane stays in its own receipt.
 
 ## Methodology
 
@@ -596,6 +599,25 @@ the binding's per-call constant alone exceeds it, so the cell target
 needs the compiled Python binding (an owner requirements decision).
 Receipt:
 [the merged class-leaf receipt](../benchmarks/sota/results/2026-12-29-mask-class-leaf.md).
+
+## Constrained decoding — the PyO3 official cell (2026-12-30)
+
+The compiled PyO3 binding (parsanol-python#181, shipped as **parsanol
+1.8.36.0**, `cp39-abi3-*` wheels) put the official
+`constrained_decode_bench.py` cell inside the rs#1079 boxes on the
+published wheel (5 legs per vocab, median of 28 steps per leg):
+
+| vocab | parsanol 1.8.36.0 (PyO3) min / median | xgrammar 0.2.9 min / median | llguidance 1.9.1 min / median |
+|---|---:|---:|---:|
+| 32k | **1.58 / 1.62 µs** | 1.04 / 2.96 | 7.42 / 7.50 |
+| 128k | **2.04 / 2.08 µs** | 1.29 / 1.33 | 20.46 / 20.67 |
+
+32k **≤ 2 µs/token met**, 128k **≤ 3 µs/token met** (engine core
+0.83 / 1.02 µs/token). parsanol is 4.6× faster than llguidance at 32k
+and 9.9× at 128k; xgrammar stays ~1.5× ahead on the quiet legs — the
+remaining ~0.75 µs is binding/wire overhead plus the core floor,
+tracked in rs#1168. Receipt:
+[the PyO3 official-cell receipt](../benchmarks/sota/results/2026-12-30-mask-pyo3-official-cell.md).
 
 ## Ruby Thread and Ractor scaling — the GVL released around the native parse (2026-12-26)
 
