@@ -128,6 +128,29 @@ Receipts: [the same-host head-to-head (2026-12-27)](../benchmarks/sota/results/2
 the climb's history: [the pooled-writes receipt](../benchmarks/sota/results/2026-11-20-memo-pooled-writes.md),
 [the dispatch-depth receipt](../benchmarks/sota/results/2026-11-19-dispatch-depth.md).
 
+### Wasm tier — JSON corpus (2026-12-30, rs#1176)
+
+The same shared corpus through `parsanol-ts` `bench/wasm-headtohead.mjs`
+(interleaved A/B against web-tree-sitter 0.27.3 wasm; full-consumption
+proof per document; node v24.24.0, same M1 Max host, load 66–78):
+
+| engine (wasm) | µs/B (CPU p50) | vs parsanol wasm |
+|---|---:|---:|
+| **parsanol 1.8.38 + rs#1176 `PargRuntime.parseShape`** | **0.130** (min 0.125) | 1.0× |
+| web-tree-sitter 0.27.3 wasm (`parser.parse`) | 0.0736 (min 0.069) | 1.76× slower |
+| parsanol 1.8.36 before rs#1176 (2026-12-30 receipt, load 110–160) | 2.534 (min 2.460) | 19.5× slower |
+
+The wasm shape lane now takes the compiled front door/VM (the artifact
+lane's `with_analysis` constructor had kept the door off), and its shape
+renderer indexes line/column once per document instead of rescanning the
+prefix per slice leaf (the O(n²) term behind the 0.399→3.100 µs/B
+document-size growth; now flat 0.122–0.152 CPU min across 1.5 KB–281 KB).
+The residual gap over tree-sitter is shape materialization (a full value
+tree serialized to JSON and `JSON.parse`d, vs a lazy Tree handle): the
+engine-only binding is ~0.11–0.12 µs/B CPU min on doc0/doc3 and JS
+`JSON.parse` 10–23%.
+Receipt: [the wasm raw-parse receipt](../benchmarks/sota/results/2026-12-30-wasm-raw-parse.md).
+
 ## Error recovery — corrupted JSON (61 rows, 2026-12-03 protocol)
 
 | metric | parsanol 1.5.39 / 1.8.9 | tree-sitter 0.25 |
