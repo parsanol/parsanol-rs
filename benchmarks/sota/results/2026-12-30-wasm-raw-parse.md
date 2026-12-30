@@ -17,8 +17,9 @@ size.
   `50efd8ab1e4e38b0a743763dccbab5b555c41703917428f5b868eb88ad1cbd8e`
   (candidate recipe: rust 1.94.0 wasm32-unknown-unknown, wasm-bindgen
   0.2.130, `-zstack-size=8388608`). Before numbers are the 1.8.36
-  receipt (`ba4fc264`, wasm 4,205,541 B) on the same host, load
-  110–160; this session ran at load 77.6 starting, 74–77 after raw.
+  receipt (`parsanol-ts` `benchmarks/2026-12-30-wasm-receipts-vs-web-tree-sitter.md`,
+  wasm 4,205,541 B) on the same host, load 110–160; this session ran at
+  load 77.6 starting, 74–77 after raw.
 - Native session: the same host, scratch release bins (opt-level 3,
   codegen-units 16) built against `origin/main` `c51599f` (before) and
   the candidate commit `23d9900` (after), load ~72–91 recorded per run.
