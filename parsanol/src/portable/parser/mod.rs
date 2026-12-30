@@ -488,6 +488,16 @@ impl ClassLeaf {
 pub(crate) struct SessionTables {
     /// The shared string-shape memo (see `share_string_span_rules`).
     pub string_span_rules: StringShapeMemo,
+    /// The precomputed string-shape table (rs#1168 floor): the session
+    /// oracle derives `string_shape::detect` for every Named rule's body
+    /// once at open; a step reads the slot instead of locking the shared
+    /// memo. `None` on parsers built without a session table.
+    pub string_span_table: Option<StringSpanTable>,
+    /// The precomputed `Re` classification (rs#1168 floor): the session
+    /// oracle derives each `Re` atom's `CharacterPattern` / decoded
+    /// Unicode class once at open. `None` on parsers built without a
+    /// session table.
+    pub re_class: Option<ReClassTable>,
     /// The per-atom fixed-regex analyses (rs#988).
     pub probe_fixed: std::sync::Arc<crate::portable::probe_regex::FixedTable>,
     /// The per-atom Entity-alias resolution: `alias[atom]` is the atom a
@@ -524,6 +534,8 @@ impl SessionTables {
     pub(crate) fn from_analysis(analysis: &std::sync::Arc<ParserAnalysis>) -> Self {
         Self {
             string_span_rules: StringShapeMemo::default(),
+            string_span_table: None,
+            re_class: None,
             probe_fixed: std::sync::Arc::new(Vec::new()),
             probe_alias: std::sync::Arc::new(Vec::new()),
             probe_policy: std::sync::Arc::new(Vec::new()),
@@ -544,6 +556,7 @@ impl SessionTables {
     /// the session keeps only the shared empties (a materialized surface
     /// is dropped here, exactly where the per-step parser's drop used to
     /// drop it).
+    #[inline]
     pub(crate) fn reset_diagnostics(&mut self) {
         let empty_labels = EMPTY_LABELS.get_or_init(|| std::sync::Arc::new(Vec::new()));
         if !std::sync::Arc::ptr_eq(&self.expected_labels, empty_labels) {
@@ -781,6 +794,16 @@ pub struct PortableParser<'a> {
     /// otherwise each pay the detector's ~17 us on their first string
     /// (the detection is a property of the immutable grammar).
     string_span_rules: StringShapeMemo,
+    /// The session's precomputed string-shape table (rs#1168 floor):
+    /// when present, `string_span_spec_for` reads it instead of the
+    /// shared lazy memo. `None` on parsers built outside a session.
+    string_span_table: Option<StringSpanTable>,
+    /// The session's precomputed regex fast-path classification
+    /// (rs#1168 floor): when present, `parse_re` reads the atom's
+    /// `CharacterPattern` / decoded class by index instead of hashing
+    /// the pattern string in the shared lookup maps per evaluation.
+    /// `None` on parsers built outside a session.
+    re_class: Option<ReClassTable>,
     /// The internd tag indexes (the VM's tag_seq pattern): the hot
     /// tag-store path otherwise SipHashes the tag string per array
     /// (the profile's find_interned_string_with_offset frame — the
@@ -998,6 +1021,27 @@ pub(crate) type StringShapeMemo = std::sync::Arc<
         >,
     >,
 >;
+
+/// The precomputed string-shape table (rs#1168 floor): `table[atom]` is
+/// the whole-string spec `string_shape::detect` derives for the atom —
+/// a property of the immutable grammar — computed once by the session
+/// oracle. A Named dispatch reads the slot instead of locking the shared
+/// memo and hashing the atom id, and a cold session pays no detection on
+/// its first string.
+pub(crate) type StringSpanTable =
+    std::sync::Arc<Vec<Option<std::sync::Arc<crate::portable::string_shape::StringSpanSpec>>>>;
+
+/// The per-`Re`-atom fast-path classification (rs#1168 floor): the
+/// `CharacterPattern` or decoded Unicode class `parse_re` would derive
+/// from the pattern string, derived once by the session oracle.
+#[derive(Clone)]
+pub(crate) enum ReClass {
+    Pattern(crate::portable::char_class::CharacterPattern),
+    Ranges(std::sync::Arc<crate::portable::char_class::CharRanges>),
+}
+
+/// The session's precomputed `Re` classification table, indexed by atom.
+pub(crate) type ReClassTable = std::sync::Arc<Vec<Option<ReClass>>>;
 
 /// #847: the process default of the deferred failure labels. A consumer
 /// that parses mostly-INVALID input (an editor re-parsing a broken
@@ -1306,6 +1350,12 @@ impl<'a> PortableParser<'a> {
     /// (rs#1079): the memo cache and the per-step tables, MOVED out (no
     /// refcount traffic, no deallocation) so the next step's construction
     /// moves them in again.
+    ///
+    /// `#[inline]` (rs#1168 floor): the constructor is inlined at the
+    /// session step's call site, and a non-inlined by-value return of the
+    /// 2.5 KB parser would force the caller to copy the whole parser into
+    /// the call's argument slot on every step.
+    #[inline]
     pub(crate) fn into_session_parts(self) -> (DenseCache, SessionTables) {
         // A plain move out of the consumed parser: every table lands in
         // the session's hands untouched (no `mem::take`, which would
@@ -1313,6 +1363,8 @@ impl<'a> PortableParser<'a> {
         let Self {
             cache,
             string_span_rules,
+            string_span_table,
+            re_class,
             probe_fixed,
             probe_alias,
             probe_policy,
@@ -1329,6 +1381,8 @@ impl<'a> PortableParser<'a> {
         } = self;
         let tables = SessionTables {
             string_span_rules,
+            string_span_table,
+            re_class,
             probe_fixed: probe_fixed.expect("a session-step parser carries the probe tables"),
             probe_alias: probe_alias.expect("a session-step parser carries the probe tables"),
             probe_policy: probe_policy.expect("a session-step parser carries the probe tables"),
@@ -1443,6 +1497,8 @@ impl<'a> PortableParser<'a> {
         // `Arc`s in instead of cloning them per field.
         let (
             string_span_rules,
+            string_span_table,
+            re_class,
             probe_fixed,
             probe_alias,
             probe_policy,
@@ -1458,6 +1514,8 @@ impl<'a> PortableParser<'a> {
         ) = match tables {
             Some(t) => (
                 t.string_span_rules,
+                t.string_span_table,
+                t.re_class,
                 Some(t.probe_fixed),
                 Some(t.probe_alias),
                 Some(t.probe_policy),
@@ -1482,6 +1540,8 @@ impl<'a> PortableParser<'a> {
                 };
                 (
                     StringShapeMemo::default(),
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -1553,6 +1613,8 @@ impl<'a> PortableParser<'a> {
             pending_trivia: Vec::new(),
             trivia_drained: false,
             string_span_rules,
+            string_span_table,
+            re_class,
             tag_sequence_idx: None,
             tag_repetition_idx: None,
             tag_maybe_idx: None,
@@ -1700,6 +1762,8 @@ impl<'a> PortableParser<'a> {
             pending_trivia: Vec::new(),
             trivia_drained: false,
             string_span_rules: StringShapeMemo::default(),
+            string_span_table: None,
+            re_class: None,
             tag_sequence_idx: None,
             tag_repetition_idx: None,
             tag_maybe_idx: None,
@@ -1960,6 +2024,7 @@ impl<'a> PortableParser<'a> {
     /// Select ASCII-insensitive state comparisons for explicit atom indexes.
     /// Other StateMatch atoms retain exact byte comparison. Changing this policy
     /// resets memoized values, diagnostics and captures, just like compatibility.
+    #[inline]
     pub fn set_ascii_state_match_atoms(&mut self, indexes: &[usize]) -> Result<(), ParseError> {
         // An empty (all-false) policy is the construction default: treat the
         // empty vec and an all-false vec as the same policy so installing the
@@ -4188,30 +4253,48 @@ impl<'a> PortableParser<'a> {
             }
         }
         if pos >= self.input.len() {
-            if let Some(p) = &mut self.probe {
+            if self.probe.is_some() {
                 if !self.reference {
-                    if let Some(cp) = CharacterPattern::from_pattern(pattern) {
-                        p.mark_eof_char_pattern(cp);
-                        let mut set = [0u64; 2];
-                        for b in 0u8..128 {
-                            if cp.matches(b) {
-                                set[(b >> 6) as usize] |= 1u64 << (b & 63);
+                    if let Some(cp) = self.char_pattern_for(atom_id, pattern) {
+                        if let Some(p) = &mut self.probe {
+                            p.mark_eof_char_pattern(cp);
+                            let mut set = [0u64; 2];
+                            for b in 0u8..128 {
+                                if cp.matches(b) {
+                                    set[(b >> 6) as usize] |= 1u64 << (b & 63);
+                                }
                             }
+                            p.mark_complete_ascii(set);
                         }
-                        p.mark_complete_ascii(set);
-                    } else if let Some(class) = regex_cache::get_or_decode_class(pattern) {
-                        p.mark_eof_ranges(&class);
-                        let mut set = [0u64; 2];
-                        for (b, &on) in class.ascii_bitmap().iter().enumerate() {
-                            if on {
-                                set[b >> 6] |= 1u64 << (b & 63);
-                            }
-                        }
-                        p.mark_complete_ascii(set);
                     } else {
-                        p.mark_eof_all();
+                        let fallback;
+                        let class: Option<&crate::portable::char_class::CharRanges> =
+                            match self.re_class.as_ref() {
+                                Some(table) => match table.get(atom_id) {
+                                    Some(Some(ReClass::Ranges(ranges))) => Some(ranges.as_ref()),
+                                    _ => None,
+                                },
+                                None => {
+                                    fallback = regex_cache::get_or_decode_class(pattern);
+                                    fallback.as_deref()
+                                }
+                            };
+                        if let Some(class) = class {
+                            if let Some(p) = &mut self.probe {
+                                p.mark_eof_ranges(class);
+                                let mut set = [0u64; 2];
+                                for (b, &on) in class.ascii_bitmap().iter().enumerate() {
+                                    if on {
+                                        set[b >> 6] |= 1u64 << (b & 63);
+                                    }
+                                }
+                                p.mark_complete_ascii(set);
+                            }
+                        } else if let Some(p) = &mut self.probe {
+                            p.mark_eof_all();
+                        }
                     }
-                } else {
+                } else if let Some(p) = &mut self.probe {
                     p.mark_eof_all();
                 }
             }
@@ -4225,7 +4308,7 @@ impl<'a> PortableParser<'a> {
         // plain regex evaluation below instead, so the fast classifier
         // is itself under test).
         if !self.reference {
-            if let Some(char_pattern) = CharacterPattern::from_pattern(pattern) {
+            if let Some(char_pattern) = self.char_pattern_for(atom_id, pattern) {
                 if char_pattern.matches(b) {
                     let char_len = match char_pattern {
                         CharacterPattern::Any
@@ -4250,8 +4333,21 @@ impl<'a> PortableParser<'a> {
             // Unicode class matches by direct membership test — the regex
             // engine's lazy-DFA determinization is catastrophic when a
             // repetition drives this per character.
-            if let Some(class) = regex_cache::get_or_decode_class(pattern) {
-                return match class.match_at(self.input_bytes, pos) {
+            let fallback;
+            let class: Option<&crate::portable::char_class::CharRanges> =
+                match self.re_class.as_ref() {
+                    Some(table) => match table.get(atom_id) {
+                        Some(Some(ReClass::Ranges(ranges))) => Some(ranges.as_ref()),
+                        _ => None,
+                    },
+                    None => {
+                        fallback = regex_cache::get_or_decode_class(pattern);
+                        fallback.as_deref()
+                    }
+                };
+            if let Some(class) = class {
+                let matched = class.match_at(self.input_bytes, pos);
+                return match matched {
                     Some(char_len) => Ok(AtomResult {
                         value: self.arena.input_ref(pos, char_len),
                         end_pos: pos + char_len,
@@ -5524,6 +5620,23 @@ impl<'a> PortableParser<'a> {
         }
     }
 
+    /// The atom's `CharacterPattern` (rs#1168 floor): the session's
+    /// precomputed classification when present, else the shared map.
+    #[inline]
+    pub(crate) fn char_pattern_for(
+        &self,
+        atom_id: usize,
+        pattern: &str,
+    ) -> Option<crate::portable::char_class::CharacterPattern> {
+        match self.re_class.as_ref() {
+            Some(table) => match table.get(atom_id) {
+                Some(Some(ReClass::Pattern(cp))) => Some(*cp),
+                _ => None,
+            },
+            None => crate::portable::char_class::CharacterPattern::from_pattern(pattern),
+        }
+    }
+
     /// The string-shape memo lookup (lazily populated per rule body).
     /// The Arc'd spec: the clone is a pointer, not the struct -- the
     /// parse_named frame carries 8 bytes instead of the spec's
@@ -5534,6 +5647,9 @@ impl<'a> PortableParser<'a> {
         &mut self,
         atom_id: usize,
     ) -> Option<std::sync::Arc<crate::portable::string_shape::StringSpanSpec>> {
+        if let Some(table) = &self.string_span_table {
+            return table.get(atom_id).cloned().flatten();
+        }
         {
             let memo = self
                 .string_span_rules
