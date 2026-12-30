@@ -41,21 +41,86 @@ pub(crate) fn with_parser_stack<T: Send>(
 /// column counts CHARACTERS since the last one — the guide's Slice
 /// contract (offsets stay bytes; the Ruby engine's slice.rb is the
 /// reference arithmetic).
-fn line_column(input: &str, offset: usize) -> (usize, usize) {
-    let offset = offset.min(input.len());
-    let before = &input[..offset];
-    let line = before.matches('\n').count() + 1;
-    let tail = match before.rfind('\n') {
-        Some(index) => &before[index + 1..],
-        None => before,
-    };
-    (line, tail.chars().count() + 1)
+///
+/// A shape renders one slice object per `InputRef` leaf, and the naive
+/// per-leaf scan (`input[..offset]`) is O(offset): across a 281 KB
+/// document with 9,893 shaped leaves that is ~1.4 GB of scanning
+/// (rs#1176 measured the quadratic term dominating both the native and
+/// wasm shape lanes: 0.26 -> 20.6 us/B from 13 KB to 281 KB). One
+/// index per rendered tree — newline positions plus, only for
+/// non-ASCII input, UTF-8 continuation-byte positions — makes every
+/// lookup O(log n) with the identical wire values.
+struct LineIndex {
+    newlines: Vec<usize>,
+    continuations: Vec<usize>,
+    ascii: bool,
+}
+
+impl LineIndex {
+    fn new(input: &str) -> Self {
+        let mut newlines = Vec::new();
+        let mut continuations = Vec::new();
+        let mut ascii = true;
+        for (index, &byte) in input.as_bytes().iter().enumerate() {
+            if byte == b'\n' {
+                newlines.push(index);
+            } else if byte >= 0x80 {
+                ascii = false;
+                if byte & 0xC0 == 0x80 {
+                    continuations.push(index);
+                }
+            }
+        }
+        Self {
+            newlines,
+            continuations,
+            ascii,
+        }
+    }
+
+    #[inline]
+    fn line_column(&self, input: &str, offset: usize) -> (usize, usize) {
+        let offset = offset.min(input.len());
+        // Newlines strictly before `offset`: a newline at `offset` starts the
+        // line the offset is reported on, not the previous one (the old
+        // `input[..offset].matches('\n').count()`).
+        let line_index = self.newlines.partition_point(|&newline| newline < offset);
+        let line = line_index + 1;
+        let line_start = if line_index == 0 {
+            0
+        } else {
+            self.newlines[line_index - 1] + 1
+        };
+        let column = if self.ascii {
+            offset - line_start + 1
+        } else {
+            // UTF-8: characters = bytes minus continuation bytes.
+            let before_start = self
+                .continuations
+                .partition_point(|&position| position < line_start);
+            let before_offset = self
+                .continuations
+                .partition_point(|&position| position < offset);
+            (offset - line_start) - (before_offset - before_start) + 1
+        };
+        (line, column)
+    }
 }
 
 pub(crate) fn ast_to_value(
     node: &crate::portable::ast::AstNode,
     arena: &AstArena,
     input: &str,
+) -> Value {
+    let lines = LineIndex::new(input);
+    ast_to_value_indexed(node, arena, input, &lines)
+}
+
+fn ast_to_value_indexed(
+    node: &crate::portable::ast::AstNode,
+    arena: &AstArena,
+    input: &str,
+    lines: &LineIndex,
 ) -> Value {
     use crate::portable::ast::AstNode;
     match node {
@@ -72,7 +137,7 @@ pub(crate) fn ast_to_value(
             let offset = *offset as usize;
             let length = *length as usize;
             let value = input.get(offset..offset + length).unwrap_or_default();
-            let (line, column) = line_column(input, offset);
+            let (line, column) = lines.line_column(input, offset);
             // Wire contract (Slice parity): offsets are byte positions,
             // line/column are character counts, length is the
             // character count (content.size).
@@ -89,7 +154,7 @@ pub(crate) fn ast_to_value(
             Value::Array(
                 items
                     .iter()
-                    .map(|item| ast_to_value(item, arena, input))
+                    .map(|item| ast_to_value_indexed(item, arena, input, lines))
                     .collect(),
             )
         }
@@ -97,7 +162,10 @@ pub(crate) fn ast_to_value(
             let pairs = arena.get_hash_items(*pool_index as usize, *length as usize);
             let mut object = serde_json::Map::new();
             for (key, value) in &pairs {
-                object.insert(key.clone(), ast_to_value(value, arena, input));
+                object.insert(
+                    key.clone(),
+                    ast_to_value_indexed(value, arena, input, lines),
+                );
             }
             Value::Object(object)
         }
@@ -272,13 +340,13 @@ pub(crate) fn canonical(value: &Value) -> Value {
 /// input-backed spans render as the standard slice wire objects, text
 /// captures render bare, host-opaque handles render null (not
 /// portable).
-fn capture_wire(value: &CaptureValue, input: &str) -> Value {
+fn capture_wire(value: &CaptureValue, input: &str, lines: &LineIndex) -> Value {
     match value {
         CaptureValue::Span { offset, length } => {
             let offset = *offset;
             let length = *length;
             let text = input.get(offset..offset + length).unwrap_or_default();
-            let (line, column) = line_column(input, offset);
+            let (line, column) = lines.line_column(input, offset);
             serde_json::json!({
                 "value": text, "line": line, "column": column,
                 "offset": offset, "length": text.chars().count()
@@ -368,6 +436,7 @@ fn recovery_shape(
     shape_spans: Option<Value>,
 ) -> Value {
     let _ = entry;
+    let lines = LineIndex::new(input);
     let mut captures = serde_json::Map::new();
     for (name, value) in journal {
         // Journal order is capture order — an array per name preserves
@@ -377,7 +446,7 @@ fn recovery_shape(
             .entry(name.clone())
             .or_insert_with(|| Value::Array(Vec::new()));
         if let Value::Array(items) = slot {
-            items.push(capture_wire(value, input));
+            items.push(capture_wire(value, input, &lines));
         }
     }
     let diag = match failure_wire {
@@ -537,6 +606,11 @@ impl PargArtifact {
             .set_compatibility(compatibility)
             .map_err(|err| PargError::ParseFailed(err.to_string()))?;
         parser.set_failure_reporter(reporter);
+        if with_spans {
+            // The span side table records the raw derivation's extents;
+            // keep the walker's derivation there (rs#1176).
+            parser.use_walker_only();
+        }
         if let Some(depth) = max_call_depth {
             parser.set_max_call_depth(depth);
         }
@@ -652,6 +726,7 @@ impl PargArtifact {
             return Vec::new();
         }
         parser.set_failure_reporter(reporter);
+        parser.use_walker_only();
         if let Some(depth) = max_call_depth {
             parser.set_max_call_depth(depth);
         }
@@ -1542,5 +1617,150 @@ mod tests {
         let failures = artifact.run_test_list(&tests);
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(failures[0].contains("expected captures"), "{failures:?}");
+    }
+
+    /// rs#1176: the line/column index must reproduce the Slice wire exactly
+    /// for ASCII and multi-byte input at every character boundary, including
+    /// the clamped-past-EOF offset.
+    #[test]
+    fn line_index_matches_the_slice_contract_at_every_char_boundary() {
+        fn naive(input: &str, offset: usize) -> (usize, usize) {
+            let offset = offset.min(input.len());
+            let before = &input[..offset];
+            let line = before.matches('\n').count() + 1;
+            let tail = match before.rfind('\n') {
+                Some(index) => &before[index + 1..],
+                None => before,
+            };
+            (line, tail.chars().count() + 1)
+        }
+        for input in [
+            "",
+            "abc",
+            "a\nbb\nccc\n",
+            "\n\n\n",
+            "é\nüñî\n😀x\néé",
+            "aé\nb😀c\nd",
+            "single line 😀 é",
+        ] {
+            let index = super::LineIndex::new(input);
+            for offset in 0..=input.len() {
+                if input.is_char_boundary(offset) {
+                    assert_eq!(
+                        index.line_column(input, offset),
+                        naive(input, offset),
+                        "input={input:?} offset={offset}"
+                    );
+                }
+            }
+            assert_eq!(
+                index.line_column(input, input.len() + 10),
+                naive(input, input.len() + 10),
+                "clamped offset, input={input:?}"
+            );
+        }
+    }
+
+    /// rs#1176: the rendered slice wire counts lines/newlines and
+    /// characters-since-newline at the indexed offsets (byte offset,
+    /// character length) — the same values the old per-leaf scan produced.
+    #[test]
+    fn ast_to_value_wire_slices_carry_indexed_line_and_column() {
+        use crate::portable::AstArena;
+        use crate::portable::AstNode;
+        // a=0, é=1..3, \n=3, b=4, c=5, \n=6, 😀=7..11, x=11
+        let input = "aé\nbc\n😀x";
+        let mut arena = AstArena::new();
+        let (pool_index, length) = arena.store_array(&[
+            AstNode::InputRef {
+                offset: 0,
+                length: 3,
+            },
+            AstNode::InputRef {
+                offset: 4,
+                length: 2,
+            },
+            AstNode::InputRef {
+                offset: 7,
+                length: 5,
+            },
+            AstNode::InputRef {
+                offset: 11,
+                length: 1,
+            },
+        ]);
+        let node = AstNode::Array { pool_index, length };
+        let value = super::ast_to_value(&node, &arena, input);
+        let items = value.as_array().expect("array wire");
+        assert_eq!(
+            items[0],
+            serde_json::json!({"value": "aé", "line": 1, "column": 1, "offset": 0, "length": 2})
+        );
+        assert_eq!(
+            items[1],
+            serde_json::json!({"value": "bc", "line": 2, "column": 1, "offset": 4, "length": 2})
+        );
+        assert_eq!(
+            items[2],
+            serde_json::json!({"value": "😀x", "line": 3, "column": 1, "offset": 7, "length": 2})
+        );
+        assert_eq!(
+            items[3],
+            serde_json::json!({"value": "x", "line": 3, "column": 2, "offset": 11, "length": 1})
+        );
+    }
+
+    /// rs#1176: the artifact lane's VM front door and the walker must render
+    /// byte-identical shape wires. Before the fix, the VM's interned capture
+    /// keys and the walker's per-store key indices disagreed on duplicate
+    /// labels (a JSON member captures its key and value both as `string`),
+    /// turning the member hash into a repetition array under the VM.
+    #[test]
+    fn vm_and_walker_shape_wires_agree_on_duplicate_labels() {
+        use crate::portable::cache::DenseCache;
+        use crate::portable::parslet_transform::to_parslet_compatible;
+        use crate::portable::AstArena;
+        use crate::portable::PortableParser;
+
+        let artifact =
+            PargArtifact::from_json(include_str!("../../../benchmarks/sota/json-artifact.json"))
+                .expect("the bench artifact loads");
+        let decoded = artifact.decoded_entry("main").expect("main entry");
+        // Warm the process-wide front-door program so every input below
+        // takes the VM in `parse_shape`.
+        let warm = format!("{{\"a\":\"{}\"}}", "x".repeat(9000));
+        artifact.parse_shape("main", &warm).expect("warm parse");
+
+        for input in [
+            r#"{"a":"b"}"#,
+            r#"{"a":1}"#,
+            r#"{"name": "parsanol", "items": [1, true, null, {"x": "y"}], "empty": {}}"#,
+            "{\n  \"name\": \"parsanol\",\n  \"version\": \"0.10.4\"\n}",
+        ] {
+            let vm_shape = artifact.parse_shape("main", input).expect("VM parse");
+            let mut arena = AstArena::for_input(input.len().max(1 << 16));
+            let cache = DenseCache::for_input(input.len(), decoded.grammar.atom_count());
+            let mut parser =
+                PortableParser::new_with_cache(&decoded.grammar, input, &mut arena, cache);
+            parser
+                .set_ascii_state_match_atoms(&decoded.ascii_matches)
+                .expect("ascii policy");
+            let raw = parser.parse().expect("walker parse");
+            let shaped = to_parslet_compatible(&raw, &mut arena, input);
+            let walker_shape = super::ast_to_value(&shaped, &arena, input);
+            assert_eq!(vm_shape, walker_shape, "wire diverged for {input:?}");
+        }
+
+        // Duplicate labels in one member sequence merge last-wins (Ruby
+        // CanFlatten#merge_fold): the key's slice is dropped, the value kept.
+        let shape = artifact.parse_shape("main", r#"{"a":"b"}"#).expect("parse");
+        assert_eq!(
+            shape["object"]["member"]["string"]["value"],
+            Value::String("\"b\"".into())
+        );
+        assert_eq!(
+            shape["object"]["member"]["string"]["offset"],
+            Value::Number(5.into())
+        );
     }
 }

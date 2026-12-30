@@ -1910,21 +1910,14 @@ impl AstArena {
         let start = self.hash_pool.len() as u32;
 
         for (key, value) in pairs {
-            // Find or intern the key string
-            let key_pool_index = if let Some(idx) = self.find_interned_string(key) {
-                idx as u32
-            } else {
-                // Add new string to pool
-                let offset = self.string_data.len() as u32;
-                let length = key.len() as u32;
-                self.string_data.extend_from_slice(key.as_bytes());
-                self.string_pool.push(StringPoolEntry {
-                    offset,
-                    length,
-                    input_offset: 0,
-                });
-                (self.string_pool.len() - 1) as u32
-            };
+            // Find or intern the key string. `intern_key` registers a
+            // newly pooled key in `string_hash` — the invariant
+            // `get_hash_pairs_indexed` documents ("equal content
+            // implies equal index"). Leaving the new entry
+            // unregistered gave every capture its own pool index for
+            // the same label, so walker and VM trees disagreed on
+            // duplicate-label sequences (rs#1176).
+            let key_pool_index = self.intern_key(key);
 
             self.index_leaf(value, self.hash_pool.len() as u32 | Self::INDEX_HASH);
             self.hash_keys.push(key_pool_index);
@@ -3919,6 +3912,12 @@ mod tests {
         assert_eq!(arena.hash_item(h as usize, 0).1, &AstNode::Float(2.5));
         let (h2, _) = arena.store_hash(&[("k", AstNode::Float(3.5))]);
         assert_eq!(arena.hash_item(h2 as usize, 0).1, &AstNode::Float(3.5));
+        // rs#1176: equal key content interns to one pool index across
+        // stores — `get_hash_pairs_indexed` callers compare keys by u32.
+        assert_eq!(
+            arena.get_hash_pairs_indexed(h as usize, 1)[0].0,
+            arena.get_hash_pairs_indexed(h2 as usize, 1)[0].0
+        );
     }
 
     /// The 2^29 length boundary: a leaf length crosses from the packed

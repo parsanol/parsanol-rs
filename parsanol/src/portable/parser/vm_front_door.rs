@@ -559,6 +559,51 @@ mod tests {
     }
 
     #[test]
+    fn with_analysis_takes_the_front_door_like_the_plain_constructor() {
+        // rs#1176: the PARG artifact shape lane constructs its parser with
+        // `with_analysis` (the shared entry analysis). That constructor must
+        // arm the same compiled front door as `new`: the wasm/artifact tier
+        // was running the walker because `with_analysis` set
+        // `vm_front_door: shared.is_none()`.
+        let grammar = GrammarBuilder::new().rule("root", re("[kl]+")).build();
+        let input = "kl".repeat(5000); // 10,000 bytes, above the threshold
+        let analysis = std::sync::Arc::new(
+            crate::portable::parser_analysis::ParserAnalysis::compute(&grammar),
+        );
+
+        let mut walker_arena = AstArena::new();
+        let walk = PortableParser::new_reference(&grammar, &input, &mut walker_arena)
+            .parse_with_end_pos()
+            .expect("the reference walker parses");
+
+        let mut arena = AstArena::new();
+        let mut parser = PortableParser::with_analysis(&grammar, &input, &mut arena, &analysis);
+        assert!(parser.vm_front_door_eligible());
+        let front = parser
+            .parse_with_end_pos()
+            .expect("the artifact lane's front door parses");
+        assert_eq!(front.end_pos, input.len());
+        assert_eq!(front.end_pos, walk.end_pos);
+        assert_eq!(
+            materialize(&front.value, &arena, &input),
+            materialize(&walk.value, &walker_arena, &input)
+        );
+        assert!(
+            cached_program_ready(&grammar),
+            "the with_analysis parse compiled the front-door program"
+        );
+
+        // And the artifact lane's constructor still falls back to the walker
+        // whenever a walker-configured surface is installed (e.g. a call
+        // depth budget), preserving the pre-rs#1176 contract.
+        let mut budgeted_arena = AstArena::new();
+        let mut budgeted =
+            PortableParser::with_analysis(&grammar, &input, &mut budgeted_arena, &analysis);
+        budgeted.set_max_call_depth(64);
+        assert!(!budgeted.vm_front_door_eligible());
+    }
+
+    #[test]
     fn the_ruby_calc_grammar_small_after_warm_up() {
         // The exact serialized calculator grammar from the ruby spec
         // (spec/performance_spec.rb, `Serialized by Parsanol::Native.serialize_grammar`).
