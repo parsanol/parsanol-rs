@@ -1284,7 +1284,7 @@ impl SessionOracle {
             let mut table = vec![None; decoded.grammar.atoms.len()];
             for atom in &decoded.grammar.atoms {
                 if let crate::portable::grammar::Atom::Named { atom: inner, .. } = atom {
-                    let index = *inner as usize;
+                    let index = *inner;
                     if table.get(index).is_some_and(Option::is_none) {
                         table[index] =
                             crate::portable::string_shape::detect(&decoded.grammar, index)

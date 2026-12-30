@@ -802,7 +802,7 @@ impl<'a> PortableParser<'a> {
                                 _ => None,
                             };
                             if let Some(char_pattern) = bulk_pattern
-                                .and_then(|pattern| self.char_pattern_for(*body as usize, pattern))
+                                .and_then(|pattern| self.char_pattern_for(*body, pattern))
                             {
                                 let r = self.parse_repetition_bulk(
                                     *body,
