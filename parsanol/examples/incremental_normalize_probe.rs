@@ -44,6 +44,20 @@ mod cpu {
     }
 }
 
+#[cfg(not(unix))]
+mod cpu {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    static START: OnceLock<Instant> = OnceLock::new();
+
+    /// Non-unix hosts have no `clock_gettime` here: the probe falls back
+    /// to a monotonic wall clock, so differences remain valid timings.
+    pub fn cpu_secs() -> f64 {
+        START.get_or_init(Instant::now).elapsed().as_secs_f64()
+    }
+}
+
 fn cpu_secs() -> f64 {
     cpu::cpu_secs()
 }
