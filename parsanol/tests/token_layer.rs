@@ -13,6 +13,8 @@ use parsanol::portable::grammar::{
     Atom, Grammar, RepetitionTag, TokenCommand, TokenLayer, TokenRule,
 };
 use parsanol::portable::parser::PortableParser;
+use parsanol::portable::parslet_transform::to_parslet_compatible;
+use parsanol::portable::transform::{ast_to_value, Value};
 
 /// A tiny programmatic grammar builder for the specs.
 struct B {
@@ -561,4 +563,162 @@ fn a_layer_free_grammar_serializes_to_the_pinned_wire() {
          {\"Str\":{\"pattern\":\"b\"}},{\"Repetition\":{\"atom\":2,\"min\":0,\"max\":null,\
          \"tag\":\"Repetition\"}}],\"root\":1}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Captures in token rule bodies (rs#1171)
+// ---------------------------------------------------------------------------
+
+/// Parse `input` with `grammar` and return the parsanol-shape tree
+/// (the same shaping pipeline `PargArtifact::parse_shape` runs).
+fn shape(grammar: &Grammar, input: &str) -> Option<Value> {
+    let mut arena = AstArena::for_input(input.len().max(1 << 16));
+    let raw = PortableParser::new(grammar, input, &mut arena)
+        .parse()
+        .ok()?;
+    let shaped = to_parslet_compatible(&raw, &mut arena, input);
+    Some(ast_to_value(&shaped, &arena, input))
+}
+
+fn named(b: &B, name: &str, atom: usize) -> usize {
+    b.add(Atom::Named {
+        name: name.to_string(),
+        atom,
+    })
+}
+
+/// `root = ( "a" ) as A ( "b" ) as B` without a token layer: the
+/// classic capture reference tree.
+fn classic_ab() -> Grammar {
+    let b = B::new();
+    let a = named(&b, "A", b.lit("a"));
+    let bb = named(&b, "B", b.lit("b"));
+    let root = b.seq(vec![a, bb]);
+    b.set_root(root);
+    b.grammar()
+}
+
+#[test]
+fn token_rule_captures_bind_like_classic_captures() {
+    let want = shape(&classic_ab(), "ab").expect("classic grammar parses");
+    assert_eq!(
+        want,
+        Value::hash(vec![("A", Value::string("a")), ("B", Value::string("b")),])
+    );
+
+    // The same grammar through the token layer: A and B wrap their token
+    // rule bodies in `as A` / `as B`.
+    let b = B::new();
+    let a = named(&b, "A", b.lit("a"));
+    let bb = named(&b, "B", b.lit("b"));
+    let rule_a = b.rule("A", a, vec![]);
+    let rule_b = b.rule("B", bb, vec![]);
+    let root = b.seq(vec![b.token("A"), b.token("B")]);
+    let token = b.root(b.layer(vec![("DEFAULT_MODE", vec![rule_a, rule_b])]), root);
+    assert_eq!(shape(&token, "ab"), Some(want));
+}
+
+#[test]
+fn a_capture_wrapping_a_token_rules_alternatives_keeps_longest_match() {
+    // `( "a" / "ab" ) as A`: the outer capture must not turn the rule's
+    // maximal-munch contest into a PEG ordered choice.
+    let b = B::new();
+    let alt = b.alt(vec![b.lit("a"), b.lit("ab")]);
+    let body = named(&b, "A", alt);
+    let rule = b.rule("A", body, vec![]);
+    let root = b.token("A");
+    let grammar = b.root(b.layer(vec![("DEFAULT_MODE", vec![rule])]), root);
+    assert_eq!(
+        shape(&grammar, "ab"),
+        Some(Value::hash(vec![("A", Value::string("ab"))]))
+    );
+    assert_eq!(
+        shape(&grammar, "a"),
+        Some(Value::hash(vec![("A", Value::string("a"))]))
+    );
+}
+
+#[test]
+fn captures_in_skipped_and_hidden_tokens_do_not_bind() {
+    let b = B::new();
+    let ws_body = named(&b, "WS", b.rep(b.re("[ ]"), 1));
+    let ws = b.rule("WS", ws_body, vec![TokenCommand::Skip]);
+    let hidden_body = named(&b, "COMMENT", b.seq(vec![b.lit("/*"), b.lit("*/")]));
+    let hidden = b.rule(
+        "COMMENT",
+        hidden_body,
+        vec![TokenCommand::Channel("HIDDEN".to_string())],
+    );
+    let a = named(&b, "A", b.lit("a"));
+    let bb = named(&b, "B", b.lit("b"));
+    let rule_a = b.rule("A", a, vec![]);
+    let rule_b = b.rule("B", bb, vec![]);
+    let root = b.seq(vec![b.token("A"), b.token("B")]);
+    let grammar = b.root(
+        b.layer(vec![("DEFAULT_MODE", vec![ws, hidden, rule_a, rule_b])]),
+        root,
+    );
+    // Neither the skipped WS nor the hidden COMMENT reaches the parser,
+    // so neither capture binds: exactly like skip trivia in the
+    // guard-lowered grammar.
+    assert_eq!(
+        shape(&grammar, "a /**/ b"),
+        Some(Value::hash(vec![
+            ("A", Value::string("a")),
+            ("B", Value::string("b")),
+        ]))
+    );
+}
+
+#[test]
+fn nested_token_rule_captures_bind_like_classic_captures() {
+    // OUTER = ( INNER "q" ) as WHOLE with INNER = ( "p" ) as PART.
+    let b = B::new();
+    let inner_body = named(&b, "PART", b.lit("p"));
+    let inner_ref = b.add(Atom::Entity { atom: inner_body });
+    let outer_seq = b.seq(vec![inner_ref, b.lit("q")]);
+    let outer_body = named(&b, "WHOLE", outer_seq);
+    let rule_inner = b.rule("INNER", inner_body, vec![]);
+    let rule_outer = b.rule("OUTER", outer_body, vec![]);
+    let root = b.token("OUTER");
+    let grammar = b.root(
+        b.layer(vec![("DEFAULT_MODE", vec![rule_inner, rule_outer])]),
+        root,
+    );
+
+    // The classic reference: `root = ( ( "p" ) as PART "q" ) as WHOLE`.
+    let c = B::new();
+    let part = named(&c, "PART", c.lit("p"));
+    let seq = c.seq(vec![part, c.lit("q")]);
+    let whole = named(&c, "WHOLE", seq);
+    c.set_root(whole);
+    assert_eq!(shape(&grammar, "pq"), shape(&c.grammar(), "pq"));
+}
+
+#[test]
+fn a_more_chain_binds_the_emitting_rules_capture() {
+    // PART -> more (captured), END emits -> END's capture binds on the
+    // whole token span.
+    let b = B::new();
+    let part_body = named(&b, "PART", b.lit("a"));
+    let part = b.rule("PART", part_body, vec![TokenCommand::More]);
+    let end_body = named(&b, "END", b.lit("c"));
+    let end = b.rule("END", end_body, vec![]);
+    let root = b.token("END");
+    let grammar = b.root(b.layer(vec![("DEFAULT_MODE", vec![part, end])]), root);
+    assert_eq!(
+        shape(&grammar, "aac"),
+        Some(Value::hash(vec![("END", Value::string("c"))]))
+    );
+}
+
+#[test]
+fn a_capture_free_token_rule_keeps_the_bare_token_text() {
+    // The capture-free layer is unchanged: no value is retained and the
+    // Token atom yields the token's text span.
+    let b = B::new();
+    let rule = b.rule("NAME", b.rep(b.re("[a-z]"), 1), vec![]);
+    let root = b.token("NAME");
+    let grammar = b.root(b.layer(vec![("DEFAULT_MODE", vec![rule])]), root);
+    assert_eq!(shape(&grammar, "abc"), Some(Value::string("abc")));
 }

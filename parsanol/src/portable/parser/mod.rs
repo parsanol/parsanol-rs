@@ -4386,9 +4386,11 @@ impl<'a> PortableParser<'a> {
         }
     }
 
-    /// Wrap a lazy repetition's value through its Named spine arms
-    /// (inner-to-outer), mirroring parse_named's `{name: value}` node.
-    fn wrap_lazy_named(&mut self, names: &[String], mut value: AstNode) -> AstNode {
+    /// Wrap a value through a chain of Named capture names (outermost
+    /// first, applied inner-to-outer), mirroring parse_named's
+    /// `{name: value}` node. Shared by the lazy-repetition spine and the
+    /// token layer's lifted token-rule captures (rs#1171).
+    pub(crate) fn wrap_named_chain(&mut self, names: &[String], mut value: AstNode) -> AstNode {
         for name in names.iter().rev() {
             let (pool_idx, len) = self.arena.store_hash(&[(name.as_str(), value)]);
             value = AstNode::Hash {
@@ -4504,7 +4506,7 @@ impl<'a> PortableParser<'a> {
         let mut last_error: Option<ParseError> = None;
         loop {
             let rep_value = self.build_lazy_rep_value(spine.tag, &values);
-            let wrapped = self.wrap_lazy_named(&spine.names, rep_value);
+            let wrapped = self.wrap_named_chain(&spine.names, rep_value);
             let attempt_pos = positions[k];
             self.capture_state.try_push_scope()?;
             match self.parse_lazy_range(atoms, idx + 1, attempt_pos, consume_all) {
@@ -6411,7 +6413,7 @@ impl<'a> PortableParser<'a> {
                     reason: "a Tokens wrapper inside a token rule body".to_string(),
                 });
             }
-            let table = super::token_layer::lex(self.grammar, layer, self.input)?;
+            let table = super::token_layer::lex_into(self.grammar, layer, self.input, self.arena)?;
             self.token_table = Some(Box::new(table));
         }
         self.try_atom_impl(atom, pos, consume_all)
@@ -6423,6 +6425,11 @@ impl<'a> PortableParser<'a> {
     /// the hidden tokens that follow. `"EOF"` is the reserved
     /// end-of-stream token: zero-width, it succeeds after any trailing
     /// hidden tokens.
+    ///
+    /// When the producing token rule body carried captures (rs#1171),
+    /// the token's value is the captured body value the lex pass
+    /// retained, so the capture binds exactly like a classic capture
+    /// (`{ NAME: value }`); otherwise the value is the token's text span.
     fn parse_token(&mut self, name: &str, pos: usize) -> Result<AtomResult, ParseError> {
         if self.token_table.is_none() {
             if self.token_lexing {
@@ -6445,22 +6452,25 @@ impl<'a> PortableParser<'a> {
                     ),
                 });
             };
-            let table = super::token_layer::lex(self.grammar, layer, self.input)?;
+            let table = super::token_layer::lex_into(self.grammar, layer, self.input, self.arena)?;
             self.token_table = Some(Box::new(table));
         }
         let lookup = match self.token_table.as_deref() {
             Some(table) => match table.visible_start(pos) {
                 None => Err(pos),
                 Some(start) => match table.token_at(start) {
-                    Some((tok_name, end)) if tok_name == name => {
-                        Ok((start, end, table.visible_start(end).unwrap_or(end)))
-                    }
+                    Some((tok_name, end)) if tok_name == name => Ok((
+                        start,
+                        end,
+                        table.visible_start(end).unwrap_or(end),
+                        table.token_capture_at(start).cloned(),
+                    )),
                     _ => Err(start),
                 },
             },
             None => Err(pos),
         };
-        let (start, end, after) = match lookup {
+        let (start, end, after, capture) = match lookup {
             Ok(found) => found,
             Err(fail_pos) => {
                 // A probe prefix that fails on a token reference can be
@@ -6478,6 +6488,8 @@ impl<'a> PortableParser<'a> {
         };
         let value = if self.value_free {
             AstNode::Nil
+        } else if let Some(captured) = capture {
+            captured
         } else {
             self.arena.input_ref(start, end - start)
         };
