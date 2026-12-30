@@ -165,6 +165,24 @@ char *parsanol_parg_parse_prepared(const void *prepared, const char *input);
 /* Same results and ownership as parsanol_parg_error. */
 char *parsanol_parg_error_prepared(const void *prepared, const char *input);
 
+/* The binary shaped-tree wire (PSW1, rs#1172): the same shaped tree as
+ * parsanol_parg_parse / parsanol_parg_parse_prepared, as typed tokens
+ * with per-wire key/string/shape tables (layout documented in
+ * parsanol/src/parg/binary_wire.rs). Returns an owned buffer of *out_len
+ * bytes (free with parsanol_parg_binary_free), or NULL when the input is
+ * rejected or the call errors (the latter sets the last error). The JSON
+ * wire stays the default for existing callers. */
+unsigned char *parsanol_parg_parse_binary(const char *grammar_or_envelope_json,
+                                          const char *input, size_t *out_len);
+unsigned char *parsanol_parg_parse_prepared_binary(const void *prepared,
+                                                   const char *input,
+                                                   size_t *out_len);
+
+/* Frees a buffer from parsanol_parg_parse_binary or
+ * parsanol_parg_parse_prepared_binary, exactly once, with the length it
+ * reported. */
+void parsanol_parg_binary_free(unsigned char *bytes, size_t len);
+
 /* Frees a handle from parsanol_parg_grammar_prepare, exactly once. */
 void parsanol_parg_grammar_free(void *prepared);
 

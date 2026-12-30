@@ -676,6 +676,28 @@ binding):
   the Python call frame. Receipt:
   [the incremental-mask-step receipt](../benchmarks/sota/results/2026-12-30-mask-advance-contract.md).
 
+## Shaped-tree wire — the binary wire (rs#1172, 2026-12-30)
+
+The shaped-tree parse door now also returns a binary `PSW1` wire
+(`parsanol_parg_parse_binary` / `parsanol_parg_parse_prepared_binary`;
+the JSON wire stays the default). The compiled PyO3 binding decodes it
+straight into Python objects, and the engine encodes it on the parser
+worker. Calling-thread CPU per call on the receipt host, interleaved
+legs (load 27–31):
+
+| lane | wire JSON → binary | 1.8.36 wheel cell | binary-wire cell | acceptance |
+|---|---:|---:|---:|---|
+| 1k | 3,476 → **1,574 B** (0.453×) | 22.29 µs (receipt 18.36) | **11.01 µs min** (repeats 9.28–11.13) | ≤ 12 µs **met** |
+| 100k | 1,061,094 → **259,124 B** (0.244×) | 6.22 ms (receipt 6.05) | **3.32 ms min** | ≤ 4.5 ms **met** |
+
+Python-side (cell − handoff) is **5.97 µs** at 1k (≤ 8 µs met) and
+3.29 ms at 100k; the in-process JSON-wire leg of the same build reads
+16.6–18.9 µs / 5.77 ms. Engine-side, binary encode is 5.22 µs vs
+4.44 µs JSON at 1k and 1.70 ms vs 1.58 ms at 100k, on the worker.
+Receipts:
+[engine wire + probe](../benchmarks/sota/results/2026-12-30-shaped-wire-floor.md)
+and the Python harness receipt (`parsanol-python/benchmarks/receipts/2026-12-30-shaped-wire-floor.md`).
+
 ## Ruby Thread and Ractor scaling — the GVL released around the native parse (2026-12-26)
 
 parsanol-ruby#773: the magnus extension held Ruby's GVL for the whole

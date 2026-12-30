@@ -1,0 +1,645 @@
+//! The binary shaped-tree wire (`PSW1`): the typed sibling of the JSON
+//! shaped-tree wire that `parsanol_parg_parse` / `parsanol_parg_parse_prepared`
+//! return (rs#1172).
+//!
+//! The JSON wire is the shaped tree serialized by `serde_json`; a runtime
+//! that decodes it pays a text scan (quotes, escapes, number spellings,
+//! structural brackets) before every Python/Ruby object exists. This wire
+//! carries the same `serde_json::Value` tree as typed tokens with
+//! per-wire tables, so a decoder builds the objects in one pass over the
+//! bytes. The JSON wire stays the default for existing callers; the
+//! binary wire is opt-in through the `*_parse_*_binary` C ABI entries.
+//!
+//! Layout (all varints are unsigned LEB128, 7 bits per byte, low group
+//! first):
+//!
+//! ```text
+//! magic            4 bytes: b"PSW1"
+//! key table        uvarint count, then count × (uvarint len, UTF-8 bytes)
+//! string table     uvarint count, then count × (uvarint len, UTF-8 bytes)
+//! shape table      uvarint count, then count × (uvarint arity, arity × uvarint key index)
+//! value            exactly one value encoding (below); no trailing bytes
+//! ```
+//!
+//! Value tags:
+//!
+//! ```text
+//! 0x00  null
+//! 0x01  false
+//! 0x02  true
+//! 0x03  integer: zigzag(i64) as uvarint
+//! 0x04  integer: u64 as uvarint (only for values above i64::MAX)
+//! 0x05  float: 8 bytes, IEEE-754 f64 little-endian
+//! 0x06  string: uvarint string-table index (shared per wire)
+//! 0x07  array: uvarint len, then len values
+//! 0x08  object: uvarint shape index, then one value per shape key in order
+//! ```
+//!
+//! The key table holds the distinct object keys, the string table the
+//! distinct string values, and the shape table the distinct key sequences
+//! (each object's keys in its own order): a decoder creates each key
+//! string once, copies a per-shape template dict, and reads the object's
+//! values in order — the same tree, key order included, the JSON wire
+//! carries.
+
+use serde_json::{Map, Value};
+
+/// The wire's magic and version.
+pub const MAGIC: &[u8; 4] = b"PSW1";
+
+const TAG_NULL: u8 = 0x00;
+const TAG_FALSE: u8 = 0x01;
+const TAG_TRUE: u8 = 0x02;
+const TAG_INT: u8 = 0x03;
+const TAG_UINT: u8 = 0x04;
+const TAG_FLOAT: u8 = 0x05;
+const TAG_STRING: u8 = 0x06;
+const TAG_ARRAY: u8 = 0x07;
+const TAG_OBJECT: u8 = 0x08;
+
+/// Nesting bound for decode: a shaped tree deeper than this is refused
+/// rather than allowed to exhaust the stack on a malformed wire.
+const MAX_DEPTH: usize = 1000;
+
+fn put_uvarint(mut value: u64, out: &mut Vec<u8>) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn zigzag(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+fn unzigzag(value: u64) -> i64 {
+    ((value >> 1) as i64) ^ -((value & 1) as i64)
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Reader { bytes, pos: 0 }
+    }
+
+    fn byte(&mut self) -> Result<u8, String> {
+        let byte = self
+            .bytes
+            .get(self.pos)
+            .copied()
+            .ok_or_else(|| "truncated wire".to_string())?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn uvarint(&mut self) -> Result<u64, String> {
+        let mut value: u64 = 0;
+        let mut shift = 0u32;
+        loop {
+            let byte = self.byte()?;
+            if shift == 63 && byte > 1 {
+                return Err("varint overflow".to_string());
+            }
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+            shift += 7;
+            if shift > 63 {
+                return Err("varint overflow".to_string());
+            }
+        }
+    }
+
+    fn index(&mut self, what: &str) -> Result<u32, String> {
+        let value = self.uvarint()?;
+        u32::try_from(value).map_err(|_| format!("{what} index out of range"))
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| "truncated wire".to_string())?;
+        if end > self.bytes.len() {
+            return Err("truncated wire".to_string());
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn string_table(&mut self) -> Result<Vec<String>, String> {
+        let count = self.index("table")? as usize;
+        if count > self.bytes.len() - self.pos {
+            return Err("table count exceeds the wire".to_string());
+        }
+        let mut table = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = self.index("string")? as usize;
+            let slice = self.take(len)?;
+            let text = std::str::from_utf8(slice).map_err(|_| "string is not UTF-8".to_string())?;
+            table.push(text.to_string());
+        }
+        Ok(table)
+    }
+
+    fn value(
+        &mut self,
+        depth: usize,
+        keys: &[String],
+        strings: &[String],
+        shapes: &[Vec<u32>],
+    ) -> Result<Value, String> {
+        if depth > MAX_DEPTH {
+            return Err("nesting too deep".to_string());
+        }
+        let tag = self.byte()?;
+        match tag {
+            TAG_NULL => Ok(Value::Null),
+            TAG_FALSE => Ok(Value::Bool(false)),
+            TAG_TRUE => Ok(Value::Bool(true)),
+            TAG_INT => {
+                let raw = self.uvarint()?;
+                Ok(Value::from(unzigzag(raw)))
+            }
+            TAG_UINT => {
+                let raw = self.uvarint()?;
+                Ok(Value::from(raw))
+            }
+            TAG_FLOAT => {
+                let slice = self.take(8)?;
+                let mut word = [0u8; 8];
+                word.copy_from_slice(slice);
+                let value = f64::from_le_bytes(word);
+                Ok(serde_json::Number::from_f64(value)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null))
+            }
+            TAG_STRING => {
+                let index = self.index("string")? as usize;
+                let text = strings
+                    .get(index)
+                    .ok_or_else(|| "string index out of range".to_string())?;
+                Ok(Value::String(text.clone()))
+            }
+            TAG_ARRAY => {
+                let len = self.index("array")? as usize;
+                if len > self.bytes.len() - self.pos {
+                    return Err("array length exceeds the wire".to_string());
+                }
+                let mut items = Vec::with_capacity(len);
+                for _ in 0..len {
+                    items.push(self.value(depth + 1, keys, strings, shapes)?);
+                }
+                Ok(Value::Array(items))
+            }
+            TAG_OBJECT => {
+                let shape_index = self.index("shape")? as usize;
+                let shape = shapes
+                    .get(shape_index)
+                    .ok_or_else(|| "shape index out of range".to_string())?;
+                let mut object = Map::new();
+                for &key_index in shape {
+                    let key = keys
+                        .get(key_index as usize)
+                        .ok_or_else(|| "key index out of range".to_string())?;
+                    let item = self.value(depth + 1, keys, strings, shapes)?;
+                    object.insert(key.clone(), item);
+                }
+                Ok(Value::Object(object))
+            }
+            _ => Err(format!("unknown value tag {tag:#04x}")),
+        }
+    }
+}
+
+/// Decode a `PSW1` wire back into the shaped tree it encodes. Provided
+/// for the engine's differential tests and any in-Rust consumer; every
+/// length is bounds-checked, so a malformed wire is an error, never a
+/// panic.
+pub fn decode(bytes: &[u8]) -> Result<Value, String> {
+    if bytes.len() < 4 || &bytes[..4] != MAGIC {
+        return Err("not a PSW1 wire".to_string());
+    }
+    let mut reader = Reader::new(&bytes[4..]);
+    let keys = reader.string_table()?;
+    let strings = reader.string_table()?;
+    let shape_count = reader.index("shape table")? as usize;
+    if shape_count > reader.bytes.len() - reader.pos {
+        return Err("shape table count exceeds the wire".to_string());
+    }
+    let mut shapes = Vec::with_capacity(shape_count);
+    for _ in 0..shape_count {
+        let arity = reader.index("shape arity")? as usize;
+        if arity > reader.bytes.len() - reader.pos {
+            return Err("shape arity exceeds the wire".to_string());
+        }
+        let mut shape = Vec::with_capacity(arity);
+        for _ in 0..arity {
+            let key = reader.index("shape key")?;
+            if key as usize >= keys.len() {
+                return Err("shape key out of range".to_string());
+            }
+            shape.push(key);
+        }
+        shapes.push(shape);
+    }
+    let value = reader.value(0, &keys, &strings, &shapes)?;
+    if reader.pos != reader.bytes.len() {
+        return Err("trailing bytes after the value".to_string());
+    }
+    Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// The encoder
+// ---------------------------------------------------------------------------
+//
+// The engine runs the encode on its parser worker inside the parse call, so
+// its cost is on the critical path of every binary parse: the traversal
+// interns keys, values and shapes in one pass (recording the id sequence
+// for the write pass), and the write pass touches no map at all. The
+// tables are small direct-mapped caches plus open addressing — no
+// general-purpose hasher is constructed per encode.
+
+/// A direct-mapped cache of an interned string's id: one `u32` per slot
+/// (id + 1, zero empty) checked against the owning table's entry, so a
+/// hit is a sample-byte hash, an array read and a comparison — the full
+/// bytes are never hashed on a hit. The cache is only a hint: entries
+/// are verified by content, so slot collisions cost a fallback scan and
+/// nothing else.
+struct InternCache<const SLOTS: usize> {
+    ids: [u32; SLOTS],
+}
+
+impl<const SLOTS: usize> InternCache<SLOTS> {
+    fn new() -> Self {
+        InternCache { ids: [0; SLOTS] }
+    }
+
+    #[inline]
+    fn slot(text: &str) -> usize {
+        let bytes = text.as_bytes();
+        let key = (bytes.len() as u64)
+            | ((bytes.first().copied().unwrap_or(0) as u64) << 8)
+            | ((bytes.get(1).copied().unwrap_or(0) as u64) << 16)
+            | ((bytes.last().copied().unwrap_or(0) as u64) << 24)
+            | ((bytes.get(bytes.len() >> 1).copied().unwrap_or(0) as u64) << 32);
+        // SplitMix-style finalizer: multiply, fold the high half in, mix
+        // again, then fold — the plain multiply put six-letter keys in a
+        // handful of slots because only its high bits were read.
+        let mut mixed = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        mixed ^= mixed >> 32;
+        mixed = mixed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed ^= mixed >> 32;
+        (mixed as usize) & (SLOTS - 1)
+    }
+
+    #[inline]
+    fn get(&self, entries: &[&str], text: &str, slot: usize) -> Option<u32> {
+        let cached = self.ids[slot];
+        if cached != 0 {
+            let id = cached - 1;
+            if entries[id as usize] == text {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn put(&mut self, slot: usize, id: u32) {
+        self.ids[slot] = id + 1;
+    }
+}
+
+/// A word-at-a-time content hash for the string table: the byte-at-a-time
+/// FNV chain cost ~1 ns per byte on the long span strings (a padded slice
+/// is hundreds of bytes), where the 8-byte loop is a fraction of that.
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hash: u64 =
+        0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        hash ^= u64::from_le_bytes(word);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let remainder = chunks.remainder();
+    if !remainder.is_empty() {
+        let mut word = [0u8; 8];
+        word[..remainder.len()].copy_from_slice(remainder);
+        hash ^= u64::from_le_bytes(word);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^ (hash >> 32)
+}
+
+/// The object keys: a tiny list (the schema names plus a grammar's capture
+/// labels), interned by a direct-mapped cache and a linear scan.
+struct KeyTable<'a> {
+    entries: Vec<&'a str>,
+    cache: InternCache<256>,
+}
+
+impl<'a> KeyTable<'a> {
+    fn new() -> Self {
+        KeyTable {
+            entries: Vec::new(),
+            cache: InternCache::new(),
+        }
+    }
+
+    #[inline]
+    fn intern(&mut self, text: &'a str) -> u32 {
+        let slot = InternCache::<256>::slot(text);
+        if let Some(id) = self.cache.get(&self.entries, text, slot) {
+            return id;
+        }
+        let id = match self.entries.iter().position(|entry| *entry == text) {
+            Some(index) => index as u32,
+            None => {
+                let id = self.entries.len() as u32;
+                self.entries.push(text);
+                id
+            }
+        };
+        self.cache.put(slot, id);
+        id
+    }
+}
+
+/// The distinct string values: a direct-mapped cache in front of an
+/// open-addressed table (FNV hash, linear probing, load factor <= 1/2).
+struct StringTable<'a> {
+    entries: Vec<&'a str>,
+    hashes: Vec<u64>,
+    slots: Vec<u32>,
+    mask: usize,
+    cache: InternCache<256>,
+}
+
+const EMPTY_SLOT: u32 = u32::MAX;
+
+impl<'a> StringTable<'a> {
+    fn new() -> Self {
+        StringTable {
+            entries: Vec::with_capacity(32),
+            hashes: Vec::with_capacity(32),
+            slots: vec![EMPTY_SLOT; 32],
+            mask: 31,
+            cache: InternCache::new(),
+        }
+    }
+
+    fn grow(&mut self) {
+        let capacity = self.slots.len() * 2;
+        self.slots = vec![EMPTY_SLOT; capacity];
+        self.mask = capacity - 1;
+        for (index, &hash) in self.hashes.iter().enumerate() {
+            let mut slot = (hash as usize) & self.mask;
+            while self.slots[slot] != EMPTY_SLOT {
+                slot = (slot + 1) & self.mask;
+            }
+            self.slots[slot] = index as u32;
+        }
+    }
+
+    #[inline]
+    fn intern(&mut self, text: &'a str) -> u32 {
+        let cache_slot = InternCache::<256>::slot(text);
+        if let Some(id) = self.cache.get(&self.entries, text, cache_slot) {
+            return id;
+        }
+        let hash = hash_bytes(text.as_bytes());
+        let mut slot = (hash as usize) & self.mask;
+        loop {
+            let entry = self.slots[slot];
+            if entry == EMPTY_SLOT {
+                break;
+            }
+            let index = entry as usize;
+            if self.hashes[index] == hash && self.entries[index] == text {
+                self.cache.put(cache_slot, entry);
+                return entry;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+        let id = self.entries.len() as u32;
+        if (self.entries.len() + 1) * 2 > self.slots.len() {
+            self.grow();
+            let mut slot = (hash as usize) & self.mask;
+            while self.slots[slot] != EMPTY_SLOT {
+                slot = (slot + 1) & self.mask;
+            }
+            self.slots[slot] = id;
+        } else {
+            self.slots[slot] = id;
+        }
+        self.entries.push(text);
+        self.hashes.push(hash);
+        self.cache.put(cache_slot, id);
+        id
+    }
+}
+
+/// The distinct object shapes (key-id sequences in object key order).
+struct ShapeTable {
+    shapes: Vec<Vec<u32>>,
+    cache: InternCache<256>,
+}
+
+impl ShapeTable {
+    fn new() -> Self {
+        ShapeTable {
+            shapes: Vec::new(),
+            cache: InternCache::new(),
+        }
+    }
+
+    #[inline]
+    fn intern(&mut self, ids: &[u32]) -> u32 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &id in ids {
+            hash ^= u64::from(id);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash = (hash ^ ids.len() as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        let slot = hash as usize & 255;
+        let cached = self.cache.ids[slot];
+        if cached != 0 {
+            let id = cached - 1;
+            if self.shapes[id as usize].as_slice() == ids {
+                return id;
+            }
+        }
+        for (index, shape) in self.shapes.iter().enumerate() {
+            if shape.as_slice() == ids {
+                let id = index as u32;
+                self.cache.ids[slot] = id + 1;
+                return id;
+            }
+        }
+        let id = self.shapes.len() as u32;
+        self.shapes.push(ids.to_vec());
+        self.cache.ids[slot] = id + 1;
+        id
+    }
+}
+
+/// The encoder's first pass over the tree: everywhere it will later write a
+/// table index (a string id, an object's shape id) the id is recorded in
+/// traversal order, so the write pass pops ids without a single lookup.
+struct Encoder<'a> {
+    keys: KeyTable<'a>,
+    strings: StringTable<'a>,
+    shapes: ShapeTable,
+    shape_ids: Vec<u32>,
+    string_ids: Vec<u32>,
+}
+
+impl<'a> Encoder<'a> {
+    fn new() -> Self {
+        Encoder {
+            keys: KeyTable::new(),
+            strings: StringTable::new(),
+            shapes: ShapeTable::new(),
+            shape_ids: Vec::new(),
+            string_ids: Vec::new(),
+        }
+    }
+
+    fn collect(&mut self, value: &'a Value) {
+        match value {
+            Value::Object(map) => {
+                let arity = map.len();
+                if arity <= 8 {
+                    let mut ids = [0u32; 8];
+                    for (slot, key) in ids.iter_mut().zip(map.keys()) {
+                        *slot = self.keys.intern(key.as_str());
+                    }
+                    let shape = self.shapes.intern(&ids[..arity]);
+                    self.shape_ids.push(shape);
+                } else {
+                    let ids: Vec<u32> = map
+                        .keys()
+                        .map(|key| self.keys.intern(key.as_str()))
+                        .collect();
+                    let shape = self.shapes.intern(&ids);
+                    self.shape_ids.push(shape);
+                }
+                for item in map.values() {
+                    self.collect(item);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.collect(item);
+                }
+            }
+            Value::String(text) => {
+                let id = self.strings.intern(text.as_str());
+                self.string_ids.push(id);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Encode a shaped tree as a `PSW1` wire.
+pub fn encode(value: &Value) -> Vec<u8> {
+    let mut encoder = Encoder::new();
+    encoder.collect(value);
+    let table_bytes: usize = encoder
+        .keys
+        .entries
+        .iter()
+        .chain(encoder.strings.entries.iter())
+        .map(|text| text.len() + 1)
+        .sum();
+    let mut out = Vec::with_capacity(16 + table_bytes);
+    out.extend_from_slice(MAGIC);
+    write_table(&encoder.keys.entries, &mut out);
+    write_table(&encoder.strings.entries, &mut out);
+    put_uvarint(encoder.shapes.shapes.len() as u64, &mut out);
+    for shape in &encoder.shapes.shapes {
+        put_uvarint(shape.len() as u64, &mut out);
+        for id in shape {
+            put_uvarint(u64::from(*id), &mut out);
+        }
+    }
+    let mut cursors = (0usize, 0usize);
+    write_value(
+        value,
+        &encoder.shape_ids,
+        &encoder.string_ids,
+        &mut cursors,
+        &mut out,
+    );
+    debug_assert_eq!(cursors.0, encoder.shape_ids.len());
+    debug_assert_eq!(cursors.1, encoder.string_ids.len());
+    out
+}
+
+fn write_table(entries: &[&str], out: &mut Vec<u8>) {
+    put_uvarint(entries.len() as u64, out);
+    for entry in entries {
+        put_uvarint(entry.len() as u64, out);
+        out.extend_from_slice(entry.as_bytes());
+    }
+}
+
+fn write_value(
+    value: &Value,
+    shape_ids: &[u32],
+    string_ids: &[u32],
+    cursors: &mut (usize, usize),
+    out: &mut Vec<u8>,
+) {
+    match value {
+        Value::Null => out.push(TAG_NULL),
+        Value::Bool(false) => out.push(TAG_FALSE),
+        Value::Bool(true) => out.push(TAG_TRUE),
+        Value::Number(number) => {
+            if let Some(int) = number.as_i64() {
+                out.push(TAG_INT);
+                put_uvarint(zigzag(int), out);
+            } else if let Some(uint) = number.as_u64() {
+                out.push(TAG_UINT);
+                put_uvarint(uint, out);
+            } else if let Some(float) = number.as_f64() {
+                out.push(TAG_FLOAT);
+                out.extend_from_slice(&float.to_le_bytes());
+            } else {
+                out.push(TAG_NULL);
+            }
+        }
+        Value::String(_) => {
+            out.push(TAG_STRING);
+            put_uvarint(u64::from(string_ids[cursors.1]), out);
+            cursors.1 += 1;
+        }
+        Value::Array(items) => {
+            out.push(TAG_ARRAY);
+            put_uvarint(items.len() as u64, out);
+            for item in items {
+                write_value(item, shape_ids, string_ids, cursors, out);
+            }
+        }
+        Value::Object(map) => {
+            out.push(TAG_OBJECT);
+            put_uvarint(u64::from(shape_ids[cursors.0]), out);
+            cursors.0 += 1;
+            for item in map.values() {
+                write_value(item, shape_ids, string_ids, cursors, out);
+            }
+        }
+    }
+}

@@ -50,6 +50,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+pub mod binary_wire;
 pub mod bindings;
 pub mod bindings_artifact;
 pub mod canonical;
