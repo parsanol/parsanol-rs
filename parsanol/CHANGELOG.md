@@ -109,6 +109,10 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Edit-aware bytecode-VM session: carry the rule-call memo across edits (rs#1155) ([#1165](https://github.com/parsanol/parsanol-rs/pull/1165))
+- Packed 8-byte arena pool slots and canonical empty tagged arrays (rs#1134) ([#1162](https://github.com/parsanol/parsanol-rs/pull/1162))
+- Merge pull request #1158 from parsanol/fix/lr-capture-loop
+- Keep captures in VM loops ([#1157](https://github.com/parsanol/parsanol-rs/pull/1157))
 - Lower the lexer token layer in the constrained-decoding export ([#1159](https://github.com/parsanol/parsanol-rs/pull/1159))
 - The keystroke step's ASCII chunk scan and 16-byte leaf-index buckets (rs#1099) ([#1161](https://github.com/parsanol/parsanol-rs/pull/1161))
 - Release v1.8.34 ([#1151](https://github.com/parsanol/parsanol-rs/pull/1151))
