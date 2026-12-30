@@ -153,6 +153,32 @@ engine-only binding is ~0.11–0.12 µs/B CPU min on doc0/doc3 and JS
 direct AST→JSON streaming, and a `to_parslet_compatible` allocation diet.
 Receipt: [the wasm raw-parse receipt](../benchmarks/sota/results/2026-12-30-wasm-raw-parse.md).
 
+### Wasm tier — shape materialization (2026-12-31, rs#1189)
+
+The rs#1189 follow-up through the same `bench/wasm-headtohead.mjs` full
+run (interleaved A/B against web-tree-sitter 0.27.3 wasm; node
+v24.24.0, M1 Max; shared-host loads 9.5–43.6 recorded per run):
+
+| engine (wasm) | µs/B (wall p50 / CPU p50) | same-session vs tree-sitter |
+|---|---:|---:|
+| parsanol 1.8.39 + rs#1189, JSON default (`parseShape` direct AST→JSON) | 0.0625 / 0.0671 | 0.95× / 1.02× |
+| parsanol 1.8.39 + rs#1189, binary-wired prototype (`parseShapeBinary` + JS PSW1 decode) | 0.0524 / 0.0542 | 0.85× / 0.88× |
+| web-tree-sitter 0.27.3 wasm (`parser.parse`) | 0.0614–0.0657 / 0.0615–0.0661 | 1.0× |
+| parsanol 1.8.390 before rs#1189 (`JSON.parse` of shape text) | 0.1105 / 0.1132 | 1.78× slower |
+
+The wasm binding's `parseShape` now renders the shape JSON directly
+from the shaped AST (no `serde_json::Value` tree) and a new
+`parseShapeBinary` door returns the PSW1 wire encoded directly from the
+AST; `to_parslet_compatible` dropped 0.037 → 0.009 µs/B native
+(4.1×) with byte-identical shaped trees (corpus hashes unchanged, F4
+corpus gate green). Native direct shape render: 0.030 (JSON) / 0.029
+(binary) µs/B vs 0.070 baseline. The engine-only wasm binding is now
+~0.047–0.048 µs/B CPU min; JS `JSON.parse` (0.0135 µs/B) is halved by
+the PSW1 decoder (0.0068 µs/B), which is the binary-wired lane's ~12%
+win. Wiring `PargRuntime.parseShape` to `parseShapeBinary` is the
+parsanol-ts ride; the remaining size-class gap is the 1.5 KB doc2
+fixed overhead. Receipt: [the shape-materialization receipt](../benchmarks/sota/results/2026-12-31-wasm-shape-materialization.md).
+
 ## Error recovery — corrupted JSON (61 rows, 2026-12-03 protocol)
 
 | metric | parsanol 1.5.39 / 1.8.9 | tree-sitter 0.25 |
