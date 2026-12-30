@@ -109,6 +109,9 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Precompute session tables and slim the per-step mask parse (rs#1168 floor) ([#1190](https://github.com/parsanol/parsanol-rs/pull/1190))
+- SOTA 2028 (4th ed): arena memory — array-only compaction, packed hashes, canonical empties (rs#1170) ([#1186](https://github.com/parsanol/parsanol-rs/pull/1186))
+- Wasm raw parse — arm the front door, index slice lines, fix duplicate-label merge (rs#1176) ([#1188](https://github.com/parsanol/parsanol-rs/pull/1188))
 - The binary shaped-tree wire (PSW1) and its C ABI doors (rs#1172) ([#1183](https://github.com/parsanol/parsanol-rs/pull/1183))
 - Incremental normalize cache keyed by raw arena node identity (rs#1169) ([#1178](https://github.com/parsanol/parsanol-rs/pull/1178))
 - Captures inside token-rule bodies bind like classic captures (rs#1171) ([#1182](https://github.com/parsanol/parsanol-rs/pull/1182))
