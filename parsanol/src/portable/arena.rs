@@ -1390,10 +1390,7 @@ impl AstArena {
         // inconsistent handle — abort without mutating.
         let rewrite = |node: &mut AstNode| -> bool {
             match node {
-                AstNode::Array {
-                    pool_index,
-                    length,
-                } => {
+                AstNode::Array { pool_index, length } => {
                     if *length == 0 {
                         // No slot to move: point the handle at a valid
                         // (empty) start so borrowed accessors can still
@@ -1409,10 +1406,7 @@ impl AstArena {
                     }
                     *pool_index = m;
                 }
-                AstNode::Hash {
-                    pool_index,
-                    length,
-                } => {
+                AstNode::Hash { pool_index, length } => {
                     if *length == 0 {
                         *pool_index = 0;
                         return true;
@@ -4029,8 +4023,20 @@ mod tests {
         let (empty_a, empty_al) = arena.store_array(&[]);
         assert_eq!((empty_a as usize, empty_al), (1, 0));
         let (hroot, hroot_len) = arena.store_hash(&[
-            ("h", AstNode::Hash { pool_index: h1, length: hl1 }),
-            ("a", AstNode::Array { pool_index: a1, length: al1 }),
+            (
+                "h",
+                AstNode::Hash {
+                    pool_index: h1,
+                    length: hl1,
+                },
+            ),
+            (
+                "a",
+                AstNode::Array {
+                    pool_index: a1,
+                    length: al1,
+                },
+            ),
             (
                 "e",
                 AstNode::Array {
@@ -4067,8 +4073,26 @@ mod tests {
                 length: hl1
             }
         );
-        assert_eq!(pairs[1].1, AstNode::Array { pool_index: 0, length: al1 });
-        assert_eq!(pairs[2].1, AstNode::Array { pool_index: 0, length: 0 });
-        assert_eq!(pairs[3].1, AstNode::Hash { pool_index: 0, length: 0 });
+        assert_eq!(
+            pairs[1].1,
+            AstNode::Array {
+                pool_index: 0,
+                length: al1
+            }
+        );
+        assert_eq!(
+            pairs[2].1,
+            AstNode::Array {
+                pool_index: 0,
+                length: 0
+            }
+        );
+        assert_eq!(
+            pairs[3].1,
+            AstNode::Hash {
+                pool_index: 0,
+                length: 0
+            }
+        );
     }
 }

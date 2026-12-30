@@ -365,7 +365,10 @@ fn incremental_normalize_reuses_unchanged_subtrees_and_matches_fresh_parse() {
     let cold = session_normalized_tree(&mut session, &source);
     assert_eq!(cold, reference(&program, &source), "initial normalize");
     let cold_stats = session.normalize_stats();
-    assert!(cold_stats.misses > 0, "cold normalize misses: {cold_stats:?}");
+    assert!(
+        cold_stats.misses > 0,
+        "cold normalize misses: {cold_stats:?}"
+    );
     assert_eq!(cold_stats.hits, 0, "cold normalize hits: {cold_stats:?}");
     assert!(
         cold_stats.entries > 0 && cold_stats.entries <= cold_stats.misses as usize,
@@ -488,10 +491,7 @@ fn incremental_normalize_survives_compaction_remap() {
         let edited = apply(&text, val_start, old_len, &next_val);
         let before_compactions = session.compactions();
         session
-            .parse_with_edit(
-                &edited,
-                Edit::replace(val_start, old_len, next_val.len()),
-            )
+            .parse_with_edit(&edited, Edit::replace(val_start, old_len, next_val.len()))
             .expect("edit parse");
         let got = session_normalized_tree(&mut session, &edited);
         let stats = session.normalize_stats();

@@ -245,7 +245,9 @@ impl NormalizeCache {
         let lens = arena.pool_lens();
         if self.arena_id != Some(arena_id)
             || self.generation != generation
-            || self.pool_lens.is_some_and(|prev| lens.0 < prev.0 || lens.1 < prev.1)
+            || self
+                .pool_lens
+                .is_some_and(|prev| lens.0 < prev.0 || lens.1 < prev.1)
         {
             self.entries.clear();
             self.arena_id = Some(arena_id);
@@ -422,7 +424,13 @@ fn transform_array(
             if content.is_empty() {
                 return arena.intern_string("");
             }
-            return to_parslet_compatible_in(&content[0], arena, input, false, cache.as_deref_mut());
+            return to_parslet_compatible_in(
+                &content[0],
+                arena,
+                input,
+                false,
+                cache.as_deref_mut(),
+            );
         }
         // Repetitions keep their items (joined only when every
         // item is a string); they never merge named captures.
@@ -438,13 +446,7 @@ fn transform_array(
             let transformed_items: Vec<AstNode> = content
                 .iter()
                 .map(|item| {
-                    to_parslet_compatible_in(
-                        item,
-                        arena,
-                        input,
-                        false,
-                        cache.as_deref_mut(),
-                    )
+                    to_parslet_compatible_in(item, arena, input, false, cache.as_deref_mut())
                 })
                 .collect();
             return flatten_repetition(&transformed_items, arena, input);

@@ -157,7 +157,10 @@ fn main() {
     let t = Instant::now();
     let grammar = build_grammar(&assets);
     let program = compile_bytecode(grammar).expect("compile");
-    println!("build grammar + compile_bytecode: {:.2} s", t.elapsed().as_secs_f64());
+    println!(
+        "build grammar + compile_bytecode: {:.2} s",
+        t.elapsed().as_secs_f64()
+    );
 
     // Reference full parse + normalize (best of 3, process CPU).
     let mut best_full = f64::MAX;
@@ -240,7 +243,11 @@ fn main() {
         "prepend + append comments",
         vec![
             (0, 0, String::from("-- head\n")),
-            (source.len() + "-- head\n".len(), 0, String::from("-- tail\n")),
+            (
+                source.len() + "-- head\n".len(),
+                0,
+                String::from("-- tail\n"),
+            ),
         ],
     ));
 
@@ -264,9 +271,7 @@ fn main() {
                 .unwrap_or_else(|e| panic!("edit parse: {e:?}"));
             parse_ms_v.push((cpu_secs() - t) * 1e3);
             let t = cpu_secs();
-            let root = session
-                .normalize(&next)
-                .expect("edit normalize: no tree");
+            let root = session.normalize(&next).expect("edit normalize: no tree");
             norm_ms_v.push((cpu_secs() - t) * 1e3);
             let stats = session.normalize_stats();
             norm_misses.push(stats.misses);
