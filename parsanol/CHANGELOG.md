@@ -109,6 +109,9 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.40 ([#1196](https://github.com/parsanol/parsanol-rs/pull/1196))
+- Persistent session parser + frontier EOF diet (rs#1168) ([#1195](https://github.com/parsanol/parsanol-rs/pull/1195))
+- Wasm shape materialization — direct AST JSON/PSW1 wires and transform diet ([#1194](https://github.com/parsanol/parsanol-rs/pull/1194))
 - Persistent session parser + frontier EOF diet (rs#1168) ([#1195](https://github.com/parsanol/parsanol-rs/pull/1195))
 - Wasm shape materialization — direct AST JSON/PSW1 wires and transform diet ([#1194](https://github.com/parsanol/parsanol-rs/pull/1194))
 - Precompute session tables and slim the per-step mask parse (rs#1168 floor) ([#1190](https://github.com/parsanol/parsanol-rs/pull/1190))
