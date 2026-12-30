@@ -1119,7 +1119,7 @@ pub unsafe extern "C" fn parsanol_c_vm_session_stats(
 // ============================================================================
 
 enum Outcome {
-    Shape(String),
+    Shape(serde_json::Value),
     Failed {
         offset: usize,
         ranked: Vec<(usize, Vec<String>)>,
@@ -1142,9 +1142,7 @@ fn execute_inner(text: &str, input: &str, collect: bool) -> Result<Outcome, Stri
             .or_else(|| artifact.entry_names().first().copied())
             .ok_or_else(|| "envelope has no entries".to_string())?;
         return match artifact.parse_shape(entry, input) {
-            Ok(value) => serde_json::to_string(&value)
-                .map(Outcome::Shape)
-                .map_err(|e| e.to_string()),
+            Ok(value) => Ok(Outcome::Shape(value)),
             Err(error @ crate::parg::PargError::ParseWire { .. }) => {
                 let ranked = match &error {
                     crate::parg::PargError::ParseWire { ranked, .. } => ranked.clone(),
@@ -1201,9 +1199,7 @@ fn parse_prepared_inner(
             let shaped =
                 crate::portable::parslet_transform::to_parslet_compatible(&raw, &mut arena, input);
             let value = crate::parg::suite::ast_to_value(&shaped, &arena, input);
-            serde_json::to_string(&value)
-                .map(Outcome::Shape)
-                .map_err(|e| e.to_string())
+            Ok(Outcome::Shape(value))
         }
         Err(error) if error.is_abort() => Err(crate::parg::PargError::runtime_abort(
             error,
@@ -1323,16 +1319,55 @@ fn to_c(string: String) -> *mut c_char {
 /// NULL on rejection and on error (which also sets last_error).
 fn finish_shape(result: Result<Outcome, String>) -> *mut c_char {
     match result {
-        Ok(Outcome::Shape(json)) => {
-            c_set_error("");
-            to_c(json)
-        }
+        Ok(Outcome::Shape(value)) => match serde_json::to_string(&value) {
+            Ok(json) => {
+                c_set_error("");
+                to_c(json)
+            }
+            Err(error) => {
+                c_set_error(&error.to_string());
+                std::ptr::null_mut()
+            }
+        },
         Ok(_) => {
             c_set_error("");
             std::ptr::null_mut()
         }
         Err(error) => {
             c_set_error(&error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// The binary shaped-tree half of the result protocol: the `PSW1` wire
+/// on success (its byte length written to `*out_len`), NULL on rejection
+/// and on error (which also sets last_error). The successful buffer is
+/// freed with `parsanol_parg_binary_free`.
+fn finish_shape_binary(result: Result<Outcome, String>, out_len: *mut usize) -> *mut u8 {
+    let report = |length: usize| {
+        if !out_len.is_null() {
+            unsafe { *out_len = length };
+        }
+    };
+    match result {
+        Ok(Outcome::Shape(value)) => {
+            c_set_error("");
+            let mut bytes = crate::parg::binary_wire::encode(&value).into_boxed_slice();
+            let length = bytes.len();
+            let pointer = bytes.as_mut_ptr();
+            std::mem::forget(bytes);
+            report(length);
+            pointer
+        }
+        Ok(_) => {
+            c_set_error("");
+            report(0);
+            std::ptr::null_mut()
+        }
+        Err(error) => {
+            c_set_error(&error);
+            report(0);
             std::ptr::null_mut()
         }
     }
@@ -1452,6 +1487,46 @@ pub unsafe extern "C" fn parsanol_parg_parse_prepared(
     input: *const c_char,
 ) -> *mut c_char {
     finish_shape(run_prepared(prepared, input, false))
+}
+
+/// # Safety
+/// Arguments must be valid C strings; `out_len` must be non-NULL. Returns
+/// the binary shaped-tree wire (`PSW1`, owned; its length is written to
+/// `*out_len`, free it with `parsanol_parg_binary_free`) or NULL when
+/// parsing fails. The JSON wire (`parsanol_parg_parse`) stays the
+/// default for existing callers; this door carries the same tree.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_parse_binary(
+    grammar_json: *const c_char,
+    input: *const c_char,
+    out_len: *mut usize,
+) -> *mut u8 {
+    finish_shape_binary(run(grammar_json, input, false), out_len)
+}
+
+/// # Safety
+/// `prepared` must come from `parsanol_parg_grammar_prepare` (or
+/// `parsanol_parg_artifact_prepare`) and stay alive; `input` must be a
+/// valid C string; `out_len` must be non-NULL. Same results and
+/// ownership as `parsanol_parg_parse_binary`.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_parse_prepared_binary(
+    prepared: *const PreparedPargGrammar,
+    input: *const c_char,
+    out_len: *mut usize,
+) -> *mut u8 {
+    finish_shape_binary(run_prepared(prepared, input, false), out_len)
+}
+
+/// # Safety
+/// Free a buffer from `parsanol_parg_parse_binary` /
+/// `parsanol_parg_parse_prepared_binary` exactly once, with the length
+/// it reported.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_parg_binary_free(bytes: *mut u8, len: usize) {
+    if !bytes.is_null() {
+        drop(Box::from_raw(ptr::slice_from_raw_parts_mut(bytes, len)));
+    }
 }
 
 /// # Safety

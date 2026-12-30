@@ -16,11 +16,13 @@ use parsanol::ffi::c::{
     parsanol_c_vm_session_parse, parsanol_c_vm_session_release, parsanol_c_vm_session_stats,
     parsanol_mask_free, parsanol_mask_open, parsanol_mask_step, parsanol_parg_apply_bindings,
     parsanol_parg_artifact_parse_and_bind, parsanol_parg_artifact_parse_recovering,
-    parsanol_parg_artifact_parse_with_compatibility, parsanol_parg_canonical_json,
-    parsanol_parg_canonical_sha256, parsanol_parg_error, parsanol_parg_error_prepared,
-    parsanol_parg_export_text, parsanol_parg_free, parsanol_parg_grammar_free,
-    parsanol_parg_grammar_prepare, parsanol_parg_parse, parsanol_parg_parse_and_bind,
-    parsanol_parg_parse_prepared, parsanol_parg_parse_recovering, parsanol_parg_render_templates,
+    parsanol_parg_artifact_parse_with_compatibility, parsanol_parg_binary_free,
+    parsanol_parg_canonical_json, parsanol_parg_canonical_sha256, parsanol_parg_error,
+    parsanol_parg_error_prepared, parsanol_parg_export_text, parsanol_parg_free,
+    parsanol_parg_grammar_free, parsanol_parg_grammar_prepare, parsanol_parg_parse,
+    parsanol_parg_parse_and_bind, parsanol_parg_parse_binary, parsanol_parg_parse_prepared,
+    parsanol_parg_parse_prepared_binary, parsanol_parg_parse_recovering,
+    parsanol_parg_render_templates,
 };
 
 #[cfg(test)]
