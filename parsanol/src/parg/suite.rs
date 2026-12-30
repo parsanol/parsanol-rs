@@ -37,140 +37,8 @@ pub(crate) fn with_parser_stack<T: Send>(
     })
 }
 
-/// The wire's line/column at a byte offset: line counts newlines,
-/// column counts CHARACTERS since the last one — the guide's Slice
-/// contract (offsets stay bytes; the Ruby engine's slice.rb is the
-/// reference arithmetic).
-///
-/// A shape renders one slice object per `InputRef` leaf, and the naive
-/// per-leaf scan (`input[..offset]`) is O(offset): across a 281 KB
-/// document with 9,893 shaped leaves that is ~1.4 GB of scanning
-/// (rs#1176 measured the quadratic term dominating both the native and
-/// wasm shape lanes: 0.26 -> 20.6 us/B from 13 KB to 281 KB). One
-/// index per rendered tree — newline positions plus, only for
-/// non-ASCII input, UTF-8 continuation-byte positions — makes every
-/// lookup O(log n) with the identical wire values.
-struct LineIndex {
-    newlines: Vec<usize>,
-    continuations: Vec<usize>,
-    ascii: bool,
-}
-
-impl LineIndex {
-    fn new(input: &str) -> Self {
-        let mut newlines = Vec::new();
-        let mut continuations = Vec::new();
-        let mut ascii = true;
-        for (index, &byte) in input.as_bytes().iter().enumerate() {
-            if byte == b'\n' {
-                newlines.push(index);
-            } else if byte >= 0x80 {
-                ascii = false;
-                if byte & 0xC0 == 0x80 {
-                    continuations.push(index);
-                }
-            }
-        }
-        Self {
-            newlines,
-            continuations,
-            ascii,
-        }
-    }
-
-    #[inline]
-    fn line_column(&self, input: &str, offset: usize) -> (usize, usize) {
-        let offset = offset.min(input.len());
-        // Newlines strictly before `offset`: a newline at `offset` starts the
-        // line the offset is reported on, not the previous one (the old
-        // `input[..offset].matches('\n').count()`).
-        let line_index = self.newlines.partition_point(|&newline| newline < offset);
-        let line = line_index + 1;
-        let line_start = if line_index == 0 {
-            0
-        } else {
-            self.newlines[line_index - 1] + 1
-        };
-        let column = if self.ascii {
-            offset - line_start + 1
-        } else {
-            // UTF-8: characters = bytes minus continuation bytes.
-            let before_start = self
-                .continuations
-                .partition_point(|&position| position < line_start);
-            let before_offset = self
-                .continuations
-                .partition_point(|&position| position < offset);
-            (offset - line_start) - (before_offset - before_start) + 1
-        };
-        (line, column)
-    }
-}
-
-pub(crate) fn ast_to_value(
-    node: &crate::portable::ast::AstNode,
-    arena: &AstArena,
-    input: &str,
-) -> Value {
-    let lines = LineIndex::new(input);
-    ast_to_value_indexed(node, arena, input, &lines)
-}
-
-fn ast_to_value_indexed(
-    node: &crate::portable::ast::AstNode,
-    arena: &AstArena,
-    input: &str,
-    lines: &LineIndex,
-) -> Value {
-    use crate::portable::ast::AstNode;
-    match node {
-        AstNode::Nil => Value::Null,
-        AstNode::Bool(b) => Value::Bool(*b),
-        AstNode::Int(n) => (*n).into(),
-        AstNode::Float(f) => serde_json::Number::from_f64(*f)
-            .map(Value::Number)
-            .unwrap_or(Value::Null),
-        AstNode::StringRef { pool_index } => {
-            Value::String(arena.get_string(*pool_index as usize).to_string())
-        }
-        AstNode::InputRef { offset, length } => {
-            let offset = *offset as usize;
-            let length = *length as usize;
-            let value = input.get(offset..offset + length).unwrap_or_default();
-            let (line, column) = lines.line_column(input, offset);
-            // Wire contract (Slice parity): offsets are byte positions,
-            // line/column are character counts, length is the
-            // character count (content.size).
-            serde_json::json!({
-                "value": value,
-                "line": line,
-                "column": column,
-                "offset": offset,
-                "length": value.chars().count(),
-            })
-        }
-        AstNode::Array { pool_index, length } => {
-            let items = arena.get_array(*pool_index as usize, *length as usize);
-            Value::Array(
-                items
-                    .iter()
-                    .map(|item| ast_to_value_indexed(item, arena, input, lines))
-                    .collect(),
-            )
-        }
-        AstNode::Hash { pool_index, length } => {
-            let pairs = arena.get_hash_items(*pool_index as usize, *length as usize);
-            let mut object = serde_json::Map::new();
-            for (key, value) in &pairs {
-                object.insert(
-                    key.clone(),
-                    ast_to_value_indexed(value, arena, input, lines),
-                );
-            }
-            Value::Object(object)
-        }
-    }
-}
+pub(crate) use super::shape_json::ast_to_value;
+use super::shape_json::{shape_json, LineIndex};
 
 /// One span record of the additive `shape_spans` side table (the
 /// shape-wire v3 side-channel decision, rs#956). The v2 wire renders
@@ -580,6 +448,45 @@ impl PargArtifact {
             .map(|(shape, _)| shape)
     }
 
+    /// Parse an entry and return the shaped tree as JSON text, written
+    /// directly from the shaped AST (rs#1189) — byte-identical to
+    /// `serde_json::to_string(&self.parse_shape(entry, input)?)` without
+    /// the intermediate `serde_json::Value` tree.
+    pub fn parse_shape_json(&self, entry: &str, input: &str) -> Result<String, PargError> {
+        with_parser_stack(|| {
+            let (shaped, arena, _) = self.parse_shape_tree(
+                entry,
+                input,
+                crate::portable::parser::ParserCompatibility::Strict,
+                crate::portable::parser::FailureReporter::Default,
+                None,
+                false,
+            )?;
+            Ok(shape_json(&shaped, &arena, input))
+        })
+        .map_err(PargError::ParseFailed)?
+    }
+
+    /// Parse an entry and return the shaped tree as the `PSW1` binary
+    /// wire (rs#1172), encoded directly from the shaped AST (rs#1189) —
+    /// byte-identical to
+    /// `binary_wire::encode(&self.parse_shape(entry, input)?)` and
+    /// decoding to the same tree as `parse_shape_json`.
+    pub fn parse_shape_binary(&self, entry: &str, input: &str) -> Result<Vec<u8>, PargError> {
+        with_parser_stack(|| {
+            let (shaped, arena, _) = self.parse_shape_tree(
+                entry,
+                input,
+                crate::portable::parser::ParserCompatibility::Strict,
+                crate::portable::parser::FailureReporter::Default,
+                None,
+                false,
+            )?;
+            Ok(crate::parg::binary_wire::encode_ast(&shaped, &arena, input))
+        })
+        .map_err(PargError::ParseFailed)?
+    }
+
     /// Shared shape parse: returns the v2 shape wire and, when
     /// `with_spans` is on, the additive `shape_spans` side table from
     /// the raw derivation. The shape value is byte-identical either
@@ -593,6 +500,29 @@ impl PargArtifact {
         max_call_depth: Option<usize>,
         with_spans: bool,
     ) -> Result<(Value, Option<Value>), PargError> {
+        let (shaped, arena, spans) = self.parse_shape_tree(
+            entry,
+            input,
+            compatibility,
+            reporter,
+            max_call_depth,
+            with_spans,
+        )?;
+        Ok((ast_to_value(&shaped, &arena, input), spans))
+    }
+
+    /// The parse-and-shape core shared by the `Value` and direct-JSON
+    /// renderers: returns the shaped AST, the arena that owns it (and its
+    /// `InputRef` leaves), and the optional span side table.
+    fn parse_shape_tree(
+        &self,
+        entry: &str,
+        input: &str,
+        compatibility: crate::portable::parser::ParserCompatibility,
+        reporter: crate::portable::parser::FailureReporter,
+        max_call_depth: Option<usize>,
+        with_spans: bool,
+    ) -> Result<(AstNode, AstArena, Option<Value>), PargError> {
         let decoded = self.decoded_entry(entry)?;
         // The shaped tree can dwarf the input (large grammars bind few
         // characters per node); size the arena for the tree, not the text.
@@ -691,7 +621,7 @@ impl PargArtifact {
             None
         };
         let shaped = to_parslet_compatible_compact(&raw, &mut arena, input);
-        Ok((ast_to_value(&shaped, &arena, input), spans))
+        Ok((shaped, arena, spans))
     }
 
     /// The rule path active at a failed parse's deepest failure
@@ -1762,5 +1692,94 @@ mod tests {
             shape["object"]["member"]["string"]["offset"],
             Value::Number(5.into())
         );
+    }
+
+    /// rs#1189: the direct AST→JSON shape renderer is byte-identical to
+    /// the `serde_json::Value` tree serializer on the committed JSON
+    /// corpus and on inputs carrying escapes, non-ASCII characters and
+    /// multi-line offsets.
+    #[test]
+    fn direct_shape_json_matches_the_value_wire_on_corpus_and_tests() {
+        let artifact =
+            PargArtifact::from_json(include_str!("../../../benchmarks/sota/json-artifact.json"))
+                .expect("the bench artifact loads");
+        let warm = format!("{{\"a\":\"{}\"}}", "x".repeat(9000));
+        artifact.parse_shape("main", &warm).expect("warm parse");
+
+        for (name, text) in [
+            (
+                "doc0",
+                include_str!("../../../benchmarks/sota/corpora/json/doc0.json"),
+            ),
+            (
+                "doc1",
+                include_str!("../../../benchmarks/sota/corpora/json/doc1.json"),
+            ),
+            (
+                "doc2",
+                include_str!("../../../benchmarks/sota/corpora/json/doc2.json"),
+            ),
+            (
+                "doc3",
+                include_str!("../../../benchmarks/sota/corpora/json/doc3.json"),
+            ),
+        ] {
+            let value = artifact.parse_shape("main", text).expect("corpus parses");
+            let expected = serde_json::to_string(&value).expect("value serializes");
+            let direct = artifact
+                .parse_shape_json("main", text)
+                .expect("direct JSON wire succeeds");
+            assert_eq!(
+                direct.len(),
+                expected.len(),
+                "wire length diverged on {name}"
+            );
+            assert_eq!(direct, expected, "shape wire diverged on {name}");
+            let value_tree = artifact.parse_shape("main", text).expect("corpus parses");
+            let expected_binary = crate::parg::binary_wire::encode(&value_tree);
+            let direct_binary = artifact
+                .parse_shape_binary("main", text)
+                .expect("binary wire succeeds");
+            assert_eq!(
+                direct_binary, expected_binary,
+                "PSW1 binary wire diverged on {name}"
+            );
+            assert_eq!(
+                crate::parg::binary_wire::decode(&direct_binary)
+                    .expect("direct binary wire decodes"),
+                value_tree,
+                "PSW1 binary decode diverged on {name}"
+            );
+        }
+
+        for input in [
+            "{}",
+            "[]",
+            r#"{"a": [1, true, null], "b": "x\nA"}"#,
+            r#""a\tb\\c\/d""#,
+            r#""A plain hex""#,
+            "\"é😀\\u00e9\"",
+            "{\n  \"name\": \"parsanol\",\n  \"items\": [\"é\", \"😀\"]\n}",
+            "[[[[[1]]]]]",
+            "-0.5e10",
+            "1.0",
+            "0",
+        ] {
+            let value = artifact.parse_shape("main", input).expect("input parses");
+            let expected = serde_json::to_string(&value).expect("value serializes");
+            let direct = artifact
+                .parse_shape_json("main", input)
+                .expect("direct JSON wire succeeds");
+            assert_eq!(direct, expected, "shape wire diverged on {input:?}");
+            let value_tree = artifact.parse_shape("main", input).expect("input parses");
+            let expected_binary = crate::parg::binary_wire::encode(&value_tree);
+            let direct_binary = artifact
+                .parse_shape_binary("main", input)
+                .expect("binary wire succeeds");
+            assert_eq!(
+                direct_binary, expected_binary,
+                "PSW1 binary wire diverged on {input:?}"
+            );
+        }
     }
 }

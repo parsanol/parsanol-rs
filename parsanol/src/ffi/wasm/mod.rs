@@ -410,16 +410,23 @@ impl PargArtifactJs {
     }
 
     /// Parse an entry with the native engine; returns the parsanol-shape
-    /// tree as JSON text.
+    /// tree as JSON text. The text is rendered directly from the shaped
+    /// AST (`PargArtifact::parse_shape_json`, rs#1189) — byte-identical to
+    /// `serde_json::to_string` of the `parse_shape` value, without
+    /// materializing the intermediate `serde_json::Value` tree.
     #[wasm_bindgen(js_name = parseShape)]
     pub fn parse_shape(&self, entry: &str, input: &str) -> Result<JsString, JsValue> {
-        let shape = self
-            .artifact
-            .parse_shape(entry, input)
-            .map_err(parg_error_to_js)?;
-        serde_json::to_string(&shape)
+        self.parse_shape_json_string(entry, input)
             .map(JsString::from)
-            .map_err(|_| JsValue::from_str("Failed to serialize shape"))
+    }
+
+    /// Parse an entry and return the `PSW1` binary shaped-tree wire
+    /// (rs#1172's wire, rs#1189's wasm door) as a `Uint8Array`. The bytes
+    /// decode (`parsanol::parg::binary_wire::decode`) to the same tree as
+    /// `parseShape`'s JSON text, byte-identically.
+    #[wasm_bindgen(js_name = parseShapeBinary)]
+    pub fn parse_shape_binary(&self, entry: &str, input: &str) -> Result<Vec<u8>, JsValue> {
+        self.parse_shape_binary_bytes(entry, input)
     }
 
     /// Structured parse diagnostic (rs#1010): `{"ok": true, "shape": ...}`
@@ -650,6 +657,21 @@ pub fn set_panic_hook() {
 }
 
 impl PargArtifactJs {
+    /// The direct-JSON shape wire without the JS-value boundary (the JS
+    /// stubs panic off-wasm, so the wasm-feature tests drive this).
+    fn parse_shape_json_string(&self, entry: &str, input: &str) -> Result<String, JsValue> {
+        self.artifact
+            .parse_shape_json(entry, input)
+            .map_err(parg_error_to_js)
+    }
+
+    /// The binary shape wire without the JS-value boundary.
+    fn parse_shape_binary_bytes(&self, entry: &str, input: &str) -> Result<Vec<u8>, JsValue> {
+        self.artifact
+            .parse_shape_binary(entry, input)
+            .map_err(parg_error_to_js)
+    }
+
     /// The applyBindings wire without the JS-value boundary: shape JSON
     /// in, bound-map JSON out. The export wraps this in JsString; the
     /// wasm-feature tests run it natively (the JS stubs panic off-wasm).
@@ -781,6 +803,54 @@ mod bindings_tests {
                 case["grammar"]
             );
         }
+    }
+
+    /// rs#1189: the wasm tier's direct-JSON `parseShape` wire and its
+    /// `parseShapeBinary` PSW1 door both carry the exact tree the value
+    /// API returns, and the JSON text is byte-identical to the value
+    /// serializer's.
+    #[test]
+    fn parse_shape_json_and_binary_wires_match_the_value_tree() {
+        let cases = fixture();
+        let envelope = serde_json::to_string(&cases["cases"][0]["envelope"]).unwrap();
+        let artifact = PargArtifactJs::new(&envelope).expect("the envelope checksum verifies");
+        let entry = cases["cases"][0]["entry"].as_str().unwrap();
+        let mut checked = 0;
+        for case in cases["cases"].as_array().unwrap() {
+            if case["envelope"] != cases["cases"][0]["envelope"] {
+                continue;
+            }
+            let Some(input) = case["input"].as_str() else {
+                continue;
+            };
+            let Ok(value) = artifact.artifact.parse_shape(entry, input) else {
+                continue;
+            };
+            let expected = serde_json::to_string(&value).unwrap();
+            let json = artifact
+                .parse_shape_json_string(entry, input)
+                .expect("the direct JSON wire succeeds whenever parse_shape does");
+            assert_eq!(
+                json, expected,
+                "direct JSON diverges from the value serializer"
+            );
+            let bytes = artifact
+                .parse_shape_binary_bytes(entry, input)
+                .expect("the binary wire succeeds whenever parse_shape does");
+            let decoded = crate::parg::binary_wire::decode(&bytes)
+                .expect("the wasm binary door emits a valid PSW1 wire");
+            assert_eq!(decoded, value, "PSW1 decode diverges from the value tree");
+            assert_eq!(
+                serde_json::to_string(&decoded).unwrap(),
+                expected,
+                "PSW1 decode serializes differently from the value tree"
+            );
+            checked += 1;
+        }
+        assert!(
+            checked > 0,
+            "the fixture pinned at least one accepted input"
+        );
     }
 }
 

@@ -42,7 +42,10 @@
 //! values in order — the same tree, key order included, the JSON wire
 //! carries.
 
-use serde_json::{Map, Value};
+use super::shape_json::LineIndex;
+use crate::portable::ast::AstNode;
+use crate::portable::AstArena;
+use serde_json::{Map, Number, Value};
 
 /// The wire's magic and version.
 pub const MAGIC: &[u8; 4] = b"PSW1";
@@ -641,5 +644,360 @@ fn write_value(
                 write_value(item, shape_ids, string_ids, cursors, out);
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct AST encoder (rs#1189)
+// ---------------------------------------------------------------------------
+//
+// The shaped tree can be encoded straight from the arena without building
+// the `serde_json::Value` tree: the tables intern the same strings/keys/
+// shapes in the same traversal order, and the write pass emits the same
+// value stream — byte-identical to `encode(&ast_to_value(..))`.
+
+struct AstEncoder<'a> {
+    keys: KeyTable<'a>,
+    strings: StringTable<'a>,
+    shapes: ShapeTable,
+    shape_ids: Vec<u32>,
+    string_ids: Vec<u32>,
+}
+
+impl<'a> AstEncoder<'a> {
+    fn new() -> Self {
+        AstEncoder {
+            keys: KeyTable::new(),
+            strings: StringTable::new(),
+            shapes: ShapeTable::new(),
+            shape_ids: Vec::new(),
+            string_ids: Vec::new(),
+        }
+    }
+
+    fn collect_pairs(&mut self, pairs: &[(u32, AstNode)], arena: &'a AstArena, input: &'a str) {
+        let ids: Vec<u32> = pairs
+            .iter()
+            .map(|(key_index, _)| self.keys.intern(arena.get_string(*key_index as usize)))
+            .collect();
+        let shape = self.shapes.intern(&ids);
+        self.shape_ids.push(shape);
+        for (_, value) in pairs {
+            self.collect(value, arena, input);
+        }
+    }
+
+    fn collect(&mut self, node: &AstNode, arena: &'a AstArena, input: &'a str) {
+        match node {
+            AstNode::Array { pool_index, length } => {
+                let start = *pool_index as usize;
+                for index in 0..*length as usize {
+                    let item = arena.array_item_at(start, index);
+                    self.collect(&item, arena, input);
+                }
+            }
+            AstNode::Hash { pool_index, length } => {
+                let start = *pool_index as usize;
+                let len = *length as usize;
+                if hash_has_duplicate_keys(arena, start, len) {
+                    let pairs = deduped_hash_pairs(arena, start, len);
+                    self.collect_pairs(&pairs, arena, input);
+                    return;
+                }
+                if len <= 8 {
+                    let mut ids = [0u32; 8];
+                    for (slot, index) in ids.iter_mut().zip(0..len) {
+                        let key_index = arena.hash_key_index_at(start, index);
+                        *slot = self.keys.intern(arena.get_string(key_index as usize));
+                    }
+                    let shape = self.shapes.intern(&ids[..len]);
+                    self.shape_ids.push(shape);
+                } else {
+                    let ids: Vec<u32> = (0..len)
+                        .map(|index| {
+                            let key_index = arena.hash_key_index_at(start, index);
+                            self.keys.intern(arena.get_string(key_index as usize))
+                        })
+                        .collect();
+                    let shape = self.shapes.intern(&ids);
+                    self.shape_ids.push(shape);
+                }
+                for index in 0..len {
+                    let value = arena.hash_item_at(start, index).1;
+                    self.collect(&value, arena, input);
+                }
+            }
+            AstNode::InputRef { offset, length } => {
+                let ids = [
+                    self.keys.intern("value"),
+                    self.keys.intern("line"),
+                    self.keys.intern("column"),
+                    self.keys.intern("offset"),
+                    self.keys.intern("length"),
+                ];
+                let shape = self.shapes.intern(&ids);
+                self.shape_ids.push(shape);
+                let offset = *offset as usize;
+                let length = *length as usize;
+                let value = input.get(offset..offset + length).unwrap_or_default();
+                let id = self.strings.intern(value);
+                self.string_ids.push(id);
+            }
+            AstNode::StringRef { pool_index } => {
+                let id = self.strings.intern(arena.get_string(*pool_index as usize));
+                self.string_ids.push(id);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn hash_has_duplicate_keys(arena: &AstArena, pool_index: usize, length: usize) -> bool {
+    for index in 0..length {
+        let key = arena.hash_key_index_at(pool_index, index);
+        for earlier in 0..index {
+            if arena.hash_key_index_at(pool_index, earlier) == key {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The hash's pairs with `serde_json::Map`'s duplicate-key behavior: the
+/// first occurrence keeps its position, the last occurrence's value wins.
+fn deduped_hash_pairs(arena: &AstArena, pool_index: usize, length: usize) -> Vec<(u32, AstNode)> {
+    let mut pairs: Vec<(u32, AstNode)> = Vec::with_capacity(length);
+    for index in 0..length {
+        let (key, value) = arena.hash_pair_indexed_at(pool_index, index);
+        if let Some(pos) = pairs.iter().position(|(existing, _)| *existing == key) {
+            pairs[pos] = (key, value);
+        } else {
+            pairs.push((key, value));
+        }
+    }
+    pairs
+}
+
+/// Encode a shaped tree as a `PSW1` wire directly from the arena — the
+/// same bytes `encode(&ast_to_value(node, arena, input))` produces, with
+/// no intermediate `Value` tree (rs#1189).
+pub(crate) fn encode_ast(node: &AstNode, arena: &AstArena, input: &str) -> Vec<u8> {
+    let lines = LineIndex::new(input);
+    let mut encoder = AstEncoder::new();
+    encoder.collect(node, arena, input);
+    let table_bytes: usize = encoder
+        .keys
+        .entries
+        .iter()
+        .chain(encoder.strings.entries.iter())
+        .map(|text| text.len() + 1)
+        .sum();
+    // The wire runs about 0.9-1.06x the input on the JSON corpus plus
+    // the table entries; reserving both avoids repeated wasm reallocations.
+    let mut out = Vec::with_capacity(16 + table_bytes + input.len() + 64);
+    out.extend_from_slice(MAGIC);
+    write_table(&encoder.keys.entries, &mut out);
+    write_table(&encoder.strings.entries, &mut out);
+    put_uvarint(encoder.shapes.shapes.len() as u64, &mut out);
+    for shape in &encoder.shapes.shapes {
+        put_uvarint(shape.len() as u64, &mut out);
+        for id in shape {
+            put_uvarint(u64::from(*id), &mut out);
+        }
+    }
+    let mut writer = AstValueWriter {
+        arena,
+        input,
+        lines: &lines,
+        shape_ids: &encoder.shape_ids,
+        string_ids: &encoder.string_ids,
+        cursors: (0usize, 0usize),
+        out,
+    };
+    writer.write(node);
+    debug_assert_eq!(writer.cursors.0, encoder.shape_ids.len());
+    debug_assert_eq!(writer.cursors.1, encoder.string_ids.len());
+    writer.out
+}
+
+/// The write pass over the shaped AST: pops the table ids recorded by
+/// [`AstEncoder::collect`] in the same traversal order and emits the
+/// value stream (rs#1189).
+struct AstValueWriter<'a> {
+    arena: &'a AstArena,
+    input: &'a str,
+    lines: &'a LineIndex,
+    shape_ids: &'a [u32],
+    string_ids: &'a [u32],
+    cursors: (usize, usize),
+    out: Vec<u8>,
+}
+
+impl<'a> AstValueWriter<'a> {
+    fn write(&mut self, node: &AstNode) {
+        match node {
+            AstNode::Nil => self.out.push(TAG_NULL),
+            AstNode::Bool(false) => self.out.push(TAG_FALSE),
+            AstNode::Bool(true) => self.out.push(TAG_TRUE),
+            AstNode::Int(value) => {
+                self.out.push(TAG_INT);
+                put_uvarint(zigzag(*value), &mut self.out);
+            }
+            AstNode::Float(float) => {
+                let value = Number::from_f64(*float)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null);
+                write_value(
+                    &value,
+                    self.shape_ids,
+                    self.string_ids,
+                    &mut self.cursors,
+                    &mut self.out,
+                );
+            }
+            AstNode::StringRef { .. } => {
+                self.out.push(TAG_STRING);
+                put_uvarint(u64::from(self.string_ids[self.cursors.1]), &mut self.out);
+                self.cursors.1 += 1;
+            }
+            AstNode::InputRef { offset, length } => {
+                let offset = *offset as usize;
+                let length = *length as usize;
+                let value = self.input.get(offset..offset + length).unwrap_or_default();
+                let (line, column) = self.lines.line_column(self.input, offset);
+                let char_len = if value.is_ascii() {
+                    value.len()
+                } else {
+                    value.chars().count()
+                };
+                self.out.push(TAG_OBJECT);
+                put_uvarint(u64::from(self.shape_ids[self.cursors.0]), &mut self.out);
+                self.cursors.0 += 1;
+                self.out.push(TAG_STRING);
+                put_uvarint(u64::from(self.string_ids[self.cursors.1]), &mut self.out);
+                self.cursors.1 += 1;
+                for number in [line, column, offset, char_len] {
+                    self.out.push(TAG_INT);
+                    put_uvarint(zigzag(number as i64), &mut self.out);
+                }
+            }
+            AstNode::Array { pool_index, length } => {
+                let start = *pool_index as usize;
+                self.out.push(TAG_ARRAY);
+                put_uvarint(*length as u64, &mut self.out);
+                for index in 0..*length as usize {
+                    let item = self.arena.array_item_at(start, index);
+                    self.write(&item);
+                }
+            }
+            AstNode::Hash { pool_index, length } => {
+                let start = *pool_index as usize;
+                let len = *length as usize;
+                self.out.push(TAG_OBJECT);
+                put_uvarint(u64::from(self.shape_ids[self.cursors.0]), &mut self.out);
+                self.cursors.0 += 1;
+                if hash_has_duplicate_keys(self.arena, start, len) {
+                    let pairs = deduped_hash_pairs(self.arena, start, len);
+                    for (_, value) in &pairs {
+                        self.write(value);
+                    }
+                } else {
+                    for index in 0..len {
+                        let value = self.arena.hash_item_at(start, index).1;
+                        self.write(&value);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parg::shape_json::ast_to_value;
+
+    /// rs#1189: the direct AST encoder emits the same bytes as encoding
+    /// the `Value` tree, across every value kind, non-ASCII slices,
+    /// float edge cases and a duplicate-key hash.
+    #[test]
+    fn direct_ast_encoder_matches_the_value_encoder_byte_for_byte() {
+        let input = "aé\nbé";
+        let mut arena = AstArena::for_input(64);
+        let pooled = arena.intern_string("pooled \"é\"\n\t\\");
+        let array = arena.store_array(&[
+            AstNode::Nil,
+            AstNode::Bool(true),
+            AstNode::Bool(false),
+            AstNode::Int(-5),
+            AstNode::Int(0),
+            AstNode::Float(1.5),
+            AstNode::Float(-0.0),
+            AstNode::Float(f64::NAN),
+            AstNode::Float(f64::INFINITY),
+            pooled.clone(),
+        ]);
+        let empty_array = arena.store_array(&[]);
+        let empty_hash = arena.store_hash(&[]);
+        let duplicate_hash = arena.store_hash(&[
+            (
+                "dup",
+                AstNode::InputRef {
+                    offset: 0,
+                    length: 1,
+                },
+            ),
+            (
+                "other",
+                AstNode::InputRef {
+                    offset: 1,
+                    length: 2,
+                },
+            ),
+            (
+                "dup",
+                AstNode::InputRef {
+                    offset: 4,
+                    length: 1,
+                },
+            ),
+        ]);
+        let node = AstNode::Array {
+            pool_index: array.0,
+            length: array.1,
+        };
+        let root = arena.store_array(&[
+            node,
+            AstNode::Array {
+                pool_index: empty_array.0,
+                length: empty_array.1,
+            },
+            AstNode::Hash {
+                pool_index: empty_hash.0,
+                length: empty_hash.1,
+            },
+            AstNode::Hash {
+                pool_index: duplicate_hash.0,
+                length: duplicate_hash.1,
+            },
+            AstNode::InputRef {
+                offset: 1,
+                length: 2,
+            },
+            AstNode::InputRef {
+                offset: 4,
+                length: 1,
+            },
+        ]);
+        let root = AstNode::Array {
+            pool_index: root.0,
+            length: root.1,
+        };
+        let value = ast_to_value(&root, &arena, input);
+        let expected = encode(&value);
+        let direct = encode_ast(&root, &arena, input);
+        assert_eq!(direct, expected);
+        assert_eq!(decode(&direct).expect("direct wire decodes"), value);
     }
 }

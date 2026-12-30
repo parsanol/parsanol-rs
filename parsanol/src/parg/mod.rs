@@ -64,6 +64,7 @@ pub mod metadata;
 pub mod packed;
 pub mod render;
 pub mod schema;
+mod shape_json;
 pub mod suite;
 pub mod writer;
 

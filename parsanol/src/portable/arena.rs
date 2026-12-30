@@ -2908,6 +2908,23 @@ impl AstArena {
         result
     }
 
+    /// The interned key pool index of one hash pair — the allocation-free
+    /// single-pair counterpart of `get_hash_pairs_indexed` (rs#1189).
+    #[inline]
+    pub fn hash_key_index_at(&self, pool_index: usize, index: usize) -> u32 {
+        self.hash_pool.key(pool_index + index)
+    }
+
+    /// One hash pair as `(key pool index, resolved value)` without
+    /// allocating a Vec or copying the key text (rs#1189).
+    #[inline]
+    pub fn hash_pair_indexed_at(&self, pool_index: usize, index: usize) -> (u32, AstNode) {
+        (
+            self.hash_pool.key(pool_index + index),
+            self.resolve_node(&self.hash_pool.get(pool_index + index)),
+        )
+    }
+
     /// Store a hash whose keys are already interned pool indexes.
     #[inline]
     pub fn store_hash_indexed(&mut self, pairs: &[(u32, AstNode)]) -> (u32, u32) {
