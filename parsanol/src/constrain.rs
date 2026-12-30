@@ -1302,14 +1302,7 @@ impl SessionOracle {
                 .iter()
                 .map(|atom| match atom {
                     crate::portable::grammar::Atom::Re { pattern } => {
-                        if let Some(cp) =
-                            crate::portable::char_class::CharacterPattern::from_pattern(pattern)
-                        {
-                            Some(crate::portable::parser::ReClass::Pattern(cp))
-                        } else {
-                            crate::portable::regex_cache::get_or_decode_class(pattern)
-                                .map(crate::portable::parser::ReClass::Ranges)
-                        }
+                        crate::portable::parser::ReClass::classify(pattern)
                     }
                     _ => None,
                 })

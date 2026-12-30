@@ -310,47 +310,6 @@ impl ProbeState {
     }
 
     #[inline]
-    pub(crate) fn mark_eof_char_pattern(&mut self, cp: CharacterPattern) {
-        self.eof_events = self.eof_events.wrapping_add(1);
-        self.touched_eof = true;
-        self.non_string_eof = true;
-        if self.collect_frontier {
-            for b in 0u8..128 {
-                if cp.matches(b) {
-                    self.frontier_ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
-                }
-            }
-            if matches!(
-                cp,
-                CharacterPattern::Any
-                    | CharacterPattern::NonDigit
-                    | CharacterPattern::NonSpace
-                    | CharacterPattern::NonWord
-            ) {
-                self.frontier_all = true;
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn mark_eof_ranges(&mut self, class: &super::char_class::CharRanges) {
-        self.eof_events = self.eof_events.wrapping_add(1);
-        self.touched_eof = true;
-        self.non_string_eof = true;
-        if self.collect_frontier {
-            let bmp = class.ascii_bitmap();
-            for (b, &on) in bmp.iter().enumerate() {
-                if on {
-                    self.frontier_ascii[b >> 6] |= 1u64 << (b & 63);
-                }
-            }
-            if class.has_non_ascii() {
-                self.frontier_all = true;
-            }
-        }
-    }
-
-    #[inline]
     pub(crate) fn mark_eof_string_interior(&mut self, quote: u32) {
         self.eof_events = self.eof_events.wrapping_add(1);
         self.touched_eof = true;
@@ -1011,11 +970,68 @@ pub(crate) type StringSpanTable =
 
 /// The per-`Re`-atom fast-path classification (rs#1168 floor): the
 /// `CharacterPattern` or decoded Unicode class `parse_re` would derive
-/// from the pattern string, derived once by the session oracle.
+/// from the pattern string, derived once by the session oracle. It also
+/// carries the class's ASCII membership bitmap and non-ASCII flag: the
+/// probe's EOF observation of a class sampled all 128 ASCII bytes on
+/// every `Re` evaluation at the input end of a frontier parse, and both
+/// are properties of the immutable pattern, so the session table
+/// precomputes them once.
 #[derive(Clone)]
-pub(crate) enum ReClass {
+pub(crate) struct ReClass {
+    pub(crate) kind: ReClassKind,
+    /// ASCII membership bits: bit `b` = byte `b` matches the class.
+    pub(crate) ascii: [u64; 2],
+    /// Whether the class can match a non-ASCII character (the probe's
+    /// conservative `frontier_all`).
+    pub(crate) non_ascii: bool,
+}
+
+/// The fast-path kind of a classified `Re` pattern.
+#[derive(Clone)]
+pub(crate) enum ReClassKind {
     Pattern(crate::portable::char_class::CharacterPattern),
     Ranges(std::sync::Arc<crate::portable::char_class::CharRanges>),
+}
+
+impl ReClass {
+    /// Classify one pattern exactly as `parse_re` would: a known
+    /// `CharacterPattern` first, else a decoded single Unicode class.
+    /// `None` when it is neither.
+    pub(crate) fn classify(pattern: &str) -> Option<Self> {
+        if let Some(cp) = crate::portable::char_class::CharacterPattern::from_pattern(pattern) {
+            let mut ascii = [0u64; 2];
+            for b in 0u8..128 {
+                if cp.matches(b) {
+                    ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+            }
+            let non_ascii = matches!(
+                cp,
+                crate::portable::char_class::CharacterPattern::Any
+                    | crate::portable::char_class::CharacterPattern::NonDigit
+                    | crate::portable::char_class::CharacterPattern::NonSpace
+                    | crate::portable::char_class::CharacterPattern::NonWord
+            );
+            return Some(ReClass {
+                kind: ReClassKind::Pattern(cp),
+                ascii,
+                non_ascii,
+            });
+        }
+        let ranges = crate::portable::regex_cache::get_or_decode_class(pattern)?;
+        let mut ascii = [0u64; 2];
+        for (b, &on) in ranges.ascii_bitmap().iter().enumerate() {
+            if on {
+                ascii[b >> 6] |= 1u64 << (b & 63);
+            }
+        }
+        let non_ascii = ranges.has_non_ascii();
+        Some(ReClass {
+            kind: ReClassKind::Ranges(ranges),
+            ascii,
+            non_ascii,
+        })
+    }
 }
 
 /// The session's precomputed `Re` classification table, indexed by atom.
@@ -4379,44 +4395,26 @@ impl<'a> PortableParser<'a> {
         if pos >= self.input.len() {
             if self.probe.is_some() {
                 if !self.reference {
-                    if let Some(cp) = self.char_pattern_for(atom_id, pattern) {
+                    // The class's precomputed ASCII bitmap and non-ASCII
+                    // flag (rs#1168): the EOF observation is the class
+                    // membership the old per-evaluation 128-byte scan
+                    // derived. `ReClass::classify` reproduces the table's
+                    // entry for parsers built without a session table.
+                    let owned;
+                    let entry: Option<&ReClass> = match self.re_class.as_ref() {
+                        Some(table) => table.get(atom_id).and_then(|entry| entry.as_ref()),
+                        None => {
+                            owned = ReClass::classify(pattern);
+                            owned.as_ref()
+                        }
+                    };
+                    if let Some(rc) = entry {
                         if let Some(p) = &mut self.probe {
-                            p.mark_eof_char_pattern(cp);
-                            let mut set = [0u64; 2];
-                            for b in 0u8..128 {
-                                if cp.matches(b) {
-                                    set[(b >> 6) as usize] |= 1u64 << (b & 63);
-                                }
-                            }
-                            p.mark_complete_ascii(set);
+                            p.mark_eof_set(rc.ascii, rc.non_ascii);
+                            p.mark_complete_ascii(rc.ascii);
                         }
-                    } else {
-                        let fallback;
-                        let class: Option<&crate::portable::char_class::CharRanges> =
-                            match self.re_class.as_ref() {
-                                Some(table) => match table.get(atom_id) {
-                                    Some(Some(ReClass::Ranges(ranges))) => Some(ranges.as_ref()),
-                                    _ => None,
-                                },
-                                None => {
-                                    fallback = regex_cache::get_or_decode_class(pattern);
-                                    fallback.as_deref()
-                                }
-                            };
-                        if let Some(class) = class {
-                            if let Some(p) = &mut self.probe {
-                                p.mark_eof_ranges(class);
-                                let mut set = [0u64; 2];
-                                for (b, &on) in class.ascii_bitmap().iter().enumerate() {
-                                    if on {
-                                        set[b >> 6] |= 1u64 << (b & 63);
-                                    }
-                                }
-                                p.mark_complete_ascii(set);
-                            }
-                        } else if let Some(p) = &mut self.probe {
-                            p.mark_eof_all();
-                        }
+                    } else if let Some(p) = &mut self.probe {
+                        p.mark_eof_all();
                     }
                 } else if let Some(p) = &mut self.probe {
                     p.mark_eof_all();
@@ -4461,7 +4459,10 @@ impl<'a> PortableParser<'a> {
             let class: Option<&crate::portable::char_class::CharRanges> =
                 match self.re_class.as_ref() {
                     Some(table) => match table.get(atom_id) {
-                        Some(Some(ReClass::Ranges(ranges))) => Some(ranges.as_ref()),
+                        Some(Some(ReClass {
+                            kind: ReClassKind::Ranges(ranges),
+                            ..
+                        })) => Some(ranges.as_ref()),
                         _ => None,
                     },
                     None => {
@@ -5754,7 +5755,10 @@ impl<'a> PortableParser<'a> {
     ) -> Option<crate::portable::char_class::CharacterPattern> {
         match self.re_class.as_ref() {
             Some(table) => match table.get(atom_id) {
-                Some(Some(ReClass::Pattern(cp))) => Some(*cp),
+                Some(Some(ReClass {
+                    kind: ReClassKind::Pattern(cp),
+                    ..
+                })) => Some(*cp),
                 _ => None,
             },
             None => crate::portable::char_class::CharacterPattern::from_pattern(pattern),
