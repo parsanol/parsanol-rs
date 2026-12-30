@@ -520,7 +520,12 @@ fn c_mask_advance_into_matches_step_into_and_refuses_short_buffers_atomically() 
             &mut len,
         )
     };
-    assert_eq!(rc, PARSANOL_OK, "advance after rewind failed: {}", last_error());
+    assert_eq!(
+        rc,
+        PARSANOL_OK,
+        "advance after rewind failed: {}",
+        last_error()
+    );
     assert_eq!(buf, want, "the wire after a rewind + advance diverged");
 
     unsafe {

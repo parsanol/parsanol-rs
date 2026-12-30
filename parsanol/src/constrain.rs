@@ -1560,6 +1560,7 @@ impl SessionOracle {
     /// the probe scratch already holds the step's `prefix` (rs#1168) — it is
     /// materialised on the first probe of the step, so a step whose probes
     /// the certificate resolves never copies the prefix into it.
+    #[allow(clippy::too_many_arguments)]
     fn walk_trie_node(
         &mut self,
         prefix: &str,
@@ -1626,8 +1627,8 @@ impl SessionOracle {
                                 }
                             }
                             self.walk_trie_node(
-                                prefix, false, seeded, child, boundary, base_mark, arena_cp,
-                                words, cert,
+                                prefix, false, seeded, child, boundary, base_mark, arena_cp, words,
+                                cert,
                             );
                         }
                     }
@@ -3682,14 +3683,16 @@ mod tests {
             let needed = session.mask_for_wire_into(&prefix, &mut whole);
             assert_eq!(needed, bytes);
             assert_eq!(
-                out, whole,
+                out,
+                whole,
                 "advance vs whole-prefix diverged at step {step} ({} bytes)",
                 prefix.len()
             );
             if step % 64 == 0 || step == last || step == 300 || step == 303 {
                 let want = stateless.mask_for(&prefix).to_wire();
                 assert_eq!(
-                    out, want,
+                    out,
+                    want,
                     "advance vs stateless diverged at step {step} ({} bytes)",
                     prefix.len()
                 );
@@ -3737,7 +3740,10 @@ mod tests {
             assert_eq!(needed, bytes);
             prefix.push(ch);
             let want = stateless.mask_for(&prefix).to_wire();
-            assert_eq!(out, want, "advance wire diverged at step {step} ({prefix:?})");
+            assert_eq!(
+                out, want,
+                "advance wire diverged at step {step} ({prefix:?})"
+            );
             let mut whole = vec![0u8; bytes];
             session.mask_for_wire_into(&prefix, &mut whole);
             assert_eq!(
@@ -3784,13 +3790,7 @@ mod tests {
 
         // Rewinds and branch switches through the whole-prefix step drop the
         // held frontier; advancing from the new prefix must agree again.
-        for switch in [
-            "{\"key\": 1, \"v",
-            "{\"key\": 2",
-            "",
-            "{",
-            "{\"key\": 1",
-        ] {
+        for switch in ["{\"key\": 1, \"v", "{\"key\": 2", "", "{", "{\"key\": 1"] {
             let got = session.mask_for(switch).to_wire();
             assert_eq!(
                 got,

@@ -5548,7 +5548,8 @@ impl<'a> PortableParser<'a> {
         spec: &crate::portable::string_shape::StringSpanSpec,
         pos: usize,
     ) -> Result<AtomResult, ParseError> {
-        self.parse_named_string_span_resumed(atom_id, name, spec, pos, None).0
+        self.parse_named_string_span_resumed(atom_id, name, spec, pos, None)
+            .0
     }
 
     /// `parse_named_string_span` with an optional resume checkpoint

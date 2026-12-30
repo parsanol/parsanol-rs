@@ -227,7 +227,9 @@ impl StringSpanSpec {
                     let Some(esc) = escape else {
                         return Err((pos, false));
                     };
-                    pos = self.scan_escape(input, pos + 1, esc).map_err(|p| (p, false))?;
+                    pos = self
+                        .scan_escape(input, pos + 1, esc)
+                        .map_err(|p| (p, false))?;
                     continue;
                 }
                 if in_ranges(cp, interior) {
@@ -242,7 +244,9 @@ impl StringSpanSpec {
             }
             if let Some(esc) = escape {
                 if cp == esc.byte {
-                    pos = self.scan_escape(input, pos + len, esc).map_err(|p| (p, false))?;
+                    pos = self
+                        .scan_escape(input, pos + len, esc)
+                        .map_err(|p| (p, false))?;
                     continue;
                 }
             }
