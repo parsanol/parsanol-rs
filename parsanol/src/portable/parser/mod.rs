@@ -895,12 +895,14 @@ pub struct PortableParser<'a> {
     /// gates the per-sequence lazy-spine scan on the hot path.
     has_lazy_rep: bool,
 
-    /// The compiled front door (rs#1081): true only on the plain
-    /// constructors (`new`/`with_limits` — no shared analysis, cache,
-    /// snapshot or facts), so every entry point that configures the
-    /// walker (the session oracle, the incremental session, the PARG
-    /// artifact lane) stays on the walker. `vm_front_door_eligible`
-    /// additionally checks the policy fields below.
+    /// The compiled front door (rs#1081, rs#1176): armed on every plain
+    /// constructor (`new`/`with_limits` are served, and so is the
+    /// artifact lane's `with_analysis` — its shared analysis only
+    /// supplies the walker's precomputed tables, which the VM does not
+    /// read; every surface that can make the VM observe a different
+    /// contract is checked in `vm_front_door_eligible`). Retained-cache
+    /// and reference constructors (the session oracle, the incremental
+    /// session, `new_reference`) stay off the door.
     vm_front_door: bool,
 
     /// True while `cache` is the small placeholder built because the
@@ -1621,7 +1623,9 @@ impl<'a> PortableParser<'a> {
         // `for_input` memo cache (a 65536-slot table and its entry
         // buffer, ~5-10 µs) is deferred: the placeholder is replaced by
         // `ensure_walker_cache` the moment the walker actually runs.
-        let placeholder = shared.is_none() && vm_front_door::cached_program_ready(grammar);
+        // rs#1176: the artifact lane (`with_analysis`) takes the same
+        // door; its cache placeholder applies on the same condition.
+        let placeholder = vm_front_door::cached_program_ready(grammar);
         let cache = if placeholder {
             DenseCache::new(1)
         } else {
@@ -1724,7 +1728,7 @@ impl<'a> PortableParser<'a> {
             prof_on: false,
             reference: false,
             has_lazy_rep,
-            vm_front_door: shared.is_none(),
+            vm_front_door: true,
             vm_front_door_placeholder: placeholder,
             #[cfg(feature = "perf-counters")]
             perf: PerfCounters::default(),
@@ -2030,6 +2034,14 @@ impl<'a> PortableParser<'a> {
     /// This is independent of the rule-reference recursion budget.
     pub fn set_max_call_depth(&mut self, depth: usize) {
         self.max_call_depth = depth as u64;
+    }
+
+    /// Keep this parser on the tree-walker (skip the compiled front
+    /// door). The recovery-span lane reads the walker's raw derivation
+    /// extents (rs#1176), and the failure rule-path re-derivation runs
+    /// on the walker so it reuses the walker's failure surface.
+    pub(crate) fn use_walker_only(&mut self) {
+        self.vm_front_door = false;
     }
 
     /// Choose where this parser's derivations run their recursion

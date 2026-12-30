@@ -78,8 +78,6 @@
 //! // parslet_ast is now: {:name => "test"}
 //! ```
 
-use std::collections::HashMap;
-
 use ahash::AHashMap;
 
 use super::arena::{AstArena, PoolRemap};
@@ -838,69 +836,26 @@ fn flatten_sequence(items: &[AstNode], arena: &mut AstArena, input: &str) -> Ast
         return items[0].clone();
     }
 
-    // FIRST PASS: Detect repetition patterns
-    // If any key appears more than once across all hashes, this is a repetition
-    // pattern and we should keep items as an array instead of merging.
-    let mut key_counts: HashMap<u32, usize> = HashMap::new();
-
-    fn count_keys_in_item(item: &AstNode, arena: &AstArena, counts: &mut HashMap<u32, usize>) {
-        match item {
-            AstNode::Hash { pool_index, length } => {
-                let pairs = arena.get_hash_pairs_indexed(*pool_index as usize, *length as usize);
-                for (k, _) in pairs {
-                    *counts.entry(k).or_insert(0) += 1;
-                }
-            }
-            AstNode::Array { pool_index, length } => {
-                let nested = arena.get_array(*pool_index as usize, *length as usize);
-                for nested_item in nested {
-                    count_keys_in_item(&nested_item, arena, counts);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    for item in items {
-        count_keys_in_item(item, arena, &mut key_counts);
-    }
-
-    // Check for repetition pattern: any key appearing more than once
-    let has_repetition = key_counts.values().any(|&count| count > 1);
-
-    if has_repetition {
-        // TRUE REPETITION: repeated keys across sibling hashes.
-        // Keep as array. (Named-separator list forms never reach here —
-        // they take the fold_sequence_ruby path above because the
-        // repetition child is still an Array.)
-        // Example: [{letter: 'a'}, {letter: 'b'}] or [{schemaDecl: ...}, ...]
-        let mut flat_items: Vec<AstNode> = Vec::new();
-        for item in items {
-            match item {
-                AstNode::Array { pool_index, length } => {
-                    let nested = arena.get_array(*pool_index as usize, *length as usize);
-                    flat_items.extend(nested.iter().cloned());
-                }
-                _ => flat_items.push(item.clone()),
-            }
-        }
-        let (pool_idx, len) = arena.store_array(&flat_items);
-        return AstNode::Array {
-            pool_index: pool_idx,
-            length: len,
-        };
-    }
-
     // SEQUENCE PATTERN: proceed with existing merge logic
     // Second pass: collect all data without mutating arena. Keys are
     // interned pool indexes: equality is u32 equality and the final
     // store skips re-interning.
+    //
+    // A sequence of sibling hashes merges last-wins, matching Ruby
+    // `CanFlatten#merge_fold` / Parslet ("Duplicate subtrees while
+    // merging result ... only the values of the latter will be kept").
+    // True repetitions arrive as `:repetition`-tagged arrays (handled
+    // above) or as array items (the `fold_sequence_ruby` path), so a
+    // flat run of hashes never means "keep as array": the earlier
+    // duplicate-key → array heuristic misread same-label captures in
+    // one sequence — e.g. a JSON member whose key and value both carry
+    // the `string` label — as a repetition as soon as the two hashes
+    // shared an interned key index (rs#1176, the VM lane's wire).
     let mut merged_hash: Vec<(u32, AstNode)> = Vec::new();
     let mut string_parts: Vec<String> = Vec::new();
     let mut first_input_offset: Option<u32> = None;
     let mut next_expected: Option<u32> = None;
     let mut contiguous = true;
-    let mut hash_count = 0;
     let mut total_items = 0;
 
     for item in items {
@@ -915,7 +870,6 @@ fn flatten_sequence(items: &[AstNode], arena: &mut AstArena, input: &str) -> Ast
                         merged_hash.push((k, v));
                     }
                 }
-                hash_count += 1;
                 total_items += 1;
             }
             AstNode::InputRef { offset, length } => {
@@ -943,52 +897,18 @@ fn flatten_sequence(items: &[AstNode], arena: &mut AstArena, input: &str) -> Ast
                 }
                 total_items += 1;
             }
-            AstNode::Array { pool_index, length } => {
-                // Flatten nested arrays
-                let nested = arena.get_array(*pool_index as usize, *length as usize);
-                for nested_item in nested {
-                    count_keys_in_item(&nested_item, arena, &mut key_counts);
-                }
-            }
-            AstNode::Nil => {
-                // Skip nil values (from lookahead or optional)
-            }
+            // Arrays and Nils never reach this loop: the fold above
+            // handles every sequence carrying one.
+            AstNode::Array { .. } | AstNode::Nil => {}
             _ => {
                 total_items += 1;
             }
         }
     }
 
-    // KEY INSIGHT: If ALL items are hashes, determine pattern type
-    if hash_count == total_items && hash_count > 1 {
-        // Check if all hashes have the same single key (wrapper vs repetition)
-        if let Some(first_key) = get_single_key(&items[0], arena) {
-            let all_same_key = items
-                .iter()
-                .all(|item| get_single_key(item, arena).is_some_and(|k| k == first_key));
-
-            if all_same_key {
-                // ALL hashes have the SAME outer key -> REPETITION pattern
-                // Keep items as array (do NOT merge)
-                // This matches Ruby's flatten_sequence: "return items unless all_values_are_hashes"
-                let (pool_idx, len) = arena.store_array(items);
-                return AstNode::Array {
-                    pool_index: pool_idx,
-                    length: len,
-                };
-            }
-
-            // DIFFERENT outer keys -> plain sequence merge of the item
-            // hashes (siblings), matching Ruby's "MIXED KEYS: merge into
-            // single hash". Falls through to the merged_hash return below.
-        }
-
-        // First item is not a single-key hash: also a plain sequence
-        // merge in Ruby semantics — falls through to merged_hash.
-    }
-
     // PARSLET SEQUENCE SEMANTICS:
-    // If there are named captures (hashes), return ONLY the merged hash
+    // If there are named captures (hashes), return ONLY the merged hash:
+    // duplicate labels merge last-wins (Ruby CanFlatten#merge_fold).
     if !merged_hash.is_empty() {
         let (pool_idx, len) = arena.store_hash_indexed(&merged_hash);
         return AstNode::Hash {
@@ -1236,19 +1156,6 @@ fn stringlike_text(node: &AstNode, arena: &AstArena, input: &str) -> (String, Op
     }
 }
 
-/// Get the single key from a hash node, if it has exactly one key
-///
-/// Returns an owned String to avoid lifetime issues with the arena's internal storage.
-fn get_single_key(node: &AstNode, arena: &AstArena) -> Option<u32> {
-    if let AstNode::Hash { pool_index, length } = node {
-        let pairs = arena.get_hash_pairs_indexed(*pool_index as usize, *length as usize);
-        if pairs.len() == 1 {
-            return Some(pairs[0].0);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1333,6 +1240,42 @@ mod tests {
         let raw = parser.parse().unwrap();
         let transformed = to_parslet_compatible(&raw, &mut arena, input);
         (transformed, arena)
+    }
+
+    #[test]
+    fn duplicate_labels_in_a_sequence_merge_last_wins() {
+        // rs#1176: two captures sharing one label in a single sequence merge
+        // last-wins (Ruby CanFlatten#merge_fold / Parslet's "Duplicate
+        // subtrees ... only the values of the latter will be kept"), never a
+        // repetition array. The bug surfaced when the VM and walker trees
+        // shared an interned key index for the label (a JSON member's key
+        // and value are both captured as `string`).
+        let grammar = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(str("a").label("x")),
+                    dynamic(str(":")),
+                    dynamic(str("b").label("x")),
+                ]),
+            )
+            .build();
+
+        let (result, arena) = parse_and_transform("a:b", &grammar);
+        let AstNode::Hash { pool_index, length } = result else {
+            panic!("Expected hash, got {result:?}");
+        };
+        let pairs = arena.get_hash_items(pool_index as usize, length as usize);
+        assert_eq!(pairs.len(), 1, "duplicate label collapses to one key");
+        assert_eq!(pairs[0].0, "x");
+        let AstNode::InputRef { offset, length } = pairs[0].1 else {
+            panic!("expected the last value slice, got {:?}", pairs[0].1);
+        };
+        assert_eq!(
+            &"a:b"[offset as usize..(offset + length) as usize],
+            "b",
+            "last value wins"
+        );
     }
 
     #[test]

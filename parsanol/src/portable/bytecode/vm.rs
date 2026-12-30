@@ -13,7 +13,63 @@ use crate::portable::capture_state::CaptureState;
 use crate::portable::char_class::utf8_char_len;
 use crate::portable::grammar::LookSpec;
 use crate::portable::regex_cache;
-use std::time::Instant;
+
+/// Start clock for the VM's timeout guard.
+///
+/// `std::time::Instant::now()` is unsupported (and panics) on
+/// `wasm32-unknown-unknown`; rs#1176 armed the compiled front door in
+/// the wasm tier and the first VM parse hit that panic. The wasm build
+/// reads JavaScript's `Date.now()` through js-sys instead; without the
+/// `wasm` feature the clock is inert (elapsed 0), matching the default
+/// `timeout_ms == 0` guard.
+struct VmClock {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    start: std::time::Instant,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    start_ms: f64,
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
+#[inline]
+fn wasm_now_ms() -> f64 {
+    js_sys::Date::now()
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "wasm")))]
+#[inline]
+fn wasm_now_ms() -> f64 {
+    0.0
+}
+
+impl VmClock {
+    #[inline]
+    fn now() -> Self {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            Self {
+                start: std::time::Instant::now(),
+            }
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            Self {
+                start_ms: wasm_now_ms(),
+            }
+        }
+    }
+
+    #[inline]
+    fn elapsed_ms(&self) -> u64 {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            self.start.elapsed().as_millis() as u64
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            (wasm_now_ms() - self.start_ms).max(0.0) as u64
+        }
+    }
+}
 
 /// Maximum capture stack depth
 const MAX_CAPTURE_DEPTH: usize = 100_000;
@@ -591,7 +647,7 @@ pub struct BytecodeVM<'a> {
     config: VMConfig,
 
     /// Start time (for timeout)
-    start_time: Instant,
+    start_time: VmClock,
 
     /// Furthest failure position (for error reporting)
     furthest_failure: usize,
@@ -750,7 +806,7 @@ impl<'a> BytecodeVM<'a> {
             capture_stack: Vec::with_capacity(64),
             arena,
             config,
-            start_time: Instant::now(),
+            start_time: VmClock::now(),
             furthest_failure: 0,
             error_tracker: ErrorTracker::new(),
             deferred_failures: Vec::new(),
@@ -997,7 +1053,7 @@ impl<'a> BytecodeVM<'a> {
             if timeout_tick >= 4096 {
                 timeout_tick = 0;
                 if self.config.timeout_ms > 0 {
-                    let elapsed = self.start_time.elapsed().as_millis() as u64;
+                    let elapsed = self.start_time.elapsed_ms();
                     if elapsed > self.config.timeout_ms {
                         return Err(ParseError::TimeoutExceeded {
                             elapsed_ms: elapsed,
