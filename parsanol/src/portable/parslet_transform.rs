@@ -108,7 +108,8 @@ use super::ast::AstNode;
 /// // transformed: {:name => "test"} instead of ["SCHEMA ", {:name => "test"}, ";"]
 /// ```
 pub fn to_parslet_compatible(node: &AstNode, arena: &mut AstArena, input: &str) -> AstNode {
-    to_parslet_compatible_in(node, arena, input, false, None)
+    let mut scratch = TransformScratch::default();
+    to_parslet_compatible_in(node, arena, input, false, None, &mut scratch)
 }
 
 /// Counters of the most recent [`NormalizeCache::normalize`] call.
@@ -263,7 +264,8 @@ impl NormalizeCache {
             }
         }
         self.stats = NormalizeStats::default();
-        let out = to_parslet_compatible_in(node, arena, input, false, Some(self));
+        let mut scratch = TransformScratch::default();
+        let out = to_parslet_compatible_in(node, arena, input, false, Some(self), &mut scratch);
         self.stats.entries = self.entries.len();
         self.pool_lens = Some(arena.pool_lens());
         out
@@ -376,7 +378,9 @@ fn remap_normalized_value(value: AstNode, remap: &PoolRemap) -> Option<AstNode> 
 /// paths; the capture materializer, which keeps using the raw subtree,
 /// calls [`to_parslet_compatible`].
 pub fn to_parslet_compatible_compact(node: &AstNode, arena: &mut AstArena, input: &str) -> AstNode {
-    let mut shaped = to_parslet_compatible_in(node, arena, input, false, None);
+    let mut scratch = TransformScratch::default();
+    let mut shaped = to_parslet_compatible_in(node, arena, input, false, None, &mut scratch);
+    drop(scratch);
     // The normalized tree's array slots are compacted and the dead raw
     // arrays are reclaimed; the hash pool keeps its slots (the parser
     // already trimmed its dead arrays and the normalized tree writes a
@@ -404,16 +408,23 @@ fn to_parslet_compatible_in(
     input: &str,
     named: bool,
     mut cache: Option<&mut NormalizeCache>,
+    scratch: &mut TransformScratch,
 ) -> AstNode {
     if let Some(hit) = cache.as_deref_mut().and_then(|c| c.lookup(node, named)) {
         return hit;
     }
     let out = match node {
-        AstNode::Array { pool_index, length } => {
-            transform_array(*pool_index, *length, arena, input, named, &mut cache)
-        }
+        AstNode::Array { pool_index, length } => transform_array(
+            *pool_index,
+            *length,
+            arena,
+            input,
+            named,
+            &mut cache,
+            scratch,
+        ),
         AstNode::Hash { pool_index, length } => {
-            transform_hash(*pool_index, *length, arena, input, &mut cache)
+            transform_hash(*pool_index, *length, arena, input, &mut cache, scratch)
         }
         other => other.clone(),
     };
@@ -423,9 +434,40 @@ fn to_parslet_compatible_in(
     out
 }
 
+/// The tag class of an array's first item — the three tags the transform
+/// treats specially, compared without allocating the tag text (rs#1189).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrayTag {
+    Maybe,
+    Repetition,
+    Other,
+}
+
+/// A depth-reused pool for the transform's per-node item vectors
+/// (rs#1189): the raw tree has an array node every handful of leaves (21.9k
+/// on the 152 KB JSON doc3), so a fresh `Vec` per array node was tens of
+/// thousands of allocator calls. The pool holds only the vectors the active
+/// recursion path is using; the transform's scratch dies with the call.
+#[derive(Default)]
+struct TransformScratch {
+    items: Vec<Vec<AstNode>>,
+}
+
+impl TransformScratch {
+    fn take(&mut self) -> Vec<AstNode> {
+        self.items.pop().unwrap_or_default()
+    }
+
+    fn release(&mut self, mut items: Vec<AstNode>) {
+        items.clear();
+        self.items.push(items);
+    }
+}
+
 /// The [`AstNode::Array`] arm of the transform: tag stripping,
 /// `:maybe` / `:repetition` handling, and the sequence/repetition
-/// flattening over the transformed items.
+/// flattening over the transformed items. Reads the array pool in place
+/// (no per-array Vec copies, rs#1189).
 fn transform_array(
     pool_index: u32,
     length: u32,
@@ -433,128 +475,146 @@ fn transform_array(
     input: &str,
     named: bool,
     cache: &mut Option<&mut NormalizeCache>,
+    scratch: &mut TransformScratch,
 ) -> AstNode {
-    let items = arena.get_array(pool_index as usize, length as usize);
+    let start = pool_index as usize;
+    let len = length as usize;
 
     // Only the FIRST element can be a tag (":sequence",
     // ":repetition", ":maybe"). Stripping ':'-prefixed strings
     // anywhere else would eat literal colons from the input,
     // which the Ruby transformer never does.
-    let (tag_kind, content): (Option<String>, Vec<AstNode>) = match items.split_first() {
-        Some((first, rest)) if is_tag_node(first, arena) => {
-            (Some(tag_text(first, arena)), rest.to_vec())
-        }
-        _ => (None, items.clone()),
+    let tag = if len > 0 {
+        let first = arena.array_item_at(start, 0);
+        tag_class(&first, arena)
+    } else {
+        None
     };
+    let begin = if tag.is_some() { 1 } else { 0 };
+    let content_len = len - begin;
 
-    match tag_kind.as_deref() {
+    match tag {
         // A maybe flattens to its single value, never to an array.
-        Some(":maybe") => {
-            if content.is_empty() {
+        Some(ArrayTag::Maybe) => {
+            if content_len == 0 {
                 return arena.intern_string("");
             }
+            let item = arena.array_item_at(start, begin);
             return to_parslet_compatible_in(
-                &content[0],
+                &item,
                 arena,
                 input,
                 false,
                 cache.as_deref_mut(),
+                scratch,
             );
         }
         // Repetitions keep their items (joined only when every
         // item is a string); they never merge named captures.
         // The EMPTY repetition is ruby's zero-match marker:
         // [] under a Named wrapper, "" (the zero-join) elsewhere.
-        Some(":repetition") => {
-            if content.is_empty() {
-                if named {
-                    return store_array_node(&[], arena);
-                }
-                return arena.intern_string("");
+        Some(ArrayTag::Repetition) if content_len == 0 => {
+            if named {
+                return store_array_node(&[], arena);
             }
-            let transformed_items: Vec<AstNode> = content
-                .iter()
-                .map(|item| {
-                    to_parslet_compatible_in(item, arena, input, false, cache.as_deref_mut())
-                })
-                .collect();
-            return flatten_repetition(&transformed_items, arena, input);
+            return arena.intern_string("");
         }
         // An empty :sequence matched no content and flattens to
         // "" (Ruby semantics; e.g. a labeled sequence of optional
         // clauses with none present).
-        Some(tag) if tag != ":repetition" && tag != ":maybe" && content.is_empty() => {
+        Some(ArrayTag::Other) if content_len == 0 => {
             return arena.intern_string("");
         }
         Some(_) | None => {}
     }
 
-    let transformed_items: Vec<AstNode> = content
-        .iter()
-        .map(|item| to_parslet_compatible_in(item, arena, input, false, cache.as_deref_mut()))
-        .collect();
-    flatten_sequence(&transformed_items, arena, input)
+    let mut transformed_items = scratch.take();
+    transformed_items.reserve(content_len);
+    for index in 0..content_len {
+        let item = arena.array_item_at(start, begin + index);
+        transformed_items.push(to_parslet_compatible_in(
+            &item,
+            arena,
+            input,
+            false,
+            cache.as_deref_mut(),
+            scratch,
+        ));
+    }
+    let out = match tag {
+        Some(ArrayTag::Repetition) => flatten_repetition(&transformed_items, arena, input),
+        _ => flatten_sequence(&transformed_items, arena, input),
+    };
+    scratch.release(transformed_items);
+    out
 }
 
 /// The [`AstNode::Hash`] arm of the transform: single-key capture
-/// wrappers (the common case) vs multi-key merges.
+/// wrappers (the common case) vs multi-key merges. Reads the hash pool
+/// in place: no key `String` copies and no per-node Vec (rs#1189).
 fn transform_hash(
     pool_index: u32,
     length: u32,
     arena: &mut AstArena,
     input: &str,
     cache: &mut Option<&mut NormalizeCache>,
+    scratch: &mut TransformScratch,
 ) -> AstNode {
-    let pairs = arena.get_hash_items(pool_index as usize, length as usize);
-    if pairs.len() == 1 {
-        transform_single_key_hash(&pairs[0], arena, input, cache)
+    if length == 1 {
+        let (key_index, value) = arena.hash_pair_indexed_at(pool_index as usize, 0);
+        transform_single_key_hash(key_index, &value, arena, input, cache, scratch)
     } else {
-        transform_multi_key_hash(&pairs, arena, input, cache)
+        transform_multi_key_hash(
+            pool_index as usize,
+            length as usize,
+            arena,
+            input,
+            cache,
+            scratch,
+        )
     }
+}
+
+/// The text of a tag node (StringRef or InputRef pointing to a string
+/// starting with ':'), or `None` when the node is not a tag.
+fn tag_str<'a>(node: &AstNode, arena: &'a AstArena) -> Option<&'a str> {
+    match node {
+        AstNode::StringRef { pool_index } => {
+            let (s, _, _, _) = arena.get_string_parts(*pool_index as usize);
+            s.starts_with(':').then_some(s)
+        }
+        AstNode::InputRef { offset, length } => {
+            let start = *offset as usize;
+            let end = start + *length as usize;
+            arena
+                .get_input()
+                .get(start..end)
+                .filter(|s| s.starts_with(':'))
+        }
+        _ => None,
+    }
+}
+
+/// The tag class of a node, when it is a tag.
+fn tag_class(node: &AstNode, arena: &AstArena) -> Option<ArrayTag> {
+    tag_str(node, arena).map(|text| match text {
+        ":maybe" => ArrayTag::Maybe,
+        ":repetition" => ArrayTag::Repetition,
+        _ => ArrayTag::Other,
+    })
 }
 
 /// Check if a node is a tag (StringRef or InputRef pointing to string starting with ':')
 fn is_tag_node(node: &AstNode, arena: &AstArena) -> bool {
-    match node {
-        AstNode::StringRef { pool_index } => {
-            let (s, _, _, _) = arena.get_string_parts(*pool_index as usize);
-            s.starts_with(':')
-        }
-        AstNode::InputRef { offset, length } => {
-            // Get string from input and check if it's a tag
-            let start = *offset as usize;
-            let end = start + *length as usize;
-            if let Some(s) = arena.get_input().get(start..end) {
-                s.starts_with(':')
-            } else {
-                false
-            }
-        }
-        _ => false,
-    }
-}
-
-/// Text of a tag node (the tag string itself).
-fn tag_text(node: &AstNode, arena: &AstArena) -> String {
-    match node {
-        AstNode::StringRef { pool_index } => arena.get_string(*pool_index as usize).to_string(),
-        AstNode::InputRef { offset, length } => arena
-            .get_input()
-            .get(*offset as usize..(*offset + *length) as usize)
-            .unwrap_or("")
-            .to_string(),
-        _ => String::new(),
-    }
+    tag_str(node, arena).is_some()
 }
 
 /// Array node whose first element is the given tag.
 fn is_tagged_with(node: &AstNode, tag: &str, arena: &AstArena) -> bool {
     match node {
         AstNode::Array { pool_index, length } if *length > 0 => {
-            let items = arena.get_array(*pool_index as usize, *length as usize);
-            items
-                .first()
-                .is_some_and(|first| is_tag_node(first, arena) && tag_text(first, arena) == tag)
+            let first = arena.array_item_at(*pool_index as usize, 0);
+            tag_str(&first, arena) == Some(tag)
         }
         _ => false,
     }
@@ -569,106 +629,232 @@ fn is_empty_string_node(node: &AstNode, arena: &AstArena) -> bool {
     }
 }
 
-/// Items of an array node, when the node is an array.
-fn array_items_of(node: &AstNode, arena: &AstArena) -> Option<Vec<AstNode>> {
-    match node {
-        AstNode::Array { pool_index, length } => {
-            Some(arena.get_array(*pool_index as usize, *length as usize))
+/// Whether every array item is a single-key hash whose key is the
+/// interned `key_index` (and there is at least one item). With
+/// `skip_tags`, tag nodes are ignored rather than counted. Walks the
+/// pool in place — no per-item Vec or key copy (rs#1189).
+fn all_array_items_hash_with_key(
+    start: usize,
+    len: usize,
+    skip_tags: bool,
+    key_index: u32,
+    arena: &AstArena,
+) -> bool {
+    let mut seen = 0;
+    for index in 0..len {
+        let item = arena.array_item_at(start, index);
+        if skip_tags && is_tag_node(&item, arena) {
+            continue;
         }
-        _ => None,
-    }
-}
-
-/// All items are single-key hashes carrying `key`.
-fn all_items_hash_with_key(items: &[AstNode], key: &str, arena: &AstArena) -> bool {
-    !items.is_empty() && items.iter().all(|item| is_hash_with_key(item, key, arena))
-}
-
-/// Repetition flattening (port of the Ruby transformer's
-/// flatten_repetition): flatten one level of nested arrays, join when
-/// every remaining item is a string, otherwise keep the item array.
-fn flatten_repetition(items: &[AstNode], arena: &mut AstArena, input: &str) -> AstNode {
-    let mut flat: Vec<AstNode> = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
-            AstNode::Array { pool_index, length } => {
-                flat.extend(arena.get_array(*pool_index as usize, *length as usize));
-            }
-            other => flat.push(other.clone()),
+        seen += 1;
+        if single_key_hash_index(&item, arena) != Some(key_index) {
+            return false;
         }
     }
-    if flat.is_empty() {
-        return store_array_node(&[], arena);
+    seen > 0
+}
+
+/// Accumulates the stringlike parts of a flattened repetition/sequence
+/// without copying their text: offsets and total length are recorded, and
+/// a contiguous input-slice run is returned as one zero-copy `InputRef`
+/// (`rs#1189`). Only a non-contiguous join needs a second pass to build
+/// the concatenated string.
+struct StringJoin {
+    first_input_offset: Option<u32>,
+    next_expected: Option<u32>,
+    contiguous: bool,
+    parts: usize,
+    total_len: usize,
+}
+
+impl StringJoin {
+    fn new() -> Self {
+        StringJoin {
+            first_input_offset: None,
+            next_expected: None,
+            contiguous: true,
+            parts: 0,
+            total_len: 0,
+        }
     }
-    // Parslet flatten law (V3, ruby#231): when any iteration is a map,
-    // keep exactly the map iterations and drop text/other items. The
-    // corpus shape phase caught this divergence: Rust kept the text.
-    if flat.iter().any(|item| matches!(item, AstNode::Hash { .. })) {
-        let hashes: Vec<AstNode> = flat
-            .into_iter()
-            .filter(|item| matches!(item, AstNode::Hash { .. }))
-            .collect();
-        return store_array_node(&hashes, arena);
-    }
-    let mut string_parts: Vec<String> = Vec::with_capacity(flat.len());
-    let mut first_input_offset: Option<u32> = None;
-    let mut next_expected: Option<u32> = None;
-    let mut contiguous = true;
-    for item in &flat {
-        match item {
+
+    /// Record one item; `false` when it is not stringlike (an InputRef or
+    /// a StringRef) and the caller must take its fallback path.
+    fn push(&mut self, node: &AstNode, arena: &AstArena, input: &str) -> bool {
+        match node {
             AstNode::InputRef { offset, length } => {
-                if first_input_offset.is_none() {
-                    first_input_offset = Some(*offset);
+                if self.first_input_offset.is_none() {
+                    self.first_input_offset = Some(*offset);
                 }
-                if next_expected.is_some_and(|expected| expected != *offset) {
-                    contiguous = false;
+                if self
+                    .next_expected
+                    .is_some_and(|expected| expected != *offset)
+                {
+                    self.contiguous = false;
                 }
-                next_expected = Some(offset + length);
+                self.next_expected = Some(offset + length);
                 if let Some(s) = input.get(*offset as usize..(*offset + *length) as usize) {
-                    string_parts.push(s.to_string());
+                    self.parts += 1;
+                    self.total_len += s.len();
                 }
+                true
             }
             AstNode::StringRef { pool_index } => {
                 let (s, _, _, _) = arena.get_string_parts(*pool_index as usize);
                 if !s.starts_with(':') {
                     if !s.is_empty() {
-                        contiguous = false;
+                        self.contiguous = false;
                     }
-                    string_parts.push(s.to_string());
+                    self.parts += 1;
+                    self.total_len += s.len();
                 }
+                true
             }
-            _ => return store_array_node(&flat, arena),
+            _ => false,
         }
     }
-    join_string_parts(&string_parts, first_input_offset, contiguous, arena)
+
+    /// The joined text IS the input slice at the first offset when every
+    /// non-empty part is an adjacent `InputRef` (empty StringRefs and
+    /// skipped tags contribute nothing), so no bytes need to be copied.
+    fn contiguous_slice(&self) -> Option<AstNode> {
+        if self.contiguous && self.parts > 0 {
+            self.first_input_offset.map(|offset| AstNode::InputRef {
+                offset,
+                length: self.total_len as u32,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Visit the repetition's items with one level of nested arrays
+/// expanded, pool items resolved, until `visit` returns `false`.
+fn visit_flat(
+    items: &[AstNode],
+    arena: &AstArena,
+    mut visit: impl FnMut(&AstNode) -> bool,
+) -> bool {
+    for item in items {
+        match item {
+            AstNode::Array { pool_index, length } => {
+                let start = *pool_index as usize;
+                for index in 0..*length as usize {
+                    let node = arena.array_item_at(start, index);
+                    if !visit(&node) {
+                        return false;
+                    }
+                }
+            }
+            other => {
+                if !visit(other) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Materialize the flattened repetition item list (only the fallback
+/// paths need the owned Vec).
+fn collect_flat(items: &[AstNode], arena: &AstArena) -> Vec<AstNode> {
+    let mut flat = Vec::with_capacity(items.len());
+    visit_flat(items, arena, |node| {
+        flat.push(node.clone());
+        true
+    });
+    flat
+}
+
+/// Append one stringlike item's text to a non-contiguous join.
+fn append_join_part(joined: &mut String, node: &AstNode, arena: &AstArena, input: &str) {
+    match node {
+        AstNode::InputRef { offset, length } => {
+            if let Some(s) = input.get(*offset as usize..(*offset + *length) as usize) {
+                joined.push_str(s);
+            }
+        }
+        AstNode::StringRef { pool_index } => {
+            let (s, _, _, _) = arena.get_string_parts(*pool_index as usize);
+            if !s.starts_with(':') {
+                joined.push_str(s);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Repetition flattening (port of the Ruby transformer's
+/// flatten_repetition): flatten one level of nested arrays, join when
+/// every remaining item is a string, otherwise keep the item array.
+/// The pool is walked in place; contiguous string runs stay zero-copy
+/// `InputRef`s and only non-contiguous joins concatenate (rs#1189).
+fn flatten_repetition(items: &[AstNode], arena: &mut AstArena, input: &str) -> AstNode {
+    let mut total = 0usize;
+    let mut any_hash = false;
+    visit_flat(items, arena, |node| {
+        total += 1;
+        if matches!(node, AstNode::Hash { .. }) {
+            any_hash = true;
+        }
+        true
+    });
+    if total == 0 {
+        return store_array_node(&[], arena);
+    }
+    // Parslet flatten law (V3, ruby#231): when any iteration is a map,
+    // keep exactly the map iterations and drop text/other items. The
+    // corpus shape phase caught this divergence: Rust kept the text.
+    if any_hash {
+        let mut hashes = Vec::new();
+        visit_flat(items, arena, |node| {
+            if matches!(node, AstNode::Hash { .. }) {
+                hashes.push(node.clone());
+            }
+            true
+        });
+        return store_array_node(&hashes, arena);
+    }
+    let mut state = StringJoin::new();
+    let mut has_other = false;
+    visit_flat(items, arena, |node| {
+        if !state.push(node, arena, input) {
+            has_other = true;
+            return false;
+        }
+        true
+    });
+    if has_other {
+        let flat = collect_flat(items, arena);
+        return store_array_node(&flat, arena);
+    }
+    if state.parts == 0 {
+        return arena.intern_string("");
+    }
+    if let Some(slice) = state.contiguous_slice() {
+        return slice;
+    }
+    let mut joined = String::with_capacity(state.total_len);
+    visit_flat(items, arena, |node| {
+        append_join_part(&mut joined, node, arena, input);
+        true
+    });
+    if state.parts == 1 {
+        if let Some(offset) = state.first_input_offset {
+            return AstNode::InputRef {
+                offset,
+                length: joined.len() as u32,
+            };
+        }
+    }
+    arena.intern_string(&joined)
 }
 
 fn store_array_node(items: &[AstNode], arena: &mut AstArena) -> AstNode {
     let (pool_index, length) = arena.store_array(items);
     AstNode::Array { pool_index, length }
-}
-
-fn join_string_parts(
-    string_parts: &[String],
-    first_input_offset: Option<u32>,
-    contiguous: bool,
-    arena: &mut AstArena,
-) -> AstNode {
-    if string_parts.len() == 1 {
-        if let Some(offset) = first_input_offset {
-            return arena.intern_string_with_offset(&string_parts[0], offset);
-        }
-        return arena.intern_string(&string_parts[0]);
-    }
-    let joined: String = string_parts.concat();
-    // Only a consecutive input-slice run decodes exactly from the raw
-    // input; across a consumed-but-valueless gap (Ignore/Trivia) the
-    // offset-preserved InputRef would read the gap's bytes. Ruby keeps
-    // the concatenated string — ride the pool when in doubt.
-    match (contiguous, first_input_offset) {
-        (true, Some(offset)) => arena.intern_string_with_offset(&joined, offset),
-        _ => arena.intern_string(&joined),
-    }
 }
 
 /// Transform a single-key hash (the common case)
@@ -682,57 +868,74 @@ fn join_string_parts(
 /// named-maybe arm of CanFlatten#flatten. Only a direct capture knows
 /// the named context; inside sequences the unnamed arm ("") applies.
 fn raw_value_is_absent_maybe(value: &AstNode, arena: &AstArena) -> bool {
-    is_tagged_with(value, ":maybe", arena)
-        && array_items_of(value, arena)
-            .is_some_and(|items| items.iter().all(|item| is_tag_node(item, arena)))
+    let AstNode::Array { pool_index, length } = value else {
+        return false;
+    };
+    if *length == 0 {
+        return false;
+    }
+    let start = *pool_index as usize;
+    let first = arena.array_item_at(start, 0);
+    if tag_str(&first, arena) != Some(":maybe") {
+        return false;
+    }
+    (0..*length as usize).all(|index| is_tag_node(&arena.array_item_at(start, index), arena))
 }
 
 fn transform_single_key_hash(
-    pair: &(String, AstNode),
+    key_index: u32,
+    value: &AstNode,
     arena: &mut AstArena,
     input: &str,
     cache: &mut Option<&mut NormalizeCache>,
+    scratch: &mut TransformScratch,
 ) -> AstNode {
-    let (key, value) = pair;
-    let key_str = key.as_str();
     if raw_value_is_absent_maybe(value, arena) {
-        return wrap_with_key(key_str, AstNode::Nil, arena);
+        return wrap_with_key_indexed(key_index, AstNode::Nil, arena);
     }
     // The key's value is the Named capture's direct value (named=true,
     // rs#574's shallow flag).
-    let transformed = to_parslet_compatible_in(value, arena, input, true, cache.as_deref_mut());
+    let transformed =
+        to_parslet_compatible_in(value, arena, input, true, cache.as_deref_mut(), scratch);
 
     let is_tagged_repetition = is_tagged_with(value, ":repetition", arena);
-    let is_raw_array_repetition = array_items_of(value, arena)
-        .map(|items| {
-            // Exclude the tag itself when checking raw items.
-            let content: Vec<AstNode> = items
-                .into_iter()
-                .filter(|i| !is_tag_node(i, arena))
-                .collect();
-            all_items_hash_with_key(&content, key_str, arena)
-        })
-        .unwrap_or(false);
+    let is_raw_array_repetition = match value {
+        AstNode::Array { pool_index, length } => all_array_items_hash_with_key(
+            *pool_index as usize,
+            *length as usize,
+            true,
+            key_index,
+            arena,
+        ),
+        _ => false,
+    };
     let is_empty_repetition = matches!(value, AstNode::Array { length: 0, .. });
-    let is_transformed_repetition = array_items_of(&transformed, arena)
-        .map(|items| all_items_hash_with_key(&items, key_str, arena))
-        .unwrap_or(false);
+    let is_transformed_repetition = match &transformed {
+        AstNode::Array { pool_index, length } => all_array_items_hash_with_key(
+            *pool_index as usize,
+            *length as usize,
+            false,
+            key_index,
+            arena,
+        ),
+        _ => false,
+    };
     let is_repetition = is_tagged_repetition
         || is_raw_array_repetition
         || is_transformed_repetition
         || is_empty_repetition;
 
     if is_repetition {
-        transform_repetition_value(key_str, transformed, arena)
+        transform_repetition_value(key_index, transformed, arena)
     } else if let AstNode::Array { .. } = transformed {
-        transform_array_value(key_str, &transformed, arena)
+        transform_array_value(key_index, &transformed, arena)
     } else {
-        wrap_with_key(key_str, transformed, arena)
+        wrap_with_key_indexed(key_index, transformed, arena)
     }
 }
 
-fn wrap_with_key(key: &str, value: AstNode, arena: &mut AstArena) -> AstNode {
-    let (pool_idx, len) = arena.store_hash(&[(key, value)]);
+fn wrap_with_key_indexed(key_index: u32, value: AstNode, arena: &mut AstArena) -> AstNode {
+    let (pool_idx, len) = arena.store_hash_indexed_key(key_index, value);
     AstNode::Hash {
         pool_index: pool_idx,
         length: len,
@@ -740,80 +943,83 @@ fn wrap_with_key(key: &str, value: AstNode, arena: &mut AstArena) -> AstNode {
 }
 
 /// Port of the Ruby transformer's transform_repetition_value.
-fn transform_repetition_value(key: &str, transformed: AstNode, arena: &mut AstArena) -> AstNode {
+fn transform_repetition_value(
+    key_index: u32,
+    transformed: AstNode,
+    arena: &mut AstArena,
+) -> AstNode {
     let result = match &transformed {
         AstNode::Array { pool_index, length } => {
-            let items = arena.get_array(*pool_index as usize, *length as usize);
-            if items.is_empty() {
+            let start = *pool_index as usize;
+            let len = *length as usize;
+            if len == 0 {
                 store_array_node(&[], arena)
-            } else if items.iter().all(|i| matches!(i, AstNode::Hash { .. })) {
+            } else if (0..len)
+                .all(|index| matches!(arena.array_item_at(start, index), AstNode::Hash { .. }))
+            {
                 transformed.clone()
             } else {
-                let rewrapped: Vec<AstNode> = items
-                    .iter()
-                    .map(|item| wrap_with_key(key, item.clone(), arena))
-                    .collect();
+                let mut rewrapped = Vec::with_capacity(len);
+                for index in 0..len {
+                    let item = arena.array_item_at(start, index);
+                    rewrapped.push(wrap_with_key_indexed(key_index, item, arena));
+                }
                 store_array_node(&rewrapped, arena)
             }
         }
         other if is_empty_string_node(other, arena) => store_array_node(&[], arena),
         other => other.clone(),
     };
-    wrap_with_key(key, result, arena)
+    wrap_with_key_indexed(key_index, result, arena)
 }
 
 /// Port of the Ruby transformer's transform_array_value (non-repetition
 /// arrays): empty arrays become an empty string, anything else is kept.
-fn transform_array_value(key: &str, transformed: &AstNode, arena: &mut AstArena) -> AstNode {
+fn transform_array_value(key_index: u32, transformed: &AstNode, arena: &mut AstArena) -> AstNode {
     let value = if let AstNode::Array { length: 0, .. } = transformed {
         arena.intern_string("")
     } else {
         transformed.clone()
     };
-    wrap_with_key(key, value, arena)
+    wrap_with_key_indexed(key_index, value, arena)
 }
 
-/// Transform a multi-key hash (rare case)
+/// Transform a multi-key hash (rare case). Reads the pairs in place:
+/// no per-pair key `String` copies, no intermediate refs Vec (rs#1189).
 fn transform_multi_key_hash(
-    pairs: &[(String, AstNode)],
+    pool_index: usize,
+    length: usize,
     arena: &mut AstArena,
     input: &str,
     cache: &mut Option<&mut NormalizeCache>,
+    scratch: &mut TransformScratch,
 ) -> AstNode {
-    // Transform values first, then collect references
-    let transformed_owned: Vec<(String, AstNode)> = pairs
-        .iter()
-        .map(|(k, v)| {
-            let value = if raw_value_is_absent_maybe(v, arena) {
-                AstNode::Nil
-            } else {
-                // Each key's value is a Named capture's direct value
-                // (named=true, rs#574's shallow flag).
-                to_parslet_compatible_in(v, arena, input, true, cache.as_deref_mut())
-            };
-            (k.clone(), value)
-        })
-        .collect();
-
-    let transformed_refs: Vec<(&str, AstNode)> = transformed_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.clone()))
-        .collect();
-
-    let (pool_idx, len) = arena.store_hash(&transformed_refs);
+    let mut transformed: Vec<(u32, AstNode)> = Vec::with_capacity(length);
+    for index in 0..length {
+        let (key_index, value) = arena.hash_pair_indexed_at(pool_index, index);
+        let value = if raw_value_is_absent_maybe(&value, arena) {
+            AstNode::Nil
+        } else {
+            // Each key's value is a Named capture's direct value
+            // (named=true, rs#574's shallow flag).
+            to_parslet_compatible_in(&value, arena, input, true, cache.as_deref_mut(), scratch)
+        };
+        transformed.push((key_index, value));
+    }
+    let (pool_idx, len) = arena.store_hash_indexed(&transformed);
     AstNode::Hash {
         pool_index: pool_idx,
         length: len,
     }
 }
 
-/// Check if a node is a hash with a specific key
-fn is_hash_with_key(node: &AstNode, key: &str, arena: &AstArena) -> bool {
-    if let AstNode::Hash { pool_index, length } = node {
-        let pairs = arena.get_hash_items(*pool_index as usize, *length as usize);
-        pairs.len() == 1 && pairs[0].0 == key
-    } else {
-        false
+/// The interned key index of a single-key hash node, when it is one.
+fn single_key_hash_index(node: &AstNode, arena: &AstArena) -> Option<u32> {
+    match node {
+        AstNode::Hash { pool_index, length } if *length == 1 => {
+            Some(arena.hash_key_index_at(*pool_index as usize, 0))
+        }
+        _ => None,
     }
 }
 
@@ -883,17 +1089,15 @@ fn flatten_sequence(items: &[AstNode], arena: &mut AstArena, input: &str) -> Ast
     // the `string` label — as a repetition as soon as the two hashes
     // shared an interned key index (rs#1176, the VM lane's wire).
     let mut merged_hash: Vec<(u32, AstNode)> = Vec::new();
-    let mut string_parts: Vec<String> = Vec::new();
-    let mut first_input_offset: Option<u32> = None;
-    let mut next_expected: Option<u32> = None;
-    let mut contiguous = true;
+    let mut strings = StringJoin::new();
     let mut total_items = 0;
 
     for item in items {
         match item {
             AstNode::Hash { pool_index, length } => {
-                let pairs = arena.get_hash_pairs_indexed(*pool_index as usize, *length as usize);
-                for (k, v) in pairs {
+                let start = *pool_index as usize;
+                for index in 0..*length as usize {
+                    let (k, v) = arena.hash_pair_indexed_at(start, index);
                     // Check if key already exists (will be overwritten)
                     if let Some(pos) = merged_hash.iter().position(|(key, _)| *key == k) {
                         merged_hash[pos] = (k, v);
@@ -903,29 +1107,8 @@ fn flatten_sequence(items: &[AstNode], arena: &mut AstArena, input: &str) -> Ast
                 }
                 total_items += 1;
             }
-            AstNode::InputRef { offset, length } => {
-                // Track first InputRef offset for joined strings
-                if first_input_offset.is_none() {
-                    first_input_offset = Some(*offset);
-                }
-                if next_expected.is_some_and(|expected| expected != *offset) {
-                    contiguous = false;
-                }
-                next_expected = Some(offset + length);
-                // Get string from input
-                let start = *offset as usize;
-                let end = start + *length as usize;
-                if let Some(s) = input.get(start..end) {
-                    string_parts.push(s.to_string());
-                }
-                total_items += 1;
-            }
-            AstNode::StringRef { pool_index } => {
-                let (s, _, _, _) = arena.get_string_parts(*pool_index as usize);
-                // Skip tags (strings starting with ':') - these are metadata, not content
-                if !s.starts_with(':') {
-                    string_parts.push(s.to_string());
-                }
+            AstNode::InputRef { .. } | AstNode::StringRef { .. } => {
+                strings.push(item, arena, input);
                 total_items += 1;
             }
             // Arrays and Nils never reach this loop: the fold above
@@ -949,26 +1132,39 @@ fn flatten_sequence(items: &[AstNode], arena: &mut AstArena, input: &str) -> Ast
     }
 
     // No named captures - handle strings
-    if !string_parts.is_empty() {
-        if string_parts.len() == 1 {
+    if strings.parts > 0 {
+        if strings.parts == 1 {
             // Return single string as InputRef with correct offset
-            if let Some(offset) = first_input_offset {
-                return arena.intern_string_with_offset(&string_parts[0], offset);
+            if let Some(offset) = strings.first_input_offset {
+                return AstNode::InputRef {
+                    offset,
+                    length: strings.total_len as u32,
+                };
             }
-            return arena.intern_string(&string_parts[0]);
-        } else {
-            // Join strings: an offset-preserved InputRef decodes as the
-            // raw input slice, so only a consecutive slice run can keep
-            // it — across a consumed-but-valueless gap the joined value
-            // must ride the pool (ruby keeps the concatenated string).
-            let joined: String = string_parts.join("");
-            match (contiguous, first_input_offset) {
-                (true, Some(offset)) => {
-                    return arena.intern_string_with_offset(&joined, offset);
-                }
-                _ => return arena.intern_string(&joined),
-            }
+            let text = items
+                .iter()
+                .find_map(|item| match item {
+                    AstNode::StringRef { pool_index } => {
+                        let (s, _, _, _) = arena.get_string_parts(*pool_index as usize);
+                        (!s.starts_with(':')).then(|| s.to_string())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+            return arena.intern_string(&text);
         }
+        // A consecutive input-slice run decodes from the raw input, so
+        // it needs no copy; across a consumed-but-valueless gap the
+        // joined value must ride the pool (ruby keeps the concatenated
+        // string).
+        if let Some(slice) = strings.contiguous_slice() {
+            return slice;
+        }
+        let mut joined = String::with_capacity(strings.total_len);
+        for item in items {
+            append_join_part(&mut joined, item, arena, input);
+        }
+        return arena.intern_string(&joined);
     }
 
     // Only other items
@@ -1037,9 +1233,17 @@ fn merge_fold_ruby(left: AstNode, right: AstNode, arena: &mut AstArena, input: &
                 length: rl,
             },
         ) => {
-            let mut merged: Vec<(u32, AstNode)> =
-                arena.get_hash_pairs_indexed(*lp as usize, *ll as usize);
-            for (k, v) in arena.get_hash_pairs_indexed(*rp as usize, *rl as usize) {
+            let mut merged: Vec<(u32, AstNode)> = Vec::with_capacity((*ll + *rl) as usize);
+            for index in 0..*ll as usize {
+                let (k, v) = arena.hash_pair_indexed_at(*lp as usize, index);
+                if let Some(pos) = merged.iter().position(|(key, _)| *key == k) {
+                    merged[pos] = (k, v);
+                } else {
+                    merged.push((k, v));
+                }
+            }
+            for index in 0..*rl as usize {
+                let (k, v) = arena.hash_pair_indexed_at(*rp as usize, index);
                 if let Some(pos) = merged.iter().position(|(key, _)| *key == k) {
                     merged[pos] = (k, v);
                 } else {
@@ -1064,8 +1268,13 @@ fn merge_fold_ruby(left: AstNode, right: AstNode, arena: &mut AstArena, input: &
                 length: rl,
             },
         ) => {
-            let mut out = arena.get_array(*lp as usize, *ll as usize).to_vec();
-            out.extend(arena.get_array(*rp as usize, *rl as usize).iter().cloned());
+            let mut out = Vec::with_capacity((*ll + *rl) as usize);
+            for index in 0..*ll as usize {
+                out.push(arena.array_item_at(*lp as usize, index));
+            }
+            for index in 0..*rl as usize {
+                out.push(arena.array_item_at(*rp as usize, index));
+            }
             let (pool_idx, len) = arena.store_array(&out);
             AstNode::Array {
                 pool_index: pool_idx,
@@ -1075,13 +1284,11 @@ fn merge_fold_ruby(left: AstNode, right: AstNode, arena: &mut AstArena, input: &
 
         // Hash + Array → [hash] + array  (list pattern: first item + repetition).
         (AstNode::Hash { .. }, AstNode::Array { pool_index, length }) => {
-            let mut out = vec![left];
-            out.extend(
-                arena
-                    .get_array(*pool_index as usize, *length as usize)
-                    .iter()
-                    .cloned(),
-            );
+            let mut out = Vec::with_capacity(*length as usize + 1);
+            out.push(left);
+            for index in 0..*length as usize {
+                out.push(arena.array_item_at(*pool_index as usize, index));
+            }
             let (pool_idx, len) = arena.store_array(&out);
             AstNode::Array {
                 pool_index: pool_idx,
@@ -1091,9 +1298,10 @@ fn merge_fold_ruby(left: AstNode, right: AstNode, arena: &mut AstArena, input: &
 
         // Array + Hash → array + [hash].
         (AstNode::Array { pool_index, length }, AstNode::Hash { .. }) => {
-            let mut out = arena
-                .get_array(*pool_index as usize, *length as usize)
-                .to_vec();
+            let mut out = Vec::with_capacity(*length as usize + 1);
+            for index in 0..*length as usize {
+                out.push(arena.array_item_at(*pool_index as usize, index));
+            }
             out.push(right);
             let (pool_idx, len) = arena.store_array(&out);
             AstNode::Array {
@@ -1120,9 +1328,25 @@ fn merge_fold_ruby(left: AstNode, right: AstNode, arena: &mut AstArena, input: &
             let r_has_offset = matches!(r, AstNode::InputRef { .. });
             match (l_has_offset, r_has_offset) {
                 (true, true) => {
-                    let (ls, lo) = stringlike_text(l, arena, input);
-                    let (rs, _) = stringlike_text(r, arena, input);
-                    let joined = format!("{ls}{rs}");
+                    let (
+                        AstNode::InputRef {
+                            offset: lo,
+                            length: l_len,
+                        },
+                        AstNode::InputRef {
+                            offset: ro,
+                            length: r_len,
+                        },
+                    ) = (l, r)
+                    else {
+                        unreachable!("both operands are InputRefs");
+                    };
+                    let ls = input
+                        .get(*lo as usize..(*lo + *l_len) as usize)
+                        .unwrap_or("");
+                    let rs = input
+                        .get(*ro as usize..(*ro + *r_len) as usize)
+                        .unwrap_or("");
                     // Two slices merge zero-copy only when they are
                     // contiguous: an InputRef decodes as the raw input
                     // slice, so across a consumed-but-valueless gap
@@ -1130,25 +1354,29 @@ fn merge_fold_ruby(left: AstNode, right: AstNode, arena: &mut AstArena, input: &
                     // lose the true value — ruby keeps the concatenated
                     // string ("a" + "b" over trivia is "ab"@0). Ride the
                     // string pool instead.
-                    let contiguous = match (&l, &r) {
-                        (
-                            AstNode::InputRef { offset, length, .. },
-                            AstNode::InputRef { offset: ro, .. },
-                        ) => offset + length == *ro,
-                        _ => false,
-                    };
-                    if contiguous {
-                        arena.intern_string_with_offset(&joined, lo.unwrap())
+                    if *lo + *l_len == *ro {
+                        AstNode::InputRef {
+                            offset: *lo,
+                            length: (ls.len() + rs.len()) as u32,
+                        }
                     } else {
+                        let mut joined = String::with_capacity(ls.len() + rs.len());
+                        joined.push_str(ls);
+                        joined.push_str(rs);
                         arena.intern_string(&joined)
                     }
                 }
                 (true, false) => l.clone(),
                 (false, true) => r.clone(),
                 (false, false) => {
-                    let (ls, _) = stringlike_text(l, arena, input);
-                    let (rs, _) = stringlike_text(r, arena, input);
-                    arena.intern_string(&format!("{ls}{rs}"))
+                    let mut joined = String::new();
+                    for node in [l, r] {
+                        if let AstNode::StringRef { pool_index } = node {
+                            let (s, _, _, _) = arena.get_string_parts(*pool_index as usize);
+                            joined.push_str(s);
+                        }
+                    }
+                    arena.intern_string(&joined)
                 }
             }
         }
@@ -1168,22 +1396,6 @@ fn is_stringlike(node: &AstNode, arena: &AstArena) -> bool {
             !s.starts_with(':') // tags are metadata, not content
         }
         _ => false,
-    }
-}
-
-fn stringlike_text(node: &AstNode, arena: &AstArena, input: &str) -> (String, Option<u32>) {
-    match node {
-        AstNode::InputRef { offset, length } => {
-            let start = *offset as usize;
-            let end = start + *length as usize;
-            let s = input.get(start..end).unwrap_or("").to_string();
-            (s, Some(*offset))
-        }
-        AstNode::StringRef { pool_index } => {
-            let (s, _, _, _) = arena.get_string_parts(*pool_index as usize);
-            (s.to_string(), None)
-        }
-        _ => (String::new(), None),
     }
 }
 
