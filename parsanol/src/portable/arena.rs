@@ -1317,8 +1317,15 @@ impl AstArena {
         // already visited.
         let mut ranges: Vec<(bool, u32, u32)> = Vec::new();
         let push_container = |node: &AstNode, ranges: &mut Vec<(bool, u32, u32)>| match node {
-            AstNode::Array { pool_index, length } => ranges.push((false, *pool_index, *length)),
-            AstNode::Hash { pool_index, length } => ranges.push((true, *pool_index, *length)),
+            // A zero-length container owns no pool slot: its handle's
+            // pool index is the store-time end (it may equal the pool
+            // length), so marking must not treat it as a slot range.
+            AstNode::Array { pool_index, length } if *length > 0 => {
+                ranges.push((false, *pool_index, *length))
+            }
+            AstNode::Hash { pool_index, length } if *length > 0 => {
+                ranges.push((true, *pool_index, *length))
+            }
             _ => {}
         };
         for r in roots.iter() {
@@ -1383,15 +1390,30 @@ impl AstArena {
         // inconsistent handle — abort without mutating.
         let rewrite = |node: &mut AstNode| -> bool {
             match node {
-                AstNode::Array { pool_index, .. } => {
-                    let m = map_a[*pool_index as usize];
+                AstNode::Array { pool_index, length } => {
+                    if *length == 0 {
+                        // No slot to move: point the handle at a valid
+                        // (empty) start so borrowed accessors can still
+                        // slice `start..start`.
+                        *pool_index = 0;
+                        return true;
+                    }
+                    let Some(&m) = map_a.get(*pool_index as usize) else {
+                        return false;
+                    };
                     if m == UNMAPPED {
                         return false;
                     }
                     *pool_index = m;
                 }
-                AstNode::Hash { pool_index, .. } => {
-                    let m = map_h[*pool_index as usize];
+                AstNode::Hash { pool_index, length } => {
+                    if *length == 0 {
+                        *pool_index = 0;
+                        return true;
+                    }
+                    let Some(&m) = map_h.get(*pool_index as usize) else {
+                        return false;
+                    };
                     if m == UNMAPPED {
                         return false;
                     }
@@ -3985,5 +4007,92 @@ mod tests {
             inner_items
         );
         assert_eq!(outer[1], AstNode::Bool(true));
+    }
+
+    /// A zero-length container owns no pool slot: its handle's pool
+    /// index may equal the pool length (store_array(&[]) returns the
+    /// end). Compaction must neither reject the handle nor rewrite it
+    /// out of bounds.
+    #[test]
+    fn compact_accepts_zero_length_container_handles() {
+        let mut arena = AstArena::new();
+        let (h1, hl1) = arena.store_hash(&[("x", AstNode::Int(1))]);
+        let (empty_h, empty_hl) = arena.store_hash(&[]);
+        assert_eq!((empty_h as usize, empty_hl), (1, 0));
+        let (a1, al1) = arena.store_array(&[AstNode::Int(5)]);
+        let (empty_a, empty_al) = arena.store_array(&[]);
+        assert_eq!((empty_a as usize, empty_al), (1, 0));
+        let (hroot, hroot_len) = arena.store_hash(&[
+            (
+                "h",
+                AstNode::Hash {
+                    pool_index: h1,
+                    length: hl1,
+                },
+            ),
+            (
+                "a",
+                AstNode::Array {
+                    pool_index: a1,
+                    length: al1,
+                },
+            ),
+            (
+                "e",
+                AstNode::Array {
+                    pool_index: empty_a,
+                    length: 0,
+                },
+            ),
+            (
+                "eh",
+                AstNode::Hash {
+                    pool_index: empty_h,
+                    length: 0,
+                },
+            ),
+        ]);
+        let mut root = AstNode::Hash {
+            pool_index: hroot,
+            length: hroot_len,
+        };
+        let remap = arena
+            .compact(std::slice::from_mut(&mut root))
+            .expect("compacts with zero-length container handles");
+        assert_eq!(remap.array[a1 as usize], 0, "the live array run moved");
+        let AstNode::Hash { pool_index, length } = root else {
+            panic!("root stays a hash");
+        };
+        let pairs = arena.get_hash_items(pool_index as usize, length as usize);
+        assert_eq!(pairs.len(), 4);
+        assert_eq!(pairs[0].0, "h");
+        assert_eq!(
+            pairs[0].1,
+            AstNode::Hash {
+                pool_index: 0,
+                length: hl1
+            }
+        );
+        assert_eq!(
+            pairs[1].1,
+            AstNode::Array {
+                pool_index: 0,
+                length: al1
+            }
+        );
+        assert_eq!(
+            pairs[2].1,
+            AstNode::Array {
+                pool_index: 0,
+                length: 0
+            }
+        );
+        assert_eq!(
+            pairs[3].1,
+            AstNode::Hash {
+                pool_index: 0,
+                length: 0
+            }
+        );
     }
 }

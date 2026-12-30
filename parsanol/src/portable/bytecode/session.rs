@@ -57,15 +57,30 @@
 //! `PARSANOL_SESSION_DIAG=1` prints the per-phase microseconds.
 //!
 //! Memory: the arena and the memo table are compacted when the arena's
-//! pools grow past twice the live size measured at the previous
-//! compaction (plus a fixed slack), keeping repeated edits bounded.
+//! pools grow past the live size measured at the previous compaction
+//! plus a quarter of it (plus a fixed slack), keeping repeated edits
+//! bounded at ~1.25x live.
+//!
+//! # Incremental normalization (parsanol-rs#1169)
+//!
+//! [`VmSession::normalize`] runs the Parslet-compatible transform
+//! through a [`NormalizeCache`] keyed by raw arena node identity
+//! (`pool_index`, `length`, container kind, `named` flag). Because an
+//! edit's untouched regions keep their raw arena identities (memo
+//! entries carried verbatim or re-keyed in place), an edit re-normalizes
+//! only the changed region and the containers on its path to the root;
+//! every other raw container answers in one lookup and its normalized
+//! subtree is shared with the previous result. The cache is remapped
+//! across arena compaction and cleared when the arena is replaced or its
+//! rollback generation advances.
 
 use super::instruction::Instruction;
 use super::program::Program;
 use super::vm::{memo_key, BytecodeVM, MemoMap, VMConfig};
-use crate::portable::arena::AstArena;
+use crate::portable::arena::{AstArena, PoolRemap};
 use crate::portable::ast::{AstNode, ParseError, ParseResult};
 use crate::portable::incremental::Edit;
+use crate::portable::parslet_transform::{NormalizeCache, NormalizeStats};
 
 /// Outcome counters of the session's most recent parse (rs#1155).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -90,9 +105,16 @@ pub struct SessionStats {
     pub compacted: bool,
 }
 
-/// The arena pool size above which a session compacts before parsing
-/// (twice the live size at the previous compaction, plus this slack).
+/// Fixed slack (pool entries) added to the compaction budget: small
+/// sessions never compact for noise.
 const COMPACT_SLACK_ENTRIES: usize = 65_536;
+
+/// Garbage allowance between compactions as a fraction of live:
+/// `live + live / COMPACT_DIVISOR` plus the slack. A quarter of live
+/// keeps repeated edits bounded at ~1.25x live instead of drifting (the
+/// rs#1155 budget of 2x live let 200 pure-edit steps grow the pools 47%
+/// before ever reaching it).
+const COMPACT_DIVISOR: usize = 4;
 
 /// An edit-aware bytecode-VM parse session: the compiled program's
 /// rule-call memo and its own parse arena persist across
@@ -119,6 +141,14 @@ pub struct VmSession {
     /// parse): the compaction budget's baseline.
     live_pool: usize,
     compactions: usize,
+    /// The raw root of the current tree (for [`Self::normalize`]).
+    raw_root: Option<AstNode>,
+    /// The normalized root from the last [`Self::normalize`] call.
+    normalized_root: Option<AstNode>,
+    /// Normalized-subtree cache keyed by raw arena node identity
+    /// (parsanol-rs#1169): an edit re-normalizes only the changed
+    /// region and the containers on its path to the root.
+    normalize_cache: NormalizeCache,
 }
 
 impl VmSession {
@@ -136,6 +166,9 @@ impl VmSession {
             stats: SessionStats::default(),
             live_pool: 0,
             compactions: 0,
+            raw_root: None,
+            normalized_root: None,
+            normalize_cache: NormalizeCache::new(),
         }
     }
 
@@ -202,6 +235,50 @@ impl VmSession {
             })
     }
 
+    /// Normalize the session's current raw tree to Parslet-compatible
+    /// shape, reusing cached normalized subtrees keyed by raw arena
+    /// node identity (parsanol-rs#1169).
+    ///
+    /// `input` is the current input text (the same text the last
+    /// [`parse`](Self::parse) / [`parse_with_edit`](Self::parse_with_edit)
+    /// parsed). The result is content-equal to
+    /// [`to_parslet_compatible`](crate::portable::to_parslet_compatible)
+    /// over the same root, but an edit re-normalizes only the changed
+    /// region and the containers on its path to the root: every
+    /// untouched raw container answers from the cache in one lookup and
+    /// its normalized subtree is shared with the previous result.
+    ///
+    /// Returns `None` when the session holds no tree (a failed parse).
+    /// The returned root borrows the session's arena semantically and
+    /// stays valid until the next `parse` / `parse_with_edit` call; the
+    /// normalized nodes are shared with the cache and must be treated
+    /// as immutable.
+    pub fn normalize(&mut self, input: &str) -> Option<AstNode> {
+        let raw_root = self.raw_root.clone()?;
+        let root = self
+            .normalize_cache
+            .normalize(&raw_root, &mut self.arena, input);
+        self.normalized_root = Some(root.clone());
+        Some(root)
+    }
+
+    /// The normalized root from the last [`normalize`](Self::normalize)
+    /// call, if the session holds one.
+    pub fn normalized_root(&self) -> Option<&AstNode> {
+        self.normalized_root.as_ref()
+    }
+
+    /// Counters of the most recent [`normalize`](Self::normalize) call
+    /// (cache hits / misses over raw container nodes).
+    pub fn normalize_stats(&self) -> NormalizeStats {
+        self.normalize_cache.stats()
+    }
+
+    /// Number of cached normalized raw-container identities.
+    pub fn normalize_cache_len(&self) -> usize {
+        self.normalize_cache.len()
+    }
+
     /// Parse `input` from scratch (cold parse), keeping the memo and
     /// arena for later edits.
     pub fn parse(&mut self, input: &str) -> Result<ParseResult, ParseError> {
@@ -209,6 +286,9 @@ impl VmSession {
         self.input_len = 0;
         self.arena = AstArena::for_input(input.len());
         self.arena.set_input(input.to_string());
+        self.raw_root = None;
+        self.normalized_root = None;
+        self.normalize_cache.clear();
         let mut memo = MemoMap::default();
         if input.len() <= u32::MAX as usize {
             memo.reserve((input.len() / 4).clamp(64, 1_000_000));
@@ -218,6 +298,7 @@ impl VmSession {
         self.memo = memo;
         self.input_len = input.len();
         self.has_tree = result.is_ok();
+        self.raw_root = result.as_ref().ok().map(|r| r.value.clone());
         self.live_pool = self.pool_entries();
         let (hits, misses, stores) = counters;
         self.stats = SessionStats {
@@ -336,6 +417,8 @@ impl VmSession {
         self.memo = memo;
         self.input_len = input.len();
         self.has_tree = result.is_ok();
+        self.raw_root = result.as_ref().ok().map(|r| r.value.clone());
+        self.normalized_root = None;
         if self.live_pool == 0 {
             self.live_pool = self.pool_entries();
         }
@@ -402,46 +485,85 @@ impl VmSession {
     }
 
     /// Compact the arena and remap the memo when the pools grew past
-    /// the budget (twice the live size at the previous compaction plus
-    /// a fixed slack). Returns whether a compaction ran.
+    /// the budget (the live size at the previous compaction plus a
+    /// quarter of it and a fixed slack). Returns whether a compaction
+    /// ran.
     fn maybe_compact(&mut self) -> bool {
         let pool = self.pool_entries();
         let budget = self
             .live_pool
-            .saturating_mul(2)
+            .saturating_add(self.live_pool / COMPACT_DIVISOR)
             .saturating_add(COMPACT_SLACK_ENTRIES);
         if pool <= budget {
             return false;
         }
         // The memo entries' container values are the roots that keep
-        // the arena reachable.
-        let mut roots: Vec<AstNode> = Vec::with_capacity(self.memo.len());
+        // the arena reachable. The session's raw root and the current
+        // normalized tree are roots too: the normalized subtrees the
+        // normalize cache hands out across edits live behind them.
+        let mut roots: Vec<AstNode> = Vec::with_capacity(self.memo.len() + 2);
         for entry in self.memo.values() {
-            if matches!(entry.value, AstNode::Array { .. } | AstNode::Hash { .. }) {
+            if is_nonempty_container(&entry.value) {
                 roots.push(entry.value.clone());
+            }
+        }
+        if let Some(root) = &self.raw_root {
+            if is_nonempty_container(root) {
+                roots.push(root.clone());
+            }
+        }
+        if let Some(root) = &self.normalized_root {
+            if is_nonempty_container(root) {
+                roots.push(root.clone());
             }
         }
         let Some(remap) = self.arena.compact(&mut roots) else {
             return false;
         };
         for entry in self.memo.values_mut() {
-            match &mut entry.value {
-                AstNode::Array { pool_index, .. } => {
-                    if let Some(&new) = remap.array.get(*pool_index as usize) {
-                        *pool_index = new;
-                    }
-                }
-                AstNode::Hash { pool_index, .. } => {
-                    if let Some(&new) = remap.hash.get(*pool_index as usize) {
-                        *pool_index = new;
-                    }
-                }
-                _ => {}
-            }
+            remap_container_handle(&mut entry.value, &remap);
         }
+        if let Some(root) = &mut self.raw_root {
+            remap_container_handle(root, &remap);
+        }
+        if let Some(root) = &mut self.normalized_root {
+            remap_container_handle(root, &remap);
+        }
+        self.normalize_cache.remap(&remap);
         self.compactions += 1;
         self.live_pool = self.pool_entries();
         true
+    }
+}
+
+/// Whether `node` is an array/hash handle that references at least one
+/// pool slot (zero-length containers touch no slots, so their
+/// `pool_index` is not a live handle).
+fn is_nonempty_container(node: &AstNode) -> bool {
+    matches!(
+        node,
+        AstNode::Array { length, .. } | AstNode::Hash { length, .. } if *length > 0
+    )
+}
+
+/// Rewrite a container handle through a compaction's old→new maps.
+fn remap_container_handle(node: &mut AstNode, remap: &PoolRemap) {
+    match node {
+        AstNode::Array { pool_index, length } if *length > 0 => {
+            if let Some(&new) = remap.array.get(*pool_index as usize) {
+                if new != u32::MAX {
+                    *pool_index = new;
+                }
+            }
+        }
+        AstNode::Hash { pool_index, length } if *length > 0 => {
+            if let Some(&new) = remap.hash.get(*pool_index as usize) {
+                if new != u32::MAX {
+                    *pool_index = new;
+                }
+            }
+        }
+        _ => {}
     }
 }
 
