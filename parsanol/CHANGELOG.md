@@ -109,6 +109,10 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- The binary shaped-tree wire (PSW1) and its C ABI doors (rs#1172) ([#1183](https://github.com/parsanol/parsanol-rs/pull/1183))
+- Incremental normalize cache keyed by raw arena node identity (rs#1169) ([#1178](https://github.com/parsanol/parsanol-rs/pull/1178))
+- Captures inside token-rule bodies bind like classic captures (rs#1171) ([#1182](https://github.com/parsanol/parsanol-rs/pull/1182))
+- Expose the edit-aware VM session to Ruby and the C ABI (parsanol-ruby#809) ([#1180](https://github.com/parsanol/parsanol-rs/pull/1180))
 - The incremental mask advance and the flat advance step (rs#1168) ([#1177](https://github.com/parsanol/parsanol-rs/pull/1177))
 - Edit-aware bytecode-VM session: carry the rule-call memo across edits (rs#1155) ([#1165](https://github.com/parsanol/parsanol-rs/pull/1165))
 - Packed 8-byte arena pool slots and canonical empty tagged arrays (rs#1134) ([#1162](https://github.com/parsanol/parsanol-rs/pull/1162))
