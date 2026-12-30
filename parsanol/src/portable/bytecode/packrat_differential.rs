@@ -2688,3 +2688,127 @@ fn vm_memo_does_not_store_failures() {
     assert_eq!(stats.hits_success, 0, "a failure is never replayed");
     assert_eq!(stats.lookups, 2, "the failing rule is re-executed in arm 2");
 }
+
+#[test]
+fn differential_lr_loop_rewind_and_bounds_match_the_walker() {
+    // rs#1198: the four LR-lane loop defects — no rewind inside a
+    // structured loop, dropped mandatory bounded iterations, the
+    // Repetition fold reading the first `Rep` as the tail, and the
+    // overwritten rule_nt entry. Every input must agree with the
+    // walker (acceptance, end position, collapsed tree).
+    let item = || {
+        dynamic(seq(vec![
+            dynamic(parser_dsl::str("-")),
+            dynamic(re("[0-9]").label("n")),
+        ]))
+    };
+
+    // 1. `[1*("-" digit) as s] rest` on `-1-2-x`: the walker rewinds the
+    //    failed `-x` iteration (s = "-1-2", rest = "-x"). The LR lane
+    //    must not swallow the failed iteration.
+    let rewind = GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![
+                dynamic(
+                    seq(vec![dynamic(parser_dsl::str("-")), dynamic(re("[0-9]"))])
+                        .repeat(1, None)
+                        .label("s")
+                        .optional(),
+                ),
+                dynamic(re("[a-z0-9-]").repeat(1, None).label("rest")),
+            ]),
+        )
+        .build()
+        .to_json()
+        .unwrap();
+    for input in ["-1-2-x", "-x", "-1-2", "x", ""] {
+        assert_agree_collapsed(&rewind, input);
+    }
+
+    // 2. `"x" 2*2item ";"`: the two mandatory iterations are required
+    //    (`x;` is refused); `x-1-2;` is accepted with the full tree.
+    let exact = GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![
+                dynamic(parser_dsl::str("x")),
+                dynamic(ref_("item").repeat(2, Some(2))),
+                dynamic(parser_dsl::str(";")),
+            ])
+            .label("closed"),
+        )
+        .rule("item", item())
+        .build()
+        .to_json()
+        .unwrap();
+    for input in ["x;", "x-1;", "x-1-2;", "x-1-2-3;"] {
+        assert_agree_collapsed(&exact, input);
+    }
+
+    // 3. `"x" 2*(2*item / "a") ";"` on `x-1-2a-3-4;`: every iteration's
+    //    value survives (a nested repetition value is an item, not the
+    //    chain tail).
+    let nested = GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![
+                dynamic(parser_dsl::str("x")),
+                dynamic(
+                    choice(vec![
+                        dynamic(ref_("item").repeat(2, None)),
+                        dynamic(parser_dsl::str("a")),
+                    ])
+                    .repeat(2, None),
+                ),
+                dynamic(parser_dsl::str(";")),
+            ])
+            .label("closed"),
+        )
+        .rule("item", item())
+        .build()
+        .to_json()
+        .unwrap();
+    for input in [
+        "x-1-2a-3-4;",
+        "x-1-2;",
+        "x-1-2a;",
+        "x-1-2a-3-4a;",
+        "x-1-2a-3;",
+        "x;",
+    ] {
+        assert_agree_collapsed(&nested, input);
+    }
+
+    // 4. `R = 2*item; "x" R "." R ";"`: the second R keeps its own
+    //    mandatory iterations (`x-1-2.;` and `x-1-2.-3;` are refused).
+    //    The atomic-body variant still rides the LR lane, so the
+    //    memo-overwrite root cause is exercised by a built table.
+    let reused = |r_body: parser_dsl::ErasedParslet| {
+        GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(parser_dsl::str("x")),
+                    dynamic(ref_("R")),
+                    dynamic(parser_dsl::str(".")),
+                    dynamic(ref_("R")),
+                    dynamic(parser_dsl::str(";")),
+                ])
+                .label("closed"),
+            )
+            .rule("R", r_body)
+            .rule("item", item())
+            .build()
+            .to_json()
+            .unwrap()
+    };
+    let capturing = reused(dynamic(ref_("item").repeat(2, None)));
+    for input in ["x-1-2.;", "x-1-2.-3;", "x-1-2.-3-4;"] {
+        assert_agree_collapsed(&capturing, input);
+    }
+    let atomic = reused(dynamic(re("[0-9]").repeat(2, None)));
+    for input in ["x12.;", "x12.3;", "x12.34;", "x1.23;"] {
+        assert_agree_collapsed(&atomic, input);
+    }
+}

@@ -390,6 +390,51 @@ pub(crate) fn reaches_named_capture(grammar: &Grammar, atom_idx: usize) -> bool 
     false
 }
 
+/// The loop-body atomicity law (rs#1198): whether one repetition
+/// iteration consumes a SINGLE atomic terminal (one byte or one ASCII
+/// class member), or fails without consuming. The LR machine has no PEG
+/// backtrack, so only an atomic body is safe under the shift-preference
+/// greedy continuation: a structured body can fail after consuming a
+/// prefix of an iteration, which the walker rewinds and the LR machine
+/// cannot. Wrappers (Entity/Named), single-child sequences, and
+/// alternatives whose arms are all atomic, and a `1*`-form repetition
+/// over an atomic terminal (it consumes a non-empty run or fails at its
+/// first atom without consuming) keep the property.
+fn atomic_loop_body(grammar: &Grammar, atom_idx: usize, depth: u8) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match grammar.get_atom(atom_idx) {
+        Some(Atom::Entity { atom }) | Some(Atom::Named { atom, .. }) => {
+            atomic_loop_body(grammar, *atom, depth + 1)
+        }
+        Some(Atom::Sequence { atoms }) if atoms.len() == 1 => {
+            atomic_loop_body(grammar, atoms[0], depth + 1)
+        }
+        Some(Atom::Alternative { atoms }) if !atoms.is_empty() => atoms
+            .iter()
+            .all(|&child| atomic_loop_body(grammar, child, depth + 1)),
+        // A `1*`-form repetition over an atomic terminal is itself
+        // atomic: it consumes a non-empty run or fails at its FIRST
+        // atom without consuming. (min == 0 is nullable and min >= 2
+        // can fail after consuming part of the run — both stay
+        // structured.)
+        Some(Atom::Repetition { atom, min: 1, .. }) => atomic_loop_body(grammar, *atom, depth + 1),
+        Some(Atom::Str { pattern }) => pattern.len() == 1,
+        Some(Atom::Re { pattern }) => {
+            if let Some(syms) = fold_literal_symbols(pattern) {
+                return syms.len() == 1 && matches!(syms[0], Symbol::Byte(_) | Symbol::Class(_));
+            }
+            let Some(ranges) = CharRanges::from_pattern(pattern) else {
+                return false;
+            };
+            let ranges = ranges.codepoint_ranges();
+            !ranges_contain_nul(&ranges) && matches!(class_symbol(&ranges), Symbol::Class(_))
+        }
+        _ => false,
+    }
+}
+
 impl Lowering {
     fn new_nt(&mut self) -> u32 {
         let nt = self.nonterminal_count as u32;
@@ -485,9 +530,18 @@ impl Lowering {
             }) => {
                 // Repetitions lower to a right-recursive auxiliary:
                 // X → body X | εtail. min copies unroll; max=None
-                // recurses; tag Maybe = the optional form.
+                // recurses; tag Maybe = the bounded optional form.
                 if tag != &RepetitionTag::Repetition && tag != &RepetitionTag::Maybe {
                     return Err(self.refuse(idx, "tag"));
+                }
+                // A Maybe repetition is the bounded optional (max = 1):
+                // present flattens to the body's shape, absent is the
+                // tagged-empty maybe envelope. Other bounds stay classic.
+                if *tag == RepetitionTag::Maybe && *max != Some(1) {
+                    return Err(self.refuse(idx, "tag"));
+                }
+                if max.is_some_and(|m| m < *min) {
+                    return Err(self.refuse(idx, "bounds"));
                 }
                 if max.is_some_and(|m| m.saturating_sub(*min) > 8) {
                     return Err(self.refuse(idx, "unroll"));
@@ -497,70 +551,48 @@ impl Lowering {
                 if merges_into_one_span && reaches_named_capture(grammar, *atom) {
                     return Err(self.refuse(idx, "capture-loop"));
                 }
+                // The no-rewind law (rs#1198): any repetition that can
+                // attempt an optional extra iteration needs an atomic
+                // terminal body (see `atomic_loop_body`). A structured
+                // body is refused so the classic lowering keeps the
+                // rule; an exact bounded repetition (max == min) has no
+                // optional attempt and stays eligible.
+                let has_optional_attempt = max.is_none_or(|m| m > *min);
+                if has_optional_attempt && !atomic_loop_body(grammar, *atom, 0) {
+                    return Err(self.refuse(idx, "loop-body"));
+                }
                 // The class-run law (the classic's merged Span run): a
-                // `*`/`+`-form repetition over a SINGLE terminal body
-                // lowers to the right-recursive merge — the whole run
-                // collapses into ONE span value, byte-identical to
-                // the classic's class-run shape.
-                if max.is_none() && matches!(tag, RepetitionTag::Repetition) {
-                    // min == 1 lowers epsilon-free (run -> sym run |
-                    // sym): naturally conflict-free — the strict gate
-                    // takes it. min == 0 needs the epsilon (resolved;
-                    // the strict gate refuses it below).
-                    if *min == 1 {
-                        // Errors PROPAGATE: falling through on a real
-                        // refusal would retry against the poisoned
-                        // rule_nt memo (lower_rule inserts the
-                        // nonterminal before lower_body can fail) and
-                        // build a table whose run accepts empty — the
-                        // #682 short-parse construction.
-                        let mut syms = self.lower_symbol(grammar, *atom, depth + 1)?;
-                        if syms.len() == 1 {
-                            let sym = syms.pop().expect("one symbol");
-                            let run_nt = self.new_nt();
-                            self.rule_nt.insert(idx, run_nt);
-                            self.productions.push(LrProduction {
-                                lhs: run_nt,
-                                rhs: vec![sym.clone(), Symbol::NonTerminal(run_nt)],
-                                kind: ProductionKind::Span,
-                            });
-                            self.productions.push(LrProduction {
-                                lhs: run_nt,
-                                rhs: vec![sym],
-                                kind: ProductionKind::Span,
-                            });
-                            return Ok(vec![(
-                                vec![Symbol::NonTerminal(run_nt)],
-                                ProductionKind::Pass,
-                            )]);
-                        }
-                    }
-                    if *min == 0 {
-                        // The same propagation law as min == 1 above.
-                        let mut syms = self.lower_symbol(grammar, *atom, depth + 1)?;
-                        if syms.len() == 1 {
-                            let sym = syms.pop().expect("one symbol");
-                            let run_nt = self.new_nt();
-                            self.rule_nt.insert(idx, run_nt);
-                            // RIGHT-recursive: run -> sym run | sym. The
-                            // Repetition fold assembles the flat span
-                            // list; the base case carries no epsilon —
-                            // the canonical construction refuses the
-                            // left-recursive merge (its epsilon reduces
-                            // at the run's own first bytes).
-                            // The Span kind merges on reduce: the
-                            // chain's value = ONE span over the whole
-                            // run (the classic's merged-run shape).
-                            self.productions.push(LrProduction {
-                                lhs: run_nt,
-                                rhs: vec![sym.clone(), Symbol::NonTerminal(run_nt)],
-                                kind: ProductionKind::Span,
-                            });
-                            self.productions.push(LrProduction {
-                                lhs: run_nt,
-                                rhs: vec![sym],
-                                kind: ProductionKind::Span,
-                            });
+                // `*`/`+`-form repetition over a SINGLE atomic terminal
+                // body lowers to the right-recursive merge — the whole
+                // run collapses into ONE span value, byte-identical to
+                // the classic's class-run shape. min == 1 lowers
+                // epsilon-free (naturally conflict-free — the strict
+                // gate takes it); min == 0 needs the epsilon (resolved
+                // by the shift-preference law; the strict gate refuses).
+                // Errors PROPAGATE: falling through on a real refusal
+                // would retry against a poisoned rule_nt memo and build
+                // a table whose run accepts empty — the #682
+                // short-parse construction.
+                if merges_into_one_span {
+                    let mut syms = self.lower_symbol(grammar, *atom, depth + 1)?;
+                    if syms.len() == 1 {
+                        let sym = syms.pop().expect("one symbol");
+                        let run_nt = self.new_nt();
+                        // RIGHT-recursive: run -> sym run | sym. The
+                        // Span kind merges on reduce: the chain's value
+                        // = ONE span over the whole run (the classic's
+                        // merged-run shape).
+                        self.productions.push(LrProduction {
+                            lhs: run_nt,
+                            rhs: vec![sym.clone(), Symbol::NonTerminal(run_nt)],
+                            kind: ProductionKind::Span,
+                        });
+                        self.productions.push(LrProduction {
+                            lhs: run_nt,
+                            rhs: vec![sym],
+                            kind: ProductionKind::Span,
+                        });
+                        if *min == 0 {
                             // The zero-run: `*` = 0+. Its letter-byte
                             // conflict with the shift resolves by the
                             // shift-preference law (the greedy loop);
@@ -571,11 +603,11 @@ impl Lowering {
                                 rhs: Vec::new(),
                                 kind: ProductionKind::Repetition,
                             });
-                            return Ok(vec![(
-                                vec![Symbol::NonTerminal(run_nt)],
-                                ProductionKind::Pass,
-                            )]);
                         }
+                        return Ok(vec![(
+                            vec![Symbol::NonTerminal(run_nt)],
+                            ProductionKind::Pass,
+                        )]);
                     }
                 }
                 let body = self.lower_fragment(grammar, *atom, depth + 1)?;
@@ -588,9 +620,10 @@ impl Lowering {
                         // iteration and stopped, the corpus parity
                         // caught it); the aux carries the unbounded
                         // tail. The Repetition fold flattens the
-                        // mandatory spans with the tail's envelope.
+                        // mandatory values with the tail's envelope.
+                        // The body is atomic here (the gate above), so
+                        // greedy shift-preference is the PEG's own.
                         let aux = self.new_nt();
-                        self.rule_nt.insert(idx, aux);
                         let mut rhs = body.clone();
                         rhs.push(Symbol::NonTerminal(aux));
                         self.productions.push(LrProduction {
@@ -610,18 +643,26 @@ impl Lowering {
                         entry.push(Symbol::NonTerminal(aux));
                         prods.push((entry, ProductionKind::Repetition));
                     }
-                    (Some(m), _) => {
-                        // The optional span lowers to a right-recursive
-                        // bounded chain: opt_k -> body-syms opt_{k-1}
-                        // (MaybeTaken) | opt_{k-1} (Pass); opt_0 -> ε.
-                        // The values flatten like the classic's Maybe
-                        // (present = the body's shape, absent = nil).
-                        let mut prev = self.new_nt();
+                    (Some(m), RepetitionTag::Repetition) => {
+                        // The bounded repetition: min MANDATORY copies,
+                        // then max - min optional ones, ONE flat
+                        // `:repetition` envelope (the classic's
+                        // rep_open .. BuildRep shape). The optional
+                        // chain is epsilon-per-level — opt_k -> body
+                        // opt_{k-1} | ε — so the same level's two arms
+                        // never complete in one item set (a Pass chain
+                        // `opt_k -> opt_{k-1}` re-enters the closure
+                        // after the first shift and collides reduce/
+                        // reduce). opt_0 is the empty-envelope base.
+                        // The min copies were dropped before rs#1198 —
+                        // `"x" 2*2item ";"` accepted `x;`.
+                        let base = self.new_nt();
                         self.productions.push(LrProduction {
-                            lhs: prev,
+                            lhs: base,
                             rhs: Vec::new(),
-                            kind: ProductionKind::Empty,
+                            kind: ProductionKind::Repetition,
                         });
+                        let mut prev = base;
                         for _ in *min..*m {
                             let aux = self.new_nt();
                             let mut with = body.clone();
@@ -629,16 +670,56 @@ impl Lowering {
                             self.productions.push(LrProduction {
                                 lhs: aux,
                                 rhs: with,
+                                kind: ProductionKind::Repetition,
+                            });
+                            self.productions.push(LrProduction {
+                                lhs: aux,
+                                rhs: Vec::new(),
+                                kind: ProductionKind::Repetition,
+                            });
+                            prev = aux;
+                        }
+                        let mut entry = Vec::new();
+                        for _ in 0..*min {
+                            entry.extend(body.clone());
+                        }
+                        entry.push(Symbol::NonTerminal(prev));
+                        prods.push((entry, ProductionKind::Repetition));
+                    }
+                    (Some(_), RepetitionTag::Maybe) => {
+                        // The optional (max = 1, Maybe): present
+                        // flattens to the body's shape (the chain tail
+                        // drops); absent is the empty maybe envelope
+                        // (Nil here).
+                        if *min == 1 {
+                            // 1..1: the mandatory copy is the value.
+                            let kind = match body.len() {
+                                1 => ProductionKind::Pass,
+                                _ => ProductionKind::Sequence,
+                            };
+                            prods.push((body.clone(), kind));
+                        } else {
+                            let base = self.new_nt();
+                            self.productions.push(LrProduction {
+                                lhs: base,
+                                rhs: Vec::new(),
+                                kind: ProductionKind::Empty,
+                            });
+                            let aux = self.new_nt();
+                            let mut with = body.clone();
+                            with.push(Symbol::NonTerminal(base));
+                            self.productions.push(LrProduction {
+                                lhs: aux,
+                                rhs: with,
                                 kind: ProductionKind::MaybeTaken,
                             });
                             self.productions.push(LrProduction {
                                 lhs: aux,
-                                rhs: vec![Symbol::NonTerminal(prev)],
-                                kind: ProductionKind::Pass,
+                                rhs: Vec::new(),
+                                kind: ProductionKind::Empty,
                             });
-                            prev = aux;
+                            prods.push((vec![Symbol::NonTerminal(aux)], ProductionKind::Pass));
                         }
-                        prods.push((vec![Symbol::NonTerminal(prev)], ProductionKind::Pass));
                     }
                 }
                 Ok(prods)
@@ -1356,23 +1437,20 @@ pub fn lr_run(table: &LrTable, input: &[u8]) -> Result<(LrValue, usize), LrRunEr
                     }
                     ProductionKind::Sequence => LrValue::Seq(popped),
                     ProductionKind::Repetition => {
-                        // The envelope fold: every popped value
-                        // prepends to the trailing envelope's list
-                        // (the mandatory copies + the aux's
-                        // accumulated tail); the empty production
-                        // starts it.
-                        let mut it = popped.into_iter();
-                        let mut items = Vec::new();
-                        let mut tail = None;
-                        for head in it.by_ref() {
-                            if let LrValue::Rep(rest) = head {
-                                tail = Some(rest);
-                                break;
-                            }
-                            items.push(head);
-                        }
-                        if let Some(rest) = tail {
-                            items.extend(rest);
+                        // The envelope fold: every production's LAST
+                        // popped value is the chain tail (the aux /
+                        // bounded base envelope), and every earlier
+                        // value is an iteration value prepended to it.
+                        // The tail position is structural — a body
+                        // iteration whose OWN value is a `Rep` (a nested
+                        // loop, rs#1198) stays an item.
+                        let mut popped = popped;
+                        let tail = popped.pop();
+                        let mut items = popped;
+                        match tail {
+                            Some(LrValue::Rep(rest)) => items.extend(rest),
+                            Some(other) => items.push(other),
+                            None => {}
                         }
                         LrValue::Rep(items)
                     }
@@ -1928,5 +2006,277 @@ mod tests {
         });
         assert_eq!(nested, 4);
         assert!(!reaches_named_capture(&grammar, nested));
+    }
+
+    fn named_body(grammar: &Grammar, name: &str) -> usize {
+        grammar
+            .atoms
+            .iter()
+            .find_map(|atom| match atom {
+                Atom::Named { name: n, atom } if n == name => Some(*atom),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no named rule {name}"))
+    }
+
+    fn dashed_item() -> parser_dsl::ErasedParslet {
+        dynamic(seq(vec![
+            dynamic(parser_dsl::str("-")),
+            dynamic(re("[0-9]").label("n")),
+        ]))
+    }
+
+    /// Defect 1 (rs#1198): a loop over a structured body has no PEG
+    /// rewind in the LR machine (`[1*("-" digit) as s] rest` swallowed
+    /// `-1-2` when the next iteration failed). The construction refuses
+    /// the table at every strictness; the classic lowering keeps the rule.
+    #[test]
+    fn a_loop_over_a_structured_body_refuses_the_lr_table() {
+        let grammar = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(
+                        seq(vec![dynamic(parser_dsl::str("-")), dynamic(re("[0-9]"))])
+                            .repeat(1, None)
+                            .label("s")
+                            .optional(),
+                    ),
+                    dynamic(re("[a-z0-9-]").repeat(1, None).label("rest")),
+                ]),
+            )
+            .build();
+        let loop_atom = grammar
+            .atoms
+            .iter()
+            .enumerate()
+            .find_map(|(i, atom)| match atom {
+                Atom::Repetition {
+                    atom: body,
+                    min: 1,
+                    max: None,
+                    ..
+                } if matches!(grammar.get_atom(*body), Some(Atom::Sequence { .. })) => Some(i),
+                _ => None,
+            })
+            .expect("the structured loop atom");
+        for built in [
+            build_lr_table_shift_preference(&grammar, loop_atom),
+            build_lr_table_strict(&grammar, loop_atom),
+            build_lr_table(&grammar, loop_atom),
+        ] {
+            assert_eq!(built.unwrap_err(), LrBuildError("loop-body".into()));
+        }
+
+        // Defect 3's outer loop `2*(2*item / "a")` is the same class:
+        // its body is a structured alternative.
+        let nested = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(parser_dsl::str("x")),
+                    dynamic(
+                        choice(vec![
+                            dynamic(ref_("item").repeat(2, None)),
+                            dynamic(parser_dsl::str("a")),
+                        ])
+                        .repeat(2, None),
+                    ),
+                    dynamic(parser_dsl::str(";")),
+                ])
+                .label("closed"),
+            )
+            .rule("item", dashed_item())
+            .build();
+        let closed = named_body(&nested, "closed");
+        assert_eq!(
+            build_lr_table_shift_preference(&nested, closed).unwrap_err(),
+            LrBuildError("loop-body".into())
+        );
+
+        // An atomic single-terminal loop still lowers.
+        let atomic = GrammarBuilder::new()
+            .rule("root", re("[0-9]").repeat(1, None))
+            .build();
+        assert!(build_lr_table_shift_preference(&atomic, atomic.root).is_ok());
+    }
+
+    /// Defect 2 (rs#1198): the bounded lowering emitted `min..max`
+    /// optional copies only, dropping the mandatory `min` iterations —
+    /// `"x" 2*2item ";"` accepted `x;` and refused `x-1-2;`. The bounded
+    /// table now requires the min copies and yields ONE flat repetition.
+    #[test]
+    fn a_bounded_loop_keeps_its_mandatory_iterations() {
+        let grammar = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(parser_dsl::str("x")),
+                    dynamic(ref_("item").repeat(2, Some(2))),
+                    dynamic(parser_dsl::str(";")),
+                ])
+                .label("closed"),
+            )
+            .rule("item", dashed_item())
+            .build();
+        let closed = named_body(&grammar, "closed");
+        let table =
+            build_lr_table_shift_preference(&grammar, closed).expect("the bounded loop builds");
+
+        assert!(
+            lr_run(&table, b"x;").is_err(),
+            "the mandatory copies are required"
+        );
+        assert!(lr_run(&table, b"x-1;").is_err());
+        assert!(
+            lr_run(&table, b"x-1-2-3;").is_err(),
+            "the exact bound stops at two"
+        );
+        let item = |start: usize| {
+            LrValue::Seq(vec![
+                LrValue::Span {
+                    start,
+                    end: start + 1,
+                },
+                LrValue::Named {
+                    name: "n".to_string(),
+                    inner: Box::new(LrValue::Span {
+                        start: start + 1,
+                        end: start + 2,
+                    }),
+                },
+            ])
+        };
+        assert_eq!(
+            lr_run(&table, b"x-1-2;"),
+            Ok((
+                LrValue::Seq(vec![
+                    LrValue::Span { start: 0, end: 1 },
+                    LrValue::Rep(vec![item(1), item(3)]),
+                    LrValue::Span { start: 5, end: 6 },
+                ]),
+                6,
+            ))
+        );
+
+        // Inclusive bounds over a single terminal: 1..3 accepts 1..3
+        // bytes and stops at the third.
+        let bounded = GrammarBuilder::new()
+            .rule("root", re("[0-9]").repeat(1, Some(3)))
+            .build();
+        let table = build_lr_table_shift_preference(&bounded, bounded.root)
+            .expect("the bounded class run builds");
+        assert!(lr_run(&table, b"").is_err());
+        assert_eq!(
+            lr_run(&table, b"1"),
+            Ok((LrValue::Rep(vec![LrValue::Span { start: 0, end: 1 }]), 1))
+        );
+        let (value, end) = lr_run(&table, b"1234").expect("three digits match");
+        assert_eq!(end, 3);
+        assert_eq!(
+            value,
+            LrValue::Rep(vec![
+                LrValue::Span { start: 0, end: 1 },
+                LrValue::Span { start: 1, end: 2 },
+                LrValue::Span { start: 2, end: 3 },
+            ])
+        );
+    }
+
+    /// Defect 3 (rs#1198): the `Repetition` fold searched for the first
+    /// `Rep` value and treated it as the chain tail, dropping every
+    /// later iteration. The tail is the LAST popped value; a nested
+    /// repetition stays an item. Exact bounded nested loops build
+    /// through the LR lane and keep both envelopes.
+    #[test]
+    fn nested_repetitions_fold_each_envelope_in_place() {
+        let grammar = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(parser_dsl::str("x")),
+                    dynamic(dynamic(re("[0-9]").repeat(2, Some(2))).repeat(2, Some(2))),
+                    dynamic(parser_dsl::str(";")),
+                ])
+                .label("closed"),
+            )
+            .build();
+        let table = build_lr_table_shift_preference(&grammar, named_body(&grammar, "closed"))
+            .expect("nested exact bounded loops build");
+
+        assert!(lr_run(&table, b"x123;").is_err());
+        assert!(
+            lr_run(&table, b"x12345;").is_err(),
+            "the exact bound stops at four digits"
+        );
+        let (value, end) = lr_run(&table, b"x1234;").expect("the nested envelopes match");
+        assert_eq!(end, 6);
+        assert_eq!(
+            value,
+            LrValue::Seq(vec![
+                LrValue::Span { start: 0, end: 1 },
+                LrValue::Rep(vec![
+                    LrValue::Rep(vec![
+                        LrValue::Span { start: 1, end: 2 },
+                        LrValue::Span { start: 2, end: 3 },
+                    ]),
+                    LrValue::Rep(vec![
+                        LrValue::Span { start: 3, end: 4 },
+                        LrValue::Span { start: 4, end: 5 },
+                    ]),
+                ]),
+                LrValue::Span { start: 5, end: 6 },
+            ])
+        );
+    }
+
+    /// Defect 4 (rs#1198): `lower_body` overwrote `rule_nt[idx]` with
+    /// the tail repeated `min` times, so a second reference to the same
+    /// rule resolved to the 0+-iteration tail (`"x" R "." R ";"` with
+    /// `R = 2*item` accepted `x12.;` and `x12.3;`). The entry
+    /// nonterminal stays in the memo.
+    #[test]
+    fn a_reused_loop_keeps_its_entry_nonterminal() {
+        let grammar = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(parser_dsl::str("x")),
+                    dynamic(ref_("R")),
+                    dynamic(parser_dsl::str(".")),
+                    dynamic(ref_("R")),
+                    dynamic(parser_dsl::str(";")),
+                ])
+                .label("closed"),
+            )
+            .rule("R", dynamic(re("[0-9]").repeat(2, None)))
+            .build();
+        let table = build_lr_table_shift_preference(&grammar, named_body(&grammar, "closed"))
+            .expect("the reused atomic loop builds");
+
+        assert!(
+            lr_run(&table, b"x12.;").is_err(),
+            "the second R still needs two digits"
+        );
+        assert!(lr_run(&table, b"x12.3;").is_err());
+        assert_eq!(
+            lr_run(&table, b"x12.34;"),
+            Ok((
+                LrValue::Seq(vec![
+                    LrValue::Span { start: 0, end: 1 },
+                    LrValue::Rep(vec![
+                        LrValue::Span { start: 1, end: 2 },
+                        LrValue::Span { start: 2, end: 3 },
+                    ]),
+                    LrValue::Span { start: 3, end: 4 },
+                    LrValue::Rep(vec![
+                        LrValue::Span { start: 4, end: 5 },
+                        LrValue::Span { start: 5, end: 6 },
+                    ]),
+                    LrValue::Span { start: 6, end: 7 },
+                ]),
+                7,
+            ))
+        );
     }
 }

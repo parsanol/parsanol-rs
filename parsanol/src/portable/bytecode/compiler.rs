@@ -4044,6 +4044,13 @@ mod tests {
                     "unroll" => with_kinds("bounded repetition past the unroll cap".to_string()),
                     "depth" => with_kinds("nesting past the depth cap".to_string()),
                     "lowering-incomplete" => with_kinds("lowering-incomplete".to_string()),
+                    "capture-loop" => {
+                        with_kinds("loop over a named capture (capture-loop)".to_string())
+                    }
+                    "loop-body" => {
+                        with_kinds("structured loop body (no LR rewind, rs#1198)".to_string())
+                    }
+                    "bounds" => with_kinds("invalid repetition bounds".to_string()),
                     "resolved conflict" => {
                         with_kinds("reduce/reduce conflict (the P3(c) class)".to_string())
                     }
