@@ -109,6 +109,11 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.36 ([#1164](https://github.com/parsanol/parsanol-rs/pull/1164))
+- Edit-aware bytecode-VM session: carry the rule-call memo across edits (rs#1155) ([#1165](https://github.com/parsanol/parsanol-rs/pull/1165))
+- Packed 8-byte arena pool slots and canonical empty tagged arrays (rs#1134) ([#1162](https://github.com/parsanol/parsanol-rs/pull/1162))
+- Merge pull request #1158 from parsanol/fix/lr-capture-loop
+- Keep captures in VM loops ([#1157](https://github.com/parsanol/parsanol-rs/pull/1157))
 - Edit-aware bytecode-VM session: carry the rule-call memo across edits (rs#1155) ([#1165](https://github.com/parsanol/parsanol-rs/pull/1165))
 - Packed 8-byte arena pool slots and canonical empty tagged arrays (rs#1134) ([#1162](https://github.com/parsanol/parsanol-rs/pull/1162))
 - Merge pull request #1158 from parsanol/fix/lr-capture-loop
