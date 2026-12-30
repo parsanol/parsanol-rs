@@ -6,7 +6,7 @@
 use std::ffi::{CStr, CString};
 
 use parsanol::parg::binary_wire;
-use serde_json::json;
+use serde_json::{json, Value};
 
 fn take_json(ptr: *mut std::os::raw::c_char) -> Value {
     assert!(!ptr.is_null());
@@ -24,7 +24,7 @@ fn take_binary(ptr: *mut u8, len: usize) -> Vec<u8> {
     bytes
 }
 
-fn sample_value() -> serde_json::Value {
+fn sample_value() -> Value {
     json!({
         "value": "\"key\"",
         "line": 1,
@@ -233,8 +233,8 @@ fn c_abi_binary_wire_matches_the_json_wire_on_the_artifact() {
 fn c_abi_binary_wire_matches_on_a_packed_artifact_entry() {
     use parsanol::ffi::c::{
         parsanol_parg_artifact_free, parsanol_parg_artifact_load, parsanol_parg_artifact_prepare,
-        parsanol_parg_binary_free, parsanol_parg_grammar_free, parsanol_parg_pack,
-        parsanol_parg_pack_free, parsanol_parg_parse_prepared, parsanol_parg_parse_prepared_binary,
+        parsanol_parg_grammar_free, parsanol_parg_pack, parsanol_parg_pack_free,
+        parsanol_parg_parse_prepared, parsanol_parg_parse_prepared_binary,
     };
 
     let text = CString::new(FIXTURE).unwrap();
