@@ -1119,7 +1119,8 @@ pub unsafe extern "C" fn parsanol_c_vm_session_stats(
 // ============================================================================
 
 enum Outcome {
-    Shape(serde_json::Value),
+    ShapeJson(String),
+    ShapeBinary(Vec<u8>),
     Failed {
         offset: usize,
         ranked: Vec<(usize, Vec<String>)>,
@@ -1127,10 +1128,36 @@ enum Outcome {
     },
 }
 
-fn execute(text: &str, input: &str, collect: bool) -> Result<Outcome, String> {
-    crate::parg::suite::with_parser_stack(|| execute_inner(text, input, collect))?
+/// Which shaped-tree wire the door returns (rs#1172). Both are encoded
+/// from the same `serde_json::Value` inside the parser-worker call: the
+/// encode and the value's drop are the worker's work, never the calling
+/// thread's (the handoff floor the 2026-12-30 receipt measured).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShapeWire {
+    Json,
+    Binary,
 }
-fn execute_inner(text: &str, input: &str, collect: bool) -> Result<Outcome, String> {
+
+fn shape_outcome(value: serde_json::Value, wire: ShapeWire) -> Result<Outcome, String> {
+    match wire {
+        ShapeWire::Json => serde_json::to_string(&value)
+            .map(Outcome::ShapeJson)
+            .map_err(|e| e.to_string()),
+        ShapeWire::Binary => Ok(Outcome::ShapeBinary(crate::parg::binary_wire::encode(
+            &value,
+        ))),
+    }
+}
+
+fn execute(text: &str, input: &str, collect: bool, wire: ShapeWire) -> Result<Outcome, String> {
+    crate::parg::suite::with_parser_stack(|| execute_inner(text, input, collect, wire))?
+}
+fn execute_inner(
+    text: &str,
+    input: &str,
+    collect: bool,
+    wire: ShapeWire,
+) -> Result<Outcome, String> {
     // Artifact-first: a full parsanol-tree/v2 envelope (checksum-verified)
     // parses through the artifact's default entry; a bare portable grammar
     // JSON keeps the historical behavior. One surface, both callers.
@@ -1142,7 +1169,7 @@ fn execute_inner(text: &str, input: &str, collect: bool) -> Result<Outcome, Stri
             .or_else(|| artifact.entry_names().first().copied())
             .ok_or_else(|| "envelope has no entries".to_string())?;
         return match artifact.parse_shape(entry, input) {
-            Ok(value) => Ok(Outcome::Shape(value)),
+            Ok(value) => shape_outcome(value, wire),
             Err(error @ crate::parg::PargError::ParseWire { .. }) => {
                 let ranked = match &error {
                     crate::parg::PargError::ParseWire { ranked, .. } => ranked.clone(),
@@ -1171,7 +1198,7 @@ fn execute_inner(text: &str, input: &str, collect: bool) -> Result<Outcome, Stri
         analysis,
         rule_names,
     };
-    parse_prepared_inner(&prepared, input, collect)
+    parse_prepared_inner(&prepared, input, collect, wire)
 }
 
 /// The bare-grammar parse. The one-shot `parsanol_parg_parse` and the
@@ -1181,6 +1208,7 @@ fn parse_prepared_inner(
     prepared: &PreparedPargGrammar,
     input: &str,
     collect: bool,
+    wire: ShapeWire,
 ) -> Result<Outcome, String> {
     let mut arena = AstArena::for_input(input.len().max(1 << 12));
     let mut parser =
@@ -1199,7 +1227,7 @@ fn parse_prepared_inner(
             let shaped =
                 crate::portable::parslet_transform::to_parslet_compatible(&raw, &mut arena, input);
             let value = crate::parg::suite::ast_to_value(&shaped, &arena, input);
-            Ok(Outcome::Shape(value))
+            shape_outcome(value, wire)
         }
         Err(error) if error.is_abort() => Err(crate::parg::PargError::runtime_abort(
             error,
@@ -1226,6 +1254,7 @@ fn run(
     grammar_json: *const c_char,
     input: *const c_char,
     collect: bool,
+    wire: ShapeWire,
 ) -> Result<Outcome, String> {
     let grammar_json = unsafe { CStr::from_ptr(grammar_json) }
         .to_str()
@@ -1233,7 +1262,7 @@ fn run(
     let input = unsafe { CStr::from_ptr(input) }
         .to_str()
         .map_err(|e| e.to_string())?;
-    execute(grammar_json, input, collect)
+    execute(grammar_json, input, collect, wire)
 }
 
 /// A portable grammar decoded and analyzed once, for a caller that
@@ -1319,16 +1348,10 @@ fn to_c(string: String) -> *mut c_char {
 /// NULL on rejection and on error (which also sets last_error).
 fn finish_shape(result: Result<Outcome, String>) -> *mut c_char {
     match result {
-        Ok(Outcome::Shape(value)) => match serde_json::to_string(&value) {
-            Ok(json) => {
-                c_set_error("");
-                to_c(json)
-            }
-            Err(error) => {
-                c_set_error(&error.to_string());
-                std::ptr::null_mut()
-            }
-        },
+        Ok(Outcome::ShapeJson(json)) => {
+            c_set_error("");
+            to_c(json)
+        }
         Ok(_) => {
             c_set_error("");
             std::ptr::null_mut()
@@ -1351,9 +1374,9 @@ fn finish_shape_binary(result: Result<Outcome, String>, out_len: *mut usize) -> 
         }
     };
     match result {
-        Ok(Outcome::Shape(value)) => {
+        Ok(Outcome::ShapeBinary(bytes)) => {
             c_set_error("");
-            let mut bytes = crate::parg::binary_wire::encode(&value).into_boxed_slice();
+            let mut bytes = bytes.into_boxed_slice();
             let length = bytes.len();
             let pointer = bytes.as_mut_ptr();
             std::mem::forget(bytes);
@@ -1419,7 +1442,7 @@ pub unsafe extern "C" fn parsanol_parg_parse(
     grammar_json: *const c_char,
     input: *const c_char,
 ) -> *mut c_char {
-    finish_shape(run(grammar_json, input, false))
+    finish_shape(run(grammar_json, input, false, ShapeWire::Json))
 }
 
 /// # Safety
@@ -1430,7 +1453,7 @@ pub unsafe extern "C" fn parsanol_parg_error(
     grammar_json: *const c_char,
     input: *const c_char,
 ) -> *mut c_char {
-    finish_wire(run(grammar_json, input, true))
+    finish_wire(run(grammar_json, input, true, ShapeWire::Json))
 }
 
 /// # Safety
@@ -1466,6 +1489,7 @@ fn run_prepared(
     prepared: *const PreparedPargGrammar,
     input: *const c_char,
     collect: bool,
+    wire: ShapeWire,
 ) -> Result<Outcome, String> {
     if prepared.is_null() || input.is_null() {
         return Err("prepared grammar and input must be non-NULL".into());
@@ -1474,7 +1498,7 @@ fn run_prepared(
         .to_str()
         .map_err(|e| e.to_string())?;
     let prepared = unsafe { &*prepared };
-    crate::parg::suite::with_parser_stack(|| parse_prepared_inner(prepared, input, collect))?
+    crate::parg::suite::with_parser_stack(|| parse_prepared_inner(prepared, input, collect, wire))?
 }
 
 /// # Safety
@@ -1486,7 +1510,7 @@ pub unsafe extern "C" fn parsanol_parg_parse_prepared(
     prepared: *const PreparedPargGrammar,
     input: *const c_char,
 ) -> *mut c_char {
-    finish_shape(run_prepared(prepared, input, false))
+    finish_shape(run_prepared(prepared, input, false, ShapeWire::Json))
 }
 
 /// # Safety
@@ -1501,7 +1525,7 @@ pub unsafe extern "C" fn parsanol_parg_parse_binary(
     input: *const c_char,
     out_len: *mut usize,
 ) -> *mut u8 {
-    finish_shape_binary(run(grammar_json, input, false), out_len)
+    finish_shape_binary(run(grammar_json, input, false, ShapeWire::Binary), out_len)
 }
 
 /// # Safety
@@ -1515,7 +1539,10 @@ pub unsafe extern "C" fn parsanol_parg_parse_prepared_binary(
     input: *const c_char,
     out_len: *mut usize,
 ) -> *mut u8 {
-    finish_shape_binary(run_prepared(prepared, input, false), out_len)
+    finish_shape_binary(
+        run_prepared(prepared, input, false, ShapeWire::Binary),
+        out_len,
+    )
 }
 
 /// # Safety
@@ -1538,7 +1565,7 @@ pub unsafe extern "C" fn parsanol_parg_error_prepared(
     prepared: *const PreparedPargGrammar,
     input: *const c_char,
 ) -> *mut c_char {
-    finish_wire(run_prepared(prepared, input, true))
+    finish_wire(run_prepared(prepared, input, true, ShapeWire::Json))
 }
 
 /// # Safety

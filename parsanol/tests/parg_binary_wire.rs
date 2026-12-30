@@ -6,7 +6,7 @@
 use std::ffi::{CStr, CString};
 
 use parsanol::parg::binary_wire;
-use serde_json::{json, Value};
+use serde_json::json;
 
 fn take_json(ptr: *mut std::os::raw::c_char) -> Value {
     assert!(!ptr.is_null());
@@ -24,7 +24,7 @@ fn take_binary(ptr: *mut u8, len: usize) -> Vec<u8> {
     bytes
 }
 
-fn sample_value() -> Value {
+fn sample_value() -> serde_json::Value {
     json!({
         "value": "\"key\"",
         "line": 1,
@@ -183,10 +183,20 @@ fn c_abi_binary_wire_matches_the_json_wire_on_the_artifact() {
             serde_json::to_string(&prepared_json).unwrap().len(),
         ));
     }
-    // The binary wire is smaller than the JSON text on every document.
-    for (binary, json) in ratios {
-        assert!(binary < json, "binary {binary} vs json {json}");
-    }
+    // The binary wire is smaller than the JSON text on the real document
+    // (the tiny `[]`/`{}` documents pay the table header, so compare the
+    // totals rather than each document).
+    let total_binary: usize = ratios.iter().map(|(binary, _)| binary).sum();
+    let total_json: usize = ratios.iter().map(|(_, json)| json).sum();
+    assert!(
+        total_binary < total_json,
+        "binary {total_binary} vs json {total_json}"
+    );
+    let (largest_binary, largest_json) = ratios.last().expect("ratios recorded");
+    assert!(
+        largest_binary < largest_json,
+        "binary {largest_binary} vs json {largest_json}"
+    );
 
     // A rejected input answers NULL from both doors, with no error set
     // (the failure wire owns that answer).
