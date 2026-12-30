@@ -461,7 +461,7 @@ pub fn parse_and_transform_flat(
 ) -> Result<Vec<u64>, crate::portable::ast::ParseError> {
     use crate::portable::grammar::Grammar;
     use crate::portable::parser::PortableParser;
-    use crate::portable::parslet_transform::to_parslet_compatible;
+    use crate::portable::parslet_transform::to_parslet_compatible_compact;
 
     let grammar: Grammar = serde_json::from_str(grammar_json).map_err(|e| {
         crate::portable::ast::ParseError::InvalidGrammar {
@@ -477,8 +477,9 @@ pub fn parse_and_transform_flat(
     let raw_ast = parser.parse()?;
 
     // 2. Transform to Parslet-compatible format
-    // Note: to_parslet_compatible takes &mut arena because it may store new nodes
-    let transformed = to_parslet_compatible(&raw_ast, &mut arena, input);
+    // The raw tree is discarded: compact the arena to the normalized
+    // tree (rs#1170).
+    let transformed = to_parslet_compatible_compact(&raw_ast, &mut arena, input);
 
     // 3. Flatten transformed AST to batch format
     Ok(flatten_ast(&transformed, &arena, input))

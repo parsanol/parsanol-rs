@@ -58,8 +58,8 @@ use crate::ffi::ruby::cache::LruCache;
 use crate::ffi::shared::{flatten_ast_to_u64, native_failure_message_with_diagnostic};
 use crate::portable::bytecode::{parse_with_vm_capped, Program, VmCappedOutcome};
 use crate::portable::{
-    to_parslet_compatible, AstArena, Atom, DenseCache, DiagnosticsPolicy, Grammar, ParseError,
-    ParserCompatibility, PortableParser,
+    to_parslet_compatible_compact, AstArena, Atom, DenseCache, DiagnosticsPolicy, Grammar,
+    ParseError, ParserCompatibility, PortableParser,
 };
 use crate::AstNode;
 use magnus::{value::ReprValue, Error, RString, Ruby, Value};
@@ -520,7 +520,7 @@ pub fn parse_handle_events(handle: u64, input: RString) -> Result<Value, Error> 
             native_failure_message_with_diagnostic(&e, diagnostics, Some(&diagnostic)),
         )
     })?;
-    let shaped = to_parslet_compatible(&raw, &mut arena, input_str);
+    let shaped = to_parslet_compatible_compact(&raw, &mut arena, input_str);
     let (events, strings) = crate::portable::events::linearize_events(&shaped, &mut arena);
 
     // Pack the opcode stream into one binary string: a single Ruby
@@ -1287,7 +1287,7 @@ pub fn parse_batch(grammar_json: String, input: String) -> Result<Vec<u64>, Erro
     // 2. Transform to Parslet-compatible format
     // This is REQUIRED for Expressir use case - without it, the AST is in
     // raw intermediate format that Builder cannot process.
-    let transformed = to_parslet_compatible(&ast, &mut arena, &input);
+    let transformed = to_parslet_compatible_compact(&ast, &mut arena, &input);
 
     // 3. Flatten transformed AST to u64 array
     let mut result = Vec::new();
