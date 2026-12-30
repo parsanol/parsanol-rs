@@ -310,47 +310,6 @@ impl ProbeState {
     }
 
     #[inline]
-    pub(crate) fn mark_eof_char_pattern(&mut self, cp: CharacterPattern) {
-        self.eof_events = self.eof_events.wrapping_add(1);
-        self.touched_eof = true;
-        self.non_string_eof = true;
-        if self.collect_frontier {
-            for b in 0u8..128 {
-                if cp.matches(b) {
-                    self.frontier_ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
-                }
-            }
-            if matches!(
-                cp,
-                CharacterPattern::Any
-                    | CharacterPattern::NonDigit
-                    | CharacterPattern::NonSpace
-                    | CharacterPattern::NonWord
-            ) {
-                self.frontier_all = true;
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn mark_eof_ranges(&mut self, class: &super::char_class::CharRanges) {
-        self.eof_events = self.eof_events.wrapping_add(1);
-        self.touched_eof = true;
-        self.non_string_eof = true;
-        if self.collect_frontier {
-            let bmp = class.ascii_bitmap();
-            for (b, &on) in bmp.iter().enumerate() {
-                if on {
-                    self.frontier_ascii[b >> 6] |= 1u64 << (b & 63);
-                }
-            }
-            if class.has_non_ascii() {
-                self.frontier_all = true;
-            }
-        }
-    }
-
-    #[inline]
     pub(crate) fn mark_eof_string_interior(&mut self, quote: u32) {
         self.eof_events = self.eof_events.wrapping_add(1);
         self.touched_eof = true;
@@ -514,9 +473,9 @@ pub(crate) struct SessionTables {
     pub probe_class_leaf: std::sync::Arc<Vec<Option<ClassLeaf>>>,
     /// The grammar's per-atom analysis, and the diagnostics sentinels a
     /// construction defaults to (rs#1079): the session owns them and
-    /// MOVES them into each per-step parser (`into_session_parts` hands
-    /// them back), so a step pays no refcount traffic for tables that
-    /// never change within a session.
+    /// moves them into its persistent parser once at open time, so a step
+    /// pays no refcount traffic for tables that never change within a
+    /// session.
     pub dynamic_dependent: std::sync::Arc<Vec<bool>>,
     pub terminal_direct: std::sync::Arc<Vec<bool>>,
     pub state_write_dependent: std::sync::Arc<Vec<bool>>,
@@ -548,28 +507,6 @@ impl SessionTables {
             expected_labels: empty_labels_arc(),
             ranked_failures: empty_ranks_arc(),
             empty_legacy_failure: empty_legacy_failure(),
-        }
-    }
-
-    /// Restore the diagnostics sentinels after a parse (rs#1079): a
-    /// derivation that materialized a failure surface replaced them, and
-    /// the session keeps only the shared empties (a materialized surface
-    /// is dropped here, exactly where the per-step parser's drop used to
-    /// drop it).
-    #[inline]
-    pub(crate) fn reset_diagnostics(&mut self) {
-        let empty_labels = EMPTY_LABELS.get_or_init(|| std::sync::Arc::new(Vec::new()));
-        if !std::sync::Arc::ptr_eq(&self.expected_labels, empty_labels) {
-            self.expected_labels = std::sync::Arc::clone(empty_labels);
-        }
-        let empty_ranks = EMPTY_RANKS.get_or_init(|| std::sync::Arc::new(Vec::new()));
-        if !std::sync::Arc::ptr_eq(&self.ranked_failures, empty_ranks) {
-            self.ranked_failures = std::sync::Arc::clone(empty_ranks);
-        }
-        if !std::sync::Arc::ptr_eq(&self.empty_legacy_failure.labels, empty_labels)
-            || !std::sync::Arc::ptr_eq(&self.empty_legacy_failure.ranks, empty_ranks)
-        {
-            self.empty_legacy_failure = empty_legacy_failure();
         }
     }
 }
@@ -1033,11 +970,68 @@ pub(crate) type StringSpanTable =
 
 /// The per-`Re`-atom fast-path classification (rs#1168 floor): the
 /// `CharacterPattern` or decoded Unicode class `parse_re` would derive
-/// from the pattern string, derived once by the session oracle.
+/// from the pattern string, derived once by the session oracle. It also
+/// carries the class's ASCII membership bitmap and non-ASCII flag: the
+/// probe's EOF observation of a class sampled all 128 ASCII bytes on
+/// every `Re` evaluation at the input end of a frontier parse, and both
+/// are properties of the immutable pattern, so the session table
+/// precomputes them once.
 #[derive(Clone)]
-pub(crate) enum ReClass {
+pub(crate) struct ReClass {
+    pub(crate) kind: ReClassKind,
+    /// ASCII membership bits: bit `b` = byte `b` matches the class.
+    pub(crate) ascii: [u64; 2],
+    /// Whether the class can match a non-ASCII character (the probe's
+    /// conservative `frontier_all`).
+    pub(crate) non_ascii: bool,
+}
+
+/// The fast-path kind of a classified `Re` pattern.
+#[derive(Clone)]
+pub(crate) enum ReClassKind {
     Pattern(crate::portable::char_class::CharacterPattern),
     Ranges(std::sync::Arc<crate::portable::char_class::CharRanges>),
+}
+
+impl ReClass {
+    /// Classify one pattern exactly as `parse_re` would: a known
+    /// `CharacterPattern` first, else a decoded single Unicode class.
+    /// `None` when it is neither.
+    pub(crate) fn classify(pattern: &str) -> Option<Self> {
+        if let Some(cp) = crate::portable::char_class::CharacterPattern::from_pattern(pattern) {
+            let mut ascii = [0u64; 2];
+            for b in 0u8..128 {
+                if cp.matches(b) {
+                    ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+            }
+            let non_ascii = matches!(
+                cp,
+                crate::portable::char_class::CharacterPattern::Any
+                    | crate::portable::char_class::CharacterPattern::NonDigit
+                    | crate::portable::char_class::CharacterPattern::NonSpace
+                    | crate::portable::char_class::CharacterPattern::NonWord
+            );
+            return Some(ReClass {
+                kind: ReClassKind::Pattern(cp),
+                ascii,
+                non_ascii,
+            });
+        }
+        let ranges = crate::portable::regex_cache::get_or_decode_class(pattern)?;
+        let mut ascii = [0u64; 2];
+        for (b, &on) in ranges.ascii_bitmap().iter().enumerate() {
+            if on {
+                ascii[b >> 6] |= 1u64 << (b & 63);
+            }
+        }
+        let non_ascii = ranges.has_non_ascii();
+        Some(ReClass {
+            kind: ReClassKind::Ranges(ranges),
+            ascii,
+            non_ascii,
+        })
+    }
 }
 
 /// The session's precomputed `Re` classification table, indexed by atom.
@@ -1153,6 +1147,39 @@ enum StateCondValue {
     Text(String),
     /// Integer value
     Int(i64),
+}
+
+impl PortableParser<'static> {
+    /// Run one session step's parse with `input` installed as this
+    /// persistent parser's input (rs#1168). `input` shadows `self.input`
+    /// and `self.input_bytes` for the duration of `run` only: both are
+    /// restored to the empty static string before returning, so a parser
+    /// at rest never holds a borrow of a caller's buffer.
+    ///
+    /// # Soundness
+    ///
+    /// Only sound on a parser whose `'static` references are genuinely
+    /// valid for the rest of its life (built by `new_persistent_session`
+    /// and owned by its `SessionOracle`), and with a `run` that parses
+    /// and does not move the input reference out of the parser.
+    #[inline]
+    pub(crate) fn with_step_input<R>(
+        &mut self,
+        input: &str,
+        run: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        // SAFETY: `self` is a `PortableParser<'static>` owned by the
+        // session; `input` outlives this call (the caller's borrow), the
+        // reference is overwritten back to the `'static` empty string
+        // before returning, and `run` only reads it during the parse.
+        let input: &'static str = unsafe { std::mem::transmute::<&str, &'static str>(input) };
+        self.input = input;
+        self.input_bytes = input.as_bytes();
+        let out = run(self);
+        self.input = "";
+        self.input_bytes = &[];
+        out
+    }
 }
 
 impl<'a> PortableParser<'a> {
@@ -1318,24 +1345,29 @@ impl<'a> PortableParser<'a> {
         self
     }
 
-    /// The constrained-decoding session's per-step parser (rs#1079): the
-    /// tables the session owns arrive as one [`SessionTables`] value, so a
-    /// construction neither allocates a throwaway default (the string-shape
-    /// memo's `Arc` was malloc'd here and freed the moment
-    /// `share_string_span_rules` replaced it) nor derives a per-atom
-    /// dispatch policy the caller already computed.
+    /// The constrained-decoding session's PERSISTENT parser (rs#1168): one
+    /// parser value lives for the session's whole lifetime, so a step
+    /// neither constructs nor drops the multi-kilobyte parser state. The
+    /// session oracle installs each step's input with `with_step_input`,
+    /// resets the per-parse fields with `begin_session_step`, and keeps
+    /// the memo cache and the precomputed tables in place across steps —
+    /// everything a fresh per-step construction would have produced.
+    ///
+    /// `grammar` and `arena` are `'static` because the session owns both
+    /// for longer than the parser: the grammar's `Arc` is declared after
+    /// the parser field (so it drops after the parser), and the arena is
+    /// a `Box::into_raw` allocation reclaimed after the parser drops.
     #[inline]
-    pub(crate) fn new_session_step_parser(
-        grammar: &'a Grammar,
-        input: &'a str,
-        arena: &'a mut AstArena,
+    pub(crate) fn new_persistent_session(
+        grammar: &'static Grammar,
+        arena: &'static mut AstArena,
         cache: DenseCache,
         facts: GrammarFacts,
         tables: SessionTables,
     ) -> Self {
         Self::with_cache_impl_tables(
             grammar,
-            input,
+            "",
             arena,
             cache,
             None,
@@ -1346,58 +1378,182 @@ impl<'a> PortableParser<'a> {
         )
     }
 
-    /// Hand back what a session-step parser borrowed from its session
-    /// (rs#1079): the memo cache and the per-step tables, MOVED out (no
-    /// refcount traffic, no deallocation) so the next step's construction
-    /// moves them in again.
+    /// Start one constrained-decoding session step on a persistent parser
+    /// (rs#1168): reset every per-parse field a fresh construction would
+    /// start with — keeping the memo cache, the arena, the precomputed
+    /// tables, the value-free / policy / limit configuration and the
+    /// probe box allocation — and install the step's probe state.
     ///
-    /// `#[inline]` (rs#1168 floor): the constructor is inlined at the
-    /// session step's call site, and a non-inlined by-value return of the
-    /// 2.5 KB parser would force the caller to copy the whole parser into
-    /// the call's argument slot on every step.
+    /// The probe state matches the per-step construction's
+    /// `probe_box_state` + `set_probe_state_boxed` pair: a fresh
+    /// `ProbeState` in the reused box, `track_max_end` on, `defer_labels`
+    /// off; the two policy flags are the caller's (`skip_eof_dependent`
+    /// for the memoized partial resume, `retain_definitive_failures` for
+    /// the pure-combinator retention).
+    pub(crate) fn begin_session_step(
+        &mut self,
+        boundary: usize,
+        collect_frontier: bool,
+        skip_eof_dependent: bool,
+        retain_definitive_failures: bool,
+    ) {
+        // Diagnostics: the fresh construction's empty sentinels (a
+        // materialized failure surface is dropped here, exactly where the
+        // per-step parser's drop used to drop it).
+        self.expected_labels = empty_labels_arc();
+        self.ranked_failures = empty_ranks_arc();
+        self.empty_legacy_failure = empty_legacy_failure();
+        self.expected_label_hashes = None;
+        self.deepest_failure_pos = 0;
+        self.has_failure = false;
+        self.pending_failure = pending::PendingFailure::default();
+        self.reporter_failure = pending::PendingFailure::default();
+        self.rule_names = None;
+        self.rule_stack.clear();
+        self.deepest_rule_path.clear();
+        self.reporter_rule_path.clear();
+
+        // Recovery / probe / watch state.
+        self.track_max_end = true;
+        self.max_end_pos = 0;
+        self.collect_partial = false;
+        self.partial_stash = None;
+        self.token_lexing = false;
+        self.token_table = None;
+        self.spine_watch = None;
+        self.leaf_watch = false;
+        self.read_marks = None;
+        self.rep_body_attempts.clear();
+        self.leaf_trace.clear();
+        self.leaf_frames.clear();
+        self.leaf_records.clear();
+        self.leaf_marks.clear();
+        self.spine_trace.clear();
+        self.spine_watch_bodies.clear();
+        self.spine_frames.clear();
+        self.spine_records.clear();
+        self.trivia_depth = 0;
+        self.pending_trivia.clear();
+        self.trivia_drained = false;
+
+        // The per-parse memo maps beside the persistent dense cache.
+        self.legacy_cache.clear();
+        self.legacy_memo_identity.clear();
+        self.legacy_diagnostic_bytes = 0;
+        self.dyn_cache.clear();
+        self.dynamic_outcomes.clear();
+        self.capture_state = CaptureState::new();
+        self.label_buf.clear();
+        self.tag_sequence_idx = None;
+        self.tag_repetition_idx = None;
+        self.tag_maybe_idx = None;
+
+        // Per-parse recursion and resource bookkeeping.
+        self.dbg_depth = 0;
+        self.call_depth_limit_hit = false;
+        self.governor = ResourceGovernor::new()
+            .with_max_input_size(DEFAULT_MAX_INPUT_SIZE)
+            .with_max_recursion_depth(DEFAULT_MAX_RECURSION_DEPTH);
+        self.rollback_on_failure = false;
+        self.strict_rollback_on_failure = false;
+        self.defer_labels = false;
+        self.reference = false;
+        self.vm_front_door_placeholder = false;
+        self.dispatch_counts = None;
+        self.prof_derive_ns = 0;
+        self.prof_calls = 0;
+        self.prof_on = false;
+        #[cfg(feature = "perf-counters")]
+        {
+            self.perf = PerfCounters::default();
+        }
+
+        self.begin_probe_state(
+            boundary,
+            collect_frontier,
+            skip_eof_dependent,
+            retain_definitive_failures,
+        );
+    }
+
+    /// Start one machine-path session step (rs#1168): the certified
+    /// combinator class (`machine_eligible`) only runs
+    /// `parse_mask_frontier` and probe-state-gated walker probes. With a
+    /// probe installed, those paths write only the probe state,
+    /// `max_end_pos`, the memo cache and the arena (and rebuild the
+    /// failure-label scratch buffer); every diagnostic store, capture,
+    /// state slot, token table and watch surface the full reset restores
+    /// is gated off (`probe.is_some()` early returns, `value_free`, or
+    /// an atom kind the certified class excludes). The step therefore
+    /// pays a handful of stores instead of the ~90-field reset.
+    pub(crate) fn begin_machine_step(
+        &mut self,
+        boundary: usize,
+        collect_frontier: bool,
+        skip_eof_dependent: bool,
+        retain_definitive_failures: bool,
+    ) {
+        self.track_max_end = true;
+        self.defer_labels = false;
+        self.max_end_pos = 0;
+        self.dbg_depth = 0;
+        self.call_depth_limit_hit = false;
+        self.label_buf.clear();
+        self.begin_probe_state(
+            boundary,
+            collect_frontier,
+            skip_eof_dependent,
+            retain_definitive_failures,
+        );
+    }
+
+    /// Install a fresh probe state in the session's persistent probe box:
+    /// rewritten in place, never freed between steps (rs#1168).
     #[inline]
-    pub(crate) fn into_session_parts(self) -> (DenseCache, SessionTables) {
-        // A plain move out of the consumed parser: every table lands in
-        // the session's hands untouched (no `mem::take`, which would
-        // build a fresh default per field — nine allocations a step).
-        let Self {
-            cache,
-            string_span_rules,
-            string_span_table,
-            re_class,
-            probe_fixed,
-            probe_alias,
-            probe_policy,
-            probe_class_leaf,
-            dynamic_dependent,
-            terminal_direct,
-            state_write_dependent,
-            capture_write_dependent,
-            named_atoms,
-            expected_labels,
-            ranked_failures,
-            empty_legacy_failure,
-            ..
-        } = self;
-        let tables = SessionTables {
-            string_span_rules,
-            string_span_table,
-            re_class,
-            probe_fixed: probe_fixed.expect("a session-step parser carries the probe tables"),
-            probe_alias: probe_alias.expect("a session-step parser carries the probe tables"),
-            probe_policy: probe_policy.expect("a session-step parser carries the probe tables"),
-            probe_class_leaf: probe_class_leaf
-                .expect("a session-step parser carries the probe tables"),
-            dynamic_dependent,
-            terminal_direct,
-            state_write_dependent,
-            capture_write_dependent,
-            named_atoms,
-            expected_labels,
-            ranked_failures,
-            empty_legacy_failure,
-        };
-        (cache, tables)
+    fn begin_probe_state(
+        &mut self,
+        boundary: usize,
+        collect_frontier: bool,
+        skip_eof_dependent: bool,
+        retain_definitive_failures: bool,
+    ) {
+        match &mut self.probe {
+            Some(probe) => **probe = ProbeState::new(boundary, collect_frontier),
+            slot @ None => *slot = Some(Box::new(ProbeState::new(boundary, collect_frontier))),
+        }
+        let probe = self
+            .probe
+            .as_deref_mut()
+            .expect("probe state installed just above");
+        probe.skip_eof_dependent = skip_eof_dependent;
+        probe.retain_definitive_failures = retain_definitive_failures;
+    }
+
+    /// The session's memo cache (persistent parser, rs#1168).
+    #[inline]
+    pub(crate) fn session_cache(&self) -> &DenseCache {
+        &self.cache
+    }
+
+    /// The session's memo cache, mutably.
+    #[inline]
+    pub(crate) fn session_cache_mut(&mut self) -> &mut DenseCache {
+        &mut self.cache
+    }
+
+    /// The session's persistent arena.
+    #[inline]
+    pub(crate) fn session_arena(&mut self) -> &mut AstArena {
+        self.arena
+    }
+
+    /// The step's probe state (installed by `begin_session_step` /
+    /// `begin_machine_step`).
+    #[inline]
+    pub(crate) fn session_probe(&self) -> &ProbeState {
+        self.probe
+            .as_deref()
+            .expect("session probe state installed")
     }
 
     /// Create a parser that reads precomputed analyses instead of
@@ -3856,22 +4012,6 @@ impl<'a> PortableParser<'a> {
         }
     }
 
-    /// Install the probe state in a caller-owned box (rs#1079): the
-    /// constrained-decoding session keeps one `Box<ProbeState>` alive
-    /// across its steps (`take_probe_state_boxed` hands it back), so a
-    /// step pays neither the allocation nor the free.
-    pub(crate) fn set_probe_state_boxed(&mut self, state: Box<ProbeState>) {
-        self.track_max_end = true;
-        self.defer_labels = false;
-        self.probe = Some(state);
-    }
-
-    /// Take the probe state back in its box (rs#1079): the session
-    /// reuses the allocation on its next step.
-    pub(crate) fn take_probe_state_boxed(&mut self) -> Option<Box<ProbeState>> {
-        self.probe.take()
-    }
-
     /// Session/probe parsers keep their callers' retained memo entries
     /// across an incomplete parse: a failed-branch arena rollback bumps
     /// the arena generation, which invalidates the pool-backed successes
@@ -4255,44 +4395,26 @@ impl<'a> PortableParser<'a> {
         if pos >= self.input.len() {
             if self.probe.is_some() {
                 if !self.reference {
-                    if let Some(cp) = self.char_pattern_for(atom_id, pattern) {
+                    // The class's precomputed ASCII bitmap and non-ASCII
+                    // flag (rs#1168): the EOF observation is the class
+                    // membership the old per-evaluation 128-byte scan
+                    // derived. `ReClass::classify` reproduces the table's
+                    // entry for parsers built without a session table.
+                    let owned;
+                    let entry: Option<&ReClass> = match self.re_class.as_ref() {
+                        Some(table) => table.get(atom_id).and_then(|entry| entry.as_ref()),
+                        None => {
+                            owned = ReClass::classify(pattern);
+                            owned.as_ref()
+                        }
+                    };
+                    if let Some(rc) = entry {
                         if let Some(p) = &mut self.probe {
-                            p.mark_eof_char_pattern(cp);
-                            let mut set = [0u64; 2];
-                            for b in 0u8..128 {
-                                if cp.matches(b) {
-                                    set[(b >> 6) as usize] |= 1u64 << (b & 63);
-                                }
-                            }
-                            p.mark_complete_ascii(set);
+                            p.mark_eof_set(rc.ascii, rc.non_ascii);
+                            p.mark_complete_ascii(rc.ascii);
                         }
-                    } else {
-                        let fallback;
-                        let class: Option<&crate::portable::char_class::CharRanges> =
-                            match self.re_class.as_ref() {
-                                Some(table) => match table.get(atom_id) {
-                                    Some(Some(ReClass::Ranges(ranges))) => Some(ranges.as_ref()),
-                                    _ => None,
-                                },
-                                None => {
-                                    fallback = regex_cache::get_or_decode_class(pattern);
-                                    fallback.as_deref()
-                                }
-                            };
-                        if let Some(class) = class {
-                            if let Some(p) = &mut self.probe {
-                                p.mark_eof_ranges(class);
-                                let mut set = [0u64; 2];
-                                for (b, &on) in class.ascii_bitmap().iter().enumerate() {
-                                    if on {
-                                        set[b >> 6] |= 1u64 << (b & 63);
-                                    }
-                                }
-                                p.mark_complete_ascii(set);
-                            }
-                        } else if let Some(p) = &mut self.probe {
-                            p.mark_eof_all();
-                        }
+                    } else if let Some(p) = &mut self.probe {
+                        p.mark_eof_all();
                     }
                 } else if let Some(p) = &mut self.probe {
                     p.mark_eof_all();
@@ -4337,7 +4459,10 @@ impl<'a> PortableParser<'a> {
             let class: Option<&crate::portable::char_class::CharRanges> =
                 match self.re_class.as_ref() {
                     Some(table) => match table.get(atom_id) {
-                        Some(Some(ReClass::Ranges(ranges))) => Some(ranges.as_ref()),
+                        Some(Some(ReClass {
+                            kind: ReClassKind::Ranges(ranges),
+                            ..
+                        })) => Some(ranges.as_ref()),
                         _ => None,
                     },
                     None => {
@@ -5630,7 +5755,10 @@ impl<'a> PortableParser<'a> {
     ) -> Option<crate::portable::char_class::CharacterPattern> {
         match self.re_class.as_ref() {
             Some(table) => match table.get(atom_id) {
-                Some(Some(ReClass::Pattern(cp))) => Some(*cp),
+                Some(Some(ReClass {
+                    kind: ReClassKind::Pattern(cp),
+                    ..
+                })) => Some(*cp),
                 _ => None,
             },
             None => crate::portable::char_class::CharacterPattern::from_pattern(pattern),

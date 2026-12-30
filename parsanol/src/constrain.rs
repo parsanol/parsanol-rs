@@ -1123,13 +1123,56 @@ pub fn parse_token_wire(text: &str) -> Result<Vec<Token>, String> {
     Ok(vocab)
 }
 
+/// Owns the heap `AstArena` the persistent session parser borrows
+/// (rs#1168): created once with `Box::into_raw` in `SessionOracle::new`
+/// and reclaimed exactly once in `Drop`. Declared after the parser field
+/// so the parser drops first.
+struct ArenaOwner(*mut crate::portable::arena::AstArena);
+
+// SAFETY: the pointer owns a unique heap allocation and `AstArena` is a
+// plain owned structure (no thread-affine handles); the parser's `&mut`
+// is the sole accessor and the session steps take `&mut self`, so no
+// second thread can reach the arena.
+unsafe impl Send for ArenaOwner {}
+
+// SAFETY: a shared `&ArenaOwner` exposes nothing — the pointer is read
+// only in `Drop::drop(&mut self)` and through the parser's `&mut` borrow,
+// which is reachable only through `&mut SessionOracle` methods. Sharing
+// `&SessionOracle` across threads therefore cannot reach the arena, and
+// `SessionOracle` stays `Sync` as it was when the arena was owned inline.
+unsafe impl Sync for ArenaOwner {}
+
+impl Drop for ArenaOwner {
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from `Box::into_raw` in
+        // `SessionOracle::new` and is freed exactly once, here.
+        unsafe {
+            drop(Box::from_raw(self.0));
+        }
+    }
+}
+
 /// Stateful constrained-decoding mask oracle (rs#743): decodes the artifact
 /// entry and indexes the vocabulary once at open time, then evaluates each
 /// `mask_for(prefix)` step over a grammar-equivalence quotient trie with
 /// exact EOF/early-live pruning and incremental prefix-cache reuse.
 pub struct SessionOracle {
+    /// The session's PERSISTENT parser (rs#1168): one `PortableParser`
+    /// lives for the session's whole lifetime, holding the memo cache, the
+    /// arena borrow, the precomputed tables and the reusable probe box,
+    /// so a step resets the per-parse fields in place instead of
+    /// constructing and dropping the parser every time. Its grammar and
+    /// arena references are `'static` under the field-order invariant
+    /// below.
+    parser: crate::portable::parser::PortableParser<'static>,
+    /// Owns the arena `parser` borrows; drops after the parser.
+    _arena_owner: ArenaOwner,
     artifact: PargArtifact,
     entry: String,
+    /// The decoded entry the parser's grammar reference points into: the
+    /// `Arc` pointee is stable across moves of the oracle, the parser is
+    /// declared before this field (so it drops first), and the field is
+    /// never replaced.
     decoded: std::sync::Arc<crate::parg::DecodedEntry>,
     trie: QuotientTrie,
     /// The root's byte-indexed child lookup (rs#1079): the per-step
@@ -1141,12 +1184,6 @@ pub struct SessionOracle {
     /// reach the same child more than once. Cleared per step over the
     /// words the walk touched.
     root_seen: Vec<u64>,
-    /// The session memo, held behind an `Option` so a parser construction
-    /// hands it out with `Option::take` (no allocation): `mem::take`
-    /// would call `DenseCache::default()` = `new(4096)` — a 16 KiB slot
-    /// fill plus a ~100 KiB entries allocation per probe (rs#982).
-    cache: Option<crate::portable::cache::DenseCache>,
-    arena: crate::portable::arena::AstArena,
     last_text: String,
     scratch: String,
     /// The memoized partial resume (rs#972): keep the arena alive across
@@ -1165,13 +1202,10 @@ pub struct SessionOracle {
     /// prefix parse's completion observations can certify a leaf probe
     /// without re-deriving the boundary-spanning spine.
     leaf_certificate: bool,
-    /// The per-step parsers' tables (rs#1079): the string-shape memo, the
-    /// per-atom fixed-regex probe table (rs#988), the Entity-alias
-    /// resolution and the dispatch policy (rs#1079), the grammar's
-    /// per-atom analysis and the diagnostics sentinels. Built once at open
-    /// time and MOVED into each per-step parser (`into_session_parts`
-    /// hands them back), so a step pays no refcount traffic for them.
-    tables: Option<crate::portable::parser::SessionTables>,
+    /// Whether the decoded entry's ASCII state-match policy installed on
+    /// the parser at open (it never changes afterwards, so a failed
+    /// install means every step takes the abort envelope).
+    state_ok: bool,
     /// The last retention boundary (rs#988): every cached entry's
     /// derivation depends only on bytes strictly below this offset, so a
     /// step whose LCP reaches it needs no prune pass, and a step whose
@@ -1182,14 +1216,6 @@ pub struct SessionOracle {
     /// per-step words are zero-filled and computed in place, and the wire
     /// bytes are copied out once.
     mask_scratch: Vec<u32>,
-    /// Per-grammar parser-construction facts (rs#1040): computed once at
-    /// open time so each per-step parser skips the two atom-list scans.
-    grammar_facts: crate::portable::parser::GrammarFacts,
-    /// The session's reusable probe box (rs#1079): one allocation for the
-    /// session's lifetime instead of one per step (the parser's
-    /// `set_probe_state_boxed` takes it, `take_probe_state_boxed` hands
-    /// it back).
-    probe_box: Option<Box<crate::portable::parser::ProbeState>>,
     /// The boundary-frontier resume state (rs#1079): the explicit-stack
     /// parse state at the previous step's first EOF observation. A step
     /// whose prefix extends the previous one resumes from it and derives
@@ -1205,27 +1231,14 @@ pub struct SessionOracle {
     machine_resumes: u64,
 }
 
-/// A fresh probe state in the session's reusable box (rs#1079): the first
-/// step allocates, every later one rewrites the same box. A free function
-/// so a caller holding another session field (the scratch text, the arena)
-/// can still take it.
-#[inline]
-fn probe_box_state(
-    slot: &mut Option<Box<crate::portable::parser::ProbeState>>,
-    boundary: usize,
-    collect_frontier: bool,
-) -> Box<crate::portable::parser::ProbeState> {
-    match slot.take() {
-        Some(mut boxed) => {
-            *boxed = crate::portable::parser::ProbeState::new(boundary, collect_frontier);
-            boxed
-        }
-        None => Box::new(crate::portable::parser::ProbeState::new(
-            boundary,
-            collect_frontier,
-        )),
-    }
-}
+/// `SessionOracle` keeps the auto traits it had before the persistent
+/// parser (rs#1168, semver `auto_trait_impl_removed`): the parser's
+/// stored `&mut AstArena` is the one `!UnwindSafe` field, an internal
+/// implementation detail. The session exposes no `&self` access to the
+/// arena and every mutating method takes `&mut self`, so a
+/// `&mut SessionOracle` crossing `catch_unwind` is exactly as safe as it
+/// was when the arena was owned inline.
+impl std::panic::UnwindSafe for SessionOracle {}
 
 impl SessionOracle {
     /// Build the session oracle over one artifact entry (the decode +
@@ -1305,14 +1318,7 @@ impl SessionOracle {
                 .iter()
                 .map(|atom| match atom {
                     crate::portable::grammar::Atom::Re { pattern } => {
-                        if let Some(cp) =
-                            crate::portable::char_class::CharacterPattern::from_pattern(pattern)
-                        {
-                            Some(crate::portable::parser::ReClass::Pattern(cp))
-                        } else {
-                            crate::portable::regex_cache::get_or_decode_class(pattern)
-                                .map(crate::portable::parser::ReClass::Ranges)
-                        }
+                        crate::portable::parser::ReClass::classify(pattern)
                     }
                     _ => None,
                 })
@@ -1351,24 +1357,53 @@ impl SessionOracle {
         tables.probe_alias = probe_alias;
         tables.probe_policy = probe_policy;
         tables.probe_class_leaf = std::sync::Arc::new(probe_class_leaf);
+        // The persistent parser (rs#1168): built once and reused by every
+        // step. Its grammar reference points into the decoded entry's
+        // `Arc` allocation — the pointee is stable across moves of this
+        // oracle, `parser` is declared before `decoded` (so it drops
+        // first), and `decoded` is never replaced.
+        //
+        // SAFETY: the `Arc` keeps the grammar alive for the oracle's
+        // whole life and the grammar is immutable.
+        let grammar_ref: &'static crate::portable::grammar::Grammar =
+            unsafe { &*(&decoded.grammar as *const crate::portable::grammar::Grammar) };
+        // The arena the parser borrows is a heap allocation owned by
+        // `arena_owner` (declared after `parser`): the raw pointer keeps
+        // the address stable across moves of the oracle.
+        let arena_raw: *mut crate::portable::arena::AstArena =
+            Box::into_raw(Box::new(crate::portable::arena::AstArena::for_input(4096)));
+        // SAFETY: `arena_raw` is a fresh, uniquely owned allocation that
+        // outlives the parser: `ArenaOwner::drop` reclaims it after the
+        // parser field has dropped.
+        let arena_ref: &'static mut crate::portable::arena::AstArena = unsafe { &mut *arena_raw };
+        let mut parser = crate::portable::parser::PortableParser::new_persistent_session(
+            grammar_ref,
+            arena_ref,
+            crate::portable::cache::DenseCache::new(4096),
+            grammar_facts,
+            tables,
+        );
+        parser.disable_arena_rollback();
+        parser.set_value_free(leaf_certificate);
+        let state_ok = parser
+            .set_ascii_state_match_atoms(&decoded.ascii_matches)
+            .is_ok();
         Ok(Self {
+            parser,
+            _arena_owner: ArenaOwner(arena_raw),
             artifact,
             entry: entry.to_string(),
             decoded,
             trie,
             root_index,
             root_seen,
-            tables: Some(tables),
-            cache: Some(crate::portable::cache::DenseCache::new(4096)),
-            arena: crate::portable::arena::AstArena::for_input(4096),
             last_text: String::new(),
             scratch: String::new(),
             resume_structural,
             leaf_certificate,
+            state_ok,
             retained_below: 0,
             mask_scratch: Vec::new(),
-            grammar_facts,
-            probe_box: None,
             frontier: crate::portable::parser::MaskFrontier::default(),
             machine_eligible,
             machine_resumes: 0,
@@ -1377,12 +1412,42 @@ impl SessionOracle {
 
     #[inline]
     fn cache_ref(&self) -> &crate::portable::cache::DenseCache {
-        self.cache.as_ref().expect("session cache present")
+        self.parser.session_cache()
     }
 
     #[inline]
     fn cache_mut(&mut self) -> &mut crate::portable::cache::DenseCache {
-        self.cache.as_mut().expect("session cache present")
+        self.parser.session_cache_mut()
+    }
+
+    /// Reset the persistent parser for one step (rs#1168). A
+    /// `machine_eligible` session only ever runs the frontier machine
+    /// and probe-state-gated walker probes over the certified combinator
+    /// class, whose per-step writes stay inside the machine reset's
+    /// small field set; every other session takes the full reset.
+    #[inline]
+    fn begin_step(
+        &mut self,
+        boundary: usize,
+        collect_frontier: bool,
+        skip_eof_dependent: bool,
+        retain_definitive_failures: bool,
+    ) {
+        if self.machine_eligible {
+            self.parser.begin_machine_step(
+                boundary,
+                collect_frontier,
+                skip_eof_dependent,
+                retain_definitive_failures,
+            );
+        } else {
+            self.parser.begin_session_step(
+                boundary,
+                collect_frontier,
+                skip_eof_dependent,
+                retain_definitive_failures,
+            );
+        }
     }
 
     /// The memoized partial resume's retention: keep every live success
@@ -1397,7 +1462,7 @@ impl SessionOracle {
     /// path) has a mismatched generation and is dropped here, not
     /// revived.
     fn retain_prefix_successes(&mut self, boundary: usize, root_atom: u16) {
-        let arena_gen = self.arena.generation();
+        let arena_gen = self.parser.session_arena().generation();
         let cache = self.cache_mut();
         cache.retain_output_adopt_persistent(
             |entry| {
@@ -1486,56 +1551,38 @@ impl SessionOracle {
         if self.resume_structural && lcp < self.retained_below {
             // A divergent prefix: the retained definitive failures'
             // dependency frontier is the old boundary (rs#988).
-            self.cache
-                .as_mut()
-                .expect("session cache present")
+            self.parser
+                .session_cache_mut()
                 .retain(|entry| entry.success);
         }
-        self.cache
-            .as_mut()
-            .expect("session cache present")
+        self.parser
+            .session_cache_mut()
             .prune_before(lcp, root_atom, true);
         self.retained_below = lcp;
 
         if !self.resume_structural {
-            self.arena.reset();
+            self.parser.session_arena().reset();
         }
-        // The probe box is taken before the construction borrows the
-        // arena (rs#1079).
-        let mut probe_state = probe_box_state(&mut self.probe_box, usize::MAX, false);
-        probe_state.skip_eof_dependent = true;
-        let mut parser = crate::portable::parser::PortableParser::new_session_step_parser(
-            &self.decoded.grammar,
-            text,
-            &mut self.arena,
-            self.cache.take().expect("session cache present"),
-            self.grammar_facts,
-            self.tables.take().expect("session tables present"),
-        );
-        parser.disable_arena_rollback();
-        parser.set_value_free(self.leaf_certificate);
-        if parser
-            .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
-            .is_err()
-        {
-            let (cache, mut tables) = parser.into_session_parts();
-            tables.reset_diagnostics();
-            self.cache = Some(cache);
-            self.tables = Some(tables);
-            self.probe_box = Some(probe_state);
+        // Reset the persistent parser's per-parse state and install the
+        // step's probe state (skip_eof_dependent, as the memoized partial
+        // resume's prefix parse requires).
+        // Direct field borrows (not `begin_step`): `text` borrows
+        // `self.scratch` across this point, so the whole-`self` helper
+        // would conflict.
+        if self.machine_eligible {
+            self.parser
+                .begin_machine_step(usize::MAX, false, true, false);
+        } else {
+            self.parser
+                .begin_session_step(usize::MAX, false, true, false);
+        }
+        if !self.state_ok {
             self.last_text.clear();
             self.last_text.push_str(text);
             return false;
         }
-        parser.set_track_max_end(true);
-        parser.set_probe_state_boxed(probe_state);
-        let result = parser.parse();
-        let max_end = parser.max_end_pos();
-        self.probe_box = parser.take_probe_state_boxed();
-        let (cache, mut tables) = parser.into_session_parts();
-        tables.reset_diagnostics();
-        self.cache = Some(cache);
-        self.tables = Some(tables);
+        let result = self.parser.with_step_input(text, |parser| parser.parse());
+        let max_end = self.parser.max_end_pos();
         self.last_text.clear();
         self.last_text.push_str(text);
         if self.resume_structural {
@@ -1568,52 +1615,36 @@ impl SessionOracle {
     ) -> ProbeOutcome {
         let root_atom = self.decoded.grammar.root as u16;
         if !self.resume_structural {
-            self.arena.reset();
+            self.parser.session_arena().reset();
         }
-        // The probe box is taken before the construction borrows the
-        // arena (rs#1079).
-        let probe_box = probe_box_state(&mut self.probe_box, boundary, false);
-        let mut parser = crate::portable::parser::PortableParser::new_session_step_parser(
-            &self.decoded.grammar,
-            self.scratch.as_str(),
-            &mut self.arena,
-            self.cache.take().expect("session cache present"),
-            self.grammar_facts,
-            self.tables.take().expect("session tables present"),
-        );
-        parser.disable_arena_rollback();
-        parser.set_value_free(self.leaf_certificate);
-        if parser
-            .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
-            .is_err()
-        {
-            let (cache, mut tables) = parser.into_session_parts();
-            tables.reset_diagnostics();
-            self.cache = Some(cache);
-            self.tables = Some(tables);
-            self.probe_box = Some(probe_box);
+        self.begin_step(boundary, false, false, false);
+        if !self.state_ok {
             self.rollback_probe_tail(base_mark, boundary, root_atom);
             if self.resume_structural {
-                self.arena.rollback(arena_cp);
+                self.parser.session_arena().rollback(arena_cp);
             }
             return ProbeOutcome::AllDead;
         }
-        parser.set_probe_state_boxed(probe_box);
-        let result = parser.parse();
-        let max_end = parser.max_end_pos();
-        let probe = parser
-            .take_probe_state_boxed()
-            .expect("probe state installed");
-        let (cache, mut tables) = parser.into_session_parts();
-        tables.reset_diagnostics();
-        self.cache = Some(cache);
-        self.tables = Some(tables);
+        let result = {
+            let scratch = self.scratch.as_str();
+            self.parser
+                .with_step_input(scratch, |parser| parser.parse())
+        };
+        let max_end = self.parser.max_end_pos();
+        let (probe_early_live, probe_touched_eof, probe_eof_quote) = {
+            let probe = self.parser.session_probe();
+            (
+                probe.early_live,
+                probe.touched_eof,
+                probe.string_only_eof_quote(),
+            )
+        };
         self.rollback_probe_tail(base_mark, boundary, root_atom);
         if self.resume_structural {
-            self.arena.rollback(arena_cp);
+            self.parser.session_arena().rollback(arena_cp);
         }
 
-        let outcome = if probe.early_live {
+        if probe_early_live {
             ProbeOutcome::AllLive
         } else {
             let exact_live = match result {
@@ -1621,18 +1652,15 @@ impl SessionOracle {
                 Err(error) if error.is_abort() => false,
                 Err(_) => max_end > boundary,
             };
-            if !exact_live && !probe.touched_eof {
+            if !exact_live && !probe_touched_eof {
                 ProbeOutcome::AllDead
             } else {
                 ProbeOutcome::Continue {
                     exact_live,
-                    string_eof_quote: probe.string_only_eof_quote(),
+                    string_eof_quote: probe_eof_quote,
                 }
             }
-        };
-        // The box rides back to the session for the next probe.
-        self.probe_box = Some(probe);
-        outcome
+        }
     }
 
     /// `root_level`: this is the root's child (depth 1); `seeded`: whether
@@ -1916,7 +1944,7 @@ impl SessionOracle {
             self.retained_below = lcp;
         }
         if !self.resume_structural {
-            self.arena.reset();
+            self.parser.session_arena().reset();
         }
         // The append path's cheap retention (rs#1168): remember where this
         // step's delta parse leaves the cache so its provisional entries can
@@ -1928,32 +1956,20 @@ impl SessionOracle {
         } else {
             None
         };
-        // The probe box is taken before the construction borrows the
-        // arena (rs#1079).
-        let mut probe_state = probe_box_state(&mut self.probe_box, boundary, true);
-        let mut parser = crate::portable::parser::PortableParser::new_session_step_parser(
-            &self.decoded.grammar,
-            prefix,
-            &mut self.arena,
-            self.cache.take().expect("session cache present"),
-            self.grammar_facts,
-            self.tables.take().expect("session tables present"),
+        // Reset the persistent parser's per-parse state and install the
+        // step's probe state: the memoized partial resume keeps the
+        // prefix's successes below the boundary (a success whose
+        // derivation observed EOF is stale for a longer probe input, so
+        // it is not cached), and a pure-combinator grammar keeps a
+        // failure whose derivation never consulted the input end — the
+        // bytes before the end decide it (rs#972, rs#988).
+        self.begin_step(
+            boundary,
+            true,
+            self.resume_structural,
+            self.leaf_certificate,
         );
-        parser.disable_arena_rollback();
-        parser.set_value_free(self.leaf_certificate);
-        let state_ok = parser
-            .set_ascii_state_match_atoms(&self.decoded.ascii_matches)
-            .is_ok();
-        let (prefix_ok, prefix_aborted, prefix_probe) = if state_ok {
-            // The memoized partial resume keeps the prefix's successes
-            // below the boundary; a success whose derivation observed
-            // EOF is stale for a longer probe input, so it is not cached.
-            probe_state.skip_eof_dependent = self.resume_structural;
-            // The definitive-failure retention (rs#988): a pure-combinator
-            // grammar keeps a failure whose derivation never consulted
-            // the input end — the bytes before the end decide it.
-            probe_state.retain_definitive_failures = self.leaf_certificate;
-            parser.set_probe_state_boxed(probe_state);
+        let (prefix_ok, prefix_aborted) = if self.state_ok {
             let res: Result<(), crate::portable::ParseError> = if self.machine_eligible {
                 // The boundary-frontier resume (rs#1079): the explicit
                 // stack picks up the previous step's state at the old
@@ -1963,36 +1979,47 @@ impl SessionOracle {
                 if resume {
                     self.machine_resumes += 1;
                 }
-                parser.parse_mask_frontier(&mut self.frontier, resume)
+                let frontier = &mut self.frontier;
+                self.parser.with_step_input(prefix, |parser| {
+                    parser.parse_mask_frontier(frontier, resume)
+                })
             } else {
                 self.frontier.clear();
-                parser.parse().map(|_| ())
+                self.parser
+                    .with_step_input(prefix, |parser| parser.parse().map(|_| ()))
             };
-            let probe = parser
-                .take_probe_state_boxed()
-                .expect("probe state installed");
             (
                 res.is_ok(),
                 res.as_ref()
                     .is_err_and(crate::portable::ParseError::is_abort),
-                probe,
             )
         } else {
             self.frontier.clear();
-            *probe_state = crate::portable::parser::ProbeState::new(boundary, false);
-            (false, true, probe_state)
+            // The per-step construction's failed state install: a fresh
+            // probe state at (boundary, false) rides to the next step.
+            self.begin_step(boundary, false, false, false);
+            (false, true)
         };
-        let (cache, mut tables) = parser.into_session_parts();
-        tables.reset_diagnostics();
-        self.cache = Some(cache);
-        self.tables = Some(tables);
+        // Copy out the prefix parse's probe observations (the probe box
+        // stays in the parser for the walk's probes).
+        let (prefix_eof_quote, prefix_frontier_all, prefix_frontier_ascii) = {
+            let probe = self.parser.session_probe();
+            (
+                probe.string_only_eof_quote(),
+                probe.frontier_all,
+                probe.frontier_ascii,
+            )
+        };
+        let (prefix_complete_unknown, prefix_complete_ascii) = {
+            let probe = self.parser.session_probe();
+            (probe.complete_unknown, probe.complete_ascii)
+        };
         if append_prev.is_none() {
             self.last_text.clear();
             self.last_text.push_str(prefix);
         }
 
-        if !state_ok {
-            self.probe_box = Some(prefix_probe);
+        if !self.state_ok {
             return;
         }
 
@@ -2034,7 +2061,7 @@ impl SessionOracle {
             self.retained_below = boundary;
         }
         let base_mark = self.cache_ref().rollback_mark();
-        let arena_cp = self.arena.checkpoint();
+        let arena_cp = self.parser.session_arena().checkpoint();
 
         if prefix_ok {
             self.trie.mark_exact(0, words);
@@ -2042,10 +2069,10 @@ impl SessionOracle {
 
         let filter = if prefix_ok || prefix_aborted {
             RootFilter::All
-        } else if let Some(q) = prefix_probe.string_only_eof_quote() {
+        } else if let Some(q) = prefix_eof_quote {
             RootFilter::MustContain(q)
-        } else if !prefix_probe.frontier_all {
-            RootFilter::Ascii(prefix_probe.frontier_ascii)
+        } else if !prefix_frontier_all {
+            RootFilter::Ascii(prefix_frontier_ascii)
         } else {
             RootFilter::All
         };
@@ -2053,18 +2080,12 @@ impl SessionOracle {
         // The completion certificate (rs#982): the prefix parse's
         // observed single-byte completion set decides every leaf probe
         // at the root's children without a probe parse.
-        let cert = if self.leaf_certificate
-            && !prefix_ok
-            && !prefix_aborted
-            && !prefix_probe.complete_unknown
-        {
-            Some(prefix_probe.complete_ascii)
-        } else {
-            None
-        };
-        // The probe box rides back to the session for the next step
-        // (rs#1079): one allocation per session, not one per step.
-        self.probe_box = Some(prefix_probe);
+        let cert =
+            if self.leaf_certificate && !prefix_ok && !prefix_aborted && !prefix_complete_unknown {
+                Some(prefix_complete_ascii)
+            } else {
+                None
+            };
 
         // The probe scratch is seeded lazily by the walk's first probe
         // (rs#1168): a step whose probes the certificate resolves never
@@ -2212,6 +2233,15 @@ impl SessionOracle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The persistent parser's internal arena borrow must not change the
+    /// public oracle's auto traits (semver: `SessionOracle` stayed
+    /// `Send + Sync + UnwindSafe + RefUnwindSafe`).
+    #[test]
+    fn session_oracle_keeps_its_auto_traits() {
+        fn assert_auto<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        assert_auto::<SessionOracle>();
+    }
 
     /// The official constrained-decoding benchmark's vocabulary shape
     /// (`benchmarks/sota/constrained_decode_bench.py::build_vocab`): all
