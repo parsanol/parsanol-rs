@@ -862,23 +862,32 @@ rollback (which re-parsed dropped memo entries, +23% VM steps):
 
 | 136-file SRL corpus (9,131,341 B) | base | after | target |
 |---|---:|---:|---:|
-| raw arena sum | 474,362,496 B (51.9x) | **297,786,409 B (32.6x)** | <=40x |
-| normalized arena sum | 550,766,656 B (60.3x) | **46,695,101 B (5.1x)** | <=35x |
+| raw arena sum | 474,362,496 B (51.9x) | **312,019,737 B (34.2x)** | <=40x |
+| normalized arena sum | 550,766,656 B (60.3x) | **200,033,573 B (21.9x)** | <=35x |
 
 The packed key+value 8-byte hash pool, the arena-shared canonical empty
 arrays and empty hashes, the key-intern fix (9,538 -> 371 strings in the
 walker), the direct `InputRef` spans, and an array-only in-place
 bitset compaction at the VM parse end and the normalize boundary do
-the work. Content parity is 136/136 (raw and normalized, walker and
-VM); `cargo test -p parsanol --lib --release` is 855 passed (after the
-rebase onto `c51599f`). Timing verdict (interleaved A/B): on the 21 KB
-schema user CPU is equal or slightly faster (1.268 -> 1.232 s per 30
-rounds; normalize 9.07 -> 8.68 ms; raw min 17.32 -> 17.83 ms, the
-compaction), while the 136-file corpus has a **real parse-time
-regression** — thread-CPU total 6.07 -> 6.30 s (+3.7%; process user
-CPU +4.7%) from the ~0.13–0.20 s compaction traversal. The memory and
-parity boxes are met; the corpus no-regression clause is not, and that
-traversal is the next lever. Receipt:
+the work. The follow-up trims the compaction cost (bulk `copy_within`
+runs, packed range stack, O(1) escape check, live-slot leaf-index
+rebuild, and 35x memory-ratio / 15% dead-slot skip gates); the corpus
+memory sums sit above the always-compact 5.1x / 32.6x because small
+pools within 35x input skip compaction, and both still clear the boxes.
+Content parity is 136/136 (raw and normalized, walker and VM);
+`cargo test -p parsanol --lib --release` is 863 passed (final rebase
+onto `a35b80c`, release 1.8.38 + #1188). Timing verdict: pre-rebase
+interleaved A/B at load 58-89 read 21 KB schema thread-CPU total
+911.7 -> 882.7 ms (-3.2%, no regression) and 136-file corpus total
+6.33 -> 6.35 s (+0.27% mean, paired-leg median -1.2 ms) with user CPU
+6.548 -> 6.512 s (-0.53%) — within the leg-to-leg spread. On the final
+rebased tree the deterministic corpus retired instructions are
+**88.68 B vs base 89.22 B (-0.61%)**; a second 4-leg A/B at load
+68-99 read corpus total +3.2% / user +2.9% with a ±4% leg spread (the
+two A/B rounds disagree in sign while instructions are lower than
+base). The residual compaction marking pass is +0.26% instructions
+pre-rebase (89.27 -> 89.50 B), offset after #1188; the earlier +3.7%
+compaction regression is gone. Receipt:
 [the arena-memory receipt](../benchmarks/sota/results/2026-12-30-arena-memory-1170.md).
 
 ## Reproducing

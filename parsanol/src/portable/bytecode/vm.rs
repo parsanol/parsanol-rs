@@ -7,7 +7,7 @@ use super::capture::{CaptureFrame, CaptureProcessor};
 use super::error::{instruction_to_expected, ErrorTracker};
 use super::instruction::Instruction;
 use super::program::{NegTerm, Program};
-use crate::portable::arena::AstArena;
+use crate::portable::arena::{AstArena, COMPACT_RATIO_BUDGET};
 use crate::portable::ast::{AstNode, ParseError, ParseResult};
 use crate::portable::capture_state::CaptureState;
 use crate::portable::char_class::utf8_char_len;
@@ -1159,7 +1159,9 @@ impl<'a> BytecodeVM<'a> {
                     // then trim every pool to its stored length
                     // (rs#1170). Sessions keep their arena across edits.
                     if !self.memo_session {
-                        let _ = self.arena.compact_arrays(std::slice::from_mut(&mut value));
+                        if !self.arena.within_compaction_ratio(COMPACT_RATIO_BUDGET) {
+                            let _ = self.arena.compact_arrays(std::slice::from_mut(&mut value));
+                        }
                         self.arena.shrink_to_fit();
                     }
                     return Ok(VMResult {

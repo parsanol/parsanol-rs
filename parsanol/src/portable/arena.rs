@@ -38,6 +38,12 @@ const TAG_INPUT: u64 = 5;
 const TAG_INT: u64 = 6;
 const TAG_ESCAPE: u64 = 7;
 
+/// The stored-bytes budget (times the input length) below which a
+/// parse-end or normalize-boundary array compaction is skipped
+/// (rs#1170): when the arena is already this compact, the traversal
+/// costs more than it reclaims.
+pub(crate) const COMPACT_RATIO_BUDGET: usize = 35;
+
 /// The escape kinds (the low two bits of an escape's 61-bit payload).
 const ESC_FLOAT: u64 = 0;
 const ESC_BIGINT: u64 = 1;
@@ -866,6 +872,9 @@ pub struct AstArena {
     structure_clock: u32,
     /// Original input string (for InputRef offset lookup)
     input: Option<String>,
+    /// The input length this arena was sized for (`for_input`), used as
+    /// the compaction memory-ratio budget when no input string was set.
+    input_len_hint: usize,
     /// Generation counter for cache invalidation on rollback
     /// Incremented each time rollback is called
     generation: u32,
@@ -1098,6 +1107,7 @@ impl AstArena {
             empty_tagged: Vec::new(),
             empty_hash: Vec::new(),
             input: None,
+            input_len_hint: 0,
             generation: 0,
             id: ARENA_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
@@ -1162,6 +1172,7 @@ impl AstArena {
             empty_tagged: Vec::new(),
             empty_hash: Vec::new(),
             input: None,
+            input_len_hint: input_len,
             id: ARENA_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             generation: 0,
         }
@@ -1999,10 +2010,13 @@ impl AstArena {
     /// maps, so a multi-MB schema does not allocate a map many times
     /// its input), the array pool is slid down IN PLACE inside its own
     /// words, and a prefix popcount over the array bitset answers the
-    /// old→new handle lookups. A plain parse's remaining dead slots are
-    /// almost all array slots; the hash pool's dead fraction is small
-    /// enough to keep, and container-tracked arenas (retained sessions)
-    /// fall back to the full [`Self::compact`].
+    /// old→new handle lookups. A pool whose dead array slots are at
+    /// most 15% is left untouched (the caller jumps over the call when
+    /// the arena is already inside [`COMPACT_RATIO_BUDGET`]). A plain
+    /// parse's remaining dead slots are almost all array slots; the
+    /// hash pool's dead fraction is small enough to keep, and
+    /// container-tracked arenas (retained sessions) fall back to the
+    /// full [`Self::compact`].
     pub(crate) fn compact_arrays(&mut self, roots: &mut [AstNode]) -> Option<()> {
         if self.containers_tracked {
             self.compact(roots)?;
@@ -2015,9 +2029,13 @@ impl AstArena {
             return Some(());
         }
         // Escaped words (wide handles, f64, far keys) are rare; a full
-        // compaction handles them exactly.
-        if self.hash_pool.words.iter().any(|w| w & 7 == TAG_ESCAPE)
-            || self.array_pool.words.iter().any(|w| w & 7 == TAG_ESCAPE)
+        // compaction handles them exactly. The side tables are non-empty
+        // iff some escape word was encoded since the last clear / full
+        // compact, so this is an O(1) test (no full-pool scan).
+        if !self.hash_pool.escapes.is_empty()
+            || !self.array_pool.floats.is_empty()
+            || !self.array_pool.big_ints.is_empty()
+            || !self.array_pool.wide.is_empty()
         {
             self.compact(roots)?;
             return Some(());
@@ -2054,27 +2072,33 @@ impl AstArena {
             Some(prefix[i >> 6] + below.count_ones())
         }
 
+        const RANGE_HASH: u64 = 1 << 63;
+        const RANGE_LEN_MAX: u32 = (1 << 31) - 1;
         let mut live_a: Vec<u64> = vec![0; n_a.div_ceil(64)];
         let mut live_h: Vec<u64> = vec![0; n_h.div_ceil(64)];
-        let mut ranges: Vec<(bool, u32, u32)> = Vec::with_capacity(64);
-        fn push_container(node: &AstNode, ranges: &mut Vec<(bool, u32, u32)>) {
-            match node {
-                AstNode::Array { pool_index, length } if *length > 0 => {
-                    ranges.push((false, *pool_index, *length))
-                }
-                AstNode::Hash { pool_index, length } if *length > 0 => {
-                    ranges.push((true, *pool_index, *length))
-                }
-                _ => {}
-            }
-        }
+        // One packed u64 per pending container range: bit 63 = hash
+        // pool, bits 31..62 = start slot, bits 0..30 = length.
+        let mut ranges: Vec<u64> = Vec::with_capacity(256);
         for r in roots.iter() {
-            push_container(r, &mut ranges);
+            let (is_hash, start, len) = match r {
+                AstNode::Array { pool_index, length } if *length > 0 => {
+                    (false, *pool_index, *length)
+                }
+                AstNode::Hash { pool_index, length } if *length > 0 => (true, *pool_index, *length),
+                _ => continue,
+            };
+            if len > RANGE_LEN_MAX {
+                self.compact(roots)?;
+                return Some(());
+            }
+            ranges.push(((is_hash as u64) << 63) | ((start as u64) << 31) | len as u64);
         }
         let arr_words = &self.array_pool.words;
         let hash_words = &self.hash_pool.words;
-        let mut live_h_slots: Vec<u32> = Vec::with_capacity(64);
-        while let Some((is_hash, start, len)) = ranges.pop() {
+        while let Some(r) = ranges.pop() {
+            let is_hash = r & RANGE_HASH != 0;
+            let start = ((r >> 31) & 0xFFFF_FFFF) as u32;
+            let len = (r & RANGE_LEN_MAX as u64) as u32;
             if is_hash {
                 let s = start as usize;
                 if s >= n_h {
@@ -2088,24 +2112,17 @@ impl AstArena {
                 // (children live before their parents), so the start
                 // check above proves every slot in it is unmarked.
                 mark_range(&mut live_h, s, end);
-                for (j, &word) in hash_words[s..end].iter().enumerate() {
-                    live_h_slots.push((s + j) as u32);
-                    match word & 7 {
-                        TAG_ARRAY => {
-                            let payload = word >> 16;
-                            let length = (payload >> 28) as u32;
-                            if length > 0 {
-                                ranges.push((false, (payload & HASH_MAX_INDEX) as u32, length));
-                            }
+                for &word in &hash_words[s..end] {
+                    let tag = word & 7;
+                    if tag == TAG_ARRAY || tag == TAG_HASH {
+                        let payload = word >> 16;
+                        let length = (payload >> 28) as u32;
+                        if length > 0 {
+                            let child = ((tag == TAG_HASH) as u64) << 63
+                                | ((payload & HASH_MAX_INDEX) << 31)
+                                | length as u64;
+                            ranges.push(child);
                         }
-                        TAG_HASH => {
-                            let payload = word >> 16;
-                            let length = (payload >> 28) as u32;
-                            if length > 0 {
-                                ranges.push((true, (payload & HASH_MAX_INDEX) as u32, length));
-                            }
-                        }
-                        _ => {}
                     }
                 }
             } else {
@@ -2119,22 +2136,16 @@ impl AstArena {
                 let end = (s + len as usize).min(n_a);
                 mark_range(&mut live_a, s, end);
                 for &word in &arr_words[s..end] {
-                    match word & 7 {
-                        TAG_ARRAY => {
-                            let payload = word >> 3;
-                            let length = (payload >> 32) as u32;
-                            if length > 0 {
-                                ranges.push((false, payload as u32, length));
-                            }
+                    let tag = word & 7;
+                    if tag == TAG_ARRAY || tag == TAG_HASH {
+                        let payload = word >> 3;
+                        let length = (payload >> 32) as u32;
+                        if length > 0 {
+                            let child = ((tag == TAG_HASH) as u64) << 63
+                                | ((payload & 0xFFFF_FFFF) << 31)
+                                | length as u64;
+                            ranges.push(child);
                         }
-                        TAG_HASH => {
-                            let payload = word >> 3;
-                            let length = (payload >> 32) as u32;
-                            if length > 0 {
-                                ranges.push((true, payload as u32, length));
-                            }
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -2151,56 +2162,86 @@ impl AstArena {
         }
         let kept_a = acc as usize;
 
-        // Slide the live array words down in place, rewriting their
-        // Array handles; Hash handles ride unchanged (that pool does
-        // not move).
+        // A pool with at most 15% dead array slots has almost nothing to
+        // reclaim: skip the slide and every handle rewrite rather than
+        // paying the traversal for a few dead slots. The normalize
+        // boundary (raw + intermediates vs the tiny normalized tree)
+        // always compacts, and a schema parse with >20% dead slots
+        // still compacts.
+        if (n_a - kept_a) * 20 <= n_a * 3 {
+            return Some(());
+        }
+
+        // Slide the live array words down in place: a contiguous live
+        // run moves with one bulk copy (memmove), then only its TAG_ARRAY
+        // handles are rewritten; Hash handles and leaves ride unchanged.
         let mut out = 0usize;
-        for (wi, &bits) in live_a.iter().enumerate() {
-            let mut bits = bits;
-            while bits != 0 {
-                let i = (wi << 6) + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let word = self.array_pool.words[i];
-                let new_word = match word & 7 {
-                    TAG_ARRAY => {
-                        let payload = word >> 3;
-                        let pool_index = payload as u32;
-                        let length = payload >> 32;
-                        if length == 0 {
-                            word & 7
+        {
+            let words = &mut self.array_pool.words;
+            for (wi, &bits) in live_a.iter().enumerate() {
+                let mut bits = bits;
+                while bits != 0 {
+                    let start_bit = bits.trailing_zeros() as usize;
+                    let shifted = bits >> start_bit;
+                    let run_len = ((!shifted).trailing_zeros() as usize).min(64 - start_bit);
+                    let s = (wi << 6) + start_bit;
+                    let e = s + run_len;
+                    if out != s {
+                        if run_len == 1 {
+                            words[out] = words[s];
                         } else {
-                            let mapped = live_rank(&live_a, &prefix, pool_index as usize)? as u64;
-                            let payload = mapped | (length << 32);
-                            (payload << 3) | TAG_ARRAY
+                            words.copy_within(s..e, out);
                         }
                     }
-                    _ => word,
-                };
-                self.array_pool.words[out] = new_word;
-                out += 1;
+                    let dst_end = out + run_len;
+                    for word in &mut words[out..dst_end] {
+                        if *word & 7 == TAG_ARRAY {
+                            let payload = *word >> 3;
+                            let length = payload >> 32;
+                            *word = if length == 0 {
+                                *word & 7
+                            } else {
+                                let mapped =
+                                    live_rank(&live_a, &prefix, payload as u32 as usize)? as u64;
+                                ((mapped | (length << 32)) << 3) | TAG_ARRAY
+                            };
+                        }
+                    }
+                    out = dst_end;
+                    if run_len == 64 {
+                        bits = 0;
+                    } else {
+                        bits &= !(((1u64 << run_len) - 1) << start_bit);
+                    }
+                }
             }
         }
         debug_assert_eq!(out, kept_a);
         self.array_pool.words.truncate(out);
         self.array_pool.touch();
 
-        // Rewrite the Array handles in the live hash slots.
+        // Rewrite the Array handles in the live hash slots (walk the
+        // live_h bitset; no per-slot index list was collected).
         let mut any_hash_change = false;
-        for &hs in &live_h_slots {
-            let idx = hs as usize;
-            let word = self.hash_pool.words[idx];
-            if word & 7 == TAG_ARRAY {
-                let payload = word >> 16;
-                let pool_index = (payload & HASH_MAX_INDEX) as usize;
-                let length = payload >> 28;
-                if length == 0 {
-                    self.hash_pool.words[idx] = word & 0xFFFF;
-                    any_hash_change = true;
-                } else {
-                    let mapped = live_rank(&live_a, &prefix, pool_index)? as u64;
-                    let payload = mapped | (length << 28);
-                    self.hash_pool.words[idx] = (word & 0xFFFF) | (payload << 16);
-                    any_hash_change = true;
+        for (wi, &bits) in live_h.iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let idx = (wi << 6) + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let word = self.hash_pool.words[idx];
+                if word & 7 == TAG_ARRAY {
+                    let payload = word >> 16;
+                    let pool_index = (payload & HASH_MAX_INDEX) as usize;
+                    let length = payload >> 28;
+                    if length == 0 {
+                        self.hash_pool.words[idx] = word & 0xFFFF;
+                        any_hash_change = true;
+                    } else {
+                        let mapped = live_rank(&live_a, &prefix, pool_index)? as u64;
+                        let payload = mapped | (length << 28);
+                        self.hash_pool.words[idx] = (word & 0xFFFF) | (payload << 16);
+                        any_hash_change = true;
+                    }
                 }
             }
         }
@@ -2230,20 +2271,38 @@ impl AstArena {
                 }
             }
         }
-        let mut new_index: Vec<(u32, u32)> = Vec::with_capacity(self.input_ref_index.len());
-        for &(offset, slot) in &self.input_ref_index {
-            if slot & Self::INDEX_HASH != 0 {
-                let old = (slot & !Self::INDEX_HASH) as usize;
-                if old < n_h {
-                    new_index.push((offset, slot));
-                }
-            } else if let Some(m) = live_rank(&live_a, &prefix, slot as usize) {
-                new_index.push((offset, m));
-            }
-        }
         self.empty_tagged = new_empty;
         self.empty_hash = new_empty_hash;
-        self.input_ref_index = new_index;
+        // Rebuild the leaf index from the LIVE slots (walking the two
+        // bitsets, not the old index): the normalized tree has a few
+        // million live slots while the raw parse leaf index holds tens of
+        // millions of dead entries, so filtering the old table scanned
+        // far more than emitting the survivors.
+        let index = &mut self.input_ref_index;
+        index.clear();
+        // The array pool was slid to `[0..kept_a)`: every slot there is
+        // live and its handle is already remapped.
+        let arr_words = &self.array_pool.words;
+        for (idx, &word) in arr_words[..kept_a].iter().enumerate() {
+            if word & 7 == TAG_INPUT {
+                index.push(((word >> 3) as u32, idx as u32));
+            }
+        }
+        let hash_words = &self.hash_pool.words;
+        for (wi, &bits) in live_h.iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let idx = (wi << 6) + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let word = hash_words[idx];
+                if word & 7 == TAG_INPUT {
+                    index.push((
+                        ((word >> 16) & HASH_MAX_INDEX) as u32,
+                        idx as u32 | Self::INDEX_HASH,
+                    ));
+                }
+            }
+        }
         self.leaf_pos.clear();
         if self.leaf_pos_tracked {
             self.sort_input_ref_index();
@@ -2939,6 +2998,40 @@ impl AstArena {
             + (self.array_rec.capacity() + self.hash_rec.capacity()) * mem::size_of::<u32>()
             + (self.array_records.capacity() + self.hash_records.capacity())
                 * mem::size_of::<ContainerRecord>()
+    }
+
+    /// The stored bytes of every pool `memory_usage` reports (lengths,
+    /// not capacities): what the arena would hold after a skip plus
+    /// `shrink_to_fit`. Drives the O(1) memory-ratio compaction gate.
+    fn used_memory(&self) -> usize {
+        let node_view = |view: &OnceLock<Box<[AstNode]>>| {
+            view.get()
+                .map_or(0, |v| v.len() * mem::size_of::<AstNode>())
+        };
+        self.string_data.len()
+            + self.string_pool.len() * mem::size_of::<StringPoolEntry>()
+            + self.array_pool.words.len() * mem::size_of::<u64>()
+            + self.array_pool.floats.len() * mem::size_of::<f64>()
+            + self.array_pool.big_ints.len() * mem::size_of::<i64>()
+            + self.array_pool.wide.len() * mem::size_of::<AstNode>()
+            + node_view(&self.array_pool.legacy)
+            + self.hash_pool.words.len() * mem::size_of::<u64>()
+            + self.hash_pool.escapes.len() * mem::size_of::<(u32, AstNode)>()
+            + node_view(&self.hash_pool.legacy)
+            + self.empty_tagged.len() * mem::size_of::<(u32, u32)>()
+            + self.empty_hash.len() * mem::size_of::<(u32, u32, u32)>()
+            + (self.array_rec.len() + self.hash_rec.len()) * mem::size_of::<u32>()
+            + (self.array_records.len() + self.hash_records.len())
+                * mem::size_of::<ContainerRecord>()
+    }
+
+    /// Whether the arena's stored bytes fit `budget` times the input
+    /// length: the O(1) parse-end compaction gate. Reads the input
+    /// string when set, else the `for_input` length hint. False when no
+    /// input length is known.
+    pub(crate) fn within_compaction_ratio(&self, budget: usize) -> bool {
+        let input_len = self.input.as_ref().map_or(self.input_len_hint, |s| s.len());
+        input_len > 0 && self.used_memory() <= input_len.saturating_mul(budget)
     }
 
     /// Release every pool's spare capacity to its stored length
@@ -5083,6 +5176,74 @@ mod tests {
                 length: 2
             }]
         );
+    }
+
+    #[test]
+    fn compact_arrays_skips_when_dead_slots_are_under_the_threshold() {
+        let mut arena = AstArena::new();
+        let (dead, _) = arena.store_array(&[AstNode::Bool(true)]);
+        assert_eq!(dead, 0);
+        let mut children = Vec::new();
+        for i in 0..19 {
+            let (p, l) = arena.store_array(&[AstNode::Int(i)]);
+            children.push(AstNode::Array {
+                pool_index: p,
+                length: l,
+            });
+        }
+        let (root_idx, root_len) = arena.store_array(&children);
+        let mut root = AstNode::Array {
+            pool_index: root_idx,
+            length: root_len,
+        };
+        // 39 slots (1 dead, 19 child handles, 19 root items = 38 live:
+        // 2.6% dead): below the 15% gate, so the pool and the root handle
+        // stay exactly where they are.
+        arena
+            .compact_arrays(std::slice::from_mut(&mut root))
+            .expect("skips");
+        assert_eq!(arena.pool_stats().0, 39, "the pool was left untouched");
+        assert_eq!(
+            root,
+            AstNode::Array {
+                pool_index: root_idx,
+                length: root_len,
+            }
+        );
+        assert_eq!(arena.get_array(0, 1), vec![AstNode::Bool(true)]);
+        assert_eq!(
+            arena.get_array(root_idx as usize, root_len as usize),
+            children
+        );
+    }
+
+    #[test]
+    fn within_compaction_ratio_reads_stored_bytes_and_input_length() {
+        let mut arena = AstArena::for_input(1024);
+        let (dead, _) = arena.store_array(&[AstNode::Nil]);
+        assert_eq!(dead, 0);
+        let (live, l) = arena.store_array(&[AstNode::Int(1), AstNode::Int(2)]);
+        let _ = arena.store_hash(&[(
+            "x",
+            AstNode::Array {
+                pool_index: live,
+                length: l,
+            },
+        )]);
+        assert!(
+            arena.within_compaction_ratio(35),
+            "the for_input length is the budget when no input is set"
+        );
+        // A tiny input string overrides the hint: the stored bytes are
+        // far past 35x its length.
+        let mut big = AstArena::for_input(1024);
+        for _ in 0..100 {
+            big.store_array(&[AstNode::Nil]);
+        }
+        big.set_input("tiny".to_string());
+        assert!(!big.within_compaction_ratio(35));
+        // No input length known: never skip.
+        assert!(!AstArena::new().within_compaction_ratio(35));
     }
 
     #[test]
