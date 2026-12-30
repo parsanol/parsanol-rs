@@ -3670,10 +3670,10 @@ mod tests {
         // escape (`\u0`), and a complete `\u0041` escape, more interior,
         // and the closing quote.
         let mut tokens: Vec<&str> = vec!["\""];
-        tokens.extend(std::iter::repeat("a").take(300));
+        tokens.extend(std::iter::repeat_n("a", 300));
         tokens.extend(["\\", "u", "0"]);
         tokens.extend(["\\", "u", "0", "0", "4", "1"]);
-        tokens.extend(std::iter::repeat("a").take(40));
+        tokens.extend(std::iter::repeat_n("a", 40));
         tokens.push("\"");
         let last = tokens.len() - 1;
 
