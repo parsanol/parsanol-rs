@@ -109,6 +109,10 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.39 ([#1187](https://github.com/parsanol/parsanol-rs/pull/1187))
+- Precompute session tables and slim the per-step mask parse (rs#1168 floor) ([#1190](https://github.com/parsanol/parsanol-rs/pull/1190))
+- SOTA 2028 (4th ed): arena memory — array-only compaction, packed hashes, canonical empties (rs#1170) ([#1186](https://github.com/parsanol/parsanol-rs/pull/1186))
+- Wasm raw parse — arm the front door, index slice lines, fix duplicate-label merge (rs#1176) ([#1188](https://github.com/parsanol/parsanol-rs/pull/1188))
 - Precompute session tables and slim the per-step mask parse (rs#1168 floor) ([#1190](https://github.com/parsanol/parsanol-rs/pull/1190))
 - SOTA 2028 (4th ed): arena memory — array-only compaction, packed hashes, canonical empties (rs#1170) ([#1186](https://github.com/parsanol/parsanol-rs/pull/1186))
 - Wasm raw parse — arm the front door, index slice lines, fix duplicate-label merge (rs#1176) ([#1188](https://github.com/parsanol/parsanol-rs/pull/1188))
