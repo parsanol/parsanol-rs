@@ -1728,4 +1728,67 @@ mod tests {
             other => panic!("expected hash, got {:?}", other),
         }
     }
+
+    #[test]
+    fn normalize_cache_reuses_raw_container_identities() {
+        // A raw container identity (pool kind/index/length + named) answers
+        // from the cache; a repeat call and a new arena/generation re-seed.
+        let grammar = GrammarBuilder::new()
+            .rule("document", ref_("item").repeat(1, None))
+            .rule(
+                "item",
+                seq(vec![
+                    dynamic(re("[a-z]+").label("key")),
+                    dynamic(str("=")),
+                    dynamic(re("[0-9]+").label("val")),
+                    dynamic(str(";")),
+                ]),
+            )
+            .build();
+        let input = "aa=1;bb=2;cc=3;";
+        let mut arena = AstArena::for_input(input.len());
+        arena.set_input(input.to_string());
+        let raw = {
+            let mut parser = PortableParser::new(&grammar, input, &mut arena);
+            parser.parse().expect("parse")
+        };
+        let checkpoint = arena.checkpoint();
+
+        let mut cache = NormalizeCache::new();
+        let first = cache.normalize(&raw, &mut arena, input);
+        let cold = cache.stats();
+        assert!(cold.misses > 0, "cold normalize: {cold:?}");
+        assert_eq!(cold.hits, 0, "cold normalize: {cold:?}");
+        assert!(cold.entries > 0, "cold normalize: {cold:?}");
+
+        // Same raw root, same arena: the root container answers in one hit.
+        let second = cache.normalize(&raw, &mut arena, input);
+        assert_eq!(first, second);
+        let warm = cache.stats();
+        assert_eq!(warm.misses, 0, "warm normalize: {warm:?}");
+        assert!(warm.hits > 0, "warm normalize: {warm:?}");
+
+        // A rollback bumps the arena generation and truncates the pooled
+        // normalized nodes; the cache must clear and re-normalize.
+        arena.rollback(checkpoint);
+        let _ = cache.normalize(&raw, &mut arena, input);
+        assert_eq!(
+            cache.stats().hits,
+            0,
+            "rollback must clear: {:?}",
+            cache.stats()
+        );
+        assert!(cache.stats().misses > 0, "rollback must re-normalize");
+
+        // A stored input that differs from the caller's clears the cache.
+        arena.set_input("unrelated".to_string());
+        let _ = cache.normalize(&raw, &mut arena, input);
+        assert_eq!(
+            cache.stats().hits,
+            0,
+            "input mismatch must clear: {:?}",
+            cache.stats()
+        );
+        assert!(cache.stats().entries > 0);
+    }
 }
