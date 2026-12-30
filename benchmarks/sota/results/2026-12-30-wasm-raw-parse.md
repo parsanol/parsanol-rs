@@ -169,7 +169,10 @@ which still materializes `to_parslet_compatible` + `serde_json::Value`
 + JSON string) is ~0.11–0.12 µs/B CPU min on doc0/doc3, with JS
 `JSON.parse` adding 10–23%. That is the shape-materialization contract
 (full value tree vs tree-sitter's lazy `Tree` handle); named follow-up:
-stream the shape JSON directly from the AST (skip the intermediate
-`Value`) and/or use the rs#1172 binary shaped-tree wire door, and diet
-the `to_parslet_compatible` allocations (0.040 µs/B native, ~half of
-the post-fix native shape total).
+[parsanol-rs#1189](https://github.com/parsanol/parsanol-rs/issues/1189) —
+emit the PSW1 binary shaped-tree wire from the wasm binding (the engine
+already carries it with the rs#1172 C ABI doors `parsanol_parg_parse_binary`
+/ `parsanol_parg_parse_prepared_binary`, released 1.8.38), stream the
+shape JSON directly from the AST (skip the intermediate `Value`), and
+diet the `to_parslet_compatible` allocations (0.040 µs/B native, ~half
+of the post-fix native shape total).

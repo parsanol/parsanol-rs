@@ -148,7 +148,9 @@ document-size growth; now flat 0.122–0.152 CPU min across 1.5 KB–281 KB).
 The residual gap over tree-sitter is shape materialization (a full value
 tree serialized to JSON and `JSON.parse`d, vs a lazy Tree handle): the
 engine-only binding is ~0.11–0.12 µs/B CPU min on doc0/doc3 and JS
-`JSON.parse` 10–23%.
+`JSON.parse` 10–23%. Follow-up: [parsanol-rs#1189](https://github.com/parsanol/parsanol-rs/issues/1189)
+— PSW1 binary shaped-tree wire from the wasm binding (rs#1172 doors),
+direct AST→JSON streaming, and a `to_parslet_compatible` allocation diet.
 Receipt: [the wasm raw-parse receipt](../benchmarks/sota/results/2026-12-30-wasm-raw-parse.md).
 
 ## Error recovery — corrupted JSON (61 rows, 2026-12-03 protocol)
