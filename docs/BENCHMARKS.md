@@ -387,7 +387,37 @@ and compactions bound it at ~2× live. Cold open is ~1.2-1.3× a plain
 VM parse (gate-off lookups and stores). Receipt:
 [the edit-aware VM session](../benchmarks/sota/results/2026-12-30-incremental-vm-reuse.md).
 
-Receipts: [the edit-aware VM session (2026-12-30)](../benchmarks/sota/results/2026-12-30-incremental-vm-reuse.md),
+The 2026-12-30 incremental normalize (rs#1169) extends the session to
+the rest of the edit. `VmSession::normalize` runs the Parslet-compatible
+transform through a `NormalizeCache` keyed by raw arena container
+identity (`pool_index`, `length`, kind, `named`); untouched regions keep
+their raw arena identities across an edit, so only the changed region
+and its path to the root re-normalize and the untouched normalized
+subtrees are shared. On the same 408 KB `geometric_model_schema.exp`
+(process CPU, load 75–100; fresh full pipeline `parse_with_vm` +
+`to_parslet_compatible` + `model_json` + `to_string` = 213.0 ms, wire
+1,543,548 B): **edit + normalize + wire 11.6–13.7 ms best per scenario
+(parse 3.1–4.4, normalize 0.07–0.52 with 720 cache hits vs 135,326 cold
+misses, extract 6.7–9.3, to_string 1.6–3.8); interleaved A/B 17.3×
+best / 17.0× median vs the 211.3 ms fresh pipeline (target ≥ 10× met;
+best full/10 = 21.1 ms)**, with byte-identical wire after every edit
+(50 edits: 25 scenario edits + the 25-edit schema sequence).
+Compaction budget tightened to 1.25× live + 64k (from 2×) and the
+session roots its normalized tree across compaction (plus an arena
+compact fix that skips zero-length container handles): 200 same-region
+edits stay bounded at ~1.9–2.4 M pool entries (2 compactions), average
+4.54 ms/edit. The wire (~8.6 ms: extract 6.9 + serialize 1.7) is now
+the edit's wall; previous wire bytes cannot be spliced verbatim because
+the model wire embeds absolute source offsets that shift on insert/
+delete (design in the receipt). Consumer note: expressir main's own
+`src/normalize.rs` calls the legacy borrowed `hash_item` accessor,
+which is quadratic under 1.8.35+ packed pool slots (`ParsedTree::parse`
+14.8–16.1 s wall on this schema with parsanol 1.8.36; its Cargo.toml
+pins 1.8.34). Receipt:
+[the incremental normalize](../benchmarks/sota/results/2026-12-30-incremental-normalize.md).
+
+Receipts: [the incremental normalize (2026-12-30)](../benchmarks/sota/results/2026-12-30-incremental-normalize.md),
+[the edit-aware VM session (2026-12-30)](../benchmarks/sota/results/2026-12-30-incremental-vm-reuse.md),
 [the keystroke-step scan and buckets (2026-12-30)](../benchmarks/sota/results/2026-12-30-keystroke-step-scan-buckets.md),
 [the keystroke-step frame diet (2026-12-29)](../benchmarks/sota/results/2026-12-29-keystroke-step-frame-lazy.md),
 [the same-host head-to-head (2026-12-27)](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md),
