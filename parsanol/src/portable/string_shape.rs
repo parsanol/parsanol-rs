@@ -132,11 +132,32 @@ impl StringSpanSpec {
     /// must fail (a missing quote, a bad interior byte, a short
     /// escape form, or end of input).
     pub fn scan(&self, input: &[u8], start: usize) -> Result<usize, usize> {
-        let (cp, len) = decode_at(input, start).ok_or(start)?;
+        self.scan_checkpoint(input, start).map_err(|(pos, _)| pos)
+    }
+
+    /// `scan` reporting whether a failure is the clean interior state at
+    /// the end of input (the resume checkpoint, rs#1168): `Err((pos,
+    /// true))` is a failure at `input.len()` where the scan stands
+    /// between interior characters — appending more bytes continues the
+    /// scan from there (`scan_tail`) with the answer a full rescan would
+    /// give. `false` marks a failure inside an escape or a character
+    /// sequence (not a resume point).
+    pub fn scan_checkpoint(&self, input: &[u8], start: usize) -> Result<usize, (usize, bool)> {
+        let (cp, len) = decode_at(input, start).ok_or((start, false))?;
         if cp != self.quote {
-            return Err(start);
+            return Err((start, false));
         }
-        let mut pos = start + len;
+        self.scan_tail(input, start + len)
+    }
+
+    /// Continue a scan from `from`, a position an earlier `scan_tail`
+    /// reached in the clean interior state on the same input (rs#1168):
+    /// the incremental mask step resumes a snapshotted string span here
+    /// instead of re-scanning from the open quote. `Ok(end)` = the offset
+    /// just past the closing quote; `Err((pos, clean))` as in
+    /// `scan_checkpoint`.
+    pub fn scan_tail(&self, input: &[u8], from: usize) -> Result<usize, (usize, bool)> {
+        let mut pos = from;
         // The ASCII fast path's invariants, hoisted out of the loop
         // (the per-byte re-test of the quote's and the escape's width
         // was a share of the fast path's re-lex, rs#1099): valid while
@@ -195,7 +216,7 @@ impl StringSpanSpec {
         loop {
             let b = match input.get(pos) {
                 Some(&b) => b,
-                None => return Err(pos),
+                None => return Err((pos, true)),
             };
             if b < 0x80 && ascii_path {
                 let cp = u32::from(b);
@@ -204,24 +225,24 @@ impl StringSpanSpec {
                 }
                 if esc_byte.is_some_and(|e| b == e) {
                     let Some(esc) = escape else {
-                        return Err(pos);
+                        return Err((pos, false));
                     };
-                    pos = self.scan_escape(input, pos + 1, esc)?;
+                    pos = self.scan_escape(input, pos + 1, esc).map_err(|p| (p, false))?;
                     continue;
                 }
                 if in_ranges(cp, interior) {
                     pos += 1;
                     continue;
                 }
-                return Err(pos);
+                return Err((pos, false));
             }
-            let (cp, len) = decode_at(input, pos).ok_or(pos)?;
+            let (cp, len) = decode_at(input, pos).ok_or((pos, false))?;
             if cp == self.quote {
                 return Ok(pos + len);
             }
             if let Some(esc) = escape {
                 if cp == esc.byte {
-                    pos = self.scan_escape(input, pos + len, esc)?;
+                    pos = self.scan_escape(input, pos + len, esc).map_err(|p| (p, false))?;
                     continue;
                 }
             }
@@ -229,7 +250,7 @@ impl StringSpanSpec {
                 pos += len;
                 continue;
             }
-            return Err(pos);
+            return Err((pos, false));
         }
     }
 

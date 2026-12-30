@@ -45,6 +45,11 @@ pub(crate) struct PendingCall {
     atom: u16,
     pos: u32,
     consume_all: bool,
+    /// When the pending call is a named string span that failed at the
+    /// clean interior end of input (rs#1168): the offset the scan
+    /// reached — the resume continues the scan there instead of
+    /// re-scanning the span from `pos`.
+    span_stop: Option<u32>,
 }
 
 /// One explicit-stack frame: the combinator being evaluated, its start
@@ -519,8 +524,10 @@ impl<'a> PortableParser<'a> {
         let mut stack: Vec<Frame> = std::mem::take(&mut frontier.frames);
         let mut snap_buf: Vec<Frame> = std::mem::take(&mut frontier.scratch);
         let resume = extend && frontier.pending.is_some();
+        let mut scan_hint: Option<u32> = None;
         let mut state = if resume {
             let pending = frontier.pending.take().expect("checked resumable frontier");
+            scan_hint = pending.span_stop;
             // The snapshot is taken before the parse's first EOF
             // observation: every frame's entry counter was zero (and the
             // fresh probe state restarts at zero).
@@ -554,6 +561,9 @@ impl<'a> PortableParser<'a> {
                     consume_all,
                     eof_entry,
                 } => {
+                    // The resume hint (rs#1168) belongs to the pending call
+                    // only: the first Call of a resumed step takes it.
+                    let scan_resume = scan_hint.take();
                     // Call-depth guard (the try_atom_impl depth check).
                     if self.max_call_depth != 0 && stack.len() as u64 >= self.max_call_depth {
                         break Err(MErr::Error(ParseError::RecursionLimitExceeded {
@@ -582,6 +592,7 @@ impl<'a> PortableParser<'a> {
                                 atom,
                                 pos,
                                 consume_all,
+                                span_stop: None,
                             });
                         }
                         state = Step::Ret(out);
@@ -647,6 +658,7 @@ impl<'a> PortableParser<'a> {
                                     atom,
                                     pos,
                                     consume_all,
+                                    span_stop: None,
                                 });
                             }
                             state = Step::Ret(self.machine_finish(
@@ -676,6 +688,7 @@ impl<'a> PortableParser<'a> {
                                     atom,
                                     pos,
                                     consume_all,
+                                    span_stop: None,
                                 });
                             }
                             state = Step::Ret(self.machine_finish(
@@ -699,6 +712,7 @@ impl<'a> PortableParser<'a> {
                                     atom,
                                     pos,
                                     consume_all,
+                                    span_stop: None,
                                 });
                             }
                             state = Step::Ret(self.machine_finish(
@@ -802,6 +816,7 @@ impl<'a> PortableParser<'a> {
                                         atom,
                                         pos,
                                         consume_all,
+                                        span_stop: None,
                                     });
                                 }
                                 state = Step::Ret(self.machine_finish(
@@ -831,6 +846,7 @@ impl<'a> PortableParser<'a> {
                                         atom,
                                         pos,
                                         consume_all,
+                                        span_stop: None,
                                     });
                                 }
                                 state = Step::Ret(self.machine_finish(
@@ -865,11 +881,17 @@ impl<'a> PortableParser<'a> {
                         }
                         Some(Atom::Named { name, atom: inner }) => {
                             if let Some(spec) = self.string_span_spec_for(*inner) {
-                                let r = self.parse_named_string_span(
+                                // A resumed span continues its scan from the
+                                // checkpoint the previous step reached in the
+                                // clean interior state (rs#1168) instead of
+                                // re-scanning from the open quote; the call
+                                // hands back the new checkpoint.
+                                let (r, span_stop) = self.parse_named_string_span_resumed(
                                     atom as usize,
                                     name,
                                     &spec,
                                     pos as usize,
+                                    scan_resume.map(|p| p as usize),
                                 );
                                 let (out, node) = match r {
                                     Ok(result) => (Ok(result.end_pos as u32), result.value),
@@ -881,6 +903,7 @@ impl<'a> PortableParser<'a> {
                                         atom,
                                         pos,
                                         consume_all,
+                                        span_stop: span_stop.map(|p| p as u32),
                                     });
                                 }
                                 state = Step::Ret(self.machine_finish(

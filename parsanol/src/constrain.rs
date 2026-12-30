@@ -1556,8 +1556,15 @@ impl SessionOracle {
         outcome
     }
 
+    /// `root_level`: this is the root's child (depth 1); `seeded`: whether
+    /// the probe scratch already holds the step's `prefix` (rs#1168) — it is
+    /// materialised on the first probe of the step, so a step whose probes
+    /// the certificate resolves never copies the prefix into it.
     fn walk_trie_node(
         &mut self,
+        prefix: &str,
+        root_level: bool,
+        seeded: &mut bool,
         node_idx: usize,
         boundary: usize,
         base_mark: (usize, u64, usize),
@@ -1566,7 +1573,6 @@ impl SessionOracle {
         cert: Option<[u64; 2]>,
     ) {
         let rep = self.trie.nodes[node_idx].rep;
-        let saved_len = self.scratch.len();
         // The completion certificate (rs#982): at the root's children the
         // probe input is `prefix + rep` (one byte appended at the end).
         // For a leaf node with an ASCII representative the only mask bit
@@ -1575,10 +1581,10 @@ impl SessionOracle {
         // parse (a full re-derivation of the boundary-spanning spine) is
         // skipped. A non-certified grammar, a non-ASCII representative
         // and a deeper node fall through to the probe.
-        if let Some(ascii) = cert {
-            if saved_len == boundary && rep.is_ascii() {
+        if root_level {
+            if let Some(ascii) = cert {
                 let node = &self.trie.nodes[node_idx];
-                if node.child_start == node.child_end {
+                if rep.is_ascii() && node.child_start == node.child_end {
                     let b = rep as u8;
                     if ascii[(b >> 6) as usize] & (1u64 << (b & 63)) != 0 {
                         self.trie.mark_exact(node_idx, words);
@@ -1587,6 +1593,12 @@ impl SessionOracle {
                 }
             }
         }
+        if root_level && !*seeded {
+            self.scratch.clear();
+            self.scratch.push_str(prefix);
+            *seeded = true;
+        }
+        let saved_len = self.scratch.len();
         self.scratch.push(rep);
         match self.probe_current_scratch(boundary, base_mark, arena_cp) {
             ProbeOutcome::AllLive => {
@@ -1613,7 +1625,10 @@ impl SessionOracle {
                                     continue;
                                 }
                             }
-                            self.walk_trie_node(child, boundary, base_mark, arena_cp, words, cert);
+                            self.walk_trie_node(
+                                prefix, false, seeded, child, boundary, base_mark, arena_cp,
+                                words, cert,
+                            );
                         }
                     }
                 }
@@ -1677,6 +1692,40 @@ impl SessionOracle {
     /// `out` is shorter than that nothing is copied and the caller
     /// retries with `out.len() >=` the returned length.
     pub(crate) fn mask_for_wire_into(&mut self, prefix: &str, out: &mut [u8]) -> usize {
+        self.mask_for_wire_into_step(prefix, out, None)
+    }
+
+    /// The incremental token step (rs#1168): append `token` to the session's
+    /// own prefix and write the mask at the extended prefix — byte-identical
+    /// to `mask_for_wire_into(previous_prefix + token)`. Only the token is
+    /// touched per step: the session's prefix buffer is extended in place
+    /// (no copy, no re-scan) and the probe scratch is seeded only if a probe
+    /// runs, so the step is flat in the prefix length. A buffer shorter than
+    /// the wire is refused WITHOUT advancing the prefix (a caller sizes with
+    /// `out.len() == 0` and retries).
+    pub(crate) fn mask_advance_into(&mut self, token: &str, out: &mut [u8]) -> usize {
+        let bytes = self.trie.word_count * 4;
+        if out.len() < bytes {
+            return bytes;
+        }
+        let prev_len = self.last_text.len();
+        // Take the prefix buffer (a move, not a copy), extend it by the
+        // token and hand it to the step as the prefix; on the append path
+        // the step leaves `last_text` alone, so the extended buffer lands
+        // back here.
+        let mut prefix = std::mem::take(&mut self.last_text);
+        prefix.push_str(token);
+        let needed = self.mask_for_wire_into_step(&prefix, out, Some(prev_len));
+        self.last_text = prefix;
+        needed
+    }
+
+    fn mask_for_wire_into_step(
+        &mut self,
+        prefix: &str,
+        out: &mut [u8],
+        append_prev: Option<usize>,
+    ) -> usize {
         let word_count = self.trie.word_count;
         let bytes = word_count * 4;
         // The caller's buffer IS the word store (rs#1079): zeroed once and
@@ -1693,14 +1742,14 @@ impl SessionOracle {
                 let words = unsafe {
                     std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u32>(), word_count)
                 };
-                self.fill_mask_words(prefix, words);
+                self.fill_mask_words_step(prefix, words, append_prev);
                 return bytes;
             }
         }
         let mut words = std::mem::take(&mut self.mask_scratch);
         words.clear();
         words.resize(word_count, 0);
-        self.fill_mask_words(prefix, &mut words);
+        self.fill_mask_words_step(prefix, &mut words, append_prev);
         if out.len() >= bytes {
             #[cfg(target_endian = "little")]
             {
@@ -1725,27 +1774,51 @@ impl SessionOracle {
     /// the per-step mask at `prefix` (the same wire semantics as
     /// `MaskEmitter::mask_for`: id-indexed bits over the largest id).
     fn fill_mask_words(&mut self, prefix: &str, words: &mut [u32]) {
+        self.fill_mask_words_step(prefix, words, None);
+    }
+
+    /// `append_prev`: `Some(prev_len)` on the incremental advance path
+    /// (rs#1168) — `prefix` is the session's own prefix buffer already
+    /// extended by the chosen token, `last_text` is held by the caller (it
+    /// is empty here and stays so), and `prev_len` is the previous prefix's
+    /// length for the frontier resume. `None` is the whole-prefix
+    /// `mask_step` path.
+    fn fill_mask_words_step(
+        &mut self,
+        prefix: &str,
+        words: &mut [u32],
+        append_prev: Option<usize>,
+    ) {
         let boundary = prefix.len();
         let root_atom = self.decoded.grammar.root as u16;
+        let prev_len = append_prev.unwrap_or(self.last_text.len());
 
         // Reuse any cached prefix entries strictly below the common prefix
         // with the previous step, then parse `prefix` once to populate the
         // prefix cache and collect the active frontier at `boundary`.
         // An extending prefix: the previous step's boundary frontier
         // applies (rs#1079), and the LCP is the whole previous prefix.
-        let extends = boundary >= self.last_text.len()
-            && prefix.as_bytes().starts_with(self.last_text.as_bytes());
-        let lcp = if extends {
-            self.last_text.len()
+        let (extends, lcp) = if append_prev.is_some() {
+            // The incremental step appended the token to the session's own
+            // prefix: it extends by construction, so neither the starts_with
+            // scan nor the LCP scan runs (rs#1168).
+            (true, prev_len)
         } else {
-            self.last_text
-                .as_bytes()
-                .iter()
-                .zip(prefix.as_bytes())
-                .take_while(|(a, b)| a == b)
-                .count()
-                .min(boundary)
-                .min(self.last_text.len())
+            let extends = boundary >= self.last_text.len()
+                && prefix.as_bytes().starts_with(self.last_text.as_bytes());
+            let lcp = if extends {
+                self.last_text.len()
+            } else {
+                self.last_text
+                    .as_bytes()
+                    .iter()
+                    .zip(prefix.as_bytes())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    .min(boundary)
+                    .min(self.last_text.len())
+            };
+            (extends, lcp)
         };
         if lcp >= self.retained_below {
             // Every cached entry ends below `retained_below` and no
@@ -1765,6 +1838,16 @@ impl SessionOracle {
         if !self.resume_structural {
             self.arena.reset();
         }
+        // The append path's cheap retention (rs#1168): remember where this
+        // step's delta parse leaves the cache so its provisional entries can
+        // be dropped afterwards without re-scanning the retained prefix set
+        // (that scan is O(prefix) and would make the advance step grow with
+        // the prefix).
+        let step_mark = if append_prev.is_some() {
+            Some(self.cache_ref().rollback_mark())
+        } else {
+            None
+        };
         // The probe box is taken before the construction borrows the
         // arena (rs#1079).
         let mut probe_state = probe_box_state(&mut self.probe_box, boundary, true);
@@ -1796,7 +1879,7 @@ impl SessionOracle {
                 // stack picks up the previous step's state at the old
                 // boundary and derives only the delta. A diverging prefix
                 // — or a frontier held for another prefix — starts cold.
-                let resume = extends && self.frontier.is_resumable(self.last_text.len());
+                let resume = extends && self.frontier.is_resumable(prev_len);
                 if resume {
                     self.machine_resumes += 1;
                 }
@@ -1823,8 +1906,10 @@ impl SessionOracle {
         tables.reset_diagnostics();
         self.cache = Some(cache);
         self.tables = Some(tables);
-        self.last_text.clear();
-        self.last_text.push_str(prefix);
+        if append_prev.is_none() {
+            self.last_text.clear();
+            self.last_text.push_str(prefix);
+        }
 
         if !state_ok {
             self.probe_box = Some(prefix_probe);
@@ -1837,7 +1922,20 @@ impl SessionOracle {
         // structural entries are retained too (marked arena-persistent)
         // and a probe replays the prefix skeleton from the memo.
         if self.resume_structural {
-            self.retain_prefix_successes(boundary, root_atom);
+            if let Some(mark) = step_mark {
+                // The incremental advance (rs#1168): the earlier steps'
+                // retained successes are already in the cache; this step's
+                // delta parse starts at the previous boundary and only its
+                // provisional entries (reaching the new boundary) must go.
+                // Rolling the delta tail back is O(delta); a cache that
+                // could not roll back (recycled or resized during the
+                // parse) takes the full retain, byte-identical either way.
+                if !self.cache_mut().rollback_tail(mark) {
+                    self.retain_prefix_successes(boundary, root_atom);
+                }
+            } else {
+                self.retain_prefix_successes(boundary, root_atom);
+            }
         } else {
             let cache = self.cache_mut();
             cache.retain_snapshot_adopt(
@@ -1888,8 +1986,10 @@ impl SessionOracle {
         // (rs#1079): one allocation per session, not one per step.
         self.probe_box = Some(prefix_probe);
 
-        self.scratch.clear();
-        self.scratch.push_str(prefix);
+        // The probe scratch is seeded lazily by the walk's first probe
+        // (rs#1168): a step whose probes the certificate resolves never
+        // copies the prefix into it.
+        let mut seeded = false;
         // The root's children by the frontier filter (rs#1079): the
         // byte-indexed lookup visits exactly the children the old
         // every-child loop kept, in the filter's own terms — the ASCII
@@ -1910,6 +2010,9 @@ impl SessionOracle {
                         if self.root_seen[pos >> 6] & (1u64 << (pos & 63)) == 0 {
                             self.root_seen[pos >> 6] |= 1u64 << (pos & 63);
                             self.walk_trie_node(
+                                prefix,
+                                true,
+                                &mut seeded,
                                 child as usize,
                                 boundary,
                                 base_mark,
@@ -1939,7 +2042,17 @@ impl SessionOracle {
                     } else {
                         self.root_index.non_ascii[i]
                     };
-                    self.walk_trie_node(child as usize, boundary, base_mark, arena_cp, words, cert);
+                    self.walk_trie_node(
+                        prefix,
+                        true,
+                        &mut seeded,
+                        child as usize,
+                        boundary,
+                        base_mark,
+                        arena_cp,
+                        words,
+                        cert,
+                    );
                 }
             }
             RootFilter::All => {
@@ -1947,7 +2060,17 @@ impl SessionOracle {
                 let ce = self.trie.nodes[0].child_end as usize;
                 for idx in cs..ce {
                     let child = self.trie.children[idx] as usize;
-                    self.walk_trie_node(child, boundary, base_mark, arena_cp, words, cert);
+                    self.walk_trie_node(
+                        prefix,
+                        true,
+                        &mut seeded,
+                        child,
+                        boundary,
+                        base_mark,
+                        arena_cp,
+                        words,
+                        cert,
+                    );
                 }
             }
         }
@@ -3514,5 +3637,178 @@ mod tests {
             session.frontier.class_leaves > 0,
             "an exponent prefix evaluates a merged Alternative leaf"
         );
+    }
+
+    /// Differential pin (rs#1168): a long string run advanced token by token
+    /// — the named string-span scan resumes from the previous step's clean
+    /// EOF stop — must equal the whole-prefix step at every step, and the
+    /// stateless oracle at checkpoints, through the opening quote, interior,
+    /// an escape (including an escape truncated at the end), and the close.
+    #[test]
+    fn the_advance_step_through_a_long_string_run_matches_the_wire() {
+        let artifact = artifact("json");
+        let entry = artifact.entry_names()[0].to_string();
+        let texts = ["\"", "a", "\\", "u", "0", "4", "1"];
+        let vocab: Vec<Token> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Token {
+                id: 1 + i as u64,
+                text: (*text).to_string(),
+            })
+            .collect();
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        let bytes = session.trie.word_count * 4;
+        let mut out = vec![0u8; bytes];
+        let mut whole = vec![0u8; bytes];
+        let mut prefix = String::new();
+
+        // The opening quote, a 300-char interior run, then a truncated
+        // escape (`\u0`), and a complete `\u0041` escape, more interior,
+        // and the closing quote.
+        let mut tokens: Vec<&str> = vec!["\""];
+        tokens.extend(std::iter::repeat("a").take(300));
+        tokens.extend(["\\", "u", "0"]);
+        tokens.extend(["\\", "u", "0", "0", "4", "1"]);
+        tokens.extend(std::iter::repeat("a").take(40));
+        tokens.push("\"");
+        let last = tokens.len() - 1;
+
+        for (step, token) in tokens.iter().enumerate() {
+            let _ = session.mask_advance_into(token, &mut out);
+            prefix.push_str(token);
+            let needed = session.mask_for_wire_into(&prefix, &mut whole);
+            assert_eq!(needed, bytes);
+            assert_eq!(
+                out, whole,
+                "advance vs whole-prefix diverged at step {step} ({} bytes)",
+                prefix.len()
+            );
+            if step % 64 == 0 || step == last || step == 300 || step == 303 {
+                let want = stateless.mask_for(&prefix).to_wire();
+                assert_eq!(
+                    out, want,
+                    "advance vs stateless diverged at step {step} ({} bytes)",
+                    prefix.len()
+                );
+            }
+        }
+    }
+
+    /// Differential pin (rs#1168): the incremental token step
+    /// (`mask_advance_into`) must return the same wire as the whole-prefix
+    /// `mask_for_wire_into` and the stateless oracle at every step of a
+    /// generation — byte tokens as the bench drives them and multi-character
+    /// tokens — and must agree across rewinds, branch switches and replays.
+    /// A short buffer is refused without advancing the prefix; the empty
+    /// token does not move the prefix.
+    #[test]
+    fn the_advance_step_matches_the_stateless_wire_across_tokens_and_rewinds() {
+        let artifact = artifact("json");
+        let entry = artifact.entry_names()[0].to_string();
+        let texts = [
+            "", "{", "}", "[", "]", "\"", ":", ",", " ", "\\", "k", "e", "y", "v", "a", "l", "u",
+            "1", "0", "-", ".", "t", "r", "f", "s", "n", "true", "false", "null", "2", "3", "key",
+            "\"key\"", "value", "zz000000",
+        ];
+        let vocab: Vec<Token> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Token {
+                id: 1 + i as u64,
+                text: (*text).to_string(),
+            })
+            .collect();
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        let bytes = session.trie.word_count * 4;
+        let mut out = vec![0u8; bytes];
+        let mut prefix = String::new();
+
+        // Byte tokens over the bench trajectory: each step advances by the
+        // one-character token and must equal the stateless wire at prefix+ch
+        // and the session's own whole-prefix step.
+        for (step, ch) in BENCH_DOC.chars().take(40).enumerate() {
+            let token = ch.to_string();
+            let needed = session.mask_advance_into(&token, &mut out);
+            assert_eq!(needed, bytes);
+            prefix.push(ch);
+            let want = stateless.mask_for(&prefix).to_wire();
+            assert_eq!(out, want, "advance wire diverged at step {step} ({prefix:?})");
+            let mut whole = vec![0u8; bytes];
+            session.mask_for_wire_into(&prefix, &mut whole);
+            assert_eq!(
+                whole, out,
+                "advance vs whole-prefix step diverged at {prefix:?}"
+            );
+        }
+
+        // Multi-character tokens: the wire must agree with the stateless
+        // oracle at each extended prefix (whether it allows something or not).
+        for token in [
+            "true", "key", "\"key\"", "value", "false", "null", "zz000000", "1e5",
+        ] {
+            let _ = session.mask_advance_into(token, &mut out);
+            prefix.push_str(token);
+            let want = stateless.mask_for(&prefix).to_wire();
+            assert_eq!(out, want, "multi-char advance diverged at {prefix:?}");
+        }
+
+        // The empty token: the mask at the current prefix, unchanged.
+        let _ = session.mask_advance_into("", &mut out);
+        assert_eq!(
+            out,
+            stateless.mask_for(&prefix).to_wire(),
+            "empty-token advance diverged"
+        );
+
+        // A short buffer is refused WITHOUT advancing the prefix; the retry
+        // with the full buffer is the mask at prefix + token.
+        let mut short = vec![0xAAu8; bytes - 1];
+        let needed = session.mask_advance_into(" ", &mut short);
+        assert_eq!(needed, bytes);
+        assert!(
+            short.iter().all(|&b| b == 0xAA),
+            "a short buffer is not touched"
+        );
+        let _ = session.mask_advance_into(" ", &mut out);
+        prefix.push(' ');
+        assert_eq!(
+            out,
+            stateless.mask_for(&prefix).to_wire(),
+            "the refused advance moved the prefix"
+        );
+
+        // Rewinds and branch switches through the whole-prefix step drop the
+        // held frontier; advancing from the new prefix must agree again.
+        for switch in [
+            "{\"key\": 1, \"v",
+            "{\"key\": 2",
+            "",
+            "{",
+            "{\"key\": 1",
+        ] {
+            let got = session.mask_for(switch).to_wire();
+            assert_eq!(
+                got,
+                stateless.mask_for(switch).to_wire(),
+                "rewind {switch:?} diverged"
+            );
+        }
+        prefix.clear();
+        prefix.push_str("{\"key\": 1");
+        let got = session.mask_for(&prefix).to_wire();
+        assert_eq!(got, stateless.mask_for(&prefix).to_wire());
+        for token in [
+            ",", " ", "\"", "v", "a", "l", "u", "e", "\"", ":", " ", "[", "1", "0",
+        ] {
+            let _ = session.mask_advance_into(token, &mut out);
+            prefix.push_str(token);
+            let want = stateless.mask_for(&prefix).to_wire();
+            assert_eq!(out, want, "advance after rewind diverged at {prefix:?}");
+        }
     }
 }

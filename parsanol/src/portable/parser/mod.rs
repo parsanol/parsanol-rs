@@ -5548,15 +5548,50 @@ impl<'a> PortableParser<'a> {
         spec: &crate::portable::string_shape::StringSpanSpec,
         pos: usize,
     ) -> Result<AtomResult, ParseError> {
+        self.parse_named_string_span_resumed(atom_id, name, spec, pos, None).0
+    }
+
+    /// `parse_named_string_span` with an optional resume checkpoint
+    /// (rs#1168): `from` is a position an earlier scan reached in the
+    /// clean interior state (a previous step's clean EOF stop), so the
+    /// scan continues from there instead of re-scanning the span from
+    /// `pos`. Returns the result and the new checkpoint — `Some(len)`
+    /// when this call failed because the input ended in the clean
+    /// interior state, the position a later step may resume from.
+    fn parse_named_string_span_resumed(
+        &mut self,
+        atom_id: usize,
+        name: &str,
+        spec: &crate::portable::string_shape::StringSpanSpec,
+        pos: usize,
+        from: Option<usize>,
+    ) -> (Result<AtomResult, ParseError>, Option<usize>) {
         let pending_snapshot = self.pending_trivia.clone();
-        match spec.scan(self.input_bytes, pos) {
+        let resume_from = match from {
+            Some(f) if f > pos && f <= self.input.len() => Some(f),
+            _ => None,
+        };
+        let (scanned, clean_stop): (Result<usize, usize>, Option<usize>) = match resume_from {
+            Some(f) => match spec.scan_tail(self.input_bytes, f) {
+                Ok(end) => (Ok(end), None),
+                Err((p, clean)) => (Err(p), clean.then_some(self.input.len())),
+            },
+            None => match spec.scan_checkpoint(self.input_bytes, pos) {
+                Ok(end) => (Ok(end), None),
+                Err((p, clean)) => (Err(p), clean.then_some(self.input.len())),
+            },
+        };
+        match scanned {
             Ok(end) => {
                 if self.value_free {
-                    return Ok(AtomResult {
-                        value: AstNode::Nil,
-                        end_pos: end,
-                        capture_state: None,
-                    });
+                    return (
+                        Ok(AtomResult {
+                            value: AstNode::Nil,
+                            end_pos: end,
+                            capture_state: None,
+                        }),
+                        clean_stop,
+                    );
                 }
                 let value = self.arena.input_ref(pos, end - pos);
                 // The kernel emits the whole-string leaf inside the
@@ -5590,24 +5625,30 @@ impl<'a> PortableParser<'a> {
                     let (pool_idx, len) = self
                         .arena
                         .store_hash(&[(name, value), ("comments", comments)]);
-                    return Ok(AtomResult {
+                    return (
+                        Ok(AtomResult {
+                            value: AstNode::Hash {
+                                pool_index: pool_idx,
+                                length: len,
+                            },
+                            end_pos: end,
+                            capture_state: None,
+                        }),
+                        clean_stop,
+                    );
+                }
+                let (pool_idx, len) = self.arena.store_hash(&[(name, value)]);
+                (
+                    Ok(AtomResult {
                         value: AstNode::Hash {
                             pool_index: pool_idx,
                             length: len,
                         },
                         end_pos: end,
                         capture_state: None,
-                    });
-                }
-                let (pool_idx, len) = self.arena.store_hash(&[(name, value)]);
-                Ok(AtomResult {
-                    value: AstNode::Hash {
-                        pool_index: pool_idx,
-                        length: len,
-                    },
-                    end_pos: end,
-                    capture_state: None,
-                })
+                    }),
+                    clean_stop,
+                )
             }
             Err(break_pos) => {
                 if break_pos >= self.input.len() {
@@ -5619,11 +5660,22 @@ impl<'a> PortableParser<'a> {
                     let complete_quote = self.probe.as_ref().is_some_and(|p| p.collect_frontier)
                         && spec.quote < 0x80
                         && pos <= self.input.len()
-                        && {
-                            let mut tmp = Vec::with_capacity(self.input.len() - pos + 1);
-                            tmp.extend_from_slice(&self.input_bytes[pos..]);
-                            tmp.push(spec.quote as u8);
-                            spec.scan(&tmp, 0).is_ok()
+                        && match resume_from {
+                            // A resumed scan already stands in the clean
+                            // interior state at `from`: the suffix from
+                            // there decides the certificate (rs#1168).
+                            Some(f) => {
+                                let mut tmp = Vec::with_capacity(self.input.len() - f + 1);
+                                tmp.extend_from_slice(&self.input_bytes[f..]);
+                                tmp.push(spec.quote as u8);
+                                spec.scan_tail(&tmp, 0).is_ok()
+                            }
+                            None => {
+                                let mut tmp = Vec::with_capacity(self.input.len() - pos + 1);
+                                tmp.extend_from_slice(&self.input_bytes[pos..]);
+                                tmp.push(spec.quote as u8);
+                                spec.scan(&tmp, 0).is_ok()
+                            }
                         };
                     if let Some(p) = &mut self.probe {
                         if pos >= self.input.len() {
@@ -5646,9 +5698,12 @@ impl<'a> PortableParser<'a> {
                 label.push_str("string literal");
                 self.note_terminal_failure(break_pos, &label);
                 self.label_buf = label;
-                Err(ParseError::Failed {
-                    position: break_pos,
-                })
+                (
+                    Err(ParseError::Failed {
+                        position: break_pos,
+                    }),
+                    clean_stop,
+                )
             }
         }
     }

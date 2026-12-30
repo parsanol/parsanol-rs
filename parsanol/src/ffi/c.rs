@@ -2243,6 +2243,63 @@ pub unsafe extern "C" fn parsanol_mask_step_into(
     PARSANOL_OK
 }
 
+/// The incremental token step (rs#1168): append the chosen token's text to
+/// the session's own prefix and write the next-step mask for the extended
+/// prefix into `out_buf` — the same bytes `parsanol_mask_step_into` returns
+/// for `previous_prefix + token` (little-endian u32 words, no terminator).
+/// Only the token is read: the session's prefix is extended in place, so
+/// the step is flat in the prefix length.
+///
+/// `out_buf`/`out_cap`/`out_len` behave exactly as in
+/// `parsanol_mask_step_into` (the full wire length is always reported; a
+/// short buffer is refused with `PARSANOL_ERROR_BUFFER_TOO_SMALL` and — for
+/// this entry only — the prefix is NOT advanced, so a sizing call with
+/// `out_cap == 0` can be retried).
+///
+/// # Safety
+/// - `mask` must come from `parsanol_mask_open` and not be freed
+/// - `text` must be valid for reads of `len` bytes (NULL or 0 = the empty
+///   token: the mask at the current prefix)
+/// - `out_buf` must be valid for writes of `out_cap` bytes (when
+///   `out_cap` > 0)
+/// - `out_len` must be a valid writable pointer
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_mask_advance_into(
+    mask: *const ParsanolMask,
+    text: *const c_char,
+    len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    if mask.is_null() || out_len.is_null() || (out_cap > 0 && out_buf.is_null()) {
+        c_set_error("null mask handle or out pointer");
+        return PARSANOL_ERROR_NULL_POINTER;
+    }
+    let token = match mask_prefix(text, len) {
+        Ok(t) => t,
+        Err(rc) => return rc,
+    };
+    let handle = &*mask;
+    let mut oracle = match handle.oracle.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let out: &mut [u8] = if out_cap == 0 {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut(out_buf, out_cap)
+    };
+    let needed = oracle.mask_advance_into(token, out);
+    *out_len = needed;
+    if out_cap < needed {
+        c_set_error("mask buffer too small");
+        return PARSANOL_ERROR_BUFFER_TOO_SMALL;
+    }
+    c_set_error("");
+    PARSANOL_OK
+}
+
 /// Release a mask handle from `parsanol_mask_open`. Safe with NULL
 /// (no-op). The handle is not the mask buffers: those belong to the
 /// caller after `parsanol_mask_step` and free with `parsanol_parg_free`.
