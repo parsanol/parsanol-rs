@@ -2957,10 +2957,116 @@ pub unsafe extern "C" fn parsanol_c_shutdown_parser_worker() {
     crate::portable::parser::shutdown_parser_worker();
 }
 
+// ============================================================================
+// JSON Schema / regex lowering ABI (rs#1227): JSON Schema (JSON text) in,
+// a checksummed PARG artifact (JSON text) out — the `mask_open` /
+// `parg_artifact_load` front door for the JSON Schema-native serving
+// stacks. Same ownership and error protocol as the export ABI above.
+// ============================================================================
+
+fn json_schema_to_parg_run(schema_json: *const c_char) -> Result<String, String> {
+    if schema_json.is_null() {
+        return Err("schema must be non-NULL".into());
+    }
+    let text = unsafe { CStr::from_ptr(schema_json) }
+        .to_str()
+        .map_err(|e| e.to_string())?;
+    // A lowering bug must surface as an error string, never unwind across
+    // the C ABI (which aborts the host).
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::jsonschema::lower_to_json(text)
+    }))
+    .map_err(|_| "internal JSON Schema lowering error".to_string())?
+    .map_err(|e| e.to_string())
+}
+
+/// Lower a JSON Schema (JSON text) to a checksummed PARG artifact (JSON
+/// text): the artifact loads with `parsanol_mask_open` (NULL entry/vocab)
+/// or `parsanol_parg_artifact_load`, and parses in every runtime. A
+/// construct outside the exact subset fails loudly: NULL with
+/// `parsanol_c_last_error` set, naming the construct and schema path.
+/// Returns the owned artifact text (free with `parsanol_parg_free`).
+///
+/// # Safety
+/// `schema_json` must be a non-NULL valid UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_jsonschema_to_parg(schema_json: *const c_char) -> *mut c_char {
+    finish_string(json_schema_to_parg_run(schema_json))
+}
+
+fn regex_to_parg_run(pattern: *const c_char) -> Result<String, String> {
+    if pattern.is_null() {
+        return Err("pattern must be non-NULL".into());
+    }
+    let text = unsafe { CStr::from_ptr(pattern) }
+        .to_str()
+        .map_err(|e| e.to_string())?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::jsonschema::lower_regex_to_json(text)
+    }))
+    .map_err(|_| "internal regex lowering error".to_string())?
+    .map_err(|e| e.to_string())
+}
+
+/// Lower a regex to a checksummed PARG artifact (JSON text) whose
+/// `main` entry matches the strings the pattern matches in their
+/// entirety (full-match semantics; `$` is end of text). Returns the
+/// owned artifact text (free with `parsanol_parg_free`), or NULL with
+/// `parsanol_c_last_error` set (look-around, back-references and
+/// byte-mode classes are named).
+///
+/// # Safety
+/// `pattern` must be a non-NULL valid UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_regex_to_parg(pattern: *const c_char) -> *mut c_char {
+    finish_string(regex_to_parg_run(pattern))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    #[test]
+    fn test_jsonschema_and_regex_to_parg() {
+        let schema = CString::new(
+            r#"{"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}"#,
+        )
+        .unwrap();
+        let artifact = unsafe { parsanol_jsonschema_to_parg(schema.as_ptr()) };
+        assert!(!artifact.is_null(), "lowering failed: {:?}", unsafe {
+            CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
+        });
+        let text = unsafe { CStr::from_ptr(artifact) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        let loaded = crate::parg::PargArtifact::from_json(&text).expect("artifact loads");
+        assert!(loaded.parse_shape("main", r#"{"a": 1}"#).is_ok());
+        assert!(loaded.parse_shape("main", r#"{"a": "x"}"#).is_err());
+        unsafe { parsanol_parg_free(artifact) };
+
+        let bad = CString::new(r#"{"type": "array", "uniqueItems": true}"#).unwrap();
+        let artifact = unsafe { parsanol_jsonschema_to_parg(bad.as_ptr()) };
+        assert!(artifact.is_null());
+        let error = unsafe { CStr::from_ptr(parsanol_c_last_error()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("uniqueItems"), "{error}");
+
+        let pattern = CString::new("(ab|cd)+").unwrap();
+        let artifact = unsafe { parsanol_regex_to_parg(pattern.as_ptr()) };
+        assert!(!artifact.is_null());
+        let text = unsafe { CStr::from_ptr(artifact) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        let loaded = crate::parg::PargArtifact::from_json(&text).expect("artifact loads");
+        assert!(loaded.parse_shape("main", "abcdab").is_ok());
+        assert!(loaded.parse_shape("main", "ac").is_err());
+        unsafe { parsanol_parg_free(artifact) };
+    }
 
     #[test]
     fn test_version() {

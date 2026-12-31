@@ -271,6 +271,19 @@ int parsanol_c_vm_session_release(unsigned long long handle);
 long long parsanol_c_vm_session_stats(unsigned long long handle,
                                       long long *out, size_t out_cap);
 
+/* JSON Schema (JSON text) to a checksummed PARG artifact (JSON text):
+ * the MaskBench front door (rs#1227). The returned artifact loads with
+ * parsanol_mask_open (entry NULL) or parsanol_parg_artifact_load and
+ * parses in every runtime; release with parsanol_parg_free. A construct
+ * outside the exact lowering subset returns NULL with
+ * parsanol_c_last_error naming the construct and schema path. */
+char *parsanol_jsonschema_to_parg(const char *schema_json);
+
+/* Regex (full-match semantics) to a checksummed PARG artifact (JSON
+ * text) whose main entry matches the pattern's whole-string language.
+ * Same ownership and error contract as parsanol_jsonschema_to_parg. */
+char *parsanol_regex_to_parg(const char *pattern);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

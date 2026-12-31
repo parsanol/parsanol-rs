@@ -79,6 +79,8 @@ pub mod portable;
 
 // PARG artifact envelopes (compiled by the Ruby-side Parsanol::PARG compiler)
 pub mod constrain;
+// JSON Schema and regex lowering to PARG (rs#1227)
+pub mod jsonschema;
 pub mod parg;
 
 /// Re-export commonly used types for convenience

@@ -1224,6 +1224,21 @@ impl PargArtifactJs {
     }
 }
 
+/// Lower a JSON Schema (JSON text) to a checksummed PARG artifact (JSON
+/// text): the browser-side MaskBench front door (rs#1227). A construct
+/// outside the exact subset rejects naming the construct.
+#[wasm_bindgen(js_name = jsonschemaToParg)]
+pub fn jsonschema_to_parg(schema_json: &str) -> Result<String, JsValue> {
+    crate::jsonschema::lower_to_json(schema_json).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Lower a regex (full-match semantics) to a checksummed PARG artifact
+/// (JSON text).
+#[wasm_bindgen(js_name = regexToParg)]
+pub fn regex_to_parg(pattern: &str) -> Result<String, JsValue> {
+    crate::jsonschema::lower_regex_to_json(pattern).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
 #[cfg(test)]
 mod bindings_tests {
     use super::*;
