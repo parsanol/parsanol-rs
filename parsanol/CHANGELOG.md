@@ -109,6 +109,12 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Rustfmt benchmark path rewrites
+- Rename benchmarks/sota to benchmarks/published
+- The string-scan kernel records progress past the boundary (rs#1241) ([#1248](https://github.com/parsanol/parsanol-rs/pull/1248))
+- Forced-token / jump-forward detection on the mask session (rs#1229) ([#1245](https://github.com/parsanol/parsanol-rs/pull/1245))
+- Runtime grammar evolution — the live session update (rs#1231) ([#1246](https://github.com/parsanol/parsanol-rs/pull/1246))
+- Concurrent-session parity pin and the multi-session concurrency receipt (rs#1230) ([#1240](https://github.com/parsanol/parsanol-rs/pull/1240))
 - The continuation-viability predicate (Viable, ~) (rs#1210) ([#1222](https://github.com/parsanol/parsanol-rs/pull/1222))
 - LR loop-tail rewind restores structured loop bodies (rs#1211) ([#1220](https://github.com/parsanol/parsanol-rs/pull/1220))
 - Small-document fixed overhead and cold start (rs#1209) ([#1221](https://github.com/parsanol/parsanol-rs/pull/1221))
