@@ -655,6 +655,45 @@ mod tests {
     }
 
     #[test]
+    fn a_counted_digit_run_keeps_its_outcome_across_the_warm_up() {
+        let grammar = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(
+                        seq(vec![
+                            dynamic(str("x")),
+                            dynamic(re("[0-9]").repeat(4, Some(4))),
+                        ])
+                        .label("number"),
+                    ),
+                    dynamic(re("[0-9]").repeat(0, None).label("rest")),
+                ]),
+            )
+            .build();
+        let collapsed_tree = |input: &str| {
+            let mut arena = AstArena::new();
+            let parsed = PortableParser::new(&grammar, input, &mut arena)
+                .parse_with_end_pos()
+                .ok()?;
+            let tree = crate::ffi::shared::collapse_ast(&parsed.value, &mut arena);
+            Some(materialize(&tree, &arena, input))
+        };
+        let outcomes = || ["x12345", "x1234", "x123"].map(&collapsed_tree);
+        assert!(!cached_program_ready(&grammar));
+        let cold = outcomes();
+        assert!(cold[0].is_some() && cold[2].is_none());
+        let warm_up_input = format!("x{}", "1".repeat(1000));
+        (0..1024)
+            .find(|_| {
+                collapsed_tree(&warm_up_input);
+                cached_program_ready(&grammar)
+            })
+            .expect("the warm-up compiles the program");
+        assert_eq!(outcomes(), cold);
+    }
+
+    #[test]
     fn a_capture_loop_keeps_its_tree_across_the_warm_up() {
         let grammar = GrammarBuilder::new()
             .rule(

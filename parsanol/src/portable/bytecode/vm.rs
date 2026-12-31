@@ -74,6 +74,8 @@ impl VmClock {
 /// Maximum capture stack depth
 const MAX_CAPTURE_DEPTH: usize = 100_000;
 
+const LR_SECOND_ATTEMPT: i32 = 1;
+
 /// An open repetition: its iteration count, where the last counted
 /// iteration ended, and whether that iteration consumed nothing.
 #[derive(Debug, Clone, Copy)]
@@ -399,7 +401,7 @@ fn plan_tree_envelope_count(plans: &[super::dfa_table::ElementPlanTree]) -> usiz
 
 /// The FULL tree's LEAF count (the tranche-7 path; an envelope
 /// occupies no slot — its boundary lives in the inner lane).
-fn plan_tree_leaf_count(plan: &super::dfa_table::ElementPlanTree) -> usize {
+pub(super) fn plan_tree_leaf_count(plan: &super::dfa_table::ElementPlanTree) -> usize {
     match plan {
         super::dfa_table::ElementPlanTree::Bare
         | super::dfa_table::ElementPlanTree::RefBare
@@ -714,6 +716,8 @@ pub struct BytecodeVM<'a> {
     /// Budget for parse_with_vm_capped; None = unlimited.
     backtrack_budget: Option<u64>,
 
+    lr_inconclusive_until: Vec<usize>,
+
     /// Set when the budget tripped.
     budget_exceeded: bool,
 
@@ -816,6 +820,7 @@ impl<'a> BytecodeVM<'a> {
             recorded_captures: Vec::new(),
             backtracks: 0,
             backtrack_budget: None,
+            lr_inconclusive_until: Vec::new(),
             budget_exceeded: false,
             memo: MemoMap::with_capacity_and_hasher(
                 // Pre-size against the store cap: the raw table otherwise
@@ -1125,12 +1130,18 @@ impl<'a> BytecodeVM<'a> {
                 Instruction::LrRun { table_idx } => {
                     // Like DfaRun, a rule-graph run legitimately
                     // fails — the same backtrack handling.
-                    if matches!(self.exec_lr_run(*table_idx)?, ExecutionResult::Continue) {
-                        self.ip += 1;
-                    } else if !self.backtrack()? {
-                        return Err(ParseError::Failed {
-                            position: self.furthest_failure,
-                        });
+                    match self.exec_lr_run(*table_idx)? {
+                        ExecutionResult::Continue => self.ip += 1,
+                        ExecutionResult::Jump(offset) => {
+                            self.ip = (self.ip as isize + 1 + offset as isize) as usize;
+                        }
+                        _ => {
+                            if !self.backtrack()? {
+                                return Err(ParseError::Failed {
+                                    position: self.furthest_failure,
+                                });
+                            }
+                        }
                     }
                     continue;
                 }
@@ -2027,24 +2038,40 @@ impl<'a> BytecodeVM<'a> {
     /// them to the wire).
     #[inline(never)]
     fn exec_lr_run(&mut self, table_idx: u32) -> Result<ExecutionResult, ParseError> {
-        let table = self
-            .program
-            .get_lr_table(table_idx)
-            .ok_or_else(|| ParseError::Internal {
-                message: format!("Invalid LR-table index: {table_idx}"),
-            })?;
+        let table =
+            self.program
+                .rewindable_lr_table(table_idx)
+                .ok_or_else(|| ParseError::Internal {
+                    message: format!("Invalid LR-table index: {table_idx}"),
+                })?;
         let start = self.position;
         let input = self.input;
         let slice = &input[start..];
         if self.memo_session {
             self.note_read(input.len().saturating_add(1));
         }
-        match crate::portable::bytecode::lr_table::lr_run(table, slice) {
+        let table_idx = table_idx as usize;
+        if self
+            .lr_inconclusive_until
+            .get(table_idx)
+            .is_some_and(|&end| start < end)
+        {
+            return Ok(ExecutionResult::Jump(LR_SECOND_ATTEMPT));
+        }
+        let run = crate::portable::bytecode::lr_table::run_rewindable(table, slice);
+        match run.outcome {
             Ok((value, end)) => {
                 let node = self.lr_value_to_node(value, start)?;
                 self.value_stack.push(node);
                 self.position = start + end;
                 Ok(ExecutionResult::Continue)
+            }
+            Err(e) if run.took_rewindable_shift => {
+                if self.lr_inconclusive_until.len() <= table_idx {
+                    self.lr_inconclusive_until.resize(table_idx + 1, 0);
+                }
+                self.lr_inconclusive_until[table_idx] = start + e.pos;
+                Ok(ExecutionResult::Jump(LR_SECOND_ATTEMPT))
             }
             Err(e) => {
                 let saved = self.position;

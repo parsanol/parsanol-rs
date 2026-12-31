@@ -91,8 +91,10 @@ pub struct Compiler {
     /// The LR lowering memo (rs#574 Phase 2, option B): per rule
     /// body, the LR(1) table when the construction accepts the
     /// graph.
-    lr_table_memo:
-        std::collections::HashMap<usize, Option<crate::portable::bytecode::lr_table::LrTable>>,
+    lr_table_memo: std::collections::HashMap<
+        usize,
+        Option<crate::portable::bytecode::lr_table::RewindableLrTable>,
+    >,
 }
 
 // Tranche 9's plan mirror (the recursive per-arm CHOICE):
@@ -1937,7 +1939,12 @@ impl Compiler {
                     }
                     cur
                 };
-                let flat8 = element_plan(&self.grammar, unwrapped_body, 0).is_some();
+                let flat_plan = element_plan(&self.grammar, unwrapped_body, 0);
+                let flat8 = flat_plan.is_some();
+                let is_sequence_root = matches!(
+                    self.grammar.get_atom(unwrapped_body),
+                    Some(Atom::Sequence { .. })
+                );
                 let is_choice_root = matches!(
                     self.grammar.get_atom(unwrapped_body),
                     Some(Atom::Alternative { .. })
@@ -1958,11 +1965,16 @@ impl Compiler {
                 };
                 let loop_dfa = super::dfa_build::build_loop_dfa_envelopes(&self.grammar, atom_idx)
                     .filter(|loop_dfa| {
-                        elements9.as_ref().is_none_or(|trees9| {
-                            let planned_slots: usize =
-                                trees9.iter().map(|tree| tree.leaf_count() as usize).sum();
-                            planned_slots == loop_dfa.leaf_slot_count()
-                        })
+                        let planned_slots: usize = match (&elements9, &flat_plan) {
+                            (Some(trees9), _) => {
+                                trees9.iter().map(|tree| tree.leaf_count() as usize).sum()
+                            }
+                            (None, Some(plan)) if is_sequence_root => {
+                                super::vm::plan_tree_leaf_count(plan)
+                            }
+                            _ => return true,
+                        };
+                        planned_slots == loop_dfa.leaf_slot_count()
                     });
                 if std::env::var("PARG_ROUTE_DIAG").as_deref() == Ok("1") && loop_dfa.is_none() {
                     eprintln!("ROUTE-DIAG build REFUSED (the envelope builder)");
@@ -2439,9 +2451,18 @@ impl Compiler {
             return Ok(entry);
         }
         if let Some(table) = self.lr_table_for(atom_idx) {
-            let idx = self.program.add_lr_table(table);
+            let can_rewind = table.can_rewind();
+            let idx = self.program.add_rewindable_lr_table(table);
             let name_idx = self.program.add_string(name);
             self.program.add_instruction(Instruction::lr_run(idx));
+            if can_rewind {
+                let jump = self.program.instruction_count();
+                self.program.add_instruction(Instruction::jump(0));
+                self.compile_atom(atom_idx)?;
+                let end = self.program.instruction_count();
+                self.program
+                    .set_instruction(jump, Instruction::jump((end - jump - 1) as i32));
+            }
             self.program
                 .add_instruction(Instruction::build_hash(name_idx));
             return Ok(entry);
@@ -2461,7 +2482,7 @@ impl Compiler {
     fn lr_table_for(
         &mut self,
         atom_idx: usize,
-    ) -> Option<crate::portable::bytecode::lr_table::LrTable> {
+    ) -> Option<crate::portable::bytecode::lr_table::RewindableLrTable> {
         if let Some(cached) = self.lr_table_memo.get(&atom_idx) {
             return cached.clone();
         }
@@ -2473,11 +2494,9 @@ impl Compiler {
         // NOT in this construction: the gate probe FALSIFIED it — the
         // resolved tables misparse valid json (the histogram probe's
         // acceptance failure; see the P3(b) falsification receipt).
-        let table = crate::portable::bytecode::lr_table::build_lr_table_shift_preference(
-            &self.grammar,
-            atom_idx,
-        )
-        .ok();
+        let table =
+            crate::portable::bytecode::lr_table::build_rewindable_lr_table(&self.grammar, atom_idx)
+                .ok();
         self.lr_table_memo.insert(atom_idx, table.clone());
         table
     }
@@ -4041,7 +4060,10 @@ mod tests {
                 let class = match err.0.as_str() {
                     "atom" => format!("unsupported atoms: {kinds}"),
                     "class" => with_kinds("undecodable regex class".to_string()),
-                    "unroll" => with_kinds("bounded repetition past the unroll cap".to_string()),
+                    "bounded-loop" => with_kinds("bounded repetition".to_string()),
+                    "ordered-choice" => {
+                        with_kinds("a later choice arm extends an earlier arm".to_string())
+                    }
                     "depth" => with_kinds("nesting past the depth cap".to_string()),
                     "lowering-incomplete" => with_kinds("lowering-incomplete".to_string()),
                     "resolved conflict" => {

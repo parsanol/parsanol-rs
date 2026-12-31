@@ -69,6 +69,34 @@ pub struct LrTable {
     pub state_count: u32,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct RewindableLrTable {
+    pub(crate) table: LrTable,
+    rewindable_shifts: Vec<u64>,
+}
+
+impl From<LrTable> for RewindableLrTable {
+    fn from(table: LrTable) -> Self {
+        Self {
+            table,
+            rewindable_shifts: Vec::new(),
+        }
+    }
+}
+
+impl RewindableLrTable {
+    pub(crate) fn can_rewind(&self) -> bool {
+        !self.rewindable_shifts.is_empty()
+    }
+
+    #[inline]
+    fn is_rewindable_shift(&self, slot: usize) -> bool {
+        self.rewindable_shifts
+            .get(slot / 64)
+            .is_some_and(|bits| bits >> (slot % 64) & 1 == 1)
+    }
+}
+
 /// One production: the nonterminal it reduces to and its rhs symbol
 /// ids. Terminal symbols inlined; nonterminal symbols = `NonTerminal`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,10 +146,9 @@ pub enum ProductionKind {
     /// empty productions fold into ONE flat `:repetition` node (the
     /// classic's envelope), not a right-nested chain.
     Repetition,
-    /// The bounded-optional's TAKEN arm: the value = the body's own
-    /// shape (one child = that value; several = their `:sequence`
-    /// node) with the chain tail dropped — the classic's present
-    /// Maybe flattening.
+    /// The optional's TAKEN arm: the value = the body's own shape
+    /// (one child = that value; several = their `:sequence` node) —
+    /// the classic's present Maybe flattening.
     MaybeTaken,
 }
 
@@ -144,7 +171,7 @@ pub struct LrBuildError(pub String);
 /// build the canonical LR(1) table. Refuses anything the byte-level
 /// model can't express — the classic keeps the rule.
 pub fn build_lr_table(grammar: &Grammar, entry: usize) -> Result<LrTable, LrBuildError> {
-    lr_table_construction(grammar, entry, Strictness::Resolved)
+    lr_table_construction(grammar, entry, Strictness::Resolved).map(|built| built.table)
 }
 
 /// The STRICT variant: any applied conflict resolution (the
@@ -154,7 +181,7 @@ pub fn build_lr_table(grammar: &Grammar, entry: usize) -> Result<LrTable, LrBuil
 /// only takes naturally conflict-free graphs, and the differential
 /// gates every one it takes.
 pub fn build_lr_table_strict(grammar: &Grammar, entry: usize) -> Result<LrTable, LrBuildError> {
-    lr_table_construction(grammar, entry, Strictness::Strict)
+    lr_table_construction(grammar, entry, Strictness::Strict).map(|built| built.table)
 }
 
 /// The P3(a) seam gate: the shift-preference resolutions apply (the
@@ -166,6 +193,13 @@ pub fn build_lr_table_shift_preference(
     grammar: &Grammar,
     entry: usize,
 ) -> Result<LrTable, LrBuildError> {
+    build_rewindable_lr_table(grammar, entry).map(|built| built.table)
+}
+
+pub(crate) fn build_rewindable_lr_table(
+    grammar: &Grammar,
+    entry: usize,
+) -> Result<RewindableLrTable, LrBuildError> {
     lr_table_construction(grammar, entry, Strictness::ShiftPreferenceOnly)
 }
 
@@ -184,7 +218,7 @@ fn lr_table_construction(
     grammar: &Grammar,
     entry: usize,
     strict: Strictness,
-) -> Result<LrTable, LrBuildError> {
+) -> Result<RewindableLrTable, LrBuildError> {
     let mut lower = Lowering::default();
     let entry_nt = lower.lower_rule(grammar, entry, 0)?;
     // The completeness guard: every nonterminal must own at least one
@@ -212,9 +246,9 @@ fn lr_table_construction(
     let productions = lower.productions;
     let names = lower.names;
     let nt_count = lower.nonterminal_count as u32;
-    let mut table = lr1_construct(&productions, nt_count, entry_nt, strict)?;
-    table.names = names;
-    Ok(table)
+    let mut rewindable = lr1_construct(&productions, nt_count, entry_nt, strict)?;
+    rewindable.table.names = names;
+    Ok(rewindable)
 }
 
 /// The atom-tree lowering: every reachable rule becomes a nonterminal
@@ -483,14 +517,13 @@ impl Lowering {
                 max,
                 tag,
             }) => {
-                // Repetitions lower to a right-recursive auxiliary:
-                // X → body X | εtail. min copies unroll; max=None
-                // recurses; tag Maybe = the optional form.
                 if tag != &RepetitionTag::Repetition && tag != &RepetitionTag::Maybe {
                     return Err(self.refuse(idx, "tag"));
                 }
-                if max.is_some_and(|m| m.saturating_sub(*min) > 8) {
-                    return Err(self.refuse(idx, "unroll"));
+                let is_optional =
+                    *min == 0 && *max == Some(1) && matches!(tag, RepetitionTag::Maybe);
+                if max.is_some() && !is_optional {
+                    return Err(self.refuse(idx, "bounded-loop"));
                 }
                 let merges_into_one_span =
                     max.is_none() && *min <= 1 && matches!(tag, RepetitionTag::Repetition);
@@ -579,69 +612,49 @@ impl Lowering {
                     }
                 }
                 let body = self.lower_fragment(grammar, *atom, depth + 1)?;
-                let mut prods = Vec::new();
-                match (max, tag) {
-                    (None, _) => {
-                        // The min copies live INSIDE the entry
-                        // production (the SEQUENCE semantics — the
-                        // parallel-alternative form matched ONE
-                        // iteration and stopped, the corpus parity
-                        // caught it); the aux carries the unbounded
-                        // tail. The Repetition fold flattens the
-                        // mandatory spans with the tail's envelope.
-                        let aux = self.new_nt();
-                        self.rule_nt.insert(idx, aux);
-                        let mut rhs = body.clone();
-                        rhs.push(Symbol::NonTerminal(aux));
-                        self.productions.push(LrProduction {
-                            lhs: aux,
-                            rhs,
-                            kind: ProductionKind::Repetition,
-                        });
-                        self.productions.push(LrProduction {
-                            lhs: aux,
-                            rhs: Vec::new(),
-                            kind: ProductionKind::Repetition,
-                        });
-                        let mut entry = Vec::new();
-                        for _ in 0..*min {
-                            entry.extend(body.clone());
-                        }
-                        entry.push(Symbol::NonTerminal(aux));
-                        prods.push((entry, ProductionKind::Repetition));
-                    }
-                    (Some(m), _) => {
-                        // The optional span lowers to a right-recursive
-                        // bounded chain: opt_k -> body-syms opt_{k-1}
-                        // (MaybeTaken) | opt_{k-1} (Pass); opt_0 -> ε.
-                        // The values flatten like the classic's Maybe
-                        // (present = the body's shape, absent = nil).
-                        let mut prev = self.new_nt();
-                        self.productions.push(LrProduction {
-                            lhs: prev,
-                            rhs: Vec::new(),
-                            kind: ProductionKind::Empty,
-                        });
-                        for _ in *min..*m {
-                            let aux = self.new_nt();
-                            let mut with = body.clone();
-                            with.push(Symbol::NonTerminal(prev));
-                            self.productions.push(LrProduction {
-                                lhs: aux,
-                                rhs: with,
-                                kind: ProductionKind::MaybeTaken,
-                            });
-                            self.productions.push(LrProduction {
-                                lhs: aux,
-                                rhs: vec![Symbol::NonTerminal(prev)],
-                                kind: ProductionKind::Pass,
-                            });
-                            prev = aux;
-                        }
-                        prods.push((vec![Symbol::NonTerminal(prev)], ProductionKind::Pass));
-                    }
+                if is_optional {
+                    let optional = self.new_nt();
+                    self.productions.push(LrProduction {
+                        lhs: optional,
+                        rhs: body,
+                        kind: ProductionKind::MaybeTaken,
+                    });
+                    self.productions.push(LrProduction {
+                        lhs: optional,
+                        rhs: Vec::new(),
+                        kind: ProductionKind::Empty,
+                    });
+                    return Ok(vec![(
+                        vec![Symbol::NonTerminal(optional)],
+                        ProductionKind::Pass,
+                    )]);
                 }
-                Ok(prods)
+                // The min copies live INSIDE the entry
+                // production (the SEQUENCE semantics — the
+                // parallel-alternative form matched ONE
+                // iteration and stopped, the corpus parity
+                // caught it); the aux carries the unbounded
+                // tail. The Repetition fold flattens the
+                // mandatory spans with the tail's envelope.
+                let aux = self.new_nt();
+                let mut rhs = body.clone();
+                rhs.push(Symbol::NonTerminal(aux));
+                self.productions.push(LrProduction {
+                    lhs: aux,
+                    rhs,
+                    kind: ProductionKind::Repetition,
+                });
+                self.productions.push(LrProduction {
+                    lhs: aux,
+                    rhs: Vec::new(),
+                    kind: ProductionKind::Repetition,
+                });
+                let mut entry = Vec::new();
+                for _ in 0..*min {
+                    entry.extend(body.clone());
+                }
+                entry.push(Symbol::NonTerminal(aux));
+                Ok(vec![(entry, ProductionKind::Repetition)])
             }
             _ => self.lower_terminal_prods(grammar, idx),
         }
@@ -753,7 +766,7 @@ fn lr1_construct(
     nonterminal_count: u32,
     entry_nt: u32,
     strict: Strictness,
-) -> Result<LrTable, LrBuildError> {
+) -> Result<RewindableLrTable, LrBuildError> {
     // The augmented start production: S' → entry, EOF-lookahead.
     let mut prods = productions.to_vec();
     let accept_prod = prods.len();
@@ -846,6 +859,7 @@ fn lr1_construct(
     let mut action_index: Vec<u32> = Vec::new();
     let mut actions: Vec<LrAction> = Vec::new();
     let mut goto: Vec<u32> = Vec::new();
+    let mut rewindable_slots: Vec<usize> = Vec::new();
 
     let closure = |items: &[Item],
                    prods: &[LrProduction],
@@ -1100,6 +1114,9 @@ fn lr1_construct(
                 }
             }
         }
+        if strict != Strictness::Resolved && breaks_ordered_choice(&prods, accept_prod, &set) {
+            return Err(LrBuildError("ordered-choice".into()));
+        }
         // The reductions: the completed items (the dot at the end).
         for item in &set {
             let p = &prods[item.p as usize];
@@ -1128,6 +1145,10 @@ fn lr1_construct(
                                 "resolved conflict at state {} byte {b}",
                                 worklist - 1
                             )));
+                        }
+                        if !shift_completes_an_earlier_production(&prods, &set, item.p as usize, b)
+                        {
+                            rewindable_slots.push(col);
                         }
                         continue;
                     } else if actions[*slot as usize] != act {
@@ -1163,17 +1184,129 @@ fn lr1_construct(
         }
     }
 
-    Ok(LrTable {
-        action_index,
-        actions,
-        goto,
-        nonterminal_count,
-        productions: prods,
-        names: Vec::new(),
-        symbols,
-        start: 0,
-        state_count: states.len() as u32,
+    Ok(RewindableLrTable {
+        table: LrTable {
+            action_index,
+            actions,
+            goto,
+            nonterminal_count,
+            productions: prods,
+            names: Vec::new(),
+            symbols,
+            start: 0,
+            state_count: states.len() as u32,
+        },
+        rewindable_shifts: slot_bits(&rewindable_slots, states.len() * 256),
     })
+}
+
+fn slot_bits(slots: &[usize], slot_count: usize) -> Vec<u64> {
+    if slots.is_empty() {
+        return Vec::new();
+    }
+    let mut bits = vec![0u64; slot_count.div_ceil(64)];
+    for slot in slots {
+        bits[slot / 64] |= 1 << (slot % 64);
+    }
+    bits
+}
+
+fn completed_productions(prods: &[LrProduction], state: &[Item]) -> Vec<usize> {
+    let mut completed: Vec<usize> = state
+        .iter()
+        .filter(|item| item.dot >= prods[item.p as usize].rhs.len())
+        .map(|item| item.p as usize)
+        .collect();
+    completed.sort_unstable();
+    completed.dedup();
+    completed
+}
+
+fn is_tried_before(
+    prods: &[LrProduction],
+    production: usize,
+    dot: usize,
+    committed: usize,
+) -> bool {
+    let started_at_the_same_position = dot == prods[committed].rhs.len();
+    started_at_the_same_position
+        && production < committed
+        && prods[production].lhs == prods[committed].lhs
+}
+
+fn breaks_ordered_choice(prods: &[LrProduction], accept_prod: usize, state: &[Item]) -> bool {
+    let committed = match completed_productions(prods, state)[..] {
+        [] => return false,
+        [only] => only,
+        _ => return true,
+    };
+    let is_kernel = |item: &&Item| item.dot > 0 || item.p as usize == accept_prod;
+    let mut expanded = std::collections::HashSet::new();
+    let mut next_symbols: Vec<&Symbol> = state
+        .iter()
+        .filter(is_kernel)
+        .filter(|item| !is_tried_before(prods, item.p as usize, item.dot, committed))
+        .filter_map(|item| prods[item.p as usize].rhs.get(item.dot))
+        .collect();
+    while let Some(symbol) = next_symbols.pop() {
+        let Symbol::NonTerminal(nonterminal) = symbol else {
+            return true;
+        };
+        if expanded.insert(*nonterminal) {
+            next_symbols.extend(
+                prods
+                    .iter()
+                    .enumerate()
+                    .filter(|(production, candidate)| {
+                        candidate.lhs == *nonterminal
+                            && !is_tried_before(prods, *production, 0, committed)
+                    })
+                    .filter_map(|(_, candidate)| candidate.rhs.first()),
+            );
+        }
+    }
+    false
+}
+
+fn can_match_nothing(prods: &[LrProduction], symbol: &Symbol) -> bool {
+    let Symbol::NonTerminal(nonterminal) = symbol else {
+        return false;
+    };
+    prods
+        .iter()
+        .any(|production| production.lhs == *nonterminal && production.rhs.is_empty())
+}
+
+fn cannot_fail_after(prods: &[LrProduction], symbols: &[Symbol], byte: usize) -> bool {
+    let [first, following @ ..] = symbols else {
+        return false;
+    };
+    let accepts_the_byte = match first {
+        Symbol::Byte(accepted) => *accepted as usize == byte,
+        Symbol::Class(members) => members[byte],
+        Symbol::Ranges(_) | Symbol::NonTerminal(_) => false,
+    };
+    accepts_the_byte
+        && following
+            .iter()
+            .all(|symbol| can_match_nothing(prods, symbol))
+}
+
+fn shift_completes_an_earlier_production(
+    prods: &[LrProduction],
+    state: &[Item],
+    committed: usize,
+    byte: usize,
+) -> bool {
+    state
+        .iter()
+        .filter(|item| is_tried_before(prods, item.p as usize, item.dot, committed))
+        .any(|item| match &prods[item.p as usize].rhs[item.dot..] {
+            [Symbol::NonTerminal(nonterminal)] => prods.iter().any(|production| {
+                production.lhs == *nonterminal && cannot_fail_after(prods, &production.rhs, byte)
+            }),
+            remaining => cannot_fail_after(prods, remaining, byte),
+        })
 }
 
 /// The value an LR reduce produces (slice 2's structural model — the
@@ -1257,6 +1390,32 @@ pub struct LrRunError {
 /// the accept/reduce-at-EOF actions, and byte 0 never appears in
 /// valid UTF-8 input.
 pub fn lr_run(table: &LrTable, input: &[u8]) -> Result<(LrValue, usize), LrRunError> {
+    run_table(table, |_| {}, input)
+}
+
+pub(crate) struct RewindableRun {
+    pub(crate) outcome: Result<(LrValue, usize), LrRunError>,
+    pub(crate) took_rewindable_shift: bool,
+}
+
+pub(crate) fn run_rewindable(rewindable: &RewindableLrTable, input: &[u8]) -> RewindableRun {
+    let mut took_rewindable_shift = false;
+    let outcome = run_table(
+        &rewindable.table,
+        |slot| took_rewindable_shift |= rewindable.is_rewindable_shift(slot),
+        input,
+    );
+    RewindableRun {
+        outcome,
+        took_rewindable_shift,
+    }
+}
+
+fn run_table(
+    table: &LrTable,
+    mut on_shift: impl FnMut(usize),
+    input: &[u8],
+) -> Result<(LrValue, usize), LrRunError> {
     // The parse stack: one state + one value + one span-start per
     // stack symbol.
     let mut states = vec![table.start];
@@ -1271,7 +1430,8 @@ pub fn lr_run(table: &LrTable, input: &[u8]) -> Result<(LrValue, usize), LrRunEr
             // valid UTF-8 never contains it, so this is EOF).
             _ => (0usize, true),
         };
-        let slot = table.action_index[state as usize * 256 + byte];
+        let column = state as usize * 256 + byte;
+        let slot = table.action_index[column];
         if slot == u32::MAX {
             return Err(LrRunError {
                 pos,
@@ -1294,6 +1454,7 @@ pub fn lr_run(table: &LrTable, input: &[u8]) -> Result<(LrValue, usize), LrRunEr
                         msg: format!("unexpected end of input at byte {pos}"),
                     });
                 }
+                on_shift(column);
                 let len = match table.symbols.get(*symbol as usize) {
                     Some(Symbol::Ranges(ranges)) => {
                         let b = input[pos];
@@ -1356,22 +1517,11 @@ pub fn lr_run(table: &LrTable, input: &[u8]) -> Result<(LrValue, usize), LrRunEr
                     }
                     ProductionKind::Sequence => LrValue::Seq(popped),
                     ProductionKind::Repetition => {
-                        // The envelope fold: every popped value
-                        // prepends to the trailing envelope's list
-                        // (the mandatory copies + the aux's
-                        // accumulated tail); the empty production
-                        // starts it.
-                        let mut it = popped.into_iter();
-                        let mut items = Vec::new();
-                        let mut tail = None;
-                        for head in it.by_ref() {
-                            if let LrValue::Rep(rest) = head {
-                                tail = Some(rest);
-                                break;
-                            }
-                            items.push(head);
-                        }
-                        if let Some(rest) = tail {
+                        let mut items = popped;
+                        if let Some(tail) = items.pop() {
+                            let LrValue::Rep(rest) = tail else {
+                                unreachable!("a repetition ends with its own envelope");
+                            };
                             items.extend(rest);
                         }
                         LrValue::Rep(items)
@@ -1382,17 +1532,11 @@ pub fn lr_run(table: &LrTable, input: &[u8]) -> Result<(LrValue, usize), LrRunEr
                         .expect("Pass productions carry one symbol"),
                     ProductionKind::Span => LrValue::Span { start, end: pos },
                     ProductionKind::Empty => LrValue::Nil,
-                    ProductionKind::MaybeTaken => {
-                        // The body's own shape; the chain tail (the
-                        // last popped value) drops.
-                        let mut popped = popped;
-                        popped.pop();
-                        match popped.len() {
-                            0 => LrValue::Nil,
-                            1 => popped.into_iter().next().expect("one"),
-                            _ => LrValue::Seq(popped),
-                        }
-                    }
+                    ProductionKind::MaybeTaken => match popped.len() {
+                        0 => LrValue::Nil,
+                        1 => popped.into_iter().next().expect("one"),
+                        _ => LrValue::Seq(popped),
+                    },
                 };
                 // The GOTO from the state now on top.
                 let top = *states.last().expect("the LR stack never empties");
@@ -1928,5 +2072,93 @@ mod tests {
         });
         assert_eq!(nested, 4);
         assert!(!reaches_named_capture(&grammar, nested));
+    }
+
+    fn captured_body(captured: parser_dsl::ErasedParslet) -> (Grammar, usize) {
+        let grammar = GrammarBuilder::new()
+            .rule("root", captured.label("captured"))
+            .build();
+        let body = grammar
+            .atoms
+            .iter()
+            .find_map(|atom| match atom {
+                Atom::Named { atom, .. } => Some(*atom),
+                _ => None,
+            })
+            .expect("the captured body");
+        (grammar, body)
+    }
+
+    fn after_x(element: parser_dsl::ErasedParslet) -> parser_dsl::ErasedParslet {
+        dynamic(seq(vec![dynamic(parser_dsl::str("x")), element]))
+    }
+
+    fn arms(literals: &[&'static str]) -> parser_dsl::ErasedParslet {
+        dynamic(choice(
+            literals
+                .iter()
+                .map(|literal| dynamic(parser_dsl::str(literal))),
+        ))
+    }
+
+    #[test]
+    fn a_bounded_loop_refuses() {
+        for (min, max) in [(0, 1), (0, 2), (1, 1), (1, 2), (4, 4)] {
+            let (grammar, body) =
+                captured_body(after_x(dynamic(re("[0-9]").repeat(min, Some(max)))));
+            assert_eq!(
+                build_lr_table_shift_preference(&grammar, body).unwrap_err(),
+                LrBuildError("bounded-loop".into()),
+                "{min}..{max}"
+            );
+        }
+        let (grammar, body) = captured_body(after_x(dynamic(re("[0-9]").optional())));
+        build_lr_table_shift_preference(&grammar, body).expect("an optional lowers");
+    }
+
+    #[test]
+    fn a_choice_refuses_when_a_later_arm_extends_an_earlier_arm() {
+        for literals in [["a", "ab"], ["ab", "abc"], ["", "a"]] {
+            let (grammar, body) = captured_body(arms(&literals));
+            assert_eq!(
+                build_lr_table_shift_preference(&grammar, body).unwrap_err(),
+                LrBuildError("ordered-choice".into()),
+                "{literals:?}"
+            );
+        }
+        for literals in [["ab", "a"], ["abc", "ab"], ["ab", "ac"]] {
+            let (grammar, body) = captured_body(arms(&literals));
+            build_lr_table_shift_preference(&grammar, body)
+                .unwrap_or_else(|refusal| panic!("{literals:?}: {refusal:?}"));
+        }
+    }
+
+    #[test]
+    fn only_an_iteration_that_can_still_fail_needs_a_second_attempt() {
+        let digits = || dynamic(re("[0-9]").repeat(1, None));
+        let fraction = || dynamic(seq(vec![dynamic(parser_dsl::str(".")), digits()]));
+        for (captured, can_rewind) in [
+            (digits(), false),
+            (after_x(dynamic(re("[0-9]").optional())), false),
+            (
+                after_x(dynamic(re("[\u{e9}-\u{ea}]").repeat(1, None))),
+                true,
+            ),
+            (after_x(dynamic(fraction().optional())), true),
+            (after_x(dynamic(fraction().repeat(1, None))), true),
+        ] {
+            let (grammar, body) = captured_body(captured);
+            let table = build_rewindable_lr_table(&grammar, body).expect("the body lowers");
+            assert_eq!(table.can_rewind(), can_rewind);
+        }
+
+        let (grammar, body) = captured_body(after_x(dynamic(fraction().optional())));
+        let table = build_rewindable_lr_table(&grammar, body).expect("the body lowers");
+        let failed_in_the_optional = run_rewindable(&table, b"x.a");
+        assert!(failed_in_the_optional.outcome.is_err());
+        assert!(failed_in_the_optional.took_rewindable_shift);
+        let failed_before_the_optional = run_rewindable(&table, b"y");
+        assert!(failed_before_the_optional.outcome.is_err());
+        assert!(!failed_before_the_optional.took_rewindable_shift);
     }
 }

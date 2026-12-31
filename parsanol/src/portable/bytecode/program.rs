@@ -165,7 +165,7 @@ pub struct Program {
     /// LR(1) tables for prover-accepted rule graphs (rs#574 Phase 2,
     /// option B). Not serialized: the program compiles from the
     /// grammar at load.
-    lr_tables: Vec<crate::portable::bytecode::lr_table::LrTable>,
+    lr_tables: Vec<crate::portable::bytecode::lr_table::RewindableLrTable>,
 
     /// Byte-dispatch tables for alternatives (256 relative offsets each)
     dispatch_tables: Vec<[i32; 256]>,
@@ -742,6 +742,13 @@ impl Program {
 
     /// Add an LR(1) table (the rule-graph lane)
     pub fn add_lr_table(&mut self, table: crate::portable::bytecode::lr_table::LrTable) -> u32 {
+        self.add_rewindable_lr_table(table.into())
+    }
+
+    pub(crate) fn add_rewindable_lr_table(
+        &mut self,
+        table: crate::portable::bytecode::lr_table::RewindableLrTable,
+    ) -> u32 {
         let idx = self.lr_tables.len() as u32;
         self.lr_tables.push(table);
         idx
@@ -750,6 +757,14 @@ impl Program {
     /// Get an LR(1) table
     #[inline]
     pub fn get_lr_table(&self, idx: u32) -> Option<&crate::portable::bytecode::lr_table::LrTable> {
+        self.rewindable_lr_table(idx).map(|built| &built.table)
+    }
+
+    #[inline]
+    pub(crate) fn rewindable_lr_table(
+        &self,
+        idx: u32,
+    ) -> Option<&crate::portable::bytecode::lr_table::RewindableLrTable> {
         self.lr_tables.get(idx as usize)
     }
 
