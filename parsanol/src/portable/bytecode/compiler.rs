@@ -2430,7 +2430,11 @@ impl Compiler {
         // ScanUntil lowering is the MEASURED winner (the
         // dispatch-shape gate pins ONE ScanUntil) — the LR lane
         // never takes a rule the neg-scan owns. The idiom = the
-        // rule body `quote *(!delim term) quote`.
+        // rule body `quote *(!delim term) quote`. The same holds
+        // for the ScanClass bulk run: the LR lowering refuses an
+        // unlimited repetition over a non-ASCII class-choice, so a
+        // rule containing one falls through to the classic lowering
+        // (which emits the ONE ScanClass the gate pins).
         if self.rule_body_is_quoted_string_idiom(atom_idx) {
             let name_idx = self.program.add_string(name);
             self.compile_atom(atom_idx)?;
@@ -3944,6 +3948,7 @@ mod tests {
         enum Lane {
             String,
             NegScan,
+            ScanClass,
             Lr,
             ResolvedOnly,
             Classic,
@@ -3972,7 +3977,10 @@ mod tests {
                 };
                 sites += 1;
                 // compile_named's lane precedence: the string kernel,
-                // then the neg-scan idiom, then the LR table.
+                // then the neg-scan idiom, then the LR table; a rule
+                // the lowering refuses for its ScanClass shape (a
+                // non-ASCII class-choice loop) falls to the classic
+                // bulk run.
                 let string_shaped = crate::portable::string_shape::detect(grammar, *body).is_some();
                 let neg_scan = !string_shaped && compiler.rule_body_is_quoted_string_idiom(*body);
                 let (lane, level) = if string_shaped {
@@ -3985,6 +3993,11 @@ mod tests {
                     (Lane::Lr, Some(Level::Shift))
                 } else if lr_table::build_lr_table(grammar, *body).is_ok() {
                     (Lane::ResolvedOnly, Some(Level::Resolved))
+                } else if lr_table::build_lr_table_shift_preference(grammar, *body)
+                    .err()
+                    .is_some_and(|e| e.0 == "scan-class")
+                {
+                    (Lane::ScanClass, None)
                 } else {
                     (Lane::Classic, Some(Level::Refused))
                 };
@@ -4002,6 +4015,7 @@ mod tests {
                     .entry(match lane {
                         Lane::String => "string-shape lane (the kernel owns it)",
                         Lane::NegScan => "neg-scan lane (the ScanUntil owns it)",
+                        Lane::ScanClass => "class-run lane (the ScanClass owns it)",
                         Lane::Lr => "LR lane (LrRun)",
                         Lane::ResolvedOnly => "resolved-only (P3(b)/P3(c): documented-refused)",
                         Lane::Classic => "classic (refused)",
@@ -4090,9 +4104,11 @@ mod tests {
         }
         assert!(sites > 0, "the census saw no rule sites");
         // The pin: the in-repo sites the DEFAULT construction lowers
-        // (rose 53 -> 56 with HIR fixed-sequence regex + empty-Str lowering).
+        // (rose 53 -> 56 with HIR fixed-sequence regex + empty-Str
+        // lowering; 57 -> 63 with the rs#1211 loop-tail rewind
+        // restoring the structured loop bodies and Ranges classes).
         assert!(
-            in_repo_lowered >= 56,
+            in_repo_lowered >= 63,
             "the LR lane regressed in-repo: {in_repo_lowered}"
         );
     }
@@ -4175,6 +4191,61 @@ mod tests {
 
         // Should have loop structure
         assert!(program.instruction_count() >= 2);
+    }
+
+    /// The bulk ScanClass run keeps priority over the LR lane for its
+    /// exact shape: a rule-reference Named around an unlimited
+    /// repetition over a non-ASCII class-choice keeps the
+    /// one-instruction ScanClass lowering — not an LrRun table walk
+    /// (the dispatch-shape gate pins it).
+    #[test]
+    fn scan_class_run_keeps_priority_over_the_lr_lane() {
+        let mut grammar = Grammar::new();
+        let a = grammar.add_atom(Atom::Re {
+            pattern: "[\\x20-\\x21]".to_string(),
+        });
+        let b = grammar.add_atom(Atom::Re {
+            pattern: "[\\x23-\\x5B]".to_string(),
+        });
+        let c = grammar.add_atom(Atom::Re {
+            pattern: "[\\x5D-\\u{10FFFF}]".to_string(),
+        });
+        let choice = grammar.add_atom(Atom::Alternative {
+            atoms: vec![a, b, c],
+        });
+        let rep = grammar.add_atom(Atom::Repetition {
+            atom: choice,
+            min: 0,
+            max: None,
+            tag: RepetitionTag::Repetition,
+        });
+        let entity = grammar.add_atom(Atom::Entity { atom: rep });
+        let named = grammar.add_atom(Atom::Named {
+            name: "content".to_string(),
+            atom: entity,
+        });
+        grammar.root = named;
+
+        let program = Compiler::new(grammar).compile().unwrap();
+        let mut scan_class = 0;
+        let mut lr_runs = 0;
+        let mut choices = 0;
+        let mut i = 0;
+        while let Some(instr) = program.get_instruction(i) {
+            match instr {
+                Instruction::ScanClass { .. } => scan_class += 1,
+                Instruction::LrRun { .. } => lr_runs += 1,
+                Instruction::Choice { .. } => choices += 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        assert_eq!(
+            scan_class, 1,
+            "the non-ASCII class-choice loop must keep ONE ScanClass"
+        );
+        assert_eq!(lr_runs, 0, "the LR lane must not take the ScanClass shape");
+        assert_eq!(choices, 0, "no per-character choice machinery may remain");
     }
 
     #[test]
