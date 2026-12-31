@@ -1094,6 +1094,44 @@ not an engine certificate.
   and 8.3 → 63.1 at 128k.
 - Receipt: [the multi-session concurrency receipt](../benchmarks/sota/results/2026-12-31-mask-concurrency.md).
 
+## Constrained decoding — runtime grammar evolution (rs#1231, 2027-01-01)
+
+Agentic tool calling changes the tool schema mid-generation. The engine
+gains a live session update: `SessionOracle::update` / `update_wire` /
+`update_wire_into` and the C ABI `parsanol_mask_update` re-target a live
+`SessionOracle` to a new artifact entry over its committed prefix — the
+session's retained packed vocabulary rebuilds the quotient trie for the
+new grammar, the committed prefix is re-validated (a prefix the new
+grammar rejects fails loudly with the byte position and the session stays
+on its old grammar), and the session is primed exactly as a fresh
+`mask_open(new)` stepped at that prefix: the next mask is byte-identical,
+every word, to fresh open + prefix replay.
+
+Scenario (`benchmarks/sota/schema_update_bench.py`, 16 committed
+tool-schema versions `tool_v00` .. `tool_v15` — version k adds a tool and
+an args field): K = 15 updates, committed prefix growing along a tool call
+(`trajectory`) or pinned at the tool-value opener (`tool`, the mask gains
+the added tool's literal token on every update); calling-thread CPU, 5
+legs (75 samples per cell); host load 272–348:
+
+| vocab | parsanol candidate update p50 / p95 | published 1.8.41.0 reopen p50 / p95 | GramDelta (own) p50 | llguidance p50 | xgrammar p50 |
+|---|---:|---:|---:|---:|---:|
+| 32k | **4.23 / 7.20 ms** | 50.60 / 54.19 ms | 3.1–3.9 ms | 42–53 ms | 360–560 ms |
+| 128k | **21.46–23.43 / 28.91–29.43 ms** | 203.20 / 220.74 ms | 3.1–3.9 ms | 42–53 ms | 360–560 ms |
+
+The comparison columns are GramDelta's published first-seen grammar-update
+p50 baselines (arXiv:2611.32807). At 32k the update is 10–12.5× faster
+than llguidance and 85–132× faster than xgrammar, ~1.1–1.4× behind
+GramDelta's own number; at 128k ~2× faster than llguidance and 15–26×
+faster than xgrammar, ~5–7.5× behind GramDelta. Profile
+(`schema_update_probe`): the update is the quotient-trie rebuild over the
+retained vocabulary — 4.1 ms (32k) / 17.9–21.3 ms (128k) of which the
+artifact JSON decode is 0.13 ms and the committed-prefix replay 10–11 µs;
+the remaining gap to GramDelta is the rebuild. Candidate numbers are the
+engine branch's release cdylib over the ctypes binding; the published-wheel
+confirmation follows the release train. Receipt:
+[the runtime-grammar-updates receipt](../benchmarks/sota/results/2027-01-01-runtime-grammar-updates.md).
+
 ## Shaped-tree wire — the binary wire (rs#1172, 2026-12-30)
 
 The shaped-tree parse door now also returns a binary `PSW1` wire
