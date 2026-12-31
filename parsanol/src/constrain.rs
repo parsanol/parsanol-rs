@@ -635,12 +635,32 @@ impl CharEquiv {
         };
         self.key_props(key)
     }
+
+    /// Whether a key code names exactly ONE character (rs#1229): a
+    /// one-byte ASCII class, or an exact non-ASCII character. A
+    /// multi-character class collapses characters the grammar cannot tell
+    /// apart, so no byte inside it is forced; forced-token detection stops
+    /// at such an edge.
+    #[inline]
+    fn is_single_code(&self, code: u32) -> bool {
+        if code < 0x0010_0000 {
+            let mask = self.class_ascii_mask[code as usize];
+            mask[0].count_ones() + mask[1].count_ones() == 1
+        } else {
+            code >= 0x0040_0000
+        }
+    }
 }
 
 struct TrieNode {
     rep: char,
     edge_ascii: [u64; 2],
     edge_non_ascii: bool,
+    /// Whether the edge from the parent to this node is a SINGLE
+    /// character (not a collapsed multi-character class): the forced
+    /// token detection (rs#1229) can only attribute exact bytes to a
+    /// singleton edge. Computed at build from the quotient key.
+    single: bool,
     exact_start: u32,
     exact_end: u32,
     sub_start: u32,
@@ -691,19 +711,49 @@ impl TrieNode {
 /// the caller's buffer costs no more than tracking would.
 const MASK_TRACK_MAX_NZ: usize = 512;
 
+/// One node of the allowed set as the mask walk marked it (rs#1229):
+/// `exact` marks the tokens ending exactly at the node (the node's exact
+/// range), otherwise the node's whole subtree. Forced-token detection
+/// reads these marks to compute the allowed set's longest common prefix
+/// (the forced byte prefix) without touching the mask words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MaskMark {
+    node: u32,
+    exact: bool,
+}
+
+/// The per-step mask outcome forced-token detection reads (rs#1229):
+/// whether the prefix parse accepted the whole prefix (an accepting state
+/// can stop, so nothing is forced), aborted, and whether the session
+/// could step at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MaskStepOutcome {
+    prefix_ok: bool,
+    prefix_aborted: bool,
+    state_ok: bool,
+}
+
 /// The mask words of one step, plus the optional record of the words that
 /// turned from zero to nonzero (rs#1207). The sparse record lets a
 /// tracked step compare its mask with the previous step's by touching
 /// only the masks' nonzero words instead of the vocabulary-wide wire.
+/// The optional mark log (rs#1229) records the trie marks that produced
+/// the bits for forced-token detection; plain steps leave it `None` and
+/// pay nothing.
 struct MaskWords<'a> {
     words: &'a mut [u32],
     nz: Option<&'a mut Vec<u32>>,
+    marks: Option<&'a mut Vec<MaskMark>>,
 }
 
 impl<'a> MaskWords<'a> {
     #[inline]
     fn untracked(words: &'a mut [u32]) -> Self {
-        Self { words, nz: None }
+        Self {
+            words,
+            nz: None,
+            marks: None,
+        }
     }
 
     /// Set `bits` in word `index` (`bits` nonzero), recording the word
@@ -750,6 +800,10 @@ impl<'a> MaskWords<'a> {
 
 struct QuotientTrie {
     nodes: Vec<TrieNode>,
+    /// Parent node of each node (`u32::MAX` for the root): the forced
+    /// token detection (rs#1229) walks the ancestor chain of the marked
+    /// trie nodes to find the allowed set's longest common prefix.
+    parents: Vec<u32>,
     children: Vec<u32>,
     token_ids: Vec<u64>,
     vocab_size: usize,
@@ -794,6 +848,7 @@ impl QuotientTrie {
             rep: '\0',
             edge_ascii: [0, 0],
             edge_non_ascii: false,
+            single: false,
             exact_start: 0,
             exact_end: 0,
             sub_start: 0,
@@ -856,11 +911,13 @@ impl QuotientTrie {
                     Some(child) => child as usize,
                     None => {
                         let (rep, edge_ascii, edge_non_ascii) = equiv.props_of_code(code);
+                        let single = equiv.is_single_code(code);
                         let child = nodes.len();
                         nodes.push(TrieNode {
                             rep,
                             edge_ascii,
                             edge_non_ascii,
+                            single,
                             exact_start: 0,
                             exact_end: 0,
                             sub_start: 0,
@@ -994,6 +1051,7 @@ impl QuotientTrie {
 
         Self {
             nodes,
+            parents,
             children,
             token_ids,
             vocab_size,
@@ -1001,10 +1059,31 @@ impl QuotientTrie {
         }
     }
 
+    /// The lowest token id ending exactly at a node (the deterministic
+    /// pick among duplicate-text tokens for forced-token reporting).
+    fn min_exact_id(&self, node_idx: usize) -> u64 {
+        let node = &self.nodes[node_idx];
+        self.token_ids[node.exact_start as usize..node.exact_end as usize]
+            .iter()
+            .copied()
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
     #[inline]
     fn mark_exact(&self, node_idx: usize, words: &mut MaskWords<'_>) {
         let node = &self.nodes[node_idx];
-        for &id in &self.token_ids[node.exact_start as usize..node.exact_end as usize] {
+        let (start, end) = (node.exact_start as usize, node.exact_end as usize);
+        if start == end {
+            return;
+        }
+        if let Some(marks) = words.marks.as_deref_mut() {
+            marks.push(MaskMark {
+                node: node_idx as u32,
+                exact: true,
+            });
+        }
+        for &id in &self.token_ids[start..end] {
             let i = id as usize;
             words.or_word(i / 32, 1u32 << (i % 32));
         }
@@ -1021,6 +1100,12 @@ impl QuotientTrie {
     /// its own words, not a scan of the vocabulary-wide word vector.
     #[inline]
     fn mark_subtree(&mut self, node_idx: usize, words: &mut MaskWords<'_>) {
+        if let Some(marks) = words.marks.as_deref_mut() {
+            marks.push(MaskMark {
+                node: node_idx as u32,
+                exact: false,
+            });
+        }
         if let Some(pre) = self.nodes[node_idx].precomp_mask.as_ref() {
             Self::or_precomp(pre, words);
             return;
@@ -1750,6 +1835,28 @@ impl<'a> Iterator for VocabIter<'a> {
     }
 }
 
+/// One forced run reported by [`SessionOracle::mask_advance_forced_into`]
+/// (rs#1229): the tokens the grammar forces at the session's current state
+/// — appendable without a model step — the forced char/byte prefix those
+/// tokens cover, and how many tokens were appended before the next
+/// branching state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForcedRun {
+    /// The forced token ids, in append order. Each token is allowed by the
+    /// mask at the state where it was appended; the session's prefix
+    /// advanced by the tokens' texts.
+    pub tokens: Vec<u64>,
+    /// The forced char/byte prefix the tokens cover: the concatenation of
+    /// their texts, identical to the bytes the session prefix grew by.
+    pub text: String,
+    /// How many forced tokens were appended (`tokens.len()`): the number
+    /// of model steps the decoder can skip before the next branching state.
+    pub count: usize,
+    /// Whether the run stopped at the `max_forced` cap rather than at a
+    /// branching state: the state after the run may still be forced.
+    pub truncated: bool,
+}
+
 /// Stateful constrained-decoding mask oracle (rs#743): decodes the artifact
 /// entry and indexes the vocabulary once at open time, then evaluates each
 /// `mask_for(prefix)` step over a grammar-equivalence quotient trie with
@@ -1859,6 +1966,23 @@ pub struct SessionOracle {
     machine_eligible: bool,
     /// Diagnostic: the prefix parses that resumed from a held frontier.
     machine_resumes: u64,
+    /// Reusable scratch for the forced-token step (rs#1229): the step's
+    /// trie marks, the LCP node path and chain, the LCP text and the
+    /// greedy tokenization — taken out during a step and restored after,
+    /// so the per-iteration work allocates nothing.
+    forced_marks: Vec<MaskMark>,
+    forced_path: Vec<u32>,
+    forced_chain: Vec<u32>,
+    forced_text: String,
+    forced_greedy: Vec<(u64, usize)>,
+    /// The longest vocabulary token text, in bytes (at least 1): the
+    /// lookahead past which a greedy forced token can no longer change
+    /// (rs#1229).
+    forced_max_token: usize,
+    /// Diagnostic: the mask builds the forced steps have run (one per
+    /// forced state plus the state the run ends at), readable with
+    /// [`Self::forced_fills`] (rs#1229).
+    forced_fills: u64,
 }
 
 /// `SessionOracle` keeps the auto traits it had before the persistent
@@ -1896,6 +2020,7 @@ impl SessionOracle {
     ) -> Result<Self, crate::PargError> {
         let decoded = artifact.decoded_entry(entry)?;
         let equiv = CharEquiv::from_grammar(&decoded.grammar);
+        let forced_max_token = vocab.iter().map(|(_, t)| t.len()).max().unwrap_or(0).max(1);
         let trie = QuotientTrie::build(vocab.len(), vocab.iter(), &equiv);
         let resume_structural = !decoded
             .grammar
@@ -2064,6 +2189,13 @@ impl SessionOracle {
             frontier: crate::portable::parser::MaskFrontier::default(),
             machine_eligible,
             machine_resumes: 0,
+            forced_marks: Vec::new(),
+            forced_path: Vec::new(),
+            forced_chain: Vec::new(),
+            forced_text: String::new(),
+            forced_greedy: Vec::new(),
+            forced_max_token,
+            forced_fills: 0,
         })
     }
 
@@ -2485,6 +2617,492 @@ impl SessionOracle {
         needed
     }
 
+    /// The forced-token advance step (rs#1229): append `token` to the
+    /// session's own prefix (`""` = the state at the current prefix), then
+    /// append the tokens the grammar forces — the vocabulary tokens that
+    /// spell the allowed set's longest common prefix (the forced byte/char
+    /// prefix) — until the next branching state or `max_forced` tokens.
+    /// The mask at the final state is written into `out` exactly as
+    /// `mask_advance_into` writes it at that prefix (the plain mask wire is
+    /// unchanged) and the returned [`ForcedRun`] reports the forced token
+    /// ids, their text and the count.
+    ///
+    /// Forced detection is charged against the step it replaces: each
+    /// iteration is one ordinary mask build at a state the decoder would
+    /// have masked anyway, and the forced prefix is read off the trie marks
+    /// that build already made — no extra parse. A state whose allowed
+    /// tokens are all on one singleton-character trie chain is forced: the
+    /// longest common prefix of the allowed token texts is a prefix of
+    /// every continuation, and the accumulated forced bytes are tokenized
+    /// greedily (the longest vocabulary token first, a token allowed to
+    /// span several forced states), so the reported tokens are the
+    /// canonical longest-match tokenization of the forced byte prefix.
+    /// The run ends at the next branching (or accepting) state; when the
+    /// forced bytes stop matching any vocabulary token, the prefix stops
+    /// at the last emitted token. Multi-character character-class edges
+    /// stop the prefix (the grammar cannot tell their members apart), and
+    /// an accepting or aborted state forces nothing.
+    ///
+    /// A buffer shorter than `wire_len()` is refused with `Err(wire_len)`
+    /// WITHOUT advancing the prefix, as [`Self::mask_advance_into`] does.
+    pub fn mask_advance_forced_into(
+        &mut self,
+        token: &str,
+        max_forced: usize,
+        out: &mut [u8],
+    ) -> Result<ForcedRun, usize> {
+        let bytes = self.trie.word_count * 4;
+        if out.len() < bytes {
+            return Err(bytes);
+        }
+        let prev_len = self.last_text.len();
+        let mut prefix = std::mem::take(&mut self.last_text);
+        prefix.push_str(token);
+        let run = self.mask_forced_loop(&mut prefix, Some(prev_len), max_forced, out);
+        self.last_text = prefix;
+        Ok(run)
+    }
+
+    /// The forced-run loop behind [`Self::mask_advance_forced_into`]:
+    /// fill the mask at `prefix` (marks logged), read the allowed set's
+    /// longest common prefix, append its greedy tokenization and repeat
+    /// from the next state until a state forces nothing or the cap is hit.
+    /// `fill_prev` is the incremental step's previous prefix length; every
+    /// iteration after the first extends the prefix it just filled.
+    fn mask_forced_loop(
+        &mut self,
+        prefix: &mut String,
+        first_prev: Option<usize>,
+        max_forced: usize,
+        out: &mut [u8],
+    ) -> ForcedRun {
+        let word_count = self.trie.word_count;
+        let bytes = word_count * 4;
+        let base_len = prefix.len();
+        let max_token = self.forced_max_token.max(1);
+        let mut run = ForcedRun::default();
+        let mut fill_prev = first_prev;
+        let mut marks = std::mem::take(&mut self.forced_marks);
+        let mut path = std::mem::take(&mut self.forced_path);
+        let mut chain = std::mem::take(&mut self.forced_chain);
+        let mut lcp = std::mem::take(&mut self.forced_text);
+        let mut greedy = std::mem::take(&mut self.forced_greedy);
+        // The caller buffer is the word store on the aligned LE path (the
+        // plain step's invariant); an unaligned or big-endian buffer stages
+        // through the session scratch, byte-identical.
+        #[cfg(target_endian = "little")]
+        let aligned = out.as_ptr() as usize % std::mem::align_of::<u32>() == 0;
+        #[cfg(not(target_endian = "little"))]
+        let aligned = false;
+        let mut scratch: Vec<u32> = if aligned {
+            Vec::new()
+        } else {
+            let mut words = std::mem::take(&mut self.mask_scratch);
+            words.clear();
+            words.resize(word_count, 0);
+            words
+        };
+        let words: &mut [u32] = if aligned {
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: `out` is at least `bytes` long (the caller
+                // checked) and 4-byte-aligned (checked above), and no
+                // other reference to it is live while `words` is.
+                unsafe {
+                    std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u32>(), word_count)
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                unreachable!()
+            }
+        } else {
+            scratch.as_mut_slice()
+        };
+        // `tok_pos`: the byte offset into `run.text` up to which tokens
+        // have been emitted (the emitted tokens' texts concatenate to
+        // `run.text[..tok_pos]`); `filled_len`: the prefix length of the
+        // last mask build. The loop accumulates the forced bytes and
+        // tokenizes them greedily (longest vocabulary token first) across
+        // the accumulated run, so a forced run is tokenized canonically —
+        // one token may span several forced states — instead of one token
+        // per state.
+        let mut tok_pos = 0usize;
+        let mut filled_len: usize;
+        let mut wrote_out = false;
+        loop {
+            words.fill(0);
+            marks.clear();
+            let outcome = self.fill_mask_words_marked(prefix, words, &mut marks, fill_prev);
+            self.forced_fills += 1;
+            fill_prev = Some(prefix.len());
+            filled_len = prefix.len();
+            let natural_end = !outcome.state_ok || outcome.prefix_aborted || outcome.prefix_ok;
+            let mut forced_here = false;
+            if !natural_end {
+                self.forced_lcp_into(&marks, &mut path, &mut chain);
+                forced_here = !path.is_empty();
+            }
+            if !forced_here {
+                // The next branching state (or an accepting/aborted one):
+                // `out` is the mask the decoder samples from. Tokenize the
+                // remaining forced bytes against the end of the run.
+                self.greedy_tokenize_from_into(&run.text, tok_pos, &mut greedy);
+                for &(id, end) in greedy.iter() {
+                    if run.tokens.len() >= max_forced {
+                        break;
+                    }
+                    run.tokens.push(id);
+                    tok_pos = end;
+                }
+                if tok_pos < run.text.len() {
+                    // Either the cap stopped the tokenization, or the
+                    // remaining forced bytes start no vocabulary token
+                    // (the state is not token-forced past the last
+                    // emitted token): rewind the prefix to the last
+                    // emitted token and mask at that state.
+                    run.truncated = run.tokens.len() >= max_forced;
+                    self.forced_rewind_refill(prefix, out, base_len, filled_len, tok_pos);
+                    run.text.truncate(tok_pos);
+                    wrote_out = true;
+                }
+                break;
+            }
+            if run.tokens.len() >= max_forced {
+                // The cap (`max_forced = 0`) stopped the run at this
+                // state: `out` is the mask at `prefix`.
+                run.truncated = true;
+                break;
+            }
+            self.lcp_text_into(&path, &mut lcp);
+            run.text.push_str(&lcp);
+            prefix.push_str(&lcp);
+            // Emit the tokens whose choice no further forced bytes can
+            // change: the greedy token at `tok_pos` is determined once at
+            // least `max_token` forced bytes are accumulated past it (no
+            // vocabulary token is longer).
+            let mut stop: u8 = 0;
+            loop {
+                if run.tokens.len() >= max_forced {
+                    stop = 1;
+                    break;
+                }
+                if run.text.len() - tok_pos < max_token {
+                    break;
+                }
+                match self.greedy_token_at(&run.text[tok_pos..]) {
+                    Some((id, len)) => {
+                        run.tokens.push(id);
+                        tok_pos += len;
+                    }
+                    None => {
+                        stop = 2;
+                        break;
+                    }
+                }
+            }
+            if stop != 0 {
+                // The cap (1) or a gap no token covers (2) ended the run
+                // at the token boundary `tok_pos`: rewind the prefix to
+                // that boundary and build the mask at that state.
+                run.truncated = stop == 1;
+                self.forced_rewind_refill(prefix, out, base_len, filled_len, tok_pos);
+                run.text.truncate(tok_pos);
+                wrote_out = true;
+                break;
+            }
+        }
+        run.count = run.tokens.len();
+        if !aligned && !wrote_out {
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: `scratch` is `bytes` bytes of live u32 words; the
+                // cast reinterprets them as their LE wire bytes, copied into
+                // the caller's buffer.
+                let src =
+                    unsafe { std::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), bytes) };
+                out[..bytes].copy_from_slice(src);
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for (dst, w) in out[..bytes].chunks_exact_mut(4).zip(&scratch) {
+                    dst.copy_from_slice(&w.to_le_bytes());
+                }
+            }
+            self.mask_scratch = scratch;
+        }
+        self.forced_marks = marks;
+        self.forced_path = path;
+        self.forced_chain = chain;
+        self.forced_text = lcp;
+        self.forced_greedy = greedy;
+        run
+    }
+
+    /// End a forced run at the token boundary `tok_pos` (the forced text
+    /// length covered by the emitted tokens): rewind `prefix` to
+    /// `base_len + tok_pos` and build the plain mask there into `out`.
+    /// `filled_len` is the prefix length of the loop's last mask build.
+    /// When the target state is that last filled prefix, `out` already
+    /// holds its mask; otherwise the rewind takes the ordinary
+    /// divergent-prefix path (`mask_for_wire_into_step` with the last
+    /// filled prefix as the session's previous text), so the cache and
+    /// frontier state are exactly a plain step's at the rewound prefix.
+    fn forced_rewind_refill(
+        &mut self,
+        prefix: &mut String,
+        out: &mut [u8],
+        base_len: usize,
+        filled_len: usize,
+        tok_pos: usize,
+    ) {
+        let final_len = base_len + tok_pos;
+        if final_len == filled_len {
+            prefix.truncate(final_len);
+            return;
+        }
+        debug_assert!(self.last_text.is_empty(), "the forced loop owns last_text");
+        self.last_text.push_str(&prefix[..filled_len]);
+        prefix.truncate(final_len);
+        let _ = self.mask_for_wire_into_step(prefix, out, None);
+        self.forced_fills += 1;
+        // `mask_for_wire_into_step` stores the rewound prefix as the
+        // session's last text; restore the loop's empty invariant (the
+        // caller stores the final prefix).
+        self.last_text.clear();
+    }
+
+    /// The trie node path whose edge labels spell `path` (root child
+    /// first): `path` is a `forced_lcp_into` result, so every edge is a
+    /// single character and its `rep` is that character.
+    fn lcp_text_into(&self, path: &[u32], out: &mut String) {
+        out.clear();
+        for &node in path {
+            out.push(self.trie.nodes[node as usize].rep);
+        }
+    }
+
+    /// The longest common prefix of the allowed token set, as a trie node
+    /// path (root child first, written into `path`), from the mask walk's
+    /// mark log (rs#1229). `chain` is scratch.
+    ///
+    /// Every allowed token's path runs through the marked nodes; the
+    /// prefix is the shared ancestor chain of the marked nodes, extended
+    /// down the trie while the node has a single char edge and no allowed
+    /// exact token (a token text caps the common prefix). A subtree mark
+    /// at the common ancestor allows its whole subtree, so the extension
+    /// follows that subtree's single-child chain. Multi-character class
+    /// edges stop the prefix; an empty `path` means no bytes are forced
+    /// (or the mark log is over the work budget: conservative).
+    fn forced_lcp_into(&self, marks: &[MaskMark], path: &mut Vec<u32>, chain: &mut Vec<u32>) {
+        const MAX_MARKS: usize = 512;
+        const MAX_HOPS: usize = 2048;
+        path.clear();
+        chain.clear();
+        if marks.is_empty() || marks.len() > MAX_MARKS {
+            return;
+        }
+        let mut hops = 0usize;
+        // Lowest common ancestor of the marked nodes by parent climbing.
+        let mut lca = marks[0].node;
+        for mark in &marks[1..] {
+            let mut a = lca;
+            let mut b = mark.node;
+            let Some(mut da) = self.node_depth(a, &mut hops) else {
+                return;
+            };
+            let Some(mut db) = self.node_depth(b, &mut hops) else {
+                return;
+            };
+            while da > db {
+                a = self.trie.parents[a as usize];
+                da -= 1;
+            }
+            while db > da {
+                b = self.trie.parents[b as usize];
+                db -= 1;
+            }
+            while a != b {
+                a = self.trie.parents[a as usize];
+                b = self.trie.parents[b as usize];
+                hops += 2;
+                if hops > MAX_HOPS {
+                    return;
+                }
+            }
+            lca = a;
+            if lca == 0 {
+                return;
+            }
+        }
+        if lca == 0 {
+            return;
+        }
+        // The ancestor chain root..=lca.
+        let mut node = lca;
+        chain.push(node);
+        while node != 0 {
+            node = self.trie.parents[node as usize];
+            hops += 1;
+            if hops > MAX_HOPS {
+                chain.clear();
+                return;
+            }
+            chain.push(node);
+        }
+        chain.reverse();
+        // A multi-character class edge cannot attribute bytes: stop before
+        // the first non-singleton edge.
+        let mut len = chain.len();
+        for (i, &n) in chain.iter().enumerate().skip(1) {
+            if !self.trie.nodes[n as usize].single {
+                len = i;
+                break;
+            }
+        }
+        if len <= 1 {
+            return;
+        }
+        if len < chain.len() {
+            path.extend_from_slice(&chain[1..len]);
+            return;
+        }
+        let mut exact_mark = false;
+        let mut subtree_mark = false;
+        for mark in marks {
+            if mark.node == lca {
+                if mark.exact {
+                    exact_mark = true;
+                } else {
+                    subtree_mark = true;
+                }
+            }
+        }
+        path.extend_from_slice(&chain[1..]);
+        if exact_mark || !subtree_mark {
+            return;
+        }
+        // A subtree mark at the LCA covers its whole subtree: the prefix
+        // follows the trie's single-child chain until an allowed exact
+        // token (the node's exact range) or a branch/class edge.
+        let mut cur = lca;
+        loop {
+            let node = &self.trie.nodes[cur as usize];
+            if node.exact_start != node.exact_end {
+                break;
+            }
+            let cs = node.child_start as usize;
+            let ce = node.child_end as usize;
+            if ce - cs != 1 {
+                break;
+            }
+            let child = self.trie.children[cs];
+            if !self.trie.nodes[child as usize].single {
+                break;
+            }
+            hops += 1;
+            if hops > MAX_HOPS {
+                path.clear();
+                return;
+            }
+            path.push(child);
+            cur = child;
+        }
+    }
+
+    /// A node's depth (root = 0), charged to the forced-lcp hop budget.
+    fn node_depth(&self, mut node: u32, hops: &mut usize) -> Option<usize> {
+        let mut depth = 0usize;
+        while node != u32::MAX && node != 0 {
+            *hops += 1;
+            if *hops > 2048 {
+                return None;
+            }
+            node = self.trie.parents[node as usize];
+            depth += 1;
+        }
+        if node == u32::MAX {
+            None
+        } else {
+            Some(depth)
+        }
+    }
+
+    /// The child of `node` whose edge is exactly the single character `ch`
+    /// — a singleton edge with `rep == ch` (rs#1229). The root's ASCII
+    /// lookup is the root index; deeper nodes scan their (small) child
+    /// range.
+    fn child_by_single_char(&self, node: u32, ch: char) -> Option<u32> {
+        if node == 0 && ch.is_ascii() {
+            let child = self.root_index.ascii_child[ch as usize];
+            if child != u32::MAX {
+                let n = &self.trie.nodes[child as usize];
+                if n.single && n.rep == ch {
+                    return Some(child);
+                }
+            }
+            return None;
+        }
+        let n = &self.trie.nodes[node as usize];
+        for idx in n.child_start..n.child_end {
+            let child = self.trie.children[idx as usize];
+            let c = &self.trie.nodes[child as usize];
+            if c.single && c.rep == ch {
+                return Some(child);
+            }
+        }
+        None
+    }
+
+    /// The greedy longest-match vocabulary token that is a prefix of
+    /// `rest` (rs#1229): `(token id, byte length in rest)`, or `None`
+    /// when no vocabulary token is a prefix of `rest`.
+    fn greedy_token_at(&self, rest: &str) -> Option<(u64, usize)> {
+        let mut node = 0u32;
+        let mut best: Option<(u64, usize)> = None;
+        let mut offset = 0usize;
+        loop {
+            let n = &self.trie.nodes[node as usize];
+            if n.exact_start != n.exact_end {
+                best = Some((self.trie.min_exact_id(node as usize), offset));
+            }
+            let Some(ch) = rest[offset..].chars().next() else {
+                break;
+            };
+            let Some(child) = self.child_by_single_char(node, ch) else {
+                break;
+            };
+            node = child;
+            offset += ch.len_utf8();
+        }
+        match best {
+            Some((id, len)) if len > 0 => Some((id, len)),
+            _ => None,
+        }
+    }
+
+    /// Greedy longest-match tokenization of `text[start..]` over the
+    /// vocabulary trie (rs#1229): each token is the longest vocabulary
+    /// token that is a prefix of the remaining bytes; returns the
+    /// `(token id, byte end offset in text)` pairs (written into `out`).
+    /// Stops before a byte no token covers (the emitted tokens always
+    /// cover a prefix of `text`). Every emitted token's text is a prefix
+    /// of the forced text, hence a valid continuation prefix, hence
+    /// allowed by the mask.
+    fn greedy_tokenize_from_into(&self, text: &str, start: usize, out: &mut Vec<(u64, usize)>) {
+        out.clear();
+        let mut pos = start;
+        while pos < text.len() {
+            match self.greedy_token_at(&text[pos..]) {
+                Some((id, len)) => {
+                    pos += len;
+                    out.push((id, pos));
+                }
+                None => break,
+            }
+        }
+    }
+
     /// The per-step mask, tracked instead of materialised (rs#1207).
     ///
     /// Computes the mask at `prefix` exactly as `mask_for_wire_into` does
@@ -2569,8 +3187,9 @@ impl SessionOracle {
             let mut sink = MaskWords {
                 words: &mut words,
                 nz: Some(&mut nz),
+                marks: None,
             };
-            self.fill_mask_words_step(prefix, &mut sink, append_prev);
+            let _ = self.fill_mask_words_step(prefix, &mut sink, append_prev);
         }
         self.wire_words = words;
         if nz.len() > MASK_TRACK_MAX_NZ {
@@ -2647,7 +3266,7 @@ impl SessionOracle {
                     std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u32>(), word_count)
                 };
                 let mut words = MaskWords::untracked(slice);
-                self.fill_mask_words_step(prefix, &mut words, append_prev);
+                let _ = self.fill_mask_words_step(prefix, &mut words, append_prev);
                 return bytes;
             }
         }
@@ -2656,7 +3275,7 @@ impl SessionOracle {
         words.resize(word_count, 0);
         {
             let mut sink = MaskWords::untracked(&mut words);
-            self.fill_mask_words_step(prefix, &mut sink, append_prev);
+            let _ = self.fill_mask_words_step(prefix, &mut sink, append_prev);
         }
         if out.len() >= bytes {
             #[cfg(target_endian = "little")]
@@ -2684,7 +3303,26 @@ impl SessionOracle {
     fn fill_mask_words(&mut self, prefix: &str, words: &mut [u32]) {
         self.wire_prev_valid = false;
         let mut words = MaskWords::untracked(words);
-        self.fill_mask_words_step(prefix, &mut words, None);
+        let _ = self.fill_mask_words_step(prefix, &mut words, None);
+    }
+
+    /// The forced-token mask fill (rs#1229): the plain step plus the mark
+    /// log forced-token detection reads. `marks` must be empty; it is
+    /// filled with the trie marks that produced the mask bits.
+    fn fill_mask_words_marked(
+        &mut self,
+        prefix: &str,
+        words: &mut [u32],
+        marks: &mut Vec<MaskMark>,
+        append_prev: Option<usize>,
+    ) -> MaskStepOutcome {
+        self.wire_prev_valid = false;
+        let mut sink = MaskWords {
+            words,
+            nz: None,
+            marks: Some(marks),
+        };
+        self.fill_mask_words_step(prefix, &mut sink, append_prev)
     }
 
     /// `append_prev`: `Some(prev_len)` on the incremental advance path
@@ -2693,12 +3331,17 @@ impl SessionOracle {
     /// is empty here and stays so), and `prev_len` is the previous prefix's
     /// length for the frontier resume. `None` is the whole-prefix
     /// `mask_step` path.
+    ///
+    /// Returns the step outcome forced-token detection reads (rs#1229):
+    /// whether the prefix parse accepted the whole prefix, aborted, and
+    /// whether the session could step at all. The wire is unchanged by
+    /// the mark log (`MaskWords::marks`); plain steps pass `None`.
     fn fill_mask_words_step(
         &mut self,
         prefix: &str,
         words: &mut MaskWords<'_>,
         append_prev: Option<usize>,
-    ) {
+    ) -> MaskStepOutcome {
         let boundary = prefix.len();
         let root_atom = self.decoded.grammar.root as u16;
         let prev_len = append_prev.unwrap_or(self.last_text.len());
@@ -2832,7 +3475,11 @@ impl SessionOracle {
         }
 
         if !self.state_ok {
-            return;
+            return MaskStepOutcome {
+                prefix_ok: false,
+                prefix_aborted: true,
+                state_ok: false,
+            };
         }
 
         // Keep live successes strictly below `boundary`: every
@@ -2986,6 +3633,11 @@ impl SessionOracle {
                     );
                 }
             }
+        }
+        MaskStepOutcome {
+            prefix_ok,
+            prefix_aborted,
+            state_ok: true,
         }
     }
 
@@ -3157,6 +3809,17 @@ impl SessionOracle {
     /// u32 word per 32 token ids up to the largest id).
     pub fn wire_len(&self) -> usize {
         self.trie.word_count * 4
+    }
+
+    /// Diagnostic (rs#1229): the number of mask builds the forced steps
+    /// (`mask_advance_forced_into`) have run on this session — one per
+    /// forced state, one for the state a run ends at, and one for a
+    /// rewind refill (a truncated run or a forced prefix that stops
+    /// matching a vocabulary token). Each build is an ordinary mask build
+    /// at a state the decoder would have masked anyway; the plain steps
+    /// (`mask_for_wire_into`, `mask_advance_into`) do not count.
+    pub fn forced_fills(&self) -> u64 {
+        self.forced_fills
     }
 
     /// The artifact this oracle owns (checksum-provenance access for
@@ -5301,6 +5964,428 @@ mod tests {
             prefix.push_str(token);
             let want = stateless.mask_for(&prefix).to_wire();
             assert_eq!(out, want, "advance after rewind diverged at {prefix:?}");
+        }
+    }
+
+    /// Compile an inline PARG grammar source into an artifact (rs#1229
+    /// tests): the engine's own compiler, so the forced-token tests can
+    /// pin grammars whose fixed literals are per-character terminals —
+    /// the mask oracle allows sub-token splits of them.
+    fn compiled_artifact(source: &str) -> PargArtifact {
+        let value = crate::parg::frontend::envelope::compile_source(source)
+            .expect("the test grammar compiles");
+        PargArtifact::from_json(&serde_json::to_string(&value).expect("serializes"))
+            .expect("the compiled envelope loads")
+    }
+
+    /// The character-wise longest common prefix of a set of token texts.
+    fn common_prefix(texts: &[String]) -> String {
+        let Some(shortest) = texts.iter().min_by_key(|t| t.chars().count()) else {
+            return String::new();
+        };
+        let mut out = String::new();
+        for (i, ch) in shortest.chars().enumerate() {
+            if texts.iter().all(|t| t.chars().nth(i) == Some(ch)) {
+                out.push(ch);
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    /// The forced-token step (rs#1229): from the empty prefix a grammar
+    /// with fixed per-character literals forces its literal run as a
+    /// sequence of vocabulary tokens, stops at the branching state with
+    /// that state's plain mask wire (byte-identical to the stateless
+    /// oracle), is maximal (a second step appends nothing), reports the
+    /// forced char prefix and count, caps at `max_forced` (truncated)
+    /// without dropping the mask or the prefix, and refuses a short
+    /// buffer without advancing.
+    #[test]
+    fn the_forced_step_appends_a_forced_run_and_keeps_the_wire_identical() {
+        let artifact = compiled_artifact(
+            "grammar ForcedTest version \"1.0.0\" edition 2 {\n\
+             main = \"{\" %x22 \"n\" \"a\" \"m\" \"e\" %x22 \":\" \" \" value \"}\"\n\
+             value = %x22 \"h\" \"i\" %x22 / %x30-39\n\
+             entry main: main\n\
+             }\n",
+        );
+        let vocab: Vec<Token> = [
+            (1, "{"),
+            (2, "\""),
+            (3, "name"),
+            (4, "\"name\""),
+            (5, ":"),
+            (6, " "),
+            (7, "hi"),
+            (8, "h"),
+            (9, "i"),
+            (10, "0"),
+            (11, "5"),
+            (12, "}"),
+            (13, "name\""),
+            (14, "\"name"),
+            (15, ": "),
+            (16, "\"hi\""),
+            (17, ""),
+        ]
+        .into_iter()
+        .map(|(id, text)| Token {
+            id,
+            text: text.to_string(),
+        })
+        .collect();
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, "main", vocab.clone()));
+        let mut session =
+            SessionOracle::new(artifact.clone(), "main", vocab.clone()).expect("session opens");
+        let bytes = session.wire_len();
+        let mut out = vec![0u8; bytes];
+
+        // From the empty prefix the grammar forces `{"name": `: six
+        // forced states, tokenized canonically (greedy longest-match over
+        // the accumulated forced bytes) into three tokens: `{`, `"name"`
+        // (spanning the `"` and `name` forced states) and `: ` (spanning
+        // `:` and ` `).
+        let run = session
+            .mask_advance_forced_into("", 64, &mut out)
+            .expect("the buffer fits");
+        assert_eq!(run.tokens, vec![1, 4, 15]);
+        assert_eq!(run.text, "{\"name\": ");
+        assert_eq!(run.count, 3);
+        assert!(!run.truncated);
+        // Charged against the step it replaces: one mask build per forced
+        // state (`{`, `"`, `name`, `"`, `:`, ` `) plus the branching state
+        // the run ends at — the seven states a plain decoder would mask.
+        assert_eq!(session.forced_fills(), 7);
+        assert_eq!(session.last_text, "{\"name\": ");
+        let want = stateless.mask_for("{\"name\": ").to_wire();
+        assert_eq!(
+            out, want,
+            "the forced step's mask must be the branching state's plain wire"
+        );
+        let mut mask = TokenBitmask {
+            words: want
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+            vocab_size: session.trie.vocab_size,
+        };
+        assert!(mask.is_allowed(2), "the string value can open");
+        assert!(mask.is_allowed(10), "a digit value can open");
+        assert!(!mask.is_allowed(12), "the closing brace is not allowed yet");
+        assert!(!mask.is_allowed(1), "the object cannot reopen");
+        mask.words.clear();
+
+        // Maximal: the state after the run is branching, so another
+        // forced step appends nothing and the prefix stays.
+        let again = session
+            .mask_advance_forced_into("", 64, &mut out)
+            .expect("fits");
+        assert!(again.tokens.is_empty());
+        assert_eq!(again.text, "");
+        assert_eq!(again.count, 0);
+        assert_eq!(session.last_text, "{\"name\": ");
+        assert_eq!(
+            session.forced_fills(),
+            8,
+            "a branching state costs one build"
+        );
+
+        // The model samples the value's opening quote: the literal `hi"`
+        // and the closing brace are then forced, tokenized as `hi`, `"`,
+        // `}`.
+        let run = session
+            .mask_advance_forced_into("\"", 64, &mut out)
+            .expect("fits");
+        assert_eq!(run.tokens, vec![7, 2, 12]);
+        assert_eq!(run.text, "hi\"}");
+        assert_eq!(run.count, 3);
+        assert!(!run.truncated);
+        assert_eq!(session.last_text, "{\"name\": \"hi\"}");
+        assert_eq!(session.forced_fills(), 13, "five states, `h` through `}}`");
+        assert_eq!(
+            &out[..],
+            &stateless.mask_for("{\"name\": \"hi\"}").to_wire()[..],
+            "the accepting state's wire"
+        );
+        // An accepting state forces nothing more.
+        let tail = session
+            .mask_advance_forced_into("", 64, &mut out)
+            .expect("fits");
+        assert!(tail.tokens.is_empty());
+        assert!(!tail.truncated);
+
+        // The token cap: the run stops after two tokens (mid-run), the
+        // prefix and mask are at the reached state, and the next step
+        // resumes the run.
+        let mut capped =
+            SessionOracle::new(artifact.clone(), "main", vocab.clone()).expect("session opens");
+        let run = capped
+            .mask_advance_forced_into("", 2, &mut out)
+            .expect("fits");
+        assert_eq!(run.tokens, vec![1, 4]);
+        assert_eq!(run.text, "{\"name\"");
+        assert_eq!(run.count, 2);
+        assert!(run.truncated, "the cap stopped the run");
+        assert_eq!(capped.last_text, "{\"name\"");
+        assert_eq!(&out[..], &stateless.mask_for("{\"name\"").to_wire()[..]);
+        let rest = capped
+            .mask_advance_forced_into("", 64, &mut out)
+            .expect("fits");
+        assert_eq!(rest.tokens, vec![15]);
+        assert_eq!(rest.text, ": ");
+        assert_eq!(rest.count, 1);
+        assert!(!rest.truncated);
+        assert_eq!(capped.last_text, "{\"name\": ");
+
+        // A short buffer is refused WITHOUT advancing the prefix or
+        // touching the buffer.
+        let mut short = vec![0xAAu8; bytes - 1];
+        let mut untouched = SessionOracle::new(artifact, "main", vocab).expect("session opens");
+        let needed = untouched
+            .mask_advance_forced_into("", 64, &mut short)
+            .expect_err("the short buffer is refused");
+        assert_eq!(needed, bytes);
+        assert!(short.iter().all(|&b| b == 0xAA));
+        assert_eq!(untouched.last_text, "");
+    }
+
+    /// Differential pin (rs#1229): over a schema-constrained JSON walk
+    /// with a vocabulary rich in multi-character tokens (and whitespace
+    /// tokens), every forced run is (a) sound in its forced bytes — at
+    /// every char boundary of the run all allowed tokens start with the
+    /// run's next character, (b) a sequence of tokens each allowed at its
+    /// own state, covering the forced text with the canonical greedy
+    /// longest-match tokenization (no longer allowed token prefixes the
+    /// remaining forced bytes), (c) maximal (a second forced step appends
+    /// nothing), and (d) the mask written after the run is byte-identical
+    /// to the stateless oracle's wire at the reached prefix, as is the
+    /// mask after a model token advance that itself finds a forced run.
+    /// The final plain wire is also one `mask_advance_into` chain away
+    /// from the same state on a parallel session.
+    #[test]
+    fn the_forced_run_is_sound_and_wire_identical_over_a_schema_walk() {
+        let artifact = compiled_artifact(
+            "grammar SchemaTest version \"1.0.0\" edition 2 {\n\
+             ws = *( %x20 / %x09 / %x0A / %x0D )\n\
+             digit = %x30-39\n\
+             int = %x30 / ( %x31-39 *digit )\n\
+             number = [ %x2D ] int\n\
+             string = %x22 *( %x20-21 / %x23-5B / %x5D-10FFFF / %x5C ( %x22 / %x5C / %x2F / %x62 / %x66 / %x6E / %x72 / %x74 / ( %x75 4*( %x30-39 / %x41-46 / %x61-66 ) ) ) ) %x22\n\
+             main = ws %x7B ws %x22 %x6E %x61 %x6D %x65 %x22 ws %x3A ws string ws %x2C ws %x22 %x61 %x67 %x65 %x22 ws %x3A ws number ws %x7D ws\n\
+             entry main: main\n\
+             }\n",
+        );
+        let texts = [
+            "{",
+            "\"",
+            ":",
+            ",",
+            "}",
+            "age",
+            "age\"",
+            "\"age\"",
+            "name",
+            "30",
+            "3",
+            "0",
+            "\"name\"",
+            "name\"",
+            "\"name\": ",
+            "\"Alice\"",
+            "Alice",
+            "A",
+            " ",
+            ", ",
+            ": ",
+            "\"name\"",
+            "\"name\":",
+        ];
+        let vocab: Vec<Token> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Token {
+                id: 1 + i as u64,
+                text: (*text).to_string(),
+            })
+            .collect();
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, "main", vocab.clone()));
+        let text_of = |id: u64| -> &str {
+            vocab
+                .iter()
+                .find(|t| t.id == id)
+                .expect("id from the vocab")
+                .text
+                .as_str()
+        };
+        let allowed_ids = |prefix: &str| -> Vec<u64> {
+            let mask = stateless.mask_for(prefix);
+            (0..mask.vocab_size as u64)
+                .filter(|&id| mask.is_allowed(id))
+                .collect()
+        };
+        let mut session =
+            SessionOracle::new(artifact.clone(), "main", vocab.clone()).expect("session opens");
+        let mut plain =
+            SessionOracle::new(artifact.clone(), "main", vocab.clone()).expect("session opens");
+        let bytes = session.wire_len();
+        let mut out = vec![0u8; bytes];
+        let mut plain_out = vec![0u8; bytes];
+        let mut after = vec![0u8; bytes];
+        let mut prefix = String::new();
+        let mut forced_runs = 0usize;
+        let mut forced_tokens = 0usize;
+
+        let check_run = |session: &mut SessionOracle,
+                         out: &mut Vec<u8>,
+                         after: &mut Vec<u8>,
+                         base: &str,
+                         run: &ForcedRun,
+                         forced_runs: &mut usize,
+                         forced_tokens: &mut usize| {
+            assert_eq!(run.count, run.tokens.len());
+            // Forced-prefix soundness: at every char boundary of the run
+            // the allowed tokens all start with the same next character,
+            // and it is the run's next character (a branching state would
+            // have ended the run there).
+            for (k, _) in run.text.char_indices() {
+                let state = format!("{base}{}", &run.text[..k]);
+                let ids_k = allowed_ids(&state);
+                let texts_k: Vec<String> = ids_k
+                    .iter()
+                    .map(|&i| text_of(i).to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                if texts_k.is_empty() {
+                    continue;
+                }
+                let lcp_k = common_prefix(&texts_k);
+                let next = run.text[k..].chars().next().expect("char boundary");
+                assert!(
+                    lcp_k.starts_with(next),
+                    "the forced run continues with {next:?} at {state:?} but the allowed tokens share only {lcp_k:?}"
+                );
+            }
+            let mut at = base.to_string();
+            let mut offset = 0usize;
+            for &id in &run.tokens {
+                let ids_here = allowed_ids(&at);
+                assert!(
+                    ids_here.contains(&id),
+                    "forced token {id} ({:?}) is not allowed at {at:?}",
+                    text_of(id)
+                );
+                let rest = &run.text[offset..];
+                let piece = text_of(id);
+                assert!(
+                    rest.starts_with(piece),
+                    "forced token {id} ({piece:?}) does not continue the forced text {rest:?} at {at:?}"
+                );
+                // Canonical tokenization: the emitted token is the longest
+                // allowed vocabulary token that prefixes the remaining
+                // forced bytes.
+                for &other in &ids_here {
+                    let otext = text_of(other);
+                    assert!(
+                        !(otext.len() > piece.len() && rest.starts_with(otext)),
+                        "forced token {id} ({piece:?}) is not the longest allowed token prefixing {rest:?} at {at:?}: {other} ({otext:?})"
+                    );
+                }
+                at.push_str(piece);
+                offset += piece.len();
+            }
+            assert_eq!(
+                offset,
+                run.text.len(),
+                "the tokens must cover the forced text"
+            );
+            assert_eq!(at, format!("{base}{}", run.text));
+            assert_eq!(session.last_text, at);
+            assert_eq!(
+                &out[..],
+                &stateless.mask_for(&at).to_wire()[..],
+                "the forced step's wire diverged at {at:?}"
+            );
+            let probe = session
+                .mask_advance_forced_into("", 64, after)
+                .expect("fits");
+            assert!(
+                probe.tokens.is_empty(),
+                "the forced run at {base:?} was not maximal: {probe:?}"
+            );
+            if !run.tokens.is_empty() {
+                *forced_runs += 1;
+                *forced_tokens += run.tokens.len();
+            }
+        };
+
+        for _step in 0..12 {
+            let ids = allowed_ids(&prefix);
+            if ids.is_empty() {
+                break;
+            }
+            let run = session
+                .mask_advance_forced_into("", 64, &mut out)
+                .expect("fits");
+            check_run(
+                &mut session,
+                &mut out,
+                &mut after,
+                &prefix,
+                &run,
+                &mut forced_runs,
+                &mut forced_tokens,
+            );
+            let base = session.last_text.clone();
+            let ids = allowed_ids(&base);
+            let Some(&pick) = ids.iter().find(|&&id| !text_of(id).is_empty()) else {
+                break;
+            };
+            let picked = text_of(pick).to_string();
+            let after_token = format!("{base}{picked}");
+            let run2 = session
+                .mask_advance_forced_into(&picked, 64, &mut out)
+                .expect("fits");
+            check_run(
+                &mut session,
+                &mut out,
+                &mut after,
+                &after_token,
+                &run2,
+                &mut forced_runs,
+                &mut forced_tokens,
+            );
+            // The same state reached through the plain advance chain: the
+            // forced step's wire must be byte-identical to it too.
+            let _ = plain.mask_for_wire_into(&base, &mut plain_out);
+            for token in
+                std::iter::once(picked.as_str()).chain(run2.tokens.iter().map(|&id| text_of(id)))
+            {
+                let _ = plain.mask_advance_into(token, &mut plain_out);
+            }
+            assert_eq!(
+                out, plain_out,
+                "the forced wire diverged from the plain advance chain at {:?}",
+                session.last_text
+            );
+            prefix = session.last_text.clone();
+        }
+        assert!(
+            forced_runs > 0 && forced_tokens > 0,
+            "the schema walk must find forced runs"
+        );
+
+        // A rewind through the whole-prefix step drops the held state; the
+        // forced step from the rewound prefix agrees with the stateless wire.
+        for switch in ["{\"name\": \"", "{\"name\"", "", "{"] {
+            let _ = session.mask_for(switch);
+            let run = session
+                .mask_advance_forced_into("", 64, &mut out)
+                .expect("fits");
+            let at = format!("{switch}{}", run.text);
+            assert_eq!(session.last_text, at);
+            assert_eq!(&out[..], &stateless.mask_for(&at).to_wire()[..]);
         }
     }
 
