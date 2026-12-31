@@ -367,6 +367,8 @@ struct CharEquiv {
     class_ascii_mask: Vec<[u64; 2]>,
 }
 
+/// The quotient key of one character: the equivalence class it collapses
+/// into (or the exact character when the grammar needs it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum CharKey {
     AsciiClass(u16),
@@ -558,36 +560,80 @@ impl CharEquiv {
         }
     }
 
+    /// The quotient key of `ch` — what collapses characters into one trie
+    /// edge. `key_props` derives the edge's representative and byte bits
+    /// from the key alone, so a sorted build needs only the keys.
     #[inline]
-    fn key_and_rep(&self, ch: char) -> (CharKey, char, [u64; 2], bool) {
+    fn key_of(&self, ch: char) -> CharKey {
         if self.identity {
-            if ch.is_ascii() {
-                let b = ch as u8;
-                let mut m = [0u64; 2];
-                m[(b >> 6) as usize] = 1u64 << (b & 63);
-                return (CharKey::Exact(ch), ch, m, false);
-            }
-            return (CharKey::Exact(ch), ch, [0, 0], true);
+            return CharKey::Exact(ch);
         }
         if ch.is_ascii() {
-            let c = self.ascii_class[ch as usize];
-            return (
-                CharKey::AsciiClass(c),
+            return CharKey::AsciiClass(self.ascii_class[ch as usize]);
+        }
+        if !self.exact_non_ascii {
+            return CharKey::NonAsciiLen(ch.len_utf8() as u8);
+        }
+        CharKey::Exact(ch)
+    }
+
+    /// The edge a key stands for: its representative character, the ASCII
+    /// bytes the edge admits, and whether it admits non-ASCII.
+    #[inline]
+    fn key_props(&self, key: CharKey) -> (char, [u64; 2], bool) {
+        match key {
+            CharKey::AsciiClass(c) => (
                 self.rep_ascii[c as usize],
                 self.class_ascii_mask[c as usize],
                 false,
-            );
+            ),
+            CharKey::NonAsciiLen(len) => (
+                match len {
+                    2 => '\u{00E9}',
+                    3 => '\u{2603}',
+                    _ => '\u{1F600}',
+                },
+                [0, 0],
+                true,
+            ),
+            CharKey::Exact(ch) => {
+                if ch.is_ascii() {
+                    let b = ch as u8;
+                    let mut m = [0u64; 2];
+                    m[(b >> 6) as usize] = 1u64 << (b & 63);
+                    (ch, m, false)
+                } else {
+                    (ch, [0, 0], true)
+                }
+            }
         }
-        if !self.exact_non_ascii {
-            let len = ch.len_utf8() as u8;
-            let rep = match len {
-                2 => '\u{00E9}',
-                3 => '\u{2603}',
-                _ => '\u{1F600}',
-            };
-            return (CharKey::NonAsciiLen(len), rep, [0, 0], true);
+    }
+
+    /// The dense code of a character's quotient key (rs#1206): the 32-bit
+    /// form the trie build keys its (parent, key) index with. Class ids
+    /// stay below `0x1_0000`; the non-ASCII length and exact-character
+    /// tags sit above it with room for every Unicode scalar.
+    #[inline]
+    fn key_code_of(&self, ch: char) -> u32 {
+        match self.key_of(ch) {
+            CharKey::AsciiClass(c) => c as u32,
+            CharKey::NonAsciiLen(len) => 0x0020_0000 | len as u32,
+            CharKey::Exact(ch) => 0x0040_0000 | ch as u32,
         }
-        (CharKey::Exact(ch), ch, [0, 0], true)
+    }
+
+    /// The edge a key code stands for: `key_props` for the `CharKey` the
+    /// code encodes.
+    #[inline]
+    fn props_of_code(&self, code: u32) -> (char, [u64; 2], bool) {
+        let key = if code < 0x0010_0000 {
+            CharKey::AsciiClass(code as u16)
+        } else if code < 0x0040_0000 {
+            CharKey::NonAsciiLen((code & 0xFF) as u8)
+        } else {
+            CharKey::Exact(char::from_u32(code & 0x001F_FFFF).expect("key code holds a scalar"))
+        };
+        self.key_props(key)
     }
 }
 
@@ -636,19 +682,29 @@ struct QuotientTrie {
     word_count: usize,
 }
 
-impl QuotientTrie {
-    fn build(vocab: &[Token], equiv: &CharEquiv) -> Self {
-        struct BuildNode {
-            rep: char,
-            edge_ascii: [u64; 2],
-            edge_non_ascii: bool,
-            exact: Vec<u64>,
-            edges: std::collections::HashMap<CharKey, usize>,
-            child_list: Vec<usize>,
-            sub_ascii: [u64; 2],
-            sub_has_non_ascii: bool,
-        }
+/// One open-addressing slot of the trie build's (parent, key) index
+/// (rs#1206): the packed key and the child node index; `val == u32::MAX`
+/// marks a free slot.
+#[derive(Clone, Copy)]
+struct BuildSlot {
+    key: u64,
+    val: u32,
+}
 
+impl QuotientTrie {
+    /// Build the quotient trie in one pass over the vocabulary (rs#1206):
+    /// every token's characters are walked once — sequentially, in
+    /// vocabulary order — against one open-addressing table keyed by
+    /// (parent node, quotient key), so a node is created on first sight.
+    /// The previous build kept a `HashMap` per node and copied the trie
+    /// through a recursive flatten.
+    ///
+    /// The node layout is the original insertion-order layout: the root
+    /// is node 0; every parent sits before its children; children are in
+    /// first-encounter order; a node's subtree token ids are contiguous
+    /// with its exact ids (in vocabulary order) first. The mask is a set
+    /// of bits, so no order is observable.
+    fn build(vocab: &[Token], equiv: &CharEquiv) -> Self {
         let vocab_size = vocab
             .iter()
             .map(|t| t.id as usize)
@@ -657,140 +713,205 @@ impl QuotientTrie {
             .saturating_add(1);
         let word_count = vocab_size.div_ceil(32);
 
-        let mut bnodes = vec![BuildNode {
+        let mut nodes: Vec<TrieNode> = Vec::with_capacity(vocab.len() + 1);
+        nodes.push(TrieNode {
             rep: '\0',
             edge_ascii: [0, 0],
             edge_non_ascii: false,
-            exact: Vec::new(),
-            edges: std::collections::HashMap::new(),
-            child_list: Vec::new(),
+            exact_start: 0,
+            exact_end: 0,
+            sub_start: 0,
+            sub_end: 0,
+            child_start: 0,
+            child_end: 0,
             sub_ascii: [0, 0],
             sub_has_non_ascii: false,
-        }];
+            precomp_mask: None,
+        });
+        let mut parents: Vec<u32> = Vec::with_capacity(vocab.len() + 1);
+        parents.push(u32::MAX);
+        let mut token_end: Vec<u32> = Vec::with_capacity(vocab.len());
+
+        // The (parent, key) -> child index, one table for the whole trie,
+        // doubling at 70% load. Starts at 2x the vocabulary: a trie
+        // usually has fewer nodes than tokens.
+        let mut capacity = (vocab.len() * 2).next_power_of_two().max(64);
+        let mut mask = capacity - 1;
+        let mut table: Vec<BuildSlot> = vec![
+            BuildSlot {
+                key: 0,
+                val: u32::MAX,
+            };
+            capacity
+        ];
+        let mut filled = 0usize;
+
+        #[inline]
+        fn slot_of(key: u64, mask: usize) -> usize {
+            let mut h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            h ^= h >> 32;
+            (h as usize) & mask
+        }
 
         for tok in vocab {
             let mut cur = 0usize;
             for ch in tok.text.chars() {
-                let (key, rep, edge_ascii, edge_non_ascii) = equiv.key_and_rep(ch);
                 if ch.is_ascii() {
                     let b = ch as u8;
-                    bnodes[cur].sub_ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
+                    nodes[cur].sub_ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
                 } else {
-                    bnodes[cur].sub_has_non_ascii = true;
+                    nodes[cur].sub_has_non_ascii = true;
                 }
-                let next = if let Some(&idx) = bnodes[cur].edges.get(&key) {
-                    idx
-                } else {
-                    let idx = bnodes.len();
-                    bnodes.push(BuildNode {
-                        rep,
-                        edge_ascii,
-                        edge_non_ascii,
-                        exact: Vec::new(),
-                        edges: std::collections::HashMap::new(),
-                        child_list: Vec::new(),
-                        sub_ascii: [0, 0],
-                        sub_has_non_ascii: false,
-                    });
-                    bnodes[cur].edges.insert(key, idx);
-                    bnodes[cur].child_list.push(idx);
-                    idx
+                let code = equiv.key_code_of(ch);
+                let key = ((cur as u64) << 32) | code as u64;
+                let mut slot = slot_of(key, mask);
+                let child = loop {
+                    let entry = table[slot];
+                    if entry.val == u32::MAX {
+                        break None;
+                    }
+                    if entry.key == key {
+                        break Some(entry.val);
+                    }
+                    slot = (slot + 1) & mask;
                 };
-                cur = next;
+                cur = match child {
+                    Some(child) => child as usize,
+                    None => {
+                        let (rep, edge_ascii, edge_non_ascii) = equiv.props_of_code(code);
+                        let child = nodes.len();
+                        nodes.push(TrieNode {
+                            rep,
+                            edge_ascii,
+                            edge_non_ascii,
+                            exact_start: 0,
+                            exact_end: 0,
+                            sub_start: 0,
+                            sub_end: 0,
+                            child_start: 0,
+                            child_end: 0,
+                            sub_ascii: [0, 0],
+                            sub_has_non_ascii: false,
+                            precomp_mask: None,
+                        });
+                        parents.push(cur as u32);
+                        table[slot] = BuildSlot {
+                            key,
+                            val: child as u32,
+                        };
+                        filled += 1;
+                        if filled * 10 >= capacity * 7 {
+                            let new_capacity = capacity * 2;
+                            let new_mask = new_capacity - 1;
+                            let mut grown = vec![
+                                BuildSlot {
+                                    key: 0,
+                                    val: u32::MAX,
+                                };
+                                new_capacity
+                            ];
+                            for entry in &table {
+                                if entry.val != u32::MAX {
+                                    let mut s = slot_of(entry.key, new_mask);
+                                    while grown[s].val != u32::MAX {
+                                        s = (s + 1) & new_mask;
+                                    }
+                                    grown[s] = *entry;
+                                }
+                            }
+                            table = grown;
+                            capacity = new_capacity;
+                            mask = new_mask;
+                        }
+                        child
+                    }
+                };
             }
-            bnodes[cur].exact.push(tok.id);
+            token_end.push(cur as u32);
         }
 
-        // Propagate descendant char bitsets bottom-up (bnodes are in creation
-        // order, so parents always have strictly smaller indices than children).
-        for idx in (1..bnodes.len()).rev() {
-            let sa = bnodes[idx].sub_ascii;
-            let sna = bnodes[idx].sub_has_non_ascii;
-            for &c in &bnodes[idx].child_list.clone() {
-                bnodes[idx].sub_ascii[0] |= bnodes[c].sub_ascii[0];
-                bnodes[idx].sub_ascii[1] |= bnodes[c].sub_ascii[1];
-                bnodes[idx].sub_has_non_ascii |= bnodes[c].sub_has_non_ascii;
+        // Descendant character bitsets, bottom-up: parents always sit
+        // before their children in creation order.
+        for idx in (1..nodes.len()).rev() {
+            let parent = parents[idx] as usize;
+            let (lo, hi, non_ascii) = (
+                nodes[idx].sub_ascii[0],
+                nodes[idx].sub_ascii[1],
+                nodes[idx].sub_has_non_ascii,
+            );
+            let node = &mut nodes[parent];
+            node.sub_ascii[0] |= lo;
+            node.sub_ascii[1] |= hi;
+            node.sub_has_non_ascii |= non_ascii;
+        }
+
+        // Each node's exact token ids (vocabulary order) as a CSR table.
+        let node_count = nodes.len();
+        let mut exact_count = vec![0u32; node_count];
+        for &node in &token_end {
+            exact_count[node as usize] += 1;
+        }
+        let mut exact_off = vec![0u32; node_count];
+        let mut cursor = 0u32;
+        for (idx, slot) in exact_off.iter_mut().enumerate() {
+            *slot = cursor;
+            cursor += exact_count[idx];
+        }
+        let mut exact_ids = vec![0u64; vocab.len()];
+        let mut fill_exact = exact_off.clone();
+        for (tok, &node) in vocab.iter().zip(&token_end) {
+            exact_ids[fill_exact[node as usize] as usize] = tok.id;
+            fill_exact[node as usize] += 1;
+        }
+
+        // Children ranges: one contiguous slice per node, in creation order.
+        let mut child_start = vec![0u32; node_count];
+        for &parent in &parents[1..] {
+            child_start[parent as usize] += 1;
+        }
+        let mut cursor = 0u32;
+        for slot in child_start.iter_mut() {
+            let count = *slot;
+            *slot = cursor;
+            cursor += count;
+        }
+        let mut child_end = child_start.clone();
+        let mut children = vec![0u32; cursor as usize];
+        for (idx, &parent) in parents.iter().enumerate().skip(1) {
+            let parent = parent as usize;
+            children[child_end[parent] as usize] = idx as u32;
+            child_end[parent] += 1;
+        }
+
+        // Subtree sizes lift from the exact counts, then one DFS pre-order
+        // lays the token ids out: a node's exact ids, then its children's
+        // subtrees.
+        let mut size = exact_count.clone();
+        for idx in (1..node_count).rev() {
+            size[parents[idx] as usize] += size[idx];
+        }
+        let mut token_ids = vec![0u64; vocab.len()];
+        let mut stack: Vec<u32> = vec![0];
+        let mut placed = 0u32;
+        while let Some(node) = stack.pop() {
+            let idx = node as usize;
+            let start = placed;
+            let count = exact_count[idx];
+            placed += count;
+            for k in 0..count {
+                token_ids[(start + k) as usize] = exact_ids[(exact_off[idx] + k) as usize];
             }
-            let _ = (sa, sna);
-        }
-        for &c in &bnodes[0].child_list.clone() {
-            bnodes[0].sub_ascii[0] |= bnodes[c].sub_ascii[0];
-            bnodes[0].sub_ascii[1] |= bnodes[c].sub_ascii[1];
-            bnodes[0].sub_has_non_ascii |= bnodes[c].sub_has_non_ascii;
-        }
-
-        // Flatten in DFS order so every subtree's token IDs form a contiguous slice.
-        let mut nodes: Vec<TrieNode> = Vec::with_capacity(bnodes.len());
-        let mut children: Vec<u32> = Vec::with_capacity(bnodes.len());
-        let mut token_ids: Vec<u64> = Vec::with_capacity(vocab.len());
-
-        fn flatten(
-            bidx: usize,
-            bnodes: &[BuildNode],
-            word_count: usize,
-            nodes: &mut Vec<TrieNode>,
-            children: &mut Vec<u32>,
-            token_ids: &mut Vec<u64>,
-        ) -> u32 {
-            let my_id = nodes.len() as u32;
-            let bn = &bnodes[bidx];
-            let sub_start = token_ids.len() as u32;
-            let exact_start = sub_start;
-            token_ids.extend_from_slice(&bn.exact);
-            let exact_end = token_ids.len() as u32;
-
-            nodes.push(TrieNode {
-                rep: bn.rep,
-                edge_ascii: bn.edge_ascii,
-                edge_non_ascii: bn.edge_non_ascii,
-                exact_start,
-                exact_end,
-                sub_start,
-                sub_end: exact_end,
-                child_start: 0,
-                child_end: 0,
-                sub_ascii: bn.sub_ascii,
-                sub_has_non_ascii: bn.sub_has_non_ascii,
-                precomp_mask: None,
-            });
-
-            let mut flat_kids = Vec::with_capacity(bn.child_list.len());
-            for &c in &bn.child_list {
-                flat_kids.push(flatten(c, bnodes, word_count, nodes, children, token_ids));
+            nodes[idx].sub_start = start;
+            nodes[idx].sub_end = start + size[idx];
+            nodes[idx].exact_start = start;
+            nodes[idx].exact_end = start + count;
+            nodes[idx].child_start = child_start[idx];
+            nodes[idx].child_end = child_end[idx];
+            for pos in (child_start[idx]..child_end[idx]).rev() {
+                stack.push(children[pos as usize]);
             }
-            let sub_end = token_ids.len() as u32;
-            let child_start = children.len() as u32;
-            children.extend_from_slice(&flat_kids);
-            let child_end = children.len() as u32;
-
-            let sub_len = (sub_end - sub_start) as usize;
-            let precomp_mask = if sub_len >= 64 {
-                let mut mask = vec![0u32; word_count];
-                for &id in &token_ids[sub_start as usize..sub_end as usize] {
-                    let i = id as usize;
-                    mask[i / 32] |= 1u32 << (i % 32);
-                }
-                Some(mask)
-            } else {
-                None
-            };
-
-            let node = &mut nodes[my_id as usize];
-            node.sub_end = sub_end;
-            node.child_start = child_start;
-            node.child_end = child_end;
-            node.precomp_mask = precomp_mask;
-            my_id
         }
-
-        flatten(
-            0,
-            &bnodes,
-            word_count,
-            &mut nodes,
-            &mut children,
-            &mut token_ids,
-        );
+        debug_assert_eq!(placed as usize, vocab.len());
 
         Self {
             nodes,
@@ -810,15 +931,40 @@ impl QuotientTrie {
         }
     }
 
+    /// OR a node's whole subtree into `words`. A subtree of 64+ tokens is
+    /// dense enough that a per-word mask pays for itself; the mask is
+    /// built on the first mark (rs#1206: building it at open made the
+    /// open cost linear in the vocabulary's shallow subtrees — 18 MB of
+    /// masks at 128k — while the probes that use it never run on a
+    /// certificate-resolved trajectory) and cached on the node.
     #[inline]
-    fn mark_subtree(&self, node_idx: usize, words: &mut [u32]) {
-        let node = &self.nodes[node_idx];
-        if let Some(pre) = &node.precomp_mask {
+    fn mark_subtree(&mut self, node_idx: usize, words: &mut [u32]) {
+        if self.nodes[node_idx].precomp_mask.is_some() {
+            let pre = self.nodes[node_idx]
+                .precomp_mask
+                .as_deref()
+                .expect("checked just above");
             for (dst, &src) in words.iter_mut().zip(pre.iter()) {
                 *dst |= src;
             }
+            return;
+        }
+        let (start, end) = (
+            self.nodes[node_idx].sub_start as usize,
+            self.nodes[node_idx].sub_end as usize,
+        );
+        if end - start >= 64 {
+            let mut mask = vec![0u32; self.word_count];
+            for &id in &self.token_ids[start..end] {
+                let i = id as usize;
+                mask[i / 32] |= 1u32 << (i % 32);
+            }
+            for (dst, &src) in words.iter_mut().zip(mask.iter()) {
+                *dst |= src;
+            }
+            self.nodes[node_idx].precomp_mask = Some(mask);
         } else {
-            for &id in &self.token_ids[node.sub_start as usize..node.sub_end as usize] {
+            for &id in &self.token_ids[start..end] {
                 let i = id as usize;
                 words[i / 32] |= 1u32 << (i % 32);
             }
@@ -1088,35 +1234,264 @@ fn class_leaf_table(
     table
 }
 
+/// One vocabulary wire item as the streaming decoder reads it (rs#1206):
+/// the two fields the wire carries, each `None` when absent or of the
+/// wrong JSON type so the index-and-field error the `Value` walk produced
+/// is kept. Decoding straight into these skips the intermediate
+/// `serde_json::Value` tree (an ordered map per item, `preserve_order` is
+/// on) — the old decode built 128k maps for the benchmark vocabulary.
+struct WireVocabItem {
+    id: Option<u64>,
+    text: Option<String>,
+}
+
+enum WireVocabKey {
+    Id,
+    Text,
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for WireVocabKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl serde::de::Visitor<'_> for KeyVisitor {
+            type Value = WireVocabKey;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a vocabulary item key")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<WireVocabKey, E> {
+                Ok(match value {
+                    "id" => WireVocabKey::Id,
+                    "text" => WireVocabKey::Text,
+                    _ => WireVocabKey::Other,
+                })
+            }
+        }
+        deserializer.deserialize_identifier(KeyVisitor)
+    }
+}
+
+/// A wire `id` field: `Some` when it is a JSON unsigned integer, `None`
+/// for every other JSON value (the `Value::as_u64` answer).
+struct WireId(Option<u64>);
+
+impl<'de> serde::Deserialize<'de> for WireId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct IdVisitor;
+        impl<'de> serde::de::Visitor<'de> for IdVisitor {
+            type Value = WireId;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a u64 id")
+            }
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<WireId, E> {
+                Ok(WireId(Some(value)))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _value: i64) -> Result<WireId, E> {
+                Ok(WireId(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _value: f64) -> Result<WireId, E> {
+                Ok(WireId(None))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _value: bool) -> Result<WireId, E> {
+                Ok(WireId(None))
+            }
+            fn visit_str<E: serde::de::Error>(self, _value: &str) -> Result<WireId, E> {
+                Ok(WireId(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<WireId, E> {
+                Ok(WireId(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<WireId, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(WireId(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<WireId, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(WireId(None))
+            }
+        }
+        deserializer.deserialize_any(IdVisitor)
+    }
+}
+
+/// A wire `text` field: `Some` for a JSON string, `None` for every other
+/// JSON value (the `Value::as_str` answer).
+struct WireText(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for WireText {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TextVisitor;
+        impl<'de> serde::de::Visitor<'de> for TextVisitor {
+            type Value = WireText;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string text")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<WireText, E> {
+                Ok(WireText(Some(value.to_string())))
+            }
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<WireText, E> {
+                Ok(WireText(Some(value)))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _value: bool) -> Result<WireText, E> {
+                Ok(WireText(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _value: i64) -> Result<WireText, E> {
+                Ok(WireText(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _value: u64) -> Result<WireText, E> {
+                Ok(WireText(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _value: f64) -> Result<WireText, E> {
+                Ok(WireText(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<WireText, E> {
+                Ok(WireText(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<WireText, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(WireText(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<WireText, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(WireText(None))
+            }
+        }
+        deserializer.deserialize_any(TextVisitor)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for WireVocabItem {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ItemVisitor;
+        impl<'de> serde::de::Visitor<'de> for ItemVisitor {
+            type Value = WireVocabItem;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a vocabulary item")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<WireVocabItem, A::Error> {
+                // Later duplicate keys overwrite earlier ones, matching the
+                // ordered-map `Value` the old decode walked.
+                let mut item = WireVocabItem {
+                    id: None,
+                    text: None,
+                };
+                while let Some(key) = map.next_key::<WireVocabKey>()? {
+                    match key {
+                        WireVocabKey::Id => item.id = map.next_value::<WireId>()?.0,
+                        WireVocabKey::Text => item.text = map.next_value::<WireText>()?.0,
+                        WireVocabKey::Other => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(item)
+            }
+            // A non-object item has neither field (`Value::get` on a
+            // non-object is None): consume it and report both absent.
+            fn visit_bool<E: serde::de::Error>(self, _value: bool) -> Result<WireVocabItem, E> {
+                Ok(WireVocabItem {
+                    id: None,
+                    text: None,
+                })
+            }
+            fn visit_i64<E: serde::de::Error>(self, _value: i64) -> Result<WireVocabItem, E> {
+                Ok(WireVocabItem {
+                    id: None,
+                    text: None,
+                })
+            }
+            fn visit_u64<E: serde::de::Error>(self, _value: u64) -> Result<WireVocabItem, E> {
+                Ok(WireVocabItem {
+                    id: None,
+                    text: None,
+                })
+            }
+            fn visit_f64<E: serde::de::Error>(self, _value: f64) -> Result<WireVocabItem, E> {
+                Ok(WireVocabItem {
+                    id: None,
+                    text: None,
+                })
+            }
+            fn visit_str<E: serde::de::Error>(self, _value: &str) -> Result<WireVocabItem, E> {
+                Ok(WireVocabItem {
+                    id: None,
+                    text: None,
+                })
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<WireVocabItem, E> {
+                Ok(WireVocabItem {
+                    id: None,
+                    text: None,
+                })
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<WireVocabItem, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(WireVocabItem {
+                    id: None,
+                    text: None,
+                })
+            }
+        }
+        deserializer.deserialize_any(ItemVisitor)
+    }
+}
+
 /// Decode a vocabulary wire (`[{"id": u64, "text": str}, ...]`, ids
 /// unique) — the vocabulary format `parsanol_mask_open` and the compiled
 /// bindings accept.
 pub fn parse_token_wire(text: &str) -> Result<Vec<Token>, String> {
-    use serde_json::Value;
-    let value: Value =
-        serde_json::from_str(text).map_err(|e| format!("vocabulary json error: {e}"))?;
-    let items = value
-        .as_array()
-        .ok_or_else(|| "vocabulary json must be an array".to_string())?;
+    let mut items: Vec<WireVocabItem> = match serde_json::from_str(text) {
+        Ok(items) => items,
+        // A valid JSON value that is not an array is the "must be an
+        // array" refusal; malformed JSON keeps the parser's own message.
+        Err(error) => {
+            return Err(match error.classify() {
+                serde_json::error::Category::Data => "vocabulary json must be an array".to_string(),
+                _ => format!("vocabulary json error: {error}"),
+            });
+        }
+    };
     if items.is_empty() {
         return Err("vocabulary json must be a non-empty array".into());
     }
     let mut vocab: Vec<Token> = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
+    for (index, item) in items.iter_mut().enumerate() {
         let id = item
-            .get("id")
-            .and_then(Value::as_u64)
+            .id
             .ok_or_else(|| format!("vocabulary[{index}] lacks a u64 \"id\""))?;
         let text = item
-            .get("text")
-            .and_then(Value::as_str)
+            .text
+            .take()
             .ok_or_else(|| format!("vocabulary[{index}] lacks a string \"text\""))?;
-        vocab.push(Token {
-            id,
-            text: text.to_string(),
-        });
+        vocab.push(Token { id, text });
     }
-    vocab.sort_by_key(|t| t.id);
+    if !vocab.windows(2).all(|pair| pair[0].id <= pair[1].id) {
+        vocab.sort_by_key(|t| t.id);
+    }
     if vocab.windows(2).any(|pair| pair[0].id == pair[1].id) {
         return Err("vocabulary json has duplicate token ids".into());
     }
@@ -2190,19 +2565,7 @@ impl SessionOracle {
         vocab_json: Option<&str>,
     ) -> Result<Self, String> {
         let artifact = PargArtifact::from_json(artifact_json).map_err(|e| e.to_string())?;
-        let entry = match entry {
-            Some(name) => {
-                if !artifact.entry_names().contains(&name) {
-                    return Err(format!("unknown entry {name:?}"));
-                }
-                name.to_string()
-            }
-            None => artifact
-                .default_entry()
-                .or_else(|| artifact.entry_names().first().copied())
-                .ok_or_else(|| "envelope has no entries".to_string())?
-                .to_string(),
-        };
+        let entry = resolve_session_entry(&artifact, entry)?;
         let vocab = match vocab_json {
             Some(text) => parse_token_wire(text)?,
             None => artifact
@@ -2218,6 +2581,27 @@ impl SessionOracle {
         SessionOracle::new(artifact, &entry, vocab).map_err(|e| e.to_string())
     }
 
+    /// Open a session from the artifact JSON text, an optional entry name
+    /// and an already-decoded vocabulary (rs#1206): the compiled bindings
+    /// take the vocabulary as the tokenizer's own (id, text) list, so the
+    /// wire form's JSON encode and decode never run. Artifact decoding,
+    /// entry resolution and every error string are [`Self::open_wire`]'s.
+    pub fn open_with_vocab(
+        artifact_json: &str,
+        entry: Option<&str>,
+        vocab: Vec<Token>,
+    ) -> Result<Self, String> {
+        let artifact = PargArtifact::from_json(artifact_json).map_err(|e| e.to_string())?;
+        let entry = resolve_session_entry(&artifact, entry)?;
+        SessionOracle::new(artifact, &entry, vocab).map_err(|e| e.to_string())
+    }
+
+    /// The mask wire's byte length for this session's vocabulary (one
+    /// u32 word per 32 token ids up to the largest id).
+    pub fn wire_len(&self) -> usize {
+        self.trie.word_count * 4
+    }
+
     /// The artifact this oracle owns (checksum-provenance access for
     /// the handle).
     pub fn artifact(&self) -> &PargArtifact {
@@ -2227,6 +2611,24 @@ impl SessionOracle {
     /// The entry name.
     pub fn entry(&self) -> &str {
         &self.entry
+    }
+}
+
+/// The entry a session opens: the named entry (refused when the artifact
+/// has none of that name) or the artifact's default — else its first.
+fn resolve_session_entry(artifact: &PargArtifact, entry: Option<&str>) -> Result<String, String> {
+    match entry {
+        Some(name) => {
+            if !artifact.entry_names().contains(&name) {
+                return Err(format!("unknown entry {name:?}"));
+            }
+            Ok(name.to_string())
+        }
+        None => Ok(artifact
+            .default_entry()
+            .or_else(|| artifact.entry_names().first().copied())
+            .ok_or_else(|| "envelope has no entries".to_string())?
+            .to_string()),
     }
 }
 
@@ -4037,5 +4439,429 @@ mod tests {
             .err()
             .is_some_and(|message| message.contains("unknown entry")));
         assert!(SessionOracle::open_wire("not json", None, None).is_err());
+    }
+
+    /// Pin (rs#1206): the streaming vocabulary-wire decode keeps the
+    /// `Value` walk's answers on the awkward wires — unknown fields, a
+    /// non-object item, field order, duplicate keys (the last wins), a
+    /// float/negative id, unsorted ids, a missing text, malformed JSON —
+    /// and the already-decoded `open_with_vocab` path opens the same
+    /// session with the same error strings as `open_wire`.
+    #[test]
+    fn parse_token_wire_keeps_the_value_walk_answers() {
+        assert_eq!(
+            parse_token_wire("[{\"id\": \"x\", \"text\": \"a\"}]").unwrap_err(),
+            "vocabulary[0] lacks a u64 \"id\""
+        );
+        assert_eq!(
+            parse_token_wire("[{\"id\": 1.0, \"text\": \"a\"}]").unwrap_err(),
+            "vocabulary[0] lacks a u64 \"id\""
+        );
+        assert_eq!(
+            parse_token_wire("[{\"id\": -1, \"text\": \"a\"}]").unwrap_err(),
+            "vocabulary[0] lacks a u64 \"id\""
+        );
+        assert_eq!(
+            parse_token_wire("[{\"id\": 1}]").unwrap_err(),
+            "vocabulary[0] lacks a string \"text\""
+        );
+        assert_eq!(
+            parse_token_wire("[{\"id\": 1, \"text\": 2}]").unwrap_err(),
+            "vocabulary[0] lacks a string \"text\""
+        );
+        assert_eq!(
+            parse_token_wire("[1]").unwrap_err(),
+            "vocabulary[0] lacks a u64 \"id\""
+        );
+        assert_eq!(
+            parse_token_wire("{\"id\": 1, \"text\": \"a\"}").unwrap_err(),
+            "vocabulary json must be an array"
+        );
+        assert!(parse_token_wire("[{\"id\": 1,")
+            .unwrap_err()
+            .starts_with("vocabulary json error:"));
+        // Unknown fields are ignored, any field order parses, and a
+        // repeated key's last value wins (the ordered-map Value answer).
+        let parsed = parse_token_wire(
+            "[{\"text\": \"b\", \"extra\": {\"k\": [1, 2]}, \"id\": 2, \"id\": 3}]",
+        )
+        .expect("unknown fields are ignored");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, 3);
+        assert_eq!(parsed[0].text, "b");
+        // Out-of-order ids sort; duplicates refuse after the sort.
+        let parsed =
+            parse_token_wire("[{\"id\": 5, \"text\": \"e\"}, {\"id\": 2, \"text\": \"b\"}]")
+                .expect("unsorted ids sort");
+        assert_eq!(parsed.iter().map(|t| t.id).collect::<Vec<_>>(), vec![2, 5]);
+        assert_eq!(
+            parse_token_wire(
+                "[{\"id\": 5, \"text\": \"e\"}, {\"id\": 2, \"text\": \"b\"}, {\"id\": 5, \"text\": \"f\"}]"
+            )
+            .unwrap_err(),
+            "vocabulary json has duplicate token ids"
+        );
+
+        // The direct-vocabulary open matches the wire open.
+        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let vocab = bench_vocab(64);
+        let wire = serde_json::to_string(
+            &vocab
+                .iter()
+                .map(|t| serde_json::json!({"id": t.id, "text": t.text}))
+                .collect::<Vec<_>>(),
+        )
+        .expect("the vocabulary wire encodes");
+        let mut from_wire =
+            SessionOracle::open_wire(raw, Some("main"), Some(&wire)).expect("wire opens");
+        let mut direct =
+            SessionOracle::open_with_vocab(raw, Some("main"), vocab).expect("direct opens");
+        assert_eq!(direct.wire_len(), from_wire.wire_len());
+        for prefix in ["", "{", "{\"key\": 1,"] {
+            assert_eq!(
+                direct.mask_for(prefix).to_wire(),
+                from_wire.mask_for(prefix).to_wire(),
+                "the direct open diverged at {prefix:?}"
+            );
+        }
+        assert_eq!(
+            SessionOracle::open_with_vocab(raw, Some("nope"), Vec::new())
+                .err()
+                .unwrap(),
+            SessionOracle::open_wire(raw, Some("nope"), None)
+                .err()
+                .unwrap()
+        );
+        assert_eq!(
+            SessionOracle::open_with_vocab("not json", None, Vec::new())
+                .err()
+                .unwrap(),
+            SessionOracle::open_wire("not json", None, None)
+                .err()
+                .unwrap()
+        );
+    }
+
+    /// The children of a trie node, in the trie's own order.
+    fn trie_children(trie: &QuotientTrie, node_idx: usize) -> Vec<usize> {
+        let node = &trie.nodes[node_idx];
+        (node.child_start as usize..node.child_end as usize)
+            .map(|idx| trie.children[idx] as usize)
+            .collect()
+    }
+
+    /// The node a token's quotient key path reaches.
+    fn trie_node_for_token(trie: &QuotientTrie, equiv: &CharEquiv, text: &str) -> usize {
+        let mut node = 0usize;
+        for ch in text.chars() {
+            let (rep, edge_ascii, edge_non_ascii) = equiv.key_props(equiv.key_of(ch));
+            node = trie_children(trie, node)
+                .into_iter()
+                .find(|&child| {
+                    let n = &trie.nodes[child];
+                    n.rep == rep && n.edge_ascii == edge_ascii && n.edge_non_ascii == edge_non_ascii
+                })
+                .unwrap_or_else(|| {
+                    panic!("no child for {:?} on {text:?}", ch);
+                });
+        }
+        node
+    }
+
+    /// Pin (rs#1206): the single-pass quotient trie build produces the
+    /// same trie the original insertion-order build did. Every token
+    /// reaches a node whose exact range holds its id; every node's exact
+    /// range sits at the start of its subtree range, the subtree range is
+    /// the exact range plus the children's subtree ranges in order, and
+    /// the subtree character bitset is the OR of the characters below the
+    /// node (the definition the insertion-order propagation implemented).
+    /// The awkward words cover: an empty token text, two ids sharing one
+    /// text, class-collapsed edges (several characters on one edge),
+    /// non-ASCII tokens of all three UTF-8 lengths, and ids out of order.
+    #[test]
+    fn the_quotient_trie_build_matches_the_token_sets() {
+        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
+        let entry = artifact.default_entry().unwrap_or("main").to_string();
+        let mut vocab = vec![
+            Token {
+                id: 7,
+                text: String::new(),
+            },
+            Token {
+                id: 2,
+                text: "a".into(),
+            },
+            Token {
+                id: 9,
+                text: "a".into(),
+            },
+            Token {
+                id: 1,
+                text: "ab".into(),
+            },
+            Token {
+                id: 4,
+                text: "b".into(),
+            },
+            Token {
+                id: 3,
+                text: "zz000001".into(),
+            },
+            Token {
+                id: 8,
+                text: "zz000002".into(),
+            },
+            Token {
+                id: 5,
+                text: "\u{00e9}".into(),
+            },
+            Token {
+                id: 6,
+                text: "\u{4e2d}x".into(),
+            },
+            Token {
+                id: 10,
+                text: "\u{1F600}y".into(),
+            },
+            Token {
+                id: 11,
+                text: "1".into(),
+            },
+            Token {
+                id: 12,
+                text: "2".into(),
+            },
+        ];
+        for i in 0..80 {
+            vocab.push(Token {
+                id: 100 + i as u64,
+                text: format!("q{i:03}"),
+            });
+        }
+        let opened =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        let equiv = CharEquiv::from_grammar(&opened.decoded.grammar);
+        let trie = &opened.trie;
+
+        // Every token's key path exists and lands on a node whose exact
+        // range holds the token id; the exact ranges partition the table.
+        for tok in &vocab {
+            let node = trie_node_for_token(trie, &equiv, &tok.text);
+            let n = &trie.nodes[node];
+            assert!(
+                trie.token_ids[n.exact_start as usize..n.exact_end as usize].contains(&tok.id),
+                "token {} ({:?}) not in its node's exact range",
+                tok.id,
+                tok.text
+            );
+        }
+        let exact_entries: usize = trie
+            .nodes
+            .iter()
+            .map(|n| (n.exact_end - n.exact_start) as usize)
+            .sum();
+        assert_eq!(
+            exact_entries,
+            vocab.len(),
+            "every token id sits in one exact range"
+        );
+
+        // Range nesting and contiguity.
+        for (idx, node) in trie.nodes.iter().enumerate() {
+            let exact = node.exact_start as usize..node.exact_end as usize;
+            let sub = node.sub_start as usize..node.sub_end as usize;
+            assert!(sub.start <= exact.start && exact.end <= sub.end);
+            let mut cursor = exact.end;
+            for child in trie_children(trie, idx) {
+                let c = &trie.nodes[child];
+                assert_eq!(
+                    c.sub_start as usize, cursor,
+                    "node {idx}: child subtree not contiguous with its parent"
+                );
+                cursor = c.sub_end as usize;
+            }
+            assert_eq!(cursor, sub.end, "node {idx}: subtree range mismatch");
+        }
+        assert_eq!(trie.nodes[0].sub_start, 0);
+        assert_eq!(trie.nodes[0].sub_end as usize, vocab.len());
+
+        // The expected subtree character bitsets: direct edge characters,
+        // then folded bottom-up through the tree.
+        let mut direct: Vec<([u64; 2], bool)> = vec![([0, 0], false); trie.nodes.len()];
+        for tok in &vocab {
+            let mut node = 0usize;
+            for ch in tok.text.chars() {
+                if ch.is_ascii() {
+                    let b = ch as u8;
+                    direct[node].0[(b >> 6) as usize] |= 1u64 << (b & 63);
+                } else {
+                    direct[node].1 = true;
+                }
+                let (rep, edge_ascii, edge_non_ascii) = equiv.key_props(equiv.key_of(ch));
+                node = trie_children(trie, node)
+                    .into_iter()
+                    .find(|&child| {
+                        let n = &trie.nodes[child];
+                        n.rep == rep
+                            && n.edge_ascii == edge_ascii
+                            && n.edge_non_ascii == edge_non_ascii
+                    })
+                    .expect("the key path exists");
+            }
+        }
+        fn fold(
+            idx: usize,
+            trie: &QuotientTrie,
+            direct: &[([u64; 2], bool)],
+            acc: &mut [([u64; 2], bool)],
+        ) {
+            let (mut bits, mut non_ascii) = direct[idx];
+            for child in trie_children(trie, idx) {
+                fold(child, trie, direct, acc);
+                bits[0] |= acc[child].0[0];
+                bits[1] |= acc[child].0[1];
+                non_ascii |= acc[child].1;
+            }
+            acc[idx] = (bits, non_ascii);
+        }
+        let mut acc = vec![([0, 0], false); trie.nodes.len()];
+        fold(0, trie, &direct, &mut acc);
+        for (idx, node) in trie.nodes.iter().enumerate() {
+            assert_eq!(
+                node.sub_ascii, acc[idx].0,
+                "node {idx}: subtree ASCII bitset mismatch"
+            );
+            assert_eq!(
+                node.sub_has_non_ascii, acc[idx].1,
+                "node {idx}: subtree non-ASCII flag mismatch"
+            );
+        }
+
+        // The wire is the stateless oracle's across the awkward tokens.
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        for prefix in [
+            "",
+            "a",
+            "\"a",
+            "\"ab",
+            "\"b",
+            "\"zz000001",
+            "\"q000",
+            "1",
+            "\"\\u00e9",
+            "\"\\u4e2d",
+            "{\"key\": t",
+        ] {
+            assert_eq!(
+                session.mask_for(prefix).to_wire(),
+                stateless.mask_for(prefix).to_wire(),
+                "the quotient-trie wire diverged at {prefix:?}"
+            );
+        }
+    }
+
+    /// Pin (rs#1206): the subtree masks open EMPTY and build lazily on the
+    /// first mark of a 64+-token subtree — the open no longer allocates a
+    /// dense mask per shallow subtree. The mark sets exactly the subtree's
+    /// token bits, the built mask is cached and reused, a small subtree is
+    /// marked in place without caching, and the session's wires stay
+    /// byte-identical to the stateless oracle across the walk.
+    #[test]
+    fn the_lazy_subtree_masks_match_the_token_sets() {
+        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
+        let entry = artifact.default_entry().unwrap_or("main").to_string();
+        let mut vocab = bench_vocab(280);
+        // Enough fillers under one class-collapsed subtree to cross the
+        // 64-token lazy-mask threshold below the root.
+        for i in 0..100u64 {
+            vocab.push(Token {
+                id: 200_000 + i,
+                text: format!("zz0001{i:02}"),
+            });
+        }
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        assert_eq!(
+            session
+                .trie
+                .nodes
+                .iter()
+                .filter(|n| n.precomp_mask.is_some())
+                .count(),
+            0,
+            "the trie opens with no subtree masks"
+        );
+
+        // A non-root 64+-token subtree: its first mark sets the subtree's
+        // bits and caches the dense mask; the cached mark sets the same.
+        let big = session
+            .trie
+            .nodes
+            .iter()
+            .enumerate()
+            .find(|&(idx, n)| idx != 0 && (n.sub_end - n.sub_start) >= 64)
+            .map(|(idx, _)| idx)
+            .expect("the vocabulary has a 64+-token subtree below the root");
+        let big_range =
+            session.trie.nodes[big].sub_start as usize..session.trie.nodes[big].sub_end as usize;
+        let word_count = session.trie.word_count;
+        let mut big_expected = vec![0u32; word_count];
+        for &id in &session.trie.token_ids[big_range] {
+            let i = id as usize;
+            big_expected[i / 32] |= 1u32 << (i % 32);
+        }
+        let mut words = vec![0u32; word_count];
+        session.trie.mark_subtree(big, &mut words);
+        assert_eq!(words, big_expected, "the first mark sets the subtree bits");
+        assert!(
+            session.trie.nodes[big].precomp_mask.is_some(),
+            "the dense mask is cached on the node"
+        );
+        words.fill(0);
+        session.trie.mark_subtree(big, &mut words);
+        assert_eq!(words, big_expected, "the cached mask sets the same bits");
+
+        // A small subtree is marked in place and stays uncached.
+        let small = session
+            .trie
+            .nodes
+            .iter()
+            .enumerate()
+            .find(|&(idx, n)| {
+                idx != 0 && (n.sub_end - n.sub_start) > 0 && (n.sub_end - n.sub_start) < 64
+            })
+            .map(|(idx, _)| idx)
+            .expect("the vocabulary has a small subtree");
+        let small_range = session.trie.nodes[small].sub_start as usize
+            ..session.trie.nodes[small].sub_end as usize;
+        let mut small_expected = vec![0u32; word_count];
+        for &id in &session.trie.token_ids[small_range] {
+            let i = id as usize;
+            small_expected[i / 32] |= 1u32 << (i % 32);
+        }
+        let mut words = vec![0u32; word_count];
+        session.trie.mark_subtree(small, &mut words);
+        assert_eq!(
+            words, small_expected,
+            "the small subtree mark sets its bits"
+        );
+        assert!(
+            session.trie.nodes[small].precomp_mask.is_none(),
+            "a small subtree stays uncached"
+        );
+
+        // The session's wires stay the stateless oracle's across the walk.
+        for prefix in ["", "\"", "\"zz", "\"a", "{\"key\": \"z", "\"\\u00"] {
+            assert_eq!(
+                session.mask_for(prefix).to_wire(),
+                stateless.mask_for(prefix).to_wire(),
+                "the lazy subtree mask wire diverged at {prefix:?}"
+            );
+        }
     }
 }
