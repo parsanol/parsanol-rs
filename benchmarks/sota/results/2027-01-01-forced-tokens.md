@@ -1,7 +1,7 @@
 # Forced-token / jump-forward detection on the mask session (rs#1229) — 2027-01-01
 
 Status: **engine PR open** (parsanol-rs#1245, base main after the 1.8.42
-release); binding PR parsanol-python#TBD. Engine: `SessionOracle`
+release); binding PR parsanol-python#204. Engine: `SessionOracle`
 (`parsanol/src/constrain.rs`) + C ABI
 `parsanol_mask_advance_forced_into`.
 
@@ -44,7 +44,7 @@ Engine (parsanol-rs#1245, additive):
    run JSON `{"tokens","text","count","truncated"}` via `out_result`
    (freed by `parsanol_parg_free`), `PARSANOL_ERROR_BUFFER_TOO_SMALL`
    sizing without advancing the prefix.
-5. Binding parsanol-python#TBD: `mask_advance_forced(handle, token=None,
+5. Binding parsanol-python#204: `mask_advance_forced(handle, token=None,
    max_forced=256) -> (mask, forced_ids, forced_text, truncated)` on both
    the compiled `MaskSession.advance_forced` path and the ctypes
    `parsanol_mask_advance_forced_into` fallback.
