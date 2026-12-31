@@ -7,13 +7,14 @@
 
 use parsanol::constrain::{MaskEmitter, Token, TokenOracle};
 use parsanol::ffi::c::{
-    parsanol_c_last_error, parsanol_mask_advance_into, parsanol_mask_free, parsanol_mask_open,
-    parsanol_mask_step, parsanol_mask_step_into, parsanol_mask_update, parsanol_parg_free,
-    ParsanolMask, PARSANOL_ERROR_BUFFER_TOO_SMALL, PARSANOL_ERROR_PARSE_FAILED, PARSANOL_OK,
+    parsanol_c_last_error, parsanol_mask_accepting, parsanol_mask_advance_into, parsanol_mask_free,
+    parsanol_mask_open, parsanol_mask_step, parsanol_mask_step_into, parsanol_mask_update,
+    parsanol_parg_free, ParsanolMask, PARSANOL_ERROR_BUFFER_TOO_SMALL, PARSANOL_ERROR_PARSE_FAILED,
+    PARSANOL_OK,
 };
 use parsanol::parg::PargArtifact;
 use std::ffi::{CStr, CString};
-use std::os::raw::c_char;
+use std::os::raw::{c_char, c_int};
 
 /// The acceptance fixtures: the same bytes the in-crate constrain tests
 /// and the mask receipt used.
@@ -909,4 +910,132 @@ fn c_mask_advance_forced_reports_the_run_and_matches_the_plain_wire() {
         parsanol_mask_free(ref_handle);
         parsanol_mask_free(capped);
     }
+}
+
+/// The json fixture with one `Re` atom's pattern replaced by `pattern`
+/// and a valid checksum re-baked (rs#1237 invalid-regex fixtures).
+fn json_fixture_with_regex(pattern: &str) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(fixture("json")).expect("the json fixture parses");
+    let target = value["entries"]["main"]["grammar"]["atoms"]
+        .as_array_mut()
+        .expect("atoms")
+        .iter_mut()
+        .find_map(|atom| atom.get_mut("Re").and_then(|re| re.get_mut("pattern")))
+        .expect("the json fixture has a Re atom");
+    *target = serde_json::Value::String(pattern.to_string());
+    let mut envelope = value.as_object().expect("object").clone();
+    envelope.remove("checksum");
+    envelope.remove("byte_checksum");
+    let checksum = parsanol::parg::checksum_hex(&serde_json::Value::Object(envelope.clone()))
+        .expect("checksum");
+    envelope.insert("checksum".to_string(), serde_json::Value::String(checksum));
+    serde_json::Value::Object(envelope).to_string()
+}
+
+/// Regression (rs#1237): `parsanol_mask_open` rejects an artifact whose
+/// `Re` terminal pattern does not compile with a named error (never a
+/// silently-dead session that opens fine and drains its mask on the
+/// first step). The valid control opens and masks.
+#[test]
+fn c_mask_open_rejects_an_invalid_regex_terminal_rs1237() {
+    let vocab_c = vocab_wire(&json_vocab());
+
+    // Control: the unmodified fixture opens and its root mask is non-empty.
+    let valid = CString::new(fixture("json")).expect("no NUL");
+    let control = unsafe { parsanol_mask_open(valid.as_ptr(), std::ptr::null(), vocab_c.as_ptr()) };
+    assert!(!control.is_null(), "control open failed: {}", last_error());
+    let wire = c_step(control, "");
+    assert!(
+        wire.iter().any(|&b| b != 0),
+        "the control mask is not empty"
+    );
+    unsafe { parsanol_mask_free(control) };
+
+    // An invalid `Re` pattern: open returns NULL and the last error names
+    // the invalid regex terminal (with the offending pattern).
+    let invalid_json = json_fixture_with_regex("(");
+    let invalid = CString::new(invalid_json.as_str()).expect("no NUL");
+    let handle =
+        unsafe { parsanol_mask_open(invalid.as_ptr(), std::ptr::null(), vocab_c.as_ptr()) };
+    assert!(
+        handle.is_null(),
+        "mask_open must reject the invalid regex terminal at open"
+    );
+    let reason = last_error();
+    assert!(
+        reason.contains("invalid regex") && reason.contains("pattern \"(\""),
+        "the refusal is the named InvalidRegex error: {reason}"
+    );
+
+    // The same underlying error through the Rust open doors.
+    assert!(
+        parsanol::constrain::SessionOracle::open_wire(&invalid_json, None, None)
+            .err()
+            .is_some_and(|e| e.contains("invalid regex")),
+        "open_wire carries the named error"
+    );
+}
+
+/// Regression (rs#1237): `parsanol_mask_accepting` reports whether the
+/// session's current prefix parses completely, matching a full-prefix
+/// parse at every stepped prefix (the stop-token policy's query). A
+/// fresh session reports 0, a null handle is a named rejection, and the
+/// mask wire is unchanged (it still steps byte-identically).
+#[test]
+fn c_mask_accepting_matches_a_full_prefix_parse_rs1237() {
+    let raw = CString::new(fixture("json")).expect("no NUL");
+    let vocab_c = vocab_wire(&json_vocab());
+    let handle = unsafe { parsanol_mask_open(raw.as_ptr(), std::ptr::null(), vocab_c.as_ptr()) };
+    assert!(!handle.is_null(), "open failed: {}", last_error());
+    let artifact = PargArtifact::from_json(fixture("json")).expect("artifact loads");
+    let entry = artifact.default_entry().unwrap_or("main").to_string();
+    let accepts = |prefix: &str| artifact.parse_shape(&entry, prefix).is_ok();
+
+    // Null handle: a named rejection, not an implicit "not accepting".
+    assert_eq!(
+        unsafe { parsanol_mask_accepting(std::ptr::null()) },
+        -1,
+        "a null handle is refused"
+    );
+    assert!(!last_error().is_empty());
+
+    // Fresh session: no step yet, reports 0.
+    assert_eq!(unsafe { parsanol_mask_accepting(handle) }, 0);
+
+    // Step the prefixes: the accepting bit agrees with the full-prefix
+    // parse (`parse_shape`), and the mask stays a valid non-empty/empty
+    // wire as the grammar dictates.
+    for prefix in [
+        "",
+        "{",
+        "{}",
+        "{\"a\"",
+        "{\"a\":1}",
+        "{\"a\":1,",
+        "[]",
+        "\"a\"",
+        "1",
+        "x",
+    ] {
+        let _ = c_step(handle, prefix);
+        let got = unsafe { parsanol_mask_accepting(handle) };
+        let want = c_int::from(accepts(prefix));
+        assert_eq!(
+            got, want,
+            "parsanol_mask_accepting at {prefix:?} (full-prefix parse says {want})"
+        );
+    }
+
+    // The accepting bit is stable across a repeated step at the same
+    // prefix and flips correctly on a rewind.
+    assert_eq!(unsafe { parsanol_mask_accepting(handle) }, 0);
+    let _ = c_step(handle, "{}");
+    assert_eq!(unsafe { parsanol_mask_accepting(handle) }, 1);
+    let _ = c_step(handle, "{}");
+    assert_eq!(unsafe { parsanol_mask_accepting(handle) }, 1);
+    let _ = c_step(handle, "");
+    assert_eq!(unsafe { parsanol_mask_accepting(handle) }, 0);
+
+    unsafe { parsanol_mask_free(handle) };
 }

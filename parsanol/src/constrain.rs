@@ -2340,6 +2340,8 @@ impl SessionOracle {
                 |node| node.clone(),
             );
         }
+        self.last_prefix_ok = result.is_ok();
+        self.last_prefix_aborted = result.as_ref().is_err_and(|error| error.is_abort());
         match result {
             Ok(_) => true,
             Err(error) if error.is_abort() => false,
@@ -3717,6 +3719,18 @@ impl SessionOracle {
     /// u32 word per 32 token ids up to the largest id).
     pub fn wire_len(&self) -> usize {
         self.trie.word_count * 4
+    }
+
+    /// Whether the session's current prefix parses completely (rs#1237):
+    /// the grammar's accepting state at the prefix of the session's
+    /// latest step (`mask_for`, `mask_for_wire*`, `mask_advance_into`,
+    /// `mask_advance_forced_into`, or [`Self::extends`]'s text). The
+    /// step's own prefix parse already produced this verdict, so the
+    /// query runs no parse and adds no per-step cost — the stop-token
+    /// policy reads it instead of re-parsing the prefix. A freshly
+    /// opened session (no step yet) reports `false`.
+    pub fn prefix_accepting(&self) -> bool {
+        self.last_prefix_ok
     }
 
     /// Diagnostic (rs#1229): the number of mask builds the forced steps
@@ -7997,5 +8011,202 @@ mod tests {
             fresh.mask_for("{\"k").to_wire(),
             "the extends candidate side must not shadow the next step"
         );
+    }
+
+    /// The JSON artifact with one `Re` atom's pattern replaced by
+    /// `pattern` and a freshly baked checksum (rs#1237 fixtures).
+    fn artifact_with_regex_pattern(pattern: &str) -> String {
+        let mut value: serde_json::Value = serde_json::from_str(include_str!(
+            "../../benchmarks/published/json-artifact.json"
+        ))
+        .expect("the bench artifact parses");
+        let target = value["entries"]["main"]["grammar"]["atoms"]
+            .as_array_mut()
+            .expect("atoms")
+            .iter_mut()
+            .find_map(|atom| atom.get_mut("Re").and_then(|re| re.get_mut("pattern")))
+            .expect("the json artifact has a Re atom");
+        *target = serde_json::Value::String(pattern.to_string());
+        let mut envelope = value.as_object().expect("object").clone();
+        envelope.remove("checksum");
+        envelope.remove("byte_checksum");
+        let checksum = crate::parg::checksum_hex(&serde_json::Value::Object(envelope.clone()))
+            .expect("checksum");
+        envelope.insert("checksum".to_string(), serde_json::Value::String(checksum));
+        serde_json::Value::Object(envelope).to_string()
+    }
+
+    /// Regression (rs#1237): an artifact `Re` terminal whose pattern does
+    /// not compile is rejected with the named `PargError::InvalidRegex`
+    /// at every open path instead of opening a silently-dead session
+    /// whose mask drains on the first step. Before the fix `(` opened
+    /// fine and `mask_for("")` returned an empty mask.
+    #[test]
+    fn invalid_regex_terminal_is_rejected_at_open_rs1237() {
+        let invalid = artifact_with_regex_pattern("(");
+        let valid = artifact_with_regex_pattern("[ ]");
+
+        // The valid control opens and produces a non-empty root mask.
+        let valid_artifact = PargArtifact::from_json(&valid).expect("the sealed artifact loads");
+        let vocab = bench_vocab(64);
+        let mut control = SessionOracle::new(valid_artifact.clone(), "main", vocab.clone())
+            .expect("control opens");
+        assert!(
+            control.mask_for("").words.iter().any(|&w| w != 0),
+            "the control grammar opens and masks"
+        );
+
+        // SessionOracle::new: the named error, not a dead session.
+        let artifact = PargArtifact::from_json(&invalid).expect("the sealed artifact loads");
+        match SessionOracle::new(artifact.clone(), "main", vocab.clone()) {
+            Err(crate::PargError::InvalidRegex { pattern, .. }) => {
+                assert_eq!(pattern, "(", "the error names the offending pattern");
+            }
+            Err(other) => panic!("SessionOracle::new must reject with InvalidRegex: {other:?}"),
+            Ok(_) => panic!("SessionOracle::new must reject the invalid regex"),
+        }
+
+        // open_with_vocab and open_wire (the C ABI's door) carry the
+        // same named error.
+        let error = match SessionOracle::open_with_vocab(&invalid, Some("main"), vocab.clone()) {
+            Err(error) => error,
+            Ok(_) => panic!("open_with_vocab must reject the invalid regex"),
+        };
+        assert!(
+            error.contains("invalid regex") && error.contains("pattern \"(\""),
+            "open_with_vocab names the pattern: {error}"
+        );
+        let error = match SessionOracle::open_wire(&invalid, Some("main"), None) {
+            Err(error) => error,
+            Ok(_) => panic!("open_wire must reject the invalid regex"),
+        };
+        assert!(
+            error.contains("invalid regex") && error.contains("pattern \"(\""),
+            "open_wire names the pattern: {error}"
+        );
+
+        // A rejection is not cached into a wrong success: the valid
+        // artifact still opens on the same thread afterwards.
+        let mut again = SessionOracle::new(valid_artifact, "main", vocab)
+            .expect("the valid artifact still opens");
+        assert!(
+            again.mask_for("").words.iter().any(|&w| w != 0),
+            "the valid artifact still masks"
+        );
+    }
+
+    /// Differential pin (rs#1237): `SessionOracle::prefix_accepting`
+    /// agrees with a full-prefix parse (`PargArtifact::parse_shape`)
+    /// after every mask step flavour — `mask_for`, `mask_for_wire_into`,
+    /// `mask_advance_into` and `mask_advance_forced_into` — over a
+    /// trajectory with accepting and non-accepting prefixes. The mask
+    /// wire is unchanged (byte-identical to the stateless oracle).
+    #[test]
+    fn prefix_accepting_matches_a_full_prefix_parse_rs1237() {
+        let raw = include_str!("../../benchmarks/published/json-artifact.json");
+        let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
+        let entry = artifact.default_entry().unwrap_or("main").to_string();
+        let vocab = bench_vocab(300);
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+        let accepts = |prefix: &str| artifact.parse_shape(&entry, prefix).is_ok();
+
+        // The empty prefix is not accepting for JSON; the step's verdict
+        // agrees with the full-prefix parse.
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("opens");
+        assert!(!session.prefix_accepting(), "a fresh session reports false");
+        assert_eq!(
+            session.mask_for("").to_wire(),
+            stateless.mask_for("").to_wire()
+        );
+        assert_eq!(session.prefix_accepting(), accepts(""));
+
+        // Walk a document byte by byte via the incremental advance: the
+        // accepting bit flips true exactly at complete-document prefixes.
+        let doc = "{\"key\": 1}";
+        let mut prefix = String::new();
+        for ch in doc.chars() {
+            prefix.push(ch);
+            let mut out = vec![0u8; session.wire_len()];
+            let n = session.mask_advance_into(&ch.to_string(), &mut out);
+            assert_eq!(n, out.len());
+            assert_eq!(
+                session.prefix_accepting(),
+                accepts(&prefix),
+                "advance acceptance at {prefix:?}"
+            );
+            assert_eq!(
+                session.prefix_accepting(),
+                prefix == doc,
+                "only the complete document is accepting at {prefix:?}"
+            );
+        }
+        assert!(session.prefix_accepting());
+
+        // Whole-prefix steps at both accepting and non-accepting prefixes.
+        for probe in [
+            "",
+            "{",
+            "{}",
+            "[]",
+            "1",
+            "true",
+            "null",
+            "{\"k\"",
+            "{\"k\": 1}",
+            "{\"k\": 1} ",
+            "{\"k\": 1}x",
+            "[1, 2]",
+        ] {
+            let wire = session.mask_for(probe).to_wire();
+            assert_eq!(
+                session.prefix_accepting(),
+                accepts(probe),
+                "whole-prefix acceptance at {probe:?}"
+            );
+            if probe == "{}" || probe == "{\"k\": 1}" {
+                // The mask wire is unchanged: byte-identical to the
+                // stateless oracle at an accepting and a non-accepting
+                // step.
+                assert_eq!(
+                    wire,
+                    stateless.mask_for(probe).to_wire(),
+                    "wire at {probe:?}"
+                );
+            }
+            if probe == "{}" {
+                let mut fresh =
+                    SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("opens");
+                assert_eq!(
+                    wire,
+                    fresh.mask_for(probe).to_wire(),
+                    "session wire at {probe:?}"
+                );
+            }
+        }
+
+        // The forced-token step leaves the verdict at the state it ended
+        // on (its final prefix).
+        for token in ["", "{", "\""] {
+            let mut forced =
+                SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("opens");
+            let mut out = vec![0u8; forced.wire_len()];
+            let run = forced
+                .mask_advance_forced_into(token, 8, &mut out)
+                .expect("the forced step fits the buffer");
+            let final_prefix = forced.last_text.clone();
+            let accepting = forced.prefix_accepting();
+            assert_eq!(
+                accepting,
+                accepts(&final_prefix),
+                "forced acceptance at {final_prefix:?} (run {:?})",
+                run.text
+            );
+            assert_eq!(
+                out,
+                forced.mask_for(&final_prefix).to_wire(),
+                "forced wire at {final_prefix:?}"
+            );
+        }
     }
 }
