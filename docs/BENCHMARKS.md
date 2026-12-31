@@ -188,7 +188,9 @@ vendor through the same runner (host load 18.9–21.0) reads **wall p50
 min 0.050 vs 0.060). The 1.5 KB doc2's fixed overhead remains behind
 (0.086 vs 0.071 µs/B wall p50). Receipt: [the shape-materialization
 receipt](../benchmarks/sota/results/2026-12-31-wasm-shape-materialization.md)
-and the parsanol-ts#192 1.8.400 ride.
+(engine candidate and prototype) and the parsanol-ts released-vendor
+receipt, [benchmarks/2026-12-31-wasm-shape-binary-1-8-40.md](https://github.com/parsanol/parsanol-ts/blob/main/benchmarks/2026-12-31-wasm-shape-binary-1-8-40.md)
+(npm `parsanol` 1.8.400 binary lane; also the 1.8.410 re-check).
 
 ## Error recovery — corrupted JSON (61 rows, 2026-12-03 protocol)
 
@@ -970,6 +972,29 @@ base). The residual compaction marking pass is +0.26% instructions
 pre-rebase (89.27 -> 89.50 B), offset after #1188; the earlier +3.7%
 compaction regression is gone. Receipt:
 [the arena-memory receipt](../benchmarks/sota/results/2026-12-30-arena-memory-1170.md).
+
+## Grammar fidelity — the ANTLR-port ledger (rs#1171, 2026-12-30)
+
+Grammar fidelity is not a timing axis; it is the accounting of the PARG ports of
+the grammars-v4 suite (plus the semalume-profile units) against the ANTLR
+reference, kept in the `parsanol/grammars` ledger (`coverage/ledger.md`,
+`coverage/ledger.json`). The rs#1171 round closed the last engine-fidelity
+gaps with the engine change parsanol-rs#1182 (1.8.38) and two grammar-side
+rounds:
+
+| round | change | ledger effect |
+|---|---|---|
+| parsanol/grammars#69 (round 16) | token captures inside `tokens { ... }` rule bodies bind like classic captures (engine rs#1182); the 32 semalume-profile token-layer-bound units swept | 18 improved and re-baked (bibtex 0→1/1, gherkin 2/20→20/20, moo 0/7→7/7, sql_tsql 4/20→13/20, plus asm_nasm, capnproto, clean, codeql, idl, json5, kotlin_kotlin, kql, modelica, properties, r, teal, terraform, thrift), 12 flat, 2 regressed (dylan −2, rexx −1; committed guard-lowered artifacts kept); ledger agree 3105 → 3170, mismatches 405 → 340, oracle-only 399 → 334, PARG-only 6 → 5, gap units 111 → 98 (13 cleared) |
+| parsanol/grammars#70 (round 16 companion) | the 25 remaining units (18 tracked-gap possessive loop/optional or unbounded follow + 7 precedence-rewrite) | each carries a named `fidelity_gap_explicit` reason with per-unit accepted/checked counts, oracle-only counts and first examples; no new engine construct this round |
+
+4-runtime replay on the released 1.8.38 packages (rust crates.io `parsanol
+1.8.38`, typescript npm `parsanol 1.8.380`, python PyPI `parsanol 1.8.38.0`):
+564 artifacts, 2,495 corpus cases, 1,852 tree digests and 1,852 bound digests
+replay byte-identically; `lite` and the grammar `parg test` over all 560
+grammars are green in CI on both PRs.
+
+Receipts (owning repo): [2026-12-30-round-16-token-captures.md](https://github.com/parsanol/grammars/blob/main/benchmarks/antlr-port/results/2026-12-30-round-16-token-captures.md)
+and [2026-12-30-round-16-adaptive-named-reasons.md](https://github.com/parsanol/grammars/blob/main/benchmarks/antlr-port/results/2026-12-30-round-16-adaptive-named-reasons.md).
 
 ## Reproducing
 
