@@ -8,7 +8,8 @@ gap: ONE command runs every lane of the matrix with every competitor AND
 both parsanol engines in the same session on the receipt host, the
 engines' legs alternating wherever the lane allows, and writes the dated
 receipt — the host header (CPU, OS, load average before/after every
-lane, every engine and interpreter version, the input hashes) plus one
+lane, every engine and interpreter version, the engine commit, the
+input hashes) plus one
 table per axis with both sides from THIS run and an explicit verdict.
 
 Nothing is carried over: a cell is a number from this session or it is
@@ -195,6 +196,8 @@ def host_header(args, python: str) -> dict:
     rustc = command_output(["rustc", "--version"])
     cargo = command_output(["cargo", "--version"])
     node = command_output(["node", "--version"])
+    engine_commit = command_output(["git", "rev-parse", "HEAD"])
+    engine_subject = command_output(["git", "log", "-1", "--format=%s"])
     python_version = command_output([python, "-c", "import platform,sys;print(sys.version.split()[0], platform.machine())"])
     distributions = {}
     for dist in ("parsanol", "xgrammar", "llguidance", "lark", "antlr4-python3-runtime", "torch"):
@@ -228,6 +231,8 @@ def host_header(args, python: str) -> dict:
         "rustc": rustc,
         "cargo": cargo,
         "node": node,
+        "engine_commit": engine_commit,
+        "engine_commit_subject": engine_subject,
         "python": python_version,
         "python_executable": python,
         "distributions": distributions,
@@ -615,7 +620,7 @@ def render(header: dict, lanes: dict[str, Lane], summaries: dict[str, dict], arg
     date = dt.date.today().isoformat()
     out: list[str] = []
     w = out.append
-    w(f"# The same-host head-to-head ({date}, rs#1101)")
+    w(f"# The same-host head-to-head ({date}, rs#1101 — parsanol engine {parsanol_engine_version()})")
     w("")
     w("Every competitor in `docs/BENCHMARKS.md` measured on the receipt host in")
     w("one session, next to both parsanol engines, with the engines' legs")
@@ -661,6 +666,10 @@ def render(header: dict, lanes: dict[str, Lane], summaries: dict[str, dict], arg
     w(f"| tree-sitter (npm, the load lane's `require`) | {npm.get('tree-sitter') or '—'} |")
     w(f"| tree-sitter-json (npm) | {npm.get('tree-sitter-json') or '—'} |")
     w(f"| parsanol engine (this worktree, `parsanol/Cargo.toml`) | {parsanol_engine_version()} (the runners build it from source) |")
+    commit = header.get("engine_commit")
+    subject = (header.get("engine_commit_subject") or "").replace("|", "\\|")
+    commit_text = f"`{commit}` — {subject}" if commit and subject else (f"`{commit}`" if commit else "—")
+    w(f"| parsanol engine commit (this worktree, `git rev-parse HEAD`) | {commit_text} |")
     w("")
     w("### Inputs (byte-identical for every engine; sha256)")
     w("")
@@ -874,7 +883,7 @@ def render(header: dict, lanes: dict[str, Lane], summaries: dict[str, dict], arg
     w("  --python /tmp/headtohead-venv/bin/python \\")
     w("  --node-path /tmp/headtohead-node/node_modules \\")
     w(f"  --legs {args.legs} \\")
-    w(f"  --out benchmarks/sota/results/{date}-same-host-headtohead.md \\")
+    w(f"  --out benchmarks/sota/results/{Path(args.out).name} \\")
     w("  --json-out /tmp/same-host-headtohead.json")
     w("```")
     w("")
