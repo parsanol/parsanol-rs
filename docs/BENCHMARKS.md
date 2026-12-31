@@ -539,7 +539,34 @@ which is quadratic under 1.8.35+ packed pool slots (`ParsedTree::parse`
 pins 1.8.34). Receipt:
 [the incremental normalize](../benchmarks/sota/results/2026-12-30-incremental-normalize.md).
 
-Receipts: [the same-host head-to-head (2026-12-31)](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md),
+The 2026-12-31 wire splice (rs#1212, engine parsanol-rs#1225) closes the
+edit's last wall. `ModelJsonSplice` caches one serialized fragment per
+declaration keyed by its normalized arena handle, reuses untouched
+declarations (offset decimals patched by the edit delta), rebuilds only
+the declarations the edit touched, keeps the root/schema `source`
+fields in a maintained escaped template, and translates fragment
+handles across a ranked compaction through the arena's retained slot
+map; the engine keeps span shifts deferred across stores
+(materializing only for an offset with no stale pre-image), rebuilds
+the memo table in one move pass for large-suffix (prefix) edits, and
+inserts the cold normalize cache directly. On the same 408 KB schema
+(1.8.41 base, process CPU, load 251–311 vs 135–200 baseline): fresh
+full pipeline 166.9 ms, cold session open 185.2 ms (+11.0%, from
++41.6%), **edit + normalize + wire 4.21 ms middle insert / 2.90 ms best
+same-region / 2.73 ms best 25-edit sequence / 6.81 ms offset-0 prefix
+insert**, interleaved A/B **36.0× best / 35.2× median** (from 13.4×),
+wire phase 0.5–1.3 ms (was 7–9 ms; 0 full emits), and the compaction
+edit is **15.19 ms** (arena 10.07 + cache remap 2.33 + wire 0.40;
+200/200 edits spliced, no full re-emit) with pools bounded at
+1.93–2.21 M over 200 edits (avg 3.22 ms/edit). Parity is byte-identical
+after every edit. Residuals: prefix edits 6.6–8.3 ms (whole-memo
+re-key plus leading-trivia gap store), cold open +11.0% (carried memo
+and normalize cache), dense-compaction fallback retains no map.
+Receipt:
+[the incremental wire splice](../benchmarks/sota/results/2026-12-31-incremental-wire-splice.md).
+
+Receipts: [the incremental wire splice (2026-12-31)](../benchmarks/sota/results/2026-12-31-incremental-wire-splice.md),
+[the same-host head-to-head (2026-12-31)](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md),
 [the incremental normalize (2026-12-30)](../benchmarks/sota/results/2026-12-30-incremental-normalize.md),
 [the edit-aware VM session (2026-12-30)](../benchmarks/sota/results/2026-12-30-incremental-vm-reuse.md),
 [the keystroke-step scan and buckets (2026-12-30)](../benchmarks/sota/results/2026-12-30-keystroke-step-scan-buckets.md),
