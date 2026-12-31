@@ -4090,9 +4090,11 @@ mod tests {
         }
         assert!(sites > 0, "the census saw no rule sites");
         // The pin: the in-repo sites the DEFAULT construction lowers
-        // (rose 53 -> 56 with HIR fixed-sequence regex + empty-Str lowering).
+        // (rose 53 -> 56 with HIR fixed-sequence regex + empty-Str
+        // lowering; 57 -> 63 with the rs#1211 loop-tail rewind
+        // restoring the structured loop bodies and Ranges classes).
         assert!(
-            in_repo_lowered >= 56,
+            in_repo_lowered >= 63,
             "the LR lane regressed in-repo: {in_repo_lowered}"
         );
     }

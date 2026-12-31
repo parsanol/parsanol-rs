@@ -846,4 +846,113 @@ mod tests {
         let atomic = reused(dynamic(re("[0-9]").repeat(2, None)), item());
         assert_warm_matches_the_walker(&atomic, &["x12.;", "x12.3;", "x12.34;", "x1.23;"]);
     }
+
+    /// rs#1211: the loop-tail `Attempt` across the warm front door for
+    /// the shapes beyond the four rs#1198 repros — a Unicode `Ranges`
+    /// loop (the fallible lead-byte codepoint check), the zero-or-more
+    /// structured loop, a bounded structured loop, and a multi-byte
+    /// literal body. Each grammar rides the LR lane in the warm program
+    /// (`LrRun`) and matches the reference walker.
+    #[test]
+    fn ranges_and_structured_lr_loops_rewind_across_the_warm_up() {
+        let lr_runs = |grammar: &Grammar| {
+            let program = cached_vm_program(grammar).expect("the grammar compiles");
+            program
+                .instructions()
+                .iter()
+                .filter(|i| matches!(i, crate::portable::bytecode::Instruction::LrRun { .. }))
+                .count()
+        };
+
+        let ranges = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(re("[α-ω]").repeat(1, None).label("run")),
+                    dynamic(str("Ω")),
+                ]),
+            )
+            .build();
+        assert_warm_matches_the_walker(&ranges, &["αΩ", "Ω", "αβγΩ", "αβ", "Ωα"]);
+        assert!(lr_runs(&ranges) >= 1, "the Ranges loop rides LrRun");
+
+        let ranges_star = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(re("[α-ω]").repeat(0, None)),
+                    dynamic(str("Ω")),
+                ])
+                .label("run"),
+            )
+            .build();
+        assert_warm_matches_the_walker(&ranges_star, &["Ω", "αΩ", "αβγΩ", "Ωα", "aΩ"]);
+        assert!(lr_runs(&ranges_star) >= 1, "the 0* Ranges loop rides LrRun");
+
+        let structured_star = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(
+                        seq(vec![dynamic(str("-")), dynamic(re("[0-9]"))])
+                            .repeat(0, None)
+                            .label("s"),
+                    ),
+                    dynamic(re("[a-z0-9-]").repeat(1, None).label("rest")),
+                ]),
+            )
+            .build();
+        assert_warm_matches_the_walker(&structured_star, &["-1-2-x", "-x", "-1-2", "x", ""]);
+        assert!(
+            lr_runs(&structured_star) >= 2,
+            "both named rules (the 0* structured loop and rest) ride LrRun"
+        );
+
+        let bounded = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(str("x")),
+                    dynamic(ref_("item").repeat(2, Some(4))),
+                    dynamic(str(";")),
+                ])
+                .label("closed"),
+            )
+            .rule(
+                "item",
+                seq(vec![dynamic(str("-")), dynamic(re("[0-9]").label("n"))]),
+            )
+            .build();
+        assert_warm_matches_the_walker(
+            &bounded,
+            &[
+                "x-1-2-3-4;",
+                "x-1-2-3-4-5;",
+                "x-1-2-3;",
+                "x-1-2-x;",
+                "x-1-2-3-x;",
+                "x-1;",
+                "x;",
+            ],
+        );
+        assert!(
+            lr_runs(&bounded) >= 1,
+            "the bounded structured loop rides LrRun"
+        );
+
+        let literal = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(str("ab").repeat(1, None).label("run")),
+                    dynamic(str("a")),
+                ]),
+            )
+            .build();
+        assert_warm_matches_the_walker(&literal, &["aba", "ababa", "ab", "abx", "a"]);
+        assert!(
+            lr_runs(&literal) >= 1,
+            "the multi-byte body loop rides LrRun"
+        );
+    }
 }

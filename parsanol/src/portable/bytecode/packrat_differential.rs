@@ -2812,3 +2812,151 @@ fn differential_lr_loop_rewind_and_bounds_match_the_walker() {
         assert_agree_collapsed(&atomic, input);
     }
 }
+
+#[test]
+fn differential_lr_rewind_covers_ranges_and_structured_shapes() {
+    // rs#1211: the structured-loop rewind covers more than the four
+    // rs#1198 report shapes: zero-or-more structured loops, bounded
+    // structured loops with optional levels, multi-byte literal
+    // bodies, and Unicode `Ranges` bodies whose fallible codepoint
+    // check must rewind instead of erroring. Every input agrees with
+    // the reference walker (acceptance, end position, collapsed tree)
+    // and the rules ride the LR lane.
+    use crate::portable::bytecode::{compile_bytecode, Instruction};
+    let lr_runs = |json: &str| {
+        let grammar = Grammar::from_json(json).expect("grammar compiles");
+        let program = compile_bytecode(grammar).expect("VM compiles grammar");
+        program
+            .instructions()
+            .iter()
+            .filter(|i| matches!(i, Instruction::LrRun { .. }))
+            .count()
+    };
+
+    // 0* over a structured body: a failed iteration at the first byte
+    // of the body takes the zero-iteration path.
+    let star = GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![
+                dynamic(
+                    seq(vec![dynamic(parser_dsl::str("-")), dynamic(re("[0-9]"))])
+                        .repeat(0, None)
+                        .label("s"),
+                ),
+                dynamic(re("[a-z0-9-]").repeat(1, None).label("rest")),
+            ]),
+        )
+        .build()
+        .to_json()
+        .unwrap();
+    for input in ["-1-2-x", "-x", "-1-2", "x", ""] {
+        assert_agree_collapsed(&star, input);
+    }
+    assert!(
+        lr_runs(&star) >= 2,
+        "both named rules (the 0* structured loop and rest) ride the LR lane"
+    );
+
+    // Bounded structured loop: the 2..4 optional levels rewind a failed
+    // extra iteration (and stop at the bound).
+    let bounded = GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![
+                dynamic(parser_dsl::str("x")),
+                dynamic(ref_("item").repeat(2, Some(4))),
+                dynamic(parser_dsl::str(";")),
+            ])
+            .label("closed"),
+        )
+        .rule(
+            "item",
+            seq(vec![
+                dynamic(parser_dsl::str("-")),
+                dynamic(re("[0-9]").label("n")),
+            ]),
+        )
+        .build()
+        .to_json()
+        .unwrap();
+    for input in [
+        "x;",
+        "x-1;",
+        "x-1-2;",
+        "x-1-2-3-4;",
+        "x-1-2-3-4-5;",
+        "x-1-2-3-x;",
+        "x-1-2-x;",
+    ] {
+        assert_agree_collapsed(&bounded, input);
+    }
+    assert!(
+        lr_runs(&bounded) >= 1,
+        "the bounded structured loop rides the LR lane"
+    );
+
+    // A multi-byte literal body: a partial `ab` attempt rewinds to the
+    // loop boundary. The Named wrapper makes the loop a rule body the
+    // LR lane owns.
+    let literal = GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![
+                dynamic(parser_dsl::str("ab").repeat(1, None).label("run")),
+                dynamic(parser_dsl::str("a")),
+            ]),
+        )
+        .build()
+        .to_json()
+        .unwrap();
+    for input in ["aba", "ababa", "ab", "abx", "a"] {
+        assert_agree_collapsed(&literal, input);
+    }
+    assert!(
+        lr_runs(&literal) >= 1,
+        "the multi-byte body loop rides the LR lane"
+    );
+
+    // Unicode `Ranges` body: Ω shares the 0xCE lead byte with α-ω but
+    // is not a member — the fallible codepoint check rewinds the tail.
+    let ranges = GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![
+                dynamic(re("[α-ω]").repeat(1, None).label("run")),
+                dynamic(parser_dsl::str("Ω")),
+            ]),
+        )
+        .build()
+        .to_json()
+        .unwrap();
+    for input in ["αΩ", "Ω", "αβγΩ", "αβ", "Ωα"] {
+        assert_agree_collapsed(&ranges, input);
+    }
+    assert!(lr_runs(&ranges) >= 1, "the Ranges loop rides the LR lane");
+
+    // Zero-or-more over a Ranges body: the member miss from the first
+    // lead byte takes the ε tail. The Named wrapper makes the whole
+    // sequence a rule body the LR lane owns (the follower narrows the
+    // loop's lookahead to the shared 0xCE lead).
+    let ranges_star = GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![
+                dynamic(re("[α-ω]").repeat(0, None)),
+                dynamic(parser_dsl::str("Ω")),
+            ])
+            .label("run"),
+        )
+        .build()
+        .to_json()
+        .unwrap();
+    for input in ["Ω", "αΩ", "αβγΩ", "Ωα", "aΩ"] {
+        assert_agree_collapsed(&ranges_star, input);
+    }
+    assert!(
+        lr_runs(&ranges_star) >= 1,
+        "the 0* Ranges loop rides the LR lane"
+    );
+}
