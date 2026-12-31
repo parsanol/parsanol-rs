@@ -150,10 +150,17 @@ the ~10% box and is reported as the residual.
   (`record_compact_remap`); direct cold-populate inserts in
   `NormalizeCache`; `memo_gate_lookups` off on warm session parses.
   Additive public API; `cargo semver-checks`: 235 checks pass.
-- **expressir-rs** (companion PR on the engine release):
+  Released as parsanol 1.8.42 (crates.io `parsanol` /
+  `parsanol-derive` 1.8.42; release commit
+  `e8abb4a2b21e4dab083aa6170a16d710d2bee3cb`, tag `parsanol-v1.8.42`).
+- **expressir-rs
+  [#318](https://github.com/expressir/expressir-rs/pull/318)**
+  (squash-merged as `e25b34fbb8b499cf9d42edaea97285f643cd9cb0`,
+  rebased onto expressir 2.5.36 `42660fa` at landing):
   `ModelJsonSplice` / `SpliceStats`, the `SourceSink` / `WireEmitter`
-  hooks in `model_json`, `tests/model_json_splice.rs`, and
-  `examples/incremental_1212_probe.rs`.
+  hooks in `model_json`, `tests/model_json_splice.rs`,
+  `examples/incremental_1212_probe.rs`, and the `parsanol = "=1.8.42"`
+  pin.
 
 ## 6. Residuals
 
