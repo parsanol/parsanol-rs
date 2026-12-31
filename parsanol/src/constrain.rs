@@ -2928,6 +2928,77 @@ mod tests {
         assert_auto::<SessionOracle>();
     }
 
+    /// Concurrency parity pin (rs#1230): independent `SessionOracle`
+    /// sessions stepped on separate threads are byte-identical to one
+    /// serial session over the same trajectory, and sessions opened
+    /// concurrently through the binding's `open_with_vocab` path agree
+    /// wire-for-wire (no shared mutable session state across sessions;
+    /// the mask wire is unchanged).
+    #[test]
+    fn concurrent_sessions_match_the_serial_wire() {
+        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
+        let entry = artifact.default_entry().unwrap_or("main").to_string();
+        let vocab = bench_vocab(512);
+        let traj: Vec<String> = BENCH_DOC.chars().take(16).map(String::from).collect();
+
+        // The serial reference: the root wire, then one advance per token.
+        let mut reference =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("opens");
+        let wire_len = reference.wire_len();
+        let mut out = vec![0u8; wire_len];
+        assert_eq!(reference.mask_for_wire_into("", &mut out), wire_len);
+        let mut expected = vec![out.clone()];
+        for token in &traj {
+            assert_eq!(reference.mask_advance_into(token, &mut out), wire_len);
+            expected.push(out.clone());
+        }
+
+        // Eight threads: even workers open their session from a shared
+        // artifact clone (`SessionOracle::new`); odd workers open from
+        // the artifact JSON text (`open_with_vocab`, the compiled
+        // bindings' `mask_open` path). Every wire must match the serial
+        // reference at every step.
+        let expected_ref: &[Vec<u8>] = &expected;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|worker| {
+                    let artifact = artifact.clone();
+                    let entry = entry.clone();
+                    let vocab = vocab.clone();
+                    let traj = traj.clone();
+                    let expected: &[Vec<u8>] = expected_ref;
+                    scope.spawn(move || {
+                        let mut session = if worker % 2 == 0 {
+                            SessionOracle::new(artifact, &entry, vocab).expect("opens")
+                        } else {
+                            SessionOracle::open_with_vocab(raw, Some(entry.as_str()), vocab)
+                                .expect("opens from the wire")
+                        };
+                        let mut out = vec![0u8; session.wire_len()];
+                        assert_eq!(session.mask_for_wire_into("", &mut out), out.len());
+                        assert_eq!(out, expected[0], "worker {worker}: root wire");
+                        for (step, token) in traj.iter().enumerate() {
+                            assert_eq!(
+                                session.mask_advance_into(token, &mut out),
+                                out.len(),
+                                "worker {worker}: step {step} wire length"
+                            );
+                            assert_eq!(
+                                out,
+                                expected[step + 1],
+                                "worker {worker}: step {step} wire"
+                            );
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().expect("worker joins");
+            }
+        });
+    }
+
     /// The official constrained-decoding benchmark's vocabulary shape
     /// (`benchmarks/sota/constrained_decode_bench.py::build_vocab`): all
     /// 256 one-character tokens plus distinct `zzNNNNNN` fillers up to
@@ -3011,6 +3082,305 @@ mod tests {
         println!(
             "vocab {vocab_size} steps {steps} passes {passes}: leg medians (ns) {legs:?} -> overall median {} ns",
             med(&mut all)
+        );
+    }
+
+    /// Concurrent mask-session scaling (rs#1230, SOTA-2028/6-4): N
+    /// independent `SessionOracle` sessions stepped by W worker threads.
+    /// Each worker owns a disjoint round-robin slice of the sessions and
+    /// steps each one through the official trajectory: a whole-prefix
+    /// `mask_for_wire_into("")` rewind, then `mask_advance_into` per
+    /// token. `PARG1230_VOCAB` (default 32768), `PARG1230_THREADS`
+    /// (default 1), `PARG1230_SESSIONS` (default 8), `PARG1230_PASSES`
+    /// (default 4), `PARG1230_STEPS` (default 28). Prints one JSON line:
+    /// wall seconds, advance/rewind calls, masks/s, and the advance and
+    /// rewind per-step latency (ns) min/median/p90/p99/max. One
+    /// configuration per process; pair it with `/usr/bin/time -l` for
+    /// process CPU time.
+    #[test]
+    #[ignore = "perf probe (rs#1230): concurrent mask-session scaling"]
+    fn perf_mask_concurrency() {
+        use std::sync::Barrier;
+        use std::time::Instant;
+
+        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let env_num = |name: &str, default: usize| -> usize {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let (vocab_size, threads, sessions_n, passes, steps) = (
+            env_num("PARG1230_VOCAB", 32768),
+            env_num("PARG1230_THREADS", 1).max(1),
+            env_num("PARG1230_SESSIONS", 8).max(1),
+            env_num("PARG1230_PASSES", 4).max(1),
+            env_num("PARG1230_STEPS", 28).min(BENCH_DOC.len()),
+        );
+        assert!(
+            sessions_n >= threads,
+            "at least one session per worker thread"
+        );
+        let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
+        let vocab = bench_vocab(vocab_size);
+        let tokens: Vec<String> = BENCH_DOC
+            .as_bytes()
+            .iter()
+            .take(steps)
+            .map(|&b| (b as char).to_string())
+            .collect();
+
+        let barrier = Barrier::new(threads + 1);
+        let token_slice: &[String] = &tokens;
+        let (wall_ns, results) = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|worker| {
+                    let barrier = &barrier;
+                    let artifact = artifact.clone();
+                    let vocab = vocab.clone();
+                    let tokens: &[String] = token_slice;
+                    scope.spawn(move || {
+                        // Each worker opens its own round-robin slice of
+                        // the sessions (in parallel across the workers:
+                        // a 128k session is a ~25 ms compile on a quiet
+                        // host), then warms them.
+                        let mut mine: Vec<SessionOracle> = (worker..sessions_n)
+                            .step_by(threads)
+                            .map(|_| {
+                                SessionOracle::new(artifact.clone(), "main", vocab.clone())
+                                    .expect("session opens")
+                            })
+                            .collect();
+                        let wire_len = mine[0].wire_len();
+                        let mut out = vec![0u8; wire_len];
+                        // Warm: one full pass per session on this thread
+                        // (thread-local regex/scan caches, frontier state).
+                        for session in &mut mine {
+                            let _ = session.mask_for_wire_into("", &mut out);
+                            for token in tokens {
+                                let _ = session.mask_advance_into(token.as_str(), &mut out);
+                            }
+                        }
+                        barrier.wait();
+                        // The wall is the span from the earliest
+                        // participant's post-barrier timestamp to the
+                        // latest finish (a main-thread-only start can
+                        // be late when the main thread is descheduled
+                        // right after the release).
+                        let worker_start = Instant::now();
+                        let mut advance_ns: Vec<u64> =
+                            Vec::with_capacity(passes * mine.len() * tokens.len());
+                        let mut rewind_ns: Vec<u64> = Vec::with_capacity(passes * mine.len());
+                        let mut advances = 0u64;
+                        let mut rewinds = 0u64;
+                        for _ in 0..passes {
+                            for session in &mut mine {
+                                let t0 = Instant::now();
+                                let n = session.mask_for_wire_into("", &mut out);
+                                let rewind_elapsed = t0.elapsed().as_nanos() as u64;
+                                assert_eq!(n, wire_len);
+                                // Positive content assertion (outside the
+                                // sample): the mask allows something. The
+                                // scan stops at the first nonzero byte, a
+                                // few bytes in for the token ids the root
+                                // allows.
+                                assert!(
+                                    out.iter().any(|&b| b != 0),
+                                    "the root mask allows nothing"
+                                );
+                                rewind_ns.push(rewind_elapsed);
+                                rewinds += 1;
+                                for token in tokens {
+                                    let t0 = Instant::now();
+                                    let n = session.mask_advance_into(token.as_str(), &mut out);
+                                    let elapsed = t0.elapsed().as_nanos() as u64;
+                                    assert_eq!(n, wire_len);
+                                    assert!(
+                                        out.iter().any(|&b| b != 0),
+                                        "the mask after a trajectory token allows nothing"
+                                    );
+                                    advance_ns.push(elapsed);
+                                    advances += 1;
+                                }
+                            }
+                        }
+                        let worker_end = Instant::now();
+                        (
+                            worker_start,
+                            worker_end,
+                            advance_ns,
+                            rewind_ns,
+                            advances,
+                            rewinds,
+                        )
+                    })
+                })
+                .collect();
+            barrier.wait();
+            let release = Instant::now();
+            let mut results = Vec::with_capacity(threads);
+            for handle in handles {
+                results.push(handle.join().expect("worker joins"));
+            }
+            let start = results
+                .iter()
+                .map(|result| result.0)
+                .chain(std::iter::once(release))
+                .min()
+                .expect("at least one participant");
+            let end = results
+                .iter()
+                .map(|result| result.1)
+                .max()
+                .expect("at least one worker");
+            (
+                end.saturating_duration_since(start).as_nanos() as u64,
+                results,
+            )
+        });
+
+        let mut advance: Vec<u64> = Vec::new();
+        let mut rewind: Vec<u64> = Vec::new();
+        let (mut advances, mut rewinds) = (0u64, 0u64);
+        for (_start, _end, a_samples, r_samples, a, r) in results {
+            advance.extend_from_slice(&a_samples);
+            rewind.extend_from_slice(&r_samples);
+            advances += a;
+            rewinds += r;
+        }
+        advance.sort_unstable();
+        rewind.sort_unstable();
+        let pick = |samples: &[u64], q: usize, n: usize| -> u64 {
+            samples[(samples.len() * q / n).min(samples.len() - 1)]
+        };
+        let masks_per_s = (advances + rewinds) as f64 / (wall_ns as f64 / 1e9);
+        println!(
+            "{{\"vocab\":{vocab_size},\"threads\":{threads},\"sessions\":{sessions_n},\
+             \"passes\":{passes},\"steps\":{steps},\"wall_ms\":{:.3},\
+             \"advance_calls\":{advances},\"rewind_calls\":{rewinds},\
+             \"masks_per_s\":{:.0},\"advance_ns\":{{\"min\":{},\"median\":{},\
+             \"p90\":{},\"p99\":{},\"max\":{}}},\"rewind_ns\":{{\"min\":{},\
+             \"median\":{},\"p90\":{},\"p99\":{},\"max\":{}}}}}",
+            wall_ns as f64 / 1e6,
+            masks_per_s,
+            advance[0],
+            pick(&advance, 1, 2),
+            pick(&advance, 9, 10),
+            pick(&advance, 99, 100),
+            advance[advance.len() - 1],
+            rewind[0],
+            pick(&rewind, 1, 2),
+            pick(&rewind, 9, 10),
+            pick(&rewind, 99, 100),
+            rewind[rewind.len() - 1],
+        );
+    }
+
+    /// Concurrent session-open scaling (rs#1230, SOTA-2028/6-4): W worker
+    /// threads each open `PARG1230_OPENS` (default 4) sessions.
+    /// `PARG1230_MODE` selects the path: `binding` (default) parses the
+    /// artifact JSON per open — `open_with_vocab`, the compiled
+    /// bindings' `mask_open`; `shared` clones one pre-decoded
+    /// `PargArtifact` — `SessionOracle::new`, the Rust API.
+    /// `PARG1230_VOCAB` (default 32768), `PARG1230_THREADS` (default 1).
+    /// Prints one JSON line: wall seconds, opens, opens/s and the
+    /// per-thread per-open latency (ms).
+    #[test]
+    #[ignore = "perf probe (rs#1230): concurrent session open rate"]
+    fn perf_mask_open_concurrency() {
+        use std::sync::Barrier;
+        use std::time::Instant;
+
+        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let env_num = |name: &str, default: usize| -> usize {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let (vocab_size, threads, opens) = (
+            env_num("PARG1230_VOCAB", 32768),
+            env_num("PARG1230_THREADS", 1).max(1),
+            env_num("PARG1230_OPENS", 4).max(1),
+        );
+        let mode = std::env::var("PARG1230_MODE").unwrap_or_else(|_| "binding".to_string());
+        let shared = match mode.as_str() {
+            "binding" => false,
+            "shared" => true,
+            other => panic!("unknown PARG1230_MODE {other:?} (binding | shared)"),
+        };
+        // The shared artifact is decoded once before the timer (the warm
+        // grammar a server holds); the binding path re-parses the JSON
+        // text on every open, as `parsanol_mask_open` does.
+        let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
+        if shared {
+            let _ = artifact.decoded_entry("main").expect("entry decodes");
+        }
+        let vocab = bench_vocab(vocab_size);
+
+        let barrier = Barrier::new(threads + 1);
+        let (wall_ns, opens_done) = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    let barrier = &barrier;
+                    let artifact = &artifact;
+                    let vocab = &vocab;
+                    scope.spawn(move || {
+                        // Warm one open per thread (thread-local caches).
+                        let warm = if shared {
+                            SessionOracle::new(artifact.clone(), "main", vocab.clone())
+                                .map_err(|e| e.to_string())
+                        } else {
+                            SessionOracle::open_with_vocab(raw, Some("main"), vocab.clone())
+                        };
+                        drop(warm.expect("warm open"));
+                        barrier.wait();
+                        let worker_start = Instant::now();
+                        let mut done = 0u64;
+                        for _ in 0..opens {
+                            let session = if shared {
+                                SessionOracle::new(artifact.clone(), "main", vocab.clone())
+                                    .map_err(|e| e.to_string())
+                            } else {
+                                SessionOracle::open_with_vocab(raw, Some("main"), vocab.clone())
+                            };
+                            session.expect("session opens");
+                            done += 1;
+                        }
+                        (worker_start, Instant::now(), done)
+                    })
+                })
+                .collect();
+            barrier.wait();
+            let release = Instant::now();
+            let mut results = Vec::with_capacity(threads);
+            for handle in handles {
+                results.push(handle.join().expect("worker joins"));
+            }
+            let start = results
+                .iter()
+                .map(|result| result.0)
+                .chain(std::iter::once(release))
+                .min()
+                .expect("at least one participant");
+            let end = results
+                .iter()
+                .map(|result| result.1)
+                .max()
+                .expect("at least one worker");
+            let done: u64 = results.iter().map(|result| result.2).sum();
+            (end.saturating_duration_since(start).as_nanos() as u64, done)
+        });
+
+        let opens_per_s = opens_done as f64 / (wall_ns as f64 / 1e9);
+        let per_open_ms = wall_ns as f64 / 1e6 / opens as f64;
+        println!(
+            "{{\"mode\":\"{mode}\",\"vocab\":{vocab_size},\"threads\":{threads},\
+             \"opens_per_thread\":{opens},\"opens\":{opens_done},\"wall_ms\":{:.3},\
+             \"opens_per_s\":{:.1},\"per_open_ms\":{:.2}}}",
+            wall_ns as f64 / 1e6,
+            opens_per_s,
+            per_open_ms,
         );
     }
 
