@@ -778,16 +778,18 @@ impl QuotientTrie {
     /// first-encounter order; a node's subtree token ids are contiguous
     /// with its exact ids (in vocabulary order) first. The mask is a set
     /// of bits, so no order is observable.
-    fn build(vocab: &[Token], equiv: &CharEquiv) -> Self {
-        let vocab_size = vocab
-            .iter()
-            .map(|t| t.id as usize)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-        let word_count = vocab_size.div_ceil(32);
-
-        let mut nodes: Vec<TrieNode> = Vec::with_capacity(vocab.len() + 1);
+    ///
+    /// The tokens arrive as a cloneable `(id, text)` stream (rs#1231):
+    /// the session's retained vocabulary is packed (no per-token `String`),
+    /// so a grammar update rebuilds the trie without materialising a
+    /// `Vec<Token>`. Both passes walk the stream in the same order and it
+    /// yields `len` tokens in all.
+    fn build<'a, I>(len: usize, tokens: I, equiv: &CharEquiv) -> Self
+    where
+        I: Iterator<Item = (u64, &'a str)> + Clone,
+    {
+        let mut max_id: usize = 0;
+        let mut nodes: Vec<TrieNode> = Vec::with_capacity(len + 1);
         nodes.push(TrieNode {
             rep: '\0',
             edge_ascii: [0, 0],
@@ -802,14 +804,14 @@ impl QuotientTrie {
             sub_has_non_ascii: false,
             precomp_mask: None,
         });
-        let mut parents: Vec<u32> = Vec::with_capacity(vocab.len() + 1);
+        let mut parents: Vec<u32> = Vec::with_capacity(len + 1);
         parents.push(u32::MAX);
-        let mut token_end: Vec<u32> = Vec::with_capacity(vocab.len());
+        let mut token_end: Vec<u32> = Vec::with_capacity(len);
 
         // The (parent, key) -> child index, one table for the whole trie,
         // doubling at 70% load. Starts at 2x the vocabulary: a trie
         // usually has fewer nodes than tokens.
-        let mut capacity = (vocab.len() * 2).next_power_of_two().max(64);
+        let mut capacity = (len * 2).next_power_of_two().max(64);
         let mut mask = capacity - 1;
         let mut table: Vec<BuildSlot> = vec![
             BuildSlot {
@@ -827,9 +829,10 @@ impl QuotientTrie {
             (h as usize) & mask
         }
 
-        for tok in vocab {
+        for (id, text) in tokens.clone() {
+            max_id = max_id.max(id as usize);
             let mut cur = 0usize;
-            for ch in tok.text.chars() {
+            for ch in text.chars() {
                 if ch.is_ascii() {
                     let b = ch as u8;
                     nodes[cur].sub_ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
@@ -931,10 +934,10 @@ impl QuotientTrie {
             *slot = cursor;
             cursor += exact_count[idx];
         }
-        let mut exact_ids = vec![0u64; vocab.len()];
+        let mut exact_ids = vec![0u64; len];
         let mut fill_exact = exact_off.clone();
-        for (tok, &node) in vocab.iter().zip(&token_end) {
-            exact_ids[fill_exact[node as usize] as usize] = tok.id;
+        for ((id, _), &node) in tokens.zip(&token_end) {
+            exact_ids[fill_exact[node as usize] as usize] = id;
             fill_exact[node as usize] += 1;
         }
 
@@ -964,7 +967,7 @@ impl QuotientTrie {
         for idx in (1..node_count).rev() {
             size[parents[idx] as usize] += size[idx];
         }
-        let mut token_ids = vec![0u64; vocab.len()];
+        let mut token_ids = vec![0u64; len];
         let mut stack: Vec<u32> = vec![0];
         let mut placed = 0u32;
         while let Some(node) = stack.pop() {
@@ -985,7 +988,9 @@ impl QuotientTrie {
                 stack.push(children[pos as usize]);
             }
         }
-        debug_assert_eq!(placed as usize, vocab.len());
+        debug_assert_eq!(placed as usize, len);
+        let vocab_size = max_id.saturating_add(1);
+        let word_count = vocab_size.div_ceil(32);
 
         Self {
             nodes,
@@ -1637,6 +1642,114 @@ pub enum MaskWireUpdate {
     Untracked,
 }
 
+/// Why a live session refused to re-target its grammar (rs#1231).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionUpdateError {
+    /// The new artifact or entry could not be opened — the same failures
+    /// `SessionOracle::open_wire` reports (bad JSON, checksum rejection,
+    /// unknown entry).
+    Open(String),
+    /// The committed prefix is not a viable prefix of the new grammar:
+    /// the new grammar's parse of the committed text fails at byte
+    /// `position` and no continuation of the committed text parses under
+    /// the new grammar. `prefix_len` is the committed prefix's byte
+    /// length.
+    PrefixRejected {
+        /// Byte offset inside the committed prefix where the new
+        /// grammar's parse failed.
+        position: usize,
+        /// The committed prefix's byte length.
+        prefix_len: usize,
+    },
+    /// The new grammar's parse of the committed prefix hit a resource
+    /// limit, so prefix viability could not be decided.
+    PrefixAborted,
+}
+
+impl std::fmt::Display for SessionUpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SessionUpdateError::Open(message) => {
+                write!(f, "session update refused: {message}")
+            }
+            SessionUpdateError::PrefixRejected {
+                position,
+                prefix_len,
+            } => write!(
+                f,
+                "committed prefix rejected by the new grammar at byte {position} (prefix length {prefix_len})"
+            ),
+            SessionUpdateError::PrefixAborted => write!(
+                f,
+                "committed prefix parse hit a resource limit under the new grammar"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SessionUpdateError {}
+
+/// The session's vocabulary in packed form (rs#1231): the token texts in
+/// one allocation with the id and offset arrays, so a live session can
+/// rebuild its quotient trie for a new grammar without keeping a `String`
+/// per token (a 128k vocabulary costs about 3 MB here against about 7 MB
+/// for the equivalent `Vec<Token>`).
+struct VocabStore {
+    ids: Vec<u64>,
+    /// `offsets[i]..offsets[i + 1]` is token `i`'s text in `text`.
+    offsets: Vec<usize>,
+    text: String,
+}
+
+/// The packed vocabulary in token order; cloneable because the trie
+/// build walks it twice.
+#[derive(Clone)]
+struct VocabIter<'a> {
+    store: &'a VocabStore,
+    index: usize,
+}
+
+impl VocabStore {
+    fn from_tokens(tokens: &[Token]) -> Self {
+        let mut ids = Vec::with_capacity(tokens.len());
+        let mut offsets = Vec::with_capacity(tokens.len() + 1);
+        let mut text = String::new();
+        offsets.push(0);
+        for token in tokens {
+            ids.push(token.id);
+            text.push_str(&token.text);
+            offsets.push(text.len());
+        }
+        Self { ids, offsets, text }
+    }
+
+    fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    fn iter(&self) -> VocabIter<'_> {
+        VocabIter {
+            store: self,
+            index: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for VocabIter<'a> {
+    type Item = (u64, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index >= self.store.ids.len() {
+            return None;
+        }
+        let start = self.store.offsets[self.index];
+        let end = self.store.offsets[self.index + 1];
+        let item = (self.store.ids[self.index], &self.store.text[start..end]);
+        self.index += 1;
+        Some(item)
+    }
+}
+
 /// Stateful constrained-decoding mask oracle (rs#743): decodes the artifact
 /// entry and indexes the vocabulary once at open time, then evaluates each
 /// `mask_for(prefix)` step over a grammar-equivalence quotient trie with
@@ -1660,6 +1773,10 @@ pub struct SessionOracle {
     /// never replaced.
     decoded: std::sync::Arc<crate::parg::DecodedEntry>,
     trie: QuotientTrie,
+    /// The session's vocabulary in packed form (rs#1231): retained so
+    /// [`SessionOracle::update`] can rebuild the quotient trie for a new
+    /// grammar without the caller re-sending the vocabulary.
+    vocab: std::sync::Arc<VocabStore>,
     /// The root's byte-indexed child lookup (rs#1079): the per-step
     /// frontier filter visits the reachable children instead of testing
     /// every one of them.
@@ -1671,6 +1788,14 @@ pub struct SessionOracle {
     root_seen: Vec<u64>,
     last_text: String,
     scratch: String,
+    /// The last step's prefix-parse verdict (rs#1231), read by
+    /// [`SessionOracle::update`] to re-validate the committed prefix
+    /// against a new grammar: whether the prefix parsed completely,
+    /// whether the parse aborted and whether its EOF observations admit
+    /// any continuation.
+    last_prefix_ok: bool,
+    last_prefix_aborted: bool,
+    last_prefix_continuable: bool,
     /// The memoized partial resume (rs#972): keep the arena alive across
     /// probes (checkpoint/rollback instead of reset) and retain
     /// pool-backed structural successes below the boundary so a probe
@@ -1754,9 +1879,24 @@ impl SessionOracle {
         entry: &str,
         vocab: Vec<Token>,
     ) -> Result<Self, crate::PargError> {
+        let store = std::sync::Arc::new(VocabStore::from_tokens(&vocab));
+        // The packed store is the session's only vocabulary copy from
+        // here on: release the per-token strings before the trie build.
+        drop(vocab);
+        Self::with_vocab_store(artifact, entry, store)
+    }
+
+    /// [`Self::new`] over an already-packed vocabulary (rs#1231): the
+    /// path `update` takes to re-target the session without the caller
+    /// re-sending the token texts.
+    fn with_vocab_store(
+        artifact: PargArtifact,
+        entry: &str,
+        vocab: std::sync::Arc<VocabStore>,
+    ) -> Result<Self, crate::PargError> {
         let decoded = artifact.decoded_entry(entry)?;
         let equiv = CharEquiv::from_grammar(&decoded.grammar);
-        let trie = QuotientTrie::build(&vocab, &equiv);
+        let trie = QuotientTrie::build(vocab.len(), vocab.iter(), &equiv);
         let resume_structural = !decoded
             .grammar
             .atoms
@@ -1901,10 +2041,14 @@ impl SessionOracle {
             entry: entry.to_string(),
             decoded,
             trie,
+            vocab,
             root_index,
             root_seen,
             last_text: String::new(),
             scratch: String::new(),
+            last_prefix_ok: false,
+            last_prefix_aborted: false,
+            last_prefix_continuable: false,
             resume_structural,
             leaf_certificate,
             state_ok,
@@ -2672,6 +2816,16 @@ impl SessionOracle {
             let probe = self.parser.session_probe();
             (probe.complete_unknown, probe.complete_ascii)
         };
+        // The prefix-parse verdict the update re-validation reads
+        // (rs#1231): whether the parse accepted the prefix, aborted, and
+        // whether its EOF observations admit any continuation.
+        self.last_prefix_ok = prefix_ok;
+        self.last_prefix_aborted = prefix_aborted;
+        self.last_prefix_continuable = prefix_eof_quote.is_some()
+            || prefix_frontier_all
+            || prefix_frontier_ascii != [0, 0]
+            || prefix_complete_unknown
+            || prefix_complete_ascii != [0, 0];
         if append_prev.is_none() {
             self.last_text.clear();
             self.last_text.push_str(prefix);
@@ -2879,6 +3033,126 @@ impl SessionOracle {
         SessionOracle::new(artifact, &entry, vocab).map_err(|e| e.to_string())
     }
 
+    /// Re-target the live session to a new artifact entry over the
+    /// session's committed prefix (rs#1231): the runtime grammar-evolution
+    /// door an agentic tool-schema change takes mid-generation.
+    ///
+    /// The committed prefix is the text the session last stepped
+    /// (`mask_for*` / `mask_advance*`). The new entry is decoded with the
+    /// session's retained vocabulary; the committed prefix is then
+    /// re-validated against the new grammar and the session is primed at
+    /// it exactly as a fresh session on the new grammar stepped at that
+    /// prefix (`Self::new` + `mask_for_wire_into(prefix)`): the next mask
+    /// is byte-identical to that fresh replay, and a following advance
+    /// continues from the same state.
+    ///
+    /// A committed prefix the new grammar does not accept — one no
+    /// continuation of which parses under the new grammar — is refused
+    /// with [`SessionUpdateError::PrefixRejected`], naming the byte
+    /// position of the new grammar's failure. Every refusal is
+    /// transactional: the session stays on its old grammar, unchanged.
+    pub fn update(
+        &mut self,
+        artifact: PargArtifact,
+        entry: &str,
+    ) -> Result<(), SessionUpdateError> {
+        let candidate = Self::with_vocab_store(artifact, entry, std::sync::Arc::clone(&self.vocab))
+            .map_err(|error| SessionUpdateError::Open(error.to_string()))?;
+        self.adopt_update(candidate).map(|_| ())
+    }
+
+    /// [`Self::update`] from the artifact JSON text and an optional entry
+    /// name (`None` = the artifact's default — else first — entry): the
+    /// update path the C ABI and the compiled bindings share.
+    pub fn update_wire(
+        &mut self,
+        artifact_json: &str,
+        entry: Option<&str>,
+    ) -> Result<(), SessionUpdateError> {
+        let candidate =
+            Self::open_update_candidate(artifact_json, entry, std::sync::Arc::clone(&self.vocab))?;
+        self.adopt_update(candidate).map(|_| ())
+    }
+
+    /// [`Self::update_wire`] that also writes the next-step mask at the
+    /// committed prefix into `out` in the same call (the first-seen
+    /// update: re-target plus the next mask). Returns the wire's byte
+    /// length. An update never changes the wire length (the session's
+    /// vocabulary is fixed), so a buffer as long as [`Self::wire_len`]
+    /// always fits; when `out` is shorter nothing is written and the
+    /// session is NOT updated, and the call reports the needed length so
+    /// the caller retries (as `mask_advance_into`). On a refusal `out` is
+    /// not written either.
+    pub fn update_wire_into(
+        &mut self,
+        artifact_json: &str,
+        entry: Option<&str>,
+        out: &mut [u8],
+    ) -> Result<usize, SessionUpdateError> {
+        let needed = self.wire_len();
+        if out.len() < needed {
+            return Ok(needed);
+        }
+        let candidate =
+            Self::open_update_candidate(artifact_json, entry, std::sync::Arc::clone(&self.vocab))?;
+        let mask = self.adopt_update(candidate)?;
+        out[..needed].copy_from_slice(&mask);
+        Ok(needed)
+    }
+
+    /// Build a session on the new artifact entry sharing this session's
+    /// retained vocabulary, or the open failure.
+    fn open_update_candidate(
+        artifact_json: &str,
+        entry: Option<&str>,
+        vocab: std::sync::Arc<VocabStore>,
+    ) -> Result<Self, SessionUpdateError> {
+        let artifact = PargArtifact::from_json(artifact_json)
+            .map_err(|error| SessionUpdateError::Open(error.to_string()))?;
+        let entry = resolve_session_entry(&artifact, entry).map_err(SessionUpdateError::Open)?;
+        Self::with_vocab_store(artifact, &entry, vocab)
+            .map_err(|error| SessionUpdateError::Open(error.to_string()))
+    }
+
+    /// Validate `candidate` against this session's committed prefix,
+    /// compute its mask at that prefix and make it the session. Returns
+    /// the mask (the wire at the committed prefix) on success. On any
+    /// refusal `self` is left untouched and `candidate` is dropped.
+    fn adopt_update(&mut self, mut candidate: Self) -> Result<Vec<u8>, SessionUpdateError> {
+        let mut mask = vec![0u8; candidate.wire_len()];
+        let (prefix_ok, prefix_aborted, continuable) = {
+            let prefix = self.last_text.as_str();
+            let written = candidate.mask_for_wire_into(prefix, &mut mask);
+            debug_assert_eq!(written, mask.len());
+            debug_assert_eq!(candidate.last_text, prefix);
+            (
+                candidate.last_prefix_ok,
+                candidate.last_prefix_aborted,
+                candidate.last_prefix_continuable,
+            )
+        };
+        if !candidate.state_ok || prefix_aborted {
+            return Err(SessionUpdateError::PrefixAborted);
+        }
+        // A prefix the new grammar accepts outright, one whose EOF
+        // observations admit a continuation, or one at which some
+        // vocabulary token is allowed is a viable prefix; anything else
+        // is a rejection, named by the new grammar's failure offset.
+        let viable = prefix_ok || continuable || mask.iter().any(|&byte| byte != 0);
+        if !viable {
+            let prefix_len = self.last_text.len();
+            let position =
+                update_rejection_position(&candidate.artifact, &candidate.entry, &self.last_text)
+                    .map_or(prefix_len, |offset| offset.min(prefix_len));
+            return Err(SessionUpdateError::PrefixRejected {
+                position,
+                prefix_len,
+            });
+        }
+        *self = candidate;
+        Ok(mask)
+    }
+
     /// The mask wire's byte length for this session's vocabulary (one
     /// u32 word per 32 token ids up to the largest id).
     pub fn wire_len(&self) -> usize {
@@ -2894,6 +3168,19 @@ impl SessionOracle {
     /// The entry name.
     pub fn entry(&self) -> &str {
         &self.entry
+    }
+}
+
+/// The byte offset of the new grammar's deepest failure on the committed
+/// prefix (rs#1231): the position [`SessionOracle::update`] names when it
+/// refuses a prefix. Read from the artifact parse's failure wire (the
+/// walker's diagnostic surface — the session's own probe parse tracks no
+/// failure position); `None` when the parse reports no failure wire (the
+/// caller then falls back to the prefix length).
+fn update_rejection_position(artifact: &PargArtifact, entry: &str, prefix: &str) -> Option<usize> {
+    match artifact.parse_shape(entry, prefix) {
+        Err(crate::PargError::ParseWire { offset, .. }) => Some(offset),
+        _ => None,
     }
 }
 
@@ -5792,5 +6079,576 @@ mod tests {
         let want_more = stateless.mask_for("\"a0").to_wire();
         session.mask_for_wire_into("\"a0", &mut direct);
         assert_eq!(direct, want_more);
+    }
+
+    /// The tool-schema grammar (rs#1231) compiled to its artifact JSON: a
+    /// JSON tool call whose `"tool"` value is one of `tools` and whose
+    /// `"args"` object fields are `(name, kind)` — `'s'` a JSON string,
+    /// `'n'` a JSON number. The schema-change scenario's grammar family:
+    /// every version shares the call envelope and the field shapes and
+    /// differs only in the tool set and the field set.
+    fn tool_schema_json(tools: &[&str], fields: &[(&str, char)]) -> String {
+        let tools = tools
+            .iter()
+            .map(|name| format!("%i\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let fields = fields
+            .iter()
+            .map(|(name, kind)| {
+                let value = if *kind == 'n' { "number" } else { "string" };
+                format!("%x22 %i\"{name}\" %x22 ws \":\" ws {value}")
+            })
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let source = format!(
+            concat!(
+                "grammar ToolCall version \"1.0.0\" edition 2 {{\n",
+                "  ws = *( %x20 / %x09 / %x0A / %x0D )\n",
+                "  call = ws \"{{\" ws %x22 %i\"tool\" %x22 ws \":\" ws tool ws \",\" ws %x22 %i\"args\" %x22 ws \":\" ws args ws \"}}\" ws\n",
+                "  tool = %x22 ( {tools} ) %x22\n",
+                "  args = \"{{\" ws [ field *( ws \",\" ws field ) ] ws \"}}\"\n",
+                "  field = {fields}\n",
+                "  string = %x22 *( %x20-21 / %x23-5B / %x5D-10FFFF ) %x22\n",
+                "  number = %x31-39 *%x30-39\n",
+                "  entry main: call\n",
+                "}}\n",
+            ),
+            tools = tools,
+            fields = fields,
+        );
+        let envelope = crate::parg::frontend::envelope::compile_source(&source)
+            .unwrap_or_else(|error| panic!("the tool-schema grammar compiles: {error}\n{source}"));
+        serde_json::to_string(&envelope).expect("the tool-schema envelope serializes")
+    }
+
+    /// The tool-schema vocabulary: the benchmark's single-character head
+    /// plus multi-character tokens spanning trie edges and the changing
+    /// schema names.
+    fn tool_schema_vocab() -> Vec<Token> {
+        let mut vocab = bench_vocab(256);
+        let extras = [
+            "\"search\"",
+            "\"weather\"",
+            "\"calc\"",
+            "\"lookup\"",
+            "\"query\"",
+            "\"limit\"",
+            "\"city\"",
+            "\"tool\"",
+            "\"args\"",
+            "\"lookup_",
+            "okup\"",
+            "\"cit",
+            "ty\"",
+            "\"lim",
+            "it\"",
+            "123",
+            "\": ",
+            "\", ",
+            // The literal completions the boundary-crossing mask allows at
+            // an open quoted literal (`{"tool": "` + `lookup"` consumes
+            // past the boundary: the regex matches and the closing quote
+            // closes the string).
+            "search\"",
+            "weather\"",
+            "calc\"",
+            "lookup\"",
+            "query\"",
+            "limit\"",
+            "city\"",
+        ];
+        for (index, text) in extras.iter().enumerate() {
+            vocab.push(Token {
+                id: 100_000 + index as u64 * 7,
+                text: (*text).to_string(),
+            });
+        }
+        vocab
+    }
+
+    /// The wire comparison the update differential pins: every mask word,
+    /// not just the changed bits, must match the fresh session's wire.
+    fn assert_wire_eq(got: &[u8], want: &[u8], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: wire byte length");
+        for (index, (a, b)) in got.chunks_exact(4).zip(want.chunks_exact(4)).enumerate() {
+            assert_eq!(
+                a, b,
+                "{what}: mask word {index} differs ({a:02x?} vs {b:02x?})"
+            );
+        }
+    }
+
+    /// The committed prefix the update differential uses: mid-args, inside
+    /// the `query` string — valid under every schema version of the
+    /// tool-schema family.
+    const TOOL_PREFIX: &str = "{\"tool\": \"search\", \"args\": {\"query\": \"ab";
+
+    /// Differential pin (rs#1231): re-targeting a live session to a new
+    /// grammar over its committed prefix is byte-identical — across every
+    /// mask word — to a fresh `SessionOracle::new(new)` replayed to that
+    /// prefix, for the next mask and every following whole-prefix and
+    /// advance step; and the new grammar's mask actually differs from the
+    /// old one at the changed point (the update is not a no-op).
+    #[test]
+    fn the_session_update_matches_a_fresh_open_over_the_committed_prefix() {
+        let old_json = tool_schema_json(
+            &["search", "weather", "calc"],
+            &[("query", 's'), ("limit", 'n'), ("city", 's')],
+        );
+        let new_json = tool_schema_json(
+            &["search", "weather", "lookup"],
+            &[("query", 's'), ("limit", 'n')],
+        );
+        let old = PargArtifact::from_json(&old_json).expect("the old artifact loads");
+        let new = PargArtifact::from_json(&new_json).expect("the new artifact loads");
+        let vocab = tool_schema_vocab();
+
+        let mut live = SessionOracle::new(old.clone(), "main", vocab.clone()).expect("old opens");
+        let mut fresh = SessionOracle::new(new.clone(), "main", vocab.clone()).expect("new opens");
+        let mut wire = vec![0u8; live.wire_len()];
+        assert_eq!(live.mask_for_wire_into(TOOL_PREFIX, &mut wire), wire.len());
+        let want_prefix = fresh.mask_for_wire(TOOL_PREFIX);
+
+        live.update(new.clone(), "main")
+            .expect("the shared prefix is viable under the new grammar");
+
+        // The next mask at the committed prefix: byte-identical.
+        let got_prefix = live.mask_for_wire(TOOL_PREFIX);
+        assert_wire_eq(&got_prefix, &want_prefix, "mask at the committed prefix");
+
+        // The tracked wire answers the same mask, too.
+        assert_eq!(
+            live.mask_for_wire_update(TOOL_PREFIX),
+            MaskWireUpdate::Changed
+        );
+        let mut tracked = vec![0u8; want_prefix.len()];
+        assert_eq!(live.write_mask_wire(&mut tracked), want_prefix.len());
+        assert_wire_eq(&tracked, &want_prefix, "the tracked mask after update");
+
+        // Every following step — advance and whole-prefix alike — agrees
+        // with the fresh session replaying the same tokens.
+        let mut fresh_wire = vec![0u8; fresh.wire_len()];
+        let mut live_wire = vec![0u8; live.wire_len()];
+        let mut extended = TOOL_PREFIX.to_string();
+        for token in [
+            "\"", ",", " ", "\"", "l", "i", "m", "i", "t", "\"", ":", " ", "123", "}", "}",
+        ] {
+            let want = fresh.mask_advance_into(token, &mut fresh_wire);
+            let got = live.mask_advance_into(token, &mut live_wire);
+            assert_eq!(got, want, "advance wire length after {token:?}");
+            assert_wire_eq(&live_wire, &fresh_wire, &format!("advance {token:?}"));
+            extended.push_str(token);
+            let want_whole = fresh.mask_for_wire_into(&extended, &mut fresh_wire);
+            let got_whole = live.mask_for_wire_into(&extended, &mut live_wire);
+            assert_eq!(got_whole, want_whole);
+            assert_wire_eq(
+                &live_wire,
+                &fresh_wire,
+                &format!("whole prefix {extended:?}"),
+            );
+        }
+
+        // The new grammar is observably different: at the opening quote
+        // of an args field name, the old grammar allows a token that
+        // completes the `"city"` field literal and the new grammar does
+        // not — and the updated session answers the new grammar's wire
+        // at that prefix (the old grammar's mask differs).
+        let field_prefix = "{\"tool\": \"search\", \"args\": {\"query\": \"ab\", \"";
+        let city_id = vocab
+            .iter()
+            .find(|token| token.text == "city\"")
+            .expect("the vocab has the city literal completion")
+            .id as usize;
+        let allows = |wire: &[u8]| wire[city_id / 8] & (1 << (city_id % 8)) != 0;
+        let old_wire = SessionOracle::new(old.clone(), "main", vocab.clone())
+            .expect("old opens")
+            .mask_for_wire(field_prefix);
+        let new_wire = SessionOracle::new(new.clone(), "main", vocab.clone())
+            .expect("new opens")
+            .mask_for_wire(field_prefix);
+        assert!(allows(&old_wire), "the old schema allows the city field");
+        assert!(!allows(&new_wire), "the new schema has no city field");
+        assert_ne!(old_wire, new_wire, "the grammars' masks differ");
+        let live_wire = live.mask_for_wire(field_prefix);
+        assert_wire_eq(
+            &live_wire,
+            &new_wire,
+            "the updated session at the changed field",
+        );
+    }
+
+    /// Pin (rs#1231): a committed prefix the new grammar rejects fails the
+    /// update loudly, naming the byte position of the new grammar's
+    /// failure, and leaves the session on its old grammar, unchanged.
+    #[test]
+    fn the_session_update_refuses_a_prefix_the_new_grammar_rejects() {
+        let old_json = tool_schema_json(
+            &["search", "weather", "calc"],
+            &[("query", 's'), ("limit", 'n'), ("city", 's')],
+        );
+        let new_json = tool_schema_json(
+            &["search", "weather", "lookup"],
+            &[("query", 's'), ("limit", 'n')],
+        );
+        let old = PargArtifact::from_json(&old_json).expect("the old artifact loads");
+        let new = PargArtifact::from_json(&new_json).expect("the new artifact loads");
+        let vocab = tool_schema_vocab();
+        let mut live = SessionOracle::new(old.clone(), "main", vocab.clone()).expect("old opens");
+
+        // The old grammar accepts the `"city"` field; the new one does not.
+        let prefix = "{\"tool\": \"weather\", \"args\": {\"city\": \"x";
+        let old_mask = live.mask_for_wire(prefix);
+        assert!(
+            old_mask.iter().any(|&byte| byte != 0),
+            "the old schema accepts this prefix"
+        );
+
+        let error = live
+            .update(new.clone(), "main")
+            .expect_err("the new grammar rejects the committed prefix");
+        let rejected_at = 30;
+        assert_eq!(
+            error,
+            SessionUpdateError::PrefixRejected {
+                position: rejected_at,
+                prefix_len: prefix.len(),
+            }
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("byte {rejected_at}")),
+            "the message names the position: {message}"
+        );
+
+        // Transactional: the session stays on the old grammar.
+        assert_wire_eq(
+            &live.mask_for_wire(prefix),
+            &old_mask,
+            "old grammar after refusal",
+        );
+
+        // The same live session still updates over a compatible prefix.
+        let compatible = "{\"tool\": \"weather\", \"args\": {";
+        let mut wire = vec![0u8; live.wire_len()];
+        live.mask_for_wire_into(compatible, &mut wire);
+        live.update(new.clone(), "main")
+            .expect("the shorter prefix is viable");
+        let mut fresh = SessionOracle::new(new.clone(), "main", vocab.clone()).expect("new opens");
+        assert_wire_eq(
+            &live.mask_for_wire(compatible),
+            &fresh.mask_for_wire(compatible),
+            "the post-refusal update",
+        );
+    }
+
+    /// Pin (rs#1231): the wire update entries share `update`'s semantics —
+    /// `update_wire_into` emits the next mask in the same call, a short
+    /// buffer is refused without updating, and an unreadable artifact or
+    /// unknown entry is a transactional `Open` failure.
+    #[test]
+    fn the_wire_update_entries_and_refusals_are_transactional() {
+        let old_json = tool_schema_json(
+            &["search", "weather", "calc"],
+            &[("query", 's'), ("limit", 'n'), ("city", 's')],
+        );
+        let new_json = tool_schema_json(
+            &["search", "weather", "lookup"],
+            &[("query", 's'), ("limit", 'n')],
+        );
+        let old = PargArtifact::from_json(&old_json).expect("the old artifact loads");
+        let new = PargArtifact::from_json(&new_json).expect("the new artifact loads");
+        let vocab = tool_schema_vocab();
+        let mut live = SessionOracle::new(old.clone(), "main", vocab.clone()).expect("old opens");
+        let old_mask = live.mask_for_wire(TOOL_PREFIX);
+        let mut fresh = SessionOracle::new(new.clone(), "main", vocab.clone()).expect("new opens");
+        let want = fresh.mask_for_wire(TOOL_PREFIX);
+        let needed = live.wire_len();
+
+        // A short buffer is refused without updating (the prefix's old
+        // grammar mask is still what the session answers).
+        let mut short = vec![0xAAu8; needed - 1];
+        assert_eq!(
+            live.update_wire_into(&new_json, Some("main"), &mut short),
+            Ok(needed)
+        );
+        assert!(short.iter().all(|&byte| byte == 0xAA));
+        assert_wire_eq(
+            &live.mask_for_wire(TOOL_PREFIX),
+            &old_mask,
+            "old grammar after the short-buffer refusal",
+        );
+
+        // An unknown entry and an unreadable artifact are `Open` failures
+        // and change nothing.
+        match live.update_wire(&new_json, Some("missing")) {
+            Err(SessionUpdateError::Open(message)) => {
+                assert!(message.contains("unknown entry"), "{message}")
+            }
+            other => panic!("expected an Open refusal, got {other:?}"),
+        }
+        match live.update_wire("{not an artifact", None) {
+            Err(SessionUpdateError::Open(_)) => {}
+            other => panic!("expected an Open refusal, got {other:?}"),
+        }
+        assert_wire_eq(
+            &live.mask_for_wire(TOOL_PREFIX),
+            &old_mask,
+            "old grammar after the open refusals",
+        );
+
+        // The full buffer: one call updates and emits the next mask.
+        let mut out = vec![0u8; needed];
+        assert_eq!(
+            live.update_wire_into(&new_json, Some("main"), &mut out),
+            Ok(needed)
+        );
+        assert_wire_eq(
+            &out,
+            &want,
+            "update_wire_into's mask at the committed prefix",
+        );
+        assert_wire_eq(
+            &live.mask_for_wire(TOOL_PREFIX),
+            &want,
+            "the step after update_wire_into",
+        );
+
+        // `update_wire` without an entry name resolves the default entry.
+        let mut second = SessionOracle::new(old.clone(), "main", vocab.clone()).expect("old opens");
+        let mut wire = vec![0u8; second.wire_len()];
+        second.mask_for_wire_into(TOOL_PREFIX, &mut wire);
+        second
+            .update_wire(&new_json, None)
+            .expect("the default entry resolves");
+        assert_wire_eq(
+            &second.mask_for_wire(TOOL_PREFIX),
+            &want,
+            "the default-entry update",
+        );
+    }
+
+    /// Pin (rs#1231): successive updates chain over the live session — the
+    /// retained vocabulary survives each rebuild, the committed prefix
+    /// grows between updates, and every update lands on the state a fresh
+    /// session on that grammar produces.
+    #[test]
+    fn the_session_update_chains_across_schema_versions() {
+        let versions = [
+            tool_schema_json(&["search", "weather"], &[("query", 's'), ("city", 's')]),
+            tool_schema_json(
+                &["search", "weather", "lookup"],
+                &[("query", 's'), ("city", 's')],
+            ),
+            tool_schema_json(
+                &["search", "weather", "lookup"],
+                &[("query", 's'), ("limit", 'n')],
+            ),
+            tool_schema_json(
+                &["search", "lookup", "calc"],
+                &[("query", 's'), ("limit", 'n')],
+            ),
+        ];
+        let artifacts: Vec<PargArtifact> = versions
+            .iter()
+            .map(|json| PargArtifact::from_json(json).expect("the schema version loads"))
+            .collect();
+        let vocab = tool_schema_vocab();
+        let mut live =
+            SessionOracle::new(artifacts[0].clone(), "main", vocab.clone()).expect("v0 opens");
+        let mut prefix = String::new();
+        for (version, artifact) in artifacts.iter().enumerate().skip(1) {
+            // Grow the committed prefix before each update: first the call
+            // envelope, then the args object and the query string.
+            let chunk: &[&str] = match version {
+                1 => &[
+                    "{", "\"", "t", "o", "o", "l", "\"", ":", " ", "\"", "search", "\"", ",", " ",
+                    "\"", "args", "\"", ":", " ", "{",
+                ],
+                2 => &["\"", "query", "\"", ":", " ", "\"", "a"],
+                _ => &["b"],
+            };
+            for token in chunk {
+                let _ = live.mask_advance_into(token, &mut vec![0u8; live.wire_len()]);
+                prefix.push_str(token);
+            }
+            live.update(artifact.clone(), "main")
+                .unwrap_or_else(|error| panic!("update to v{version} refused: {error}"));
+            let mut fresh =
+                SessionOracle::new(artifact.clone(), "main", vocab.clone()).expect("fresh opens");
+            assert_wire_eq(
+                &live.mask_for_wire(&prefix),
+                &fresh.mask_for_wire(&prefix),
+                &format!("v{version} at {prefix:?}"),
+            );
+        }
+    }
+
+    /// The benchmark schema family's added tools (rs#1231): one per
+    /// schema version (`v01` .. `v15`), each with a distinct initial byte
+    /// outside the base tools' initials, so the mask at the tool-value
+    /// prefix gains a new byte on every update.
+    const ADDED_TOOLS: [&str; 15] = [
+        "alpha", "beta", "delta", "echo", "foxtrot", "gamma", "hotel", "india", "juliet", "kilo",
+        "lima", "mike", "november", "oscar", "papa",
+    ];
+    const BASE_TOOLS: [&str; 3] = ["search", "weather", "calc"];
+    const BASE_FIELDS: [(&str, char); 2] = [("query", 's'), ("limit", 'n')];
+
+    fn schema_field_source(name: &str, kind: char) -> String {
+        let value = if kind == 'n' { "number" } else { "string" };
+        format!("%x22 %i\"{name}\" %x22 ws \":\" ws {value}")
+    }
+
+    /// The PARG source of benchmark schema version `version` (0..=15):
+    /// the base tools and args fields plus the first `version` added
+    /// tools and optional `optNN` number fields.
+    fn schema_update_source(version: usize) -> String {
+        let tools = BASE_TOOLS
+            .iter()
+            .chain(ADDED_TOOLS[..version].iter())
+            .map(|name| format!("%i\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let mut fields: Vec<String> = BASE_FIELDS
+            .iter()
+            .map(|(name, kind)| schema_field_source(name, *kind))
+            .collect();
+        for k in 1..=version {
+            fields.push(schema_field_source(&format!("opt{k:02}"), 'n'));
+        }
+        let fields = fields.join(" / ");
+        format!(
+            concat!(
+                "grammar ToolCall version \"1.0.0\" edition 2 {{\n",
+                "  ## The runtime-grammar-update benchmark schema, version {version}.\n",
+                "  ws = *( %x20 / %x09 / %x0A / %x0D )\n",
+                "  call = ws \"{{\" ws %x22 %i\"tool\" %x22 ws \":\" ws tool ws \",\" ws %x22 %i\"args\" %x22 ws \":\" ws args ws \"}}\" ws\n",
+                "  tool = %x22 ( {tools} ) %x22\n",
+                "  args = \"{{\" ws [ field *( ws \",\" ws field ) ] ws \"}}\"\n",
+                "  field = {fields}\n",
+                "  string = %x22 *( %x20-21 / %x23-5B / %x5D-10FFFF ) %x22\n",
+                "  number = %x31-39 *%x30-39\n",
+                "  entry main: call\n",
+                "}}\n",
+            ),
+            version = version,
+            tools = tools,
+            fields = fields,
+        )
+    }
+
+    /// Fixture writer (rs#1231): compiles the benchmark schema versions
+    /// to `benchmarks/sota/schema-update/tool_vNN.json`. Run from the
+    /// repository root:
+    /// `cargo test -p parsanol --lib write_schema_update_artifacts -- --ignored --nocapture`
+    #[test]
+    #[ignore = "fixture writer (rs#1231): writes benchmarks/sota/schema-update/"]
+    fn write_schema_update_artifacts() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../benchmarks/sota/schema-update");
+        std::fs::create_dir_all(&dir).expect("the output directory is writable");
+        for version in 0..=ADDED_TOOLS.len() {
+            let source = schema_update_source(version);
+            let envelope = crate::parg::frontend::envelope::compile_source(&source)
+                .unwrap_or_else(|error| panic!("version {version} compiles: {error}\n{source}"));
+            let text = serde_json::to_string(&envelope).expect("the envelope serializes");
+            let path = dir.join(format!("tool_v{version:02}.json"));
+            std::fs::write(&path, text).expect("the artifact writes");
+            println!("wrote {}", path.display());
+        }
+    }
+
+    /// Perf probe (rs#1231): the update latency decomposition over the
+    /// benchmark schema family (`v00` -> `v15`) at `PARG1231_VOCAB`
+    /// (default 32768) and `PARG1231_PASSES` (default 9). Reports the
+    /// per-pass medians (ms) of: the full `update_wire` (JSON text in,
+    /// the C ABI/binding path), `PargArtifact::from_json` alone, the
+    /// engine update on a prebuilt artifact, a fresh `SessionOracle::new`
+    /// open, and one prefix step at the committed prefix.
+    #[test]
+    #[ignore = "perf probe (rs#1231): the schema-update latency decomposition"]
+    fn perf_schema_update_latency_probe() {
+        let env_num = |name: &str, default: usize| -> usize {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+        };
+        let vocab_size = env_num("PARG1231_VOCAB", 32768);
+        let passes = env_num("PARG1231_PASSES", 9);
+        let old_json = serde_json::to_string(
+            &crate::parg::frontend::envelope::compile_source(&schema_update_source(0))
+                .expect("v00 compiles"),
+        )
+        .expect("serializes");
+        let new_json = serde_json::to_string(
+            &crate::parg::frontend::envelope::compile_source(&schema_update_source(
+                ADDED_TOOLS.len(),
+            ))
+            .expect("v15 compiles"),
+        )
+        .expect("serializes");
+        let new_artifact = PargArtifact::from_json(&new_json).expect("v15 loads");
+        let old_artifact = PargArtifact::from_json(&old_json).expect("v00 loads");
+        let vocab = bench_vocab(vocab_size);
+        let prefix =
+            "{\"tool\": \"search\", \"args\": {\"query\": \"weather report\", \"limit\": 5";
+        let ms = |ns: u64| ns as f64 / 1e6;
+        let median = |mut samples: Vec<u64>| -> f64 {
+            samples.sort_unstable();
+            ms(samples[samples.len() / 2])
+        };
+        let mut update_wire = Vec::new();
+        let mut from_json = Vec::new();
+        let mut update_built = Vec::new();
+        let mut fresh_open = Vec::new();
+        let mut prefix_step = Vec::new();
+        for _ in 0..passes {
+            // The session to update, primed at the committed prefix.
+            let mut session =
+                SessionOracle::new(old_artifact.clone(), "main", vocab.clone()).expect("opens");
+            let mut wire = vec![0u8; session.wire_len()];
+            session.mask_for_wire_into(prefix, &mut wire);
+            let t0 = std::time::Instant::now();
+            session
+                .update_wire(&new_json, Some("main"))
+                .expect("v15 accepts the prefix");
+            update_wire.push(t0.elapsed().as_nanos() as u64);
+
+            let t0 = std::time::Instant::now();
+            let decoded = PargArtifact::from_json(&new_json).expect("v15 loads");
+            from_json.push(t0.elapsed().as_nanos() as u64);
+
+            let mut session =
+                SessionOracle::new(old_artifact.clone(), "main", vocab.clone()).expect("opens");
+            let mut wire = vec![0u8; session.wire_len()];
+            session.mask_for_wire_into(prefix, &mut wire);
+            let t0 = std::time::Instant::now();
+            session
+                .update(decoded, "main")
+                .expect("v15 accepts the prefix");
+            update_built.push(t0.elapsed().as_nanos() as u64);
+
+            let t0 = std::time::Instant::now();
+            let mut fresh =
+                SessionOracle::new(new_artifact.clone(), "main", vocab.clone()).expect("opens");
+            fresh_open.push(t0.elapsed().as_nanos() as u64);
+
+            let mut fresh_wire = vec![0u8; fresh.wire_len()];
+            let t0 = std::time::Instant::now();
+            fresh.mask_for_wire_into(prefix, &mut fresh_wire);
+            prefix_step.push(t0.elapsed().as_nanos() as u64);
+        }
+        println!(
+            "vocab {vocab_size} passes {passes}: update_wire median {:.2} ms; \
+             from_json {:.2} ms; update(prebuilt) {:.2} ms; fresh open {:.2} ms; \
+             prefix step {:.3} ms",
+            median(update_wire),
+            median(from_json),
+            median(update_built),
+            median(fresh_open),
+            median(prefix_step),
+        );
     }
 }
