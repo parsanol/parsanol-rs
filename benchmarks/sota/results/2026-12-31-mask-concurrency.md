@@ -18,7 +18,7 @@ protocol.
 
 | field | value |
 |---|---|
-| date | 2026-12-31, 22:45–23:50 local (HKT) |
+| date | 2026-12-31, 22:45–23:50 local (HKT); rebased-tree re-run 2027-01-01 00:04–00:07 |
 | host | shared macOS 14.1.1 (23.1.0), Apple M1 Max, 10 logical cores, 64 GB |
 | host load (1-min, recorded per leg) | **205–650** for the whole session (`uptime` peaks 650; other agents' rustc/torch/probe jobs; total process CPU% ~820% of 1000%) |
 | CPU actually delivered to the legs | **0.01–0.34 cores** (median effective parallelism `par` per W below; the 1/2/4/8-thread grid never approached one core) |
@@ -26,7 +26,7 @@ protocol.
 | parsanol | **1.8.41.1** published wheel (cp39-abi3; built from parsanol-python `5d37a62`, engine pin `7b451c8` = release v1.8.41) |
 | xgrammar | 0.2.9 (torch 2.16.0, transformers 5.27.1, numpy 2.4.6) |
 | llguidance | **1.11.0** (PyPI requires Python ≥ 3.11 — the 3.10 venvs can only resolve 1.9.1, hence the 3.11 venv) |
-| engine build (probe) | worktree HEAD `780ae98` + this branch; rustc 1.98.0 (Homebrew); `CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` |
+| engine build (probe) | branch `perf/rs-6-4-concurrency`; the table below was built at base `780ae98` (18m47s build), then the branch was rebased onto `origin/main` `e8abb4a` (release v1.8.42; the intervening commits do not touch `parsanol/src/constrain.rs`), rebuilt (16m29s) and the probe matrix re-run — see "Rebased-tree re-run" below; rustc 1.98.0 (Homebrew); `CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` |
 | artifact | `benchmarks/sota/json-artifact.json`, sha256 `0e2de279ef9fea178a99636255313bb864ebd81280a1e6d10641d9621c5bff66` |
 
 ## Protocol
@@ -295,6 +295,22 @@ the per-session trie build only) and `binding` re-parses the artifact
 JSON on every open (`open_with_vocab`, the compiled binding's path); on
 these short legs the host share ranged down to ~0.1 core, so the
 per-open wall times are not quiet-host numbers.
+
+**Rebased-tree re-run** (base `e8abb4a`, release v1.8.42, 2027-01-01
+00:04–00:07, load 198–215; the rebuilt release test binary, the parity
+pin `concurrent_sessions_match_the_serial_wire` passes). The host gave
+this run a smaller share (useful par 0.02–0.03 at W = 1, 0.03–0.06 at
+W = 2, 0.05–0.10 at W = 4, 0.09–0.44 at W = 8), so the absolute wall
+rates are lower; the per-call cost is the same:
+
+| vocab | W=1 | W=2 | W=4 | W=8 | scale at W = 8 | adv med µs |
+|---:|---:|---:|---:|---:|---:|---:|
+| 32k | 32,836 | 69,847 | 110,842 | 223,693 | 6.81× | 0.625–0.666 |
+| 128k | 22,036 | 37,809 | 105,139 | 240,947 | 10.93× | 0.792 |
+
+The rebased run's `mask_open` legs are share-noisy too (32k `binding`
+W = 8 median 1,625 opens/s; 128k `binding` W = 8 19.8 opens/s at
+per-open 405 ms); the step medians are the comparable quantity.
 
 ## Verdict: the scaling ratio, honestly
 
