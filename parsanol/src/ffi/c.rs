@@ -2485,8 +2485,10 @@ pub struct ParsanolMask {
 /// artifact's terminal vocabulary (ids 1..n by sorted terminal order);
 /// otherwise it is `[{"id": u64, "text": str}, ...]`. Returns NULL with
 /// `parsanol_c_last_error` set on any failure (bad JSON, checksum
-/// rejection, unknown entry, bad vocabulary). Free with
-/// `parsanol_mask_free`.
+/// rejection, unknown entry, bad vocabulary, or an invalid regex terminal
+/// in the entry's grammar — rs#1237: an invalid `Re` pattern is refused
+/// here with a named error instead of opening a silently-dead session).
+/// Free with `parsanol_mask_free`.
 ///
 /// # Safety
 /// artifact_json (and entry/vocab_json when non-NULL) must be valid
@@ -2891,6 +2893,36 @@ pub unsafe extern "C" fn parsanol_mask_advance_forced_into(
             c_set_error("mask buffer too small");
             PARSANOL_ERROR_BUFFER_TOO_SMALL
         }
+    }
+}
+
+/// Whether the session's current prefix parses completely (rs#1237):
+/// the accepting state the stop-token policy needs. Returns `1` when the
+/// prefix of the session's latest step (`parsanol_mask_step[_into]`,
+/// `parsanol_mask_advance_into`, `parsanol_mask_advance_forced_into` or
+/// `parsanol_mask_update`) parses fully, `0` otherwise; a null handle is
+/// refused with `PARSANOL_ERROR_NULL_POINTER` (and the error set). The
+/// step's own prefix parse already produced the verdict, so the query
+/// runs no parse and costs nothing per step.
+///
+/// # Safety
+/// - `mask` must come from `parsanol_mask_open` and not be freed
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_mask_accepting(mask: *const ParsanolMask) -> c_int {
+    if mask.is_null() {
+        c_set_error("null mask handle");
+        return PARSANOL_ERROR_NULL_POINTER;
+    }
+    let handle = &*mask;
+    let oracle = match handle.oracle.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    c_set_error("");
+    if oracle.prefix_accepting() {
+        1
+    } else {
+        0
     }
 }
 

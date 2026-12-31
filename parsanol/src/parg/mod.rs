@@ -158,6 +158,20 @@ pub enum PargError {
     /// `major.minor.patch` string form). The payload is the offending
     /// value's text.
     UnsupportedSchemaVersion(String),
+    /// rs#1237: a `Re` terminal's pattern cannot be evaluated — it is
+    /// neither a known character pattern, nor a decodable class, nor a
+    /// compiling regex. Every open path (the mask ABI's `mask_open`,
+    /// `SessionOracle::open*`) rejects the artifact with this named
+    /// error instead of opening a silently-dead session whose mask
+    /// drains on the first step.
+    InvalidRegex {
+        /// The atom index in the entry's grammar.
+        atom: usize,
+        /// The offending pattern text.
+        pattern: String,
+        /// The regex engine's compile error, when it reported one.
+        detail: String,
+    },
     /// A render spec references a variant the artifact does not declare.
     UnknownRenderVariant(String),
     /// A render segment type the engine does not implement.
@@ -289,6 +303,15 @@ impl fmt::Display for PargError {
             PargError::Cast(kind, value) => {
                 write!(f, "cannot cast {value:?} to {kind}")
             }
+            PargError::InvalidRegex {
+                atom,
+                pattern,
+                detail,
+            } => write!(
+                f,
+                "PARG artifact has an invalid regex terminal at atom {atom}: \
+                 pattern {pattern:?} does not compile ({detail})"
+            ),
             PargError::UnknownRenderVariant(v) => {
                 write!(f, "render variant {v:?} not declared")
             }
@@ -492,6 +515,36 @@ fn collect_terminals(atoms: &[Value], terms: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// Validate every `Re` terminal pattern of a decoded grammar (rs#1237):
+/// the parser evaluates a `Re` atom when its pattern is a known
+/// `CharacterPattern`, a decodable single Unicode class, or a compiling
+/// regex — anything else fails with an internal "Invalid regex" error
+/// at parse time, which a mask session sees as a drained mask. The
+/// shared entry decode rejects it up front with [`PargError::InvalidRegex`].
+fn validate_regex_atoms(grammar: &Grammar) -> Result<(), PargError> {
+    for (atom, kind) in grammar.atoms.iter().enumerate() {
+        let crate::portable::grammar::Atom::Re { pattern } = kind else {
+            continue;
+        };
+        if crate::portable::char_class::CharacterPattern::from_pattern(pattern).is_some()
+            || crate::portable::regex_cache::get_or_decode_class(pattern).is_some()
+            || crate::portable::regex_cache::get_or_compile(pattern).is_some()
+        {
+            continue;
+        }
+        let detail = match regex::Regex::new(pattern) {
+            Err(err) => err.to_string(),
+            Ok(_) => "pattern rejected by the class decoder".to_string(),
+        };
+        return Err(PargError::InvalidRegex {
+            atom,
+            pattern: pattern.clone(),
+            detail,
+        });
+    }
+    Ok(())
 }
 
 impl PargArtifact {
@@ -1080,6 +1133,7 @@ impl PargArtifact {
         // that spells `StateMatchAscii` needs the owned-tree rewrite, so
         // that substring routes to the Value path.
         let (grammar, ascii_matches) = self.decode_grammar(entry)?;
+        validate_regex_atoms(&grammar)?;
         let entry_decoded = Arc::new(DecodedEntry {
             analysis: Arc::new(ParserAnalysis::compute(&grammar)),
             facts: GrammarFacts::compute(&grammar),

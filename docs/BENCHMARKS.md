@@ -1220,6 +1220,41 @@ measured here carries the degenerate string-interior mask, so its
 per-step costs are a same-both-sides concurrency measure, not the
 corrected-mask cell.
 
+## Constrained decoding — the mask ABI accepting bit (rs#1237, 2027-01-01)
+
+The stop-token policy needed to know whether the current prefix parses
+fully. Before the bit the adapters ran a full-prefix parse per step
+(`ParsanolMaskSession.is_accepting()`, 16 µs min / 43–47 µs median per
+step in the py#198 receipt). The engine now reports the verdict the step's
+own prefix parse already produced: `SessionOracle::prefix_accepting()`
+(engine parsanol-rs, additive) and the C ABI `parsanol_mask_accepting`
+(`1` accepting, `0` not, null → `PARSANOL_ERROR_NULL_POINTER`), with the
+mask wire unchanged (byte-identical to the stateless oracle, pinned by the
+differential tests); the same round rejects an invalid `Re` terminal at
+every open path with the named `PargError::InvalidRegex` instead of opening
+a silently-dead session. Binding parsanol-python exposes
+`parsanol._ffi.mask_accepting(handle)` on the ctypes and compiled paths.
+
+The `constrained_decode_bench.py` 28-step document trajectory at 32768
+tokens (thread CPU, 12 interleaved rounds, host load 68–102):
+
+| per-step probe | min | per-session median | median (all) |
+|---|---:|---:|---:|
+| old `is_accepting()` full-prefix parse | 23.208 µs | 47.938 µs | 47.291 µs |
+| `PargArtifact.parse` alone | 17.583 µs | 37.990 µs | 40.438 µs |
+| `parsanol_mask_accepting` (ctypes) | 1.833 µs | 3.875 µs | **3.917 µs** |
+| PyO3 `mask_accepting` (compiled) | 1.041 µs | 1.781 µs | **1.917 µs** |
+
+Per-step probe cost removed: 47.291 → 1.917 µs median (96.0%) compiled,
+3.917 µs (91.7%) ctypes; the combined compiled advance + query step is
+9.271 µs median (3.000 µs min). Over the full 91-byte document (accepting
+flips true at the final `}`) the old probe median is 40.687 µs against
+1.666 µs compiled / 3.146 µs ctypes. Every timed step asserts parity with
+a full prefix parse; the engine, C ABI and binding differential tests pin
+the bit at accepting and non-accepting prefixes and the wire
+byte-identical. Receipt:
+[the mask-ABI accepting receipt](../benchmarks/published/results/2027-01-01-mask-abi-accepting-1237.md).
+
 ## Constrained decoding — the string-scan kernel fix (rs#1241, 2026-12-31)
 
 The whole-string scan kernel (`as <name>`, rs#574 option A) stopped
@@ -1472,6 +1507,7 @@ These rounds landed on the 1.8.19/1.8.20 line without a section above; the files
 - [2026-12-31-same-host-headtohead-1.8.41.md](../benchmarks/published/results/2026-12-31-same-host-headtohead-1.8.41.md) — the same-host head-to-head refreshed on engine 1.8.41: every competitor and both parsanol engines in one session on one host, with explicit per-axis verdicts (rs#1213).
 - [2026-12-31-mask-open-compile.md](../benchmarks/published/results/2026-12-31-mask-open-compile.md) — the constrained-decoding `mask_open` compile latency: direct vocabulary-list open, streaming wire decode, single-pass hash-indexed trie build and lazy subtree masks (rs#1206, engine rs#1217).
 - [2027-01-01-forced-tokens.md](../benchmarks/published/results/2027-01-01-forced-tokens.md) — the forced-token / jump-forward step on the mask session: forced share 32.7% vs llguidance 24.4% on the same MaskBench-class sample, model calls skipped 24.5%, one mask build per forced state (rs#1229, engine rs#1245).
+- [2027-01-01-mask-abi-accepting-1237.md](../benchmarks/published/results/2027-01-01-mask-abi-accepting-1237.md) — the mask ABI accepting bit: the per-step full-prefix probe (47.3 µs median at 32k) replaced by the accepting query (1.9 µs compiled / 3.9 µs ctypes), invalid regex rejected at open, mask wire unchanged (rs#1237).
 - [2026-12-31-mask-cell-margin.md](../benchmarks/published/results/2026-12-31-mask-cell-margin.md) — the constrained-decoding official-cell margin: the tracked sparse mask wire (unchanged masks return the cached bytes, no wire materialisation) and sparse cached subtree masks (rs#1207, engine rs#1224).
 - [2026-12-31-artifact-load-1.8.41.1.md](../benchmarks/published/results/2026-12-31-artifact-load-1.8.41.1.md) — the artifact-load lane on the published 1.8.41.1 wheel: the import/load split, parsanol-py#195's lazy `_native` and no `re`, and the same-host harness win vs tree-sitter (rs#1216).
 - [2026-12-31-mask-concurrency.md](../benchmarks/published/results/2026-12-31-mask-concurrency.md) — the constrained-decoding multi-session concurrency receipt: N = 32 sessions on W = 1–8 threads over 32k/128k vocabularies, the engine audit (no shared lock on the step path), the parity pin, xgrammar 0.2.9 and llguidance 1.11.0 under the same protocol, and the host-load disclosure (rs#1230).
