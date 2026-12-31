@@ -658,6 +658,21 @@ pub struct PortableParser<'a> {
     /// the recovery pass sets it; normal parses pay nothing.
     track_max_end: bool,
     max_end_pos: usize,
+    /// The furthest input byte the current derivation observed, as an
+    /// exclusive end offset (rs#1253): the read frontier of the memo
+    /// entries derived so far. A memo entry is only reusable across
+    /// steps when its derivation read no byte past its own end
+    /// position — the session retention's prune keeps entries with
+    /// `end_pos < lcp`, and only a read extent `<= end_pos + 1` is
+    /// guaranteed to lie strictly below that `lcp`. Without the gate
+    /// a zero-width repetition success whose body failed further ahead
+    /// (a `Maybe` whose body read past `end_pos`) survived a rewind and
+    /// shadowed the real parse at the new prefix.
+    ///
+    /// The recursive walker scopes this per atom (save/restore in
+    /// `try_atom_impl`); the frontier machine lets it accumulate
+    /// monotonically over the step's parse (a sound over-approximation).
+    read_reach: usize,
     probe: Option<Box<ProbeState>>,
     /// Outcome-only derivation (rs#1040): the parser runs the same
     /// derivation, memo and probe observations but builds no AST
@@ -1596,6 +1611,7 @@ impl<'a> PortableParser<'a> {
         // Recovery / probe / watch state.
         self.track_max_end = true;
         self.max_end_pos = 0;
+        self.read_reach = 0;
         self.collect_partial = false;
         self.partial_stash = None;
         self.token_lexing = false;
@@ -1676,6 +1692,7 @@ impl<'a> PortableParser<'a> {
         self.track_max_end = true;
         self.defer_labels = false;
         self.max_end_pos = 0;
+        self.read_reach = 0;
         self.dbg_depth = 0;
         self.call_depth_limit_hit = false;
         self.label_buf.clear();
@@ -1945,6 +1962,7 @@ impl<'a> PortableParser<'a> {
             deepest_failure_pos: 0,
             track_max_end: false,
             max_end_pos: 0,
+            read_reach: 0,
             probe: None,
             value_free: false,
             collect_partial: false,
@@ -2144,6 +2162,7 @@ impl<'a> PortableParser<'a> {
             deepest_failure_pos: 0,
             track_max_end: false,
             max_end_pos: 0,
+            read_reach: 0,
             probe: None,
             value_free: false,
             collect_partial: false,
@@ -2961,6 +2980,8 @@ impl<'a> PortableParser<'a> {
     /// bookkeeping that the single-pass engine charged every parse.
     fn root_outcome(&mut self, pos: usize, consume_all: bool) -> Result<AtomResult, ParseError> {
         self.root_consume_all = consume_all;
+        // The read-reach frontier is per derivation (rs#1253).
+        self.read_reach = 0;
         if self.has_viable {
             // The continuation stack and its memos belong to one root
             // derivation (rs#1210): a parser reused for a second parse
@@ -3164,6 +3185,10 @@ impl<'a> PortableParser<'a> {
                 std::process::abort();
             }
         }
+        // Read-reach accumulator (rs#1253): subtree-local, so the memo
+        // inserts below see exactly the bytes this atom's derivation
+        // read — unaffected by the earlier work of enclosing atoms.
+        let saved_read_reach = std::mem::replace(&mut self.read_reach, 0);
         // Tree-style diagnostics follow only the selected failed subtree.
         // The strict reporter deliberately retains its global deepest policy.
         let parent_failure =
@@ -3301,6 +3326,9 @@ impl<'a> PortableParser<'a> {
                 }
                 if let Some(entry) = self.viable_cache.get(&key) {
                     let (success, end_pos, node) = (entry.success, entry.end_pos, entry.to_node());
+                    // A replayed outcome carries the cached dependency
+                    // bound (rs#1253): everything below `end_pos + 1`.
+                    self.note_read(end_pos as usize + 1);
                     break 'atom_body if success {
                         if consume_all && end_pos as usize != self.input.len() {
                             break 'atom_body Err(ParseError::Failed { position: pos });
@@ -3316,7 +3344,7 @@ impl<'a> PortableParser<'a> {
                 }
                 let result = self.parse_scoped_trivia_drain(atom_id, pos, consume_all);
                 match &result {
-                    Ok(r) if !self.trivia_drained => {
+                    Ok(r) if !self.trivia_drained && self.memo_reachable(r.end_pos) => {
                         let mut entry = CacheEntry::from_node(
                             pos as u32,
                             atom_id as u16,
@@ -3334,11 +3362,12 @@ impl<'a> PortableParser<'a> {
                             ParseError::InvalidGrammar { .. }
                                 | ParseError::RecursionLimitExceeded { .. }
                         ) => {}
-                    Err(_) => {
+                    Err(_) if self.memo_reachable(pos) => {
                         let mut entry = CacheEntry::failure(pos as u32, atom_id as u16);
                         entry.set_consume_all(consume_all);
                         self.viable_cache.insert(key, entry);
                     }
+                    Err(_) => {}
                 }
                 if consume_all && result.as_ref().is_ok_and(|r| r.end_pos != self.input.len()) {
                     break 'atom_body Err(ParseError::Failed { position: pos });
@@ -3384,6 +3413,9 @@ impl<'a> PortableParser<'a> {
                 }
                 if let Some(entry) = self.dyn_cache.get(&key) {
                     let (success, end_pos, node) = (entry.success, entry.end_pos, entry.to_node());
+                    // A replayed outcome carries the cached dependency
+                    // bound (rs#1253): everything below `end_pos + 1`.
+                    self.note_read(end_pos as usize + 1);
                     break 'atom_body if success {
                         if consume_all && end_pos as usize != self.input.len() {
                             break 'atom_body Err(ParseError::Failed { position: pos });
@@ -3399,7 +3431,7 @@ impl<'a> PortableParser<'a> {
                 }
                 let result = self.parse_scoped_trivia_drain(atom_id, pos, consume_all);
                 match &result {
-                    Ok(r) if !self.trivia_drained => {
+                    Ok(r) if !self.trivia_drained && self.memo_reachable(r.end_pos) => {
                         let mut entry = CacheEntry::from_node(
                             pos as u32,
                             atom_id as u16,
@@ -3421,11 +3453,12 @@ impl<'a> PortableParser<'a> {
                         // Runtime-level abort: never memoized,
                         // never a branch outcome — see the dense-path note.
                     }
-                    Err(_) => {
+                    Err(_) if self.memo_reachable(pos) => {
                         let mut entry = CacheEntry::failure(pos as u32, atom_id as u16);
                         entry.set_consume_all(consume_all);
                         self.dyn_cache.insert(key, entry);
                     }
+                    Err(_) => {}
                 }
                 // consume_all is re-applied per application (mirrors the
                 // dense path's outside-the-memo check); the raw result is
@@ -3454,6 +3487,9 @@ impl<'a> PortableParser<'a> {
                 } else {
                     self.perf.cache_hit_fail += 1;
                 }
+                // A replayed outcome carries the cached dependency bound
+                // (rs#1253): everything below `end_pos + 1`.
+                self.note_read(end_pos as usize + 1);
                 break 'atom_body if success {
                     // consume_all (mirrors the interpreter's Base#apply):
                     // ANY successful application must consume the whole
@@ -3518,6 +3554,10 @@ impl<'a> PortableParser<'a> {
                         // ending at the input end would be inserted and
                         // dropped by the post-parse retention (rs#1040).
                         && !(probe_eof_start.is_some() && result.end_pos == self.input.len())
+                        // The read-reach gate (rs#1253): only an outcome
+                        // whose derivation read no byte past its end
+                        // position survives the retention's prune safely.
+                        && self.memo_reachable(result.end_pos)
                     {
                         // Cache successful result with inlined node data
                         let mut entry = CacheEntry::from_node(
@@ -3550,7 +3590,12 @@ impl<'a> PortableParser<'a> {
                     ) {
                         break 'atom_body Err(e);
                     }
-                    if !self.probe.as_ref().is_some_and(|p| p.early_live) {
+                    if !self.probe.as_ref().is_some_and(|p| p.early_live)
+                        // The read-reach gate (rs#1253): a failure whose
+                        // derivation read past the failing byte would be
+                        // shadowed across a rewind; not memoized.
+                        && self.memo_reachable(pos)
+                    {
                         // CRITICAL: Cache failures too!
                         // Without this, failed alternatives are re-parsed exponentially
                         // This is the key to packrat parser performance
@@ -3578,6 +3623,8 @@ impl<'a> PortableParser<'a> {
                 }
             }
         };
+        let atom_read_reach = self.read_reach;
+        self.read_reach = saved_read_reach.max(atom_read_reach);
         if let Some(parent_failure) = parent_failure {
             if let Err(ParseError::Failed { position }) = &r {
                 self.ensure_legacy_failure(atom_id, *position);
@@ -4192,6 +4239,9 @@ impl<'a> PortableParser<'a> {
                     // searched in the preceding text and must end at
                     // the position (class-based, multibyte,
                     // variable-length — the flanking form).
+                    // Read-reach (rs#1253): the behind-window reads the
+                    // bytes before `pos` (all below it).
+                    self.note_read(pos.min(self.input.len()));
                     let matched = match look {
                         LookSpec::Literal { count, pattern } => {
                             let count = *count as usize;
@@ -4224,6 +4274,14 @@ impl<'a> PortableParser<'a> {
                     // predicate. Same definition as the Ruby atom and
                     // the VM instruction: the documented `\w` set, both
                     // neighbouring code points, out-of-input = non-word.
+                    // Read-reach (rs#1253): the predicate inspects the
+                    // codepoint at `pos` (and the one before it).
+                    let end = match self.input_bytes.get(pos) {
+                        Some(&b) => pos + utf8_char_len(b),
+                        None => pos,
+                    }
+                    .min(self.input.len());
+                    self.note_read(end);
                     let matched = crate::portable::char_class::parg_word_boundary(self.input, pos);
                     if matched == *positive {
                         Ok(AtomResult {
@@ -4427,6 +4485,41 @@ impl<'a> PortableParser<'a> {
     #[inline]
     pub fn max_end_pos(&self) -> usize {
         self.max_end_pos
+    }
+
+    /// Record that the current derivation observed the input bytes up
+    /// to `end` (exclusive) — the read-reach frontier (rs#1253). Only
+    /// probe parses (the constrained-decoding session's prefix and
+    /// probe parses) keep a cache across inputs, so only they pay the
+    /// accounting; an ordinary or incremental parse leaves it at zero.
+    #[inline]
+    fn note_read(&mut self, end: usize) {
+        if self.probe.is_some() && end > self.read_reach {
+            self.read_reach = end;
+        }
+    }
+
+    /// The memo-insert gate (rs#1253): an outcome ending at `end_pos`
+    /// may be memoized only when its derivation read no byte past
+    /// `end_pos` itself (read extent `<= end_pos + 1`). The session
+    /// retention's prune keeps entries with `end_pos < lcp`, so the
+    /// read extent `<= end_pos + 1 <= lcp` is exactly what keeps the
+    /// entry sound when the next step's prefix diverges: every byte
+    /// the outcome depended on lies below the common prefix. An
+    /// outcome that read further (a repetition body that consumed
+    /// bytes before failing, an alternative's long failed branch, a
+    /// zero-width predicate that inspected ahead) is simply not
+    /// memoized, so no stale entry can shadow the re-derived parse.
+    ///
+    /// The gate applies to probe parses only: the session oracle's
+    /// retention (`retain_prefix_successes` + `prune_before(lcp)`) is
+    /// the one consumer that reuses a cache across different inputs.
+    /// Ordinary parses have a fresh cache per input and the incremental
+    /// parser edits its own cache through the pre-parse splice passes,
+    /// so their memo behavior is unchanged.
+    #[inline]
+    fn memo_reachable(&self, end_pos: usize) -> bool {
+        self.probe.is_none() || self.read_reach <= end_pos + 1
     }
 
     /// The deepest failure position and its expected labels, when the
@@ -4663,12 +4756,22 @@ impl<'a> PortableParser<'a> {
             }
             // The attempt wanted the whole pattern span: it reads to the
             // input's end (clamped by the marks array).
+            self.note_read(self.input.len());
             self.mark_failed_read(pos, self.input.len());
             self.note_str_failure(pos, pattern);
             return Err(ParseError::Failed { position: pos });
         }
 
         let slice = &self.input_bytes[pos..end];
+        // Read-reach accounting (rs#1253): the first-byte probe reads one
+        // byte, a matching first byte pays for the whole span's memcmp.
+        if pattern_len == 0 {
+            self.note_read(pos);
+        } else if slice[0] != pattern_bytes[0] {
+            self.note_read(pos + 1);
+        } else {
+            self.note_read(end);
+        }
         // Most literal probes fail on the first byte: reject there before
         // paying for a memcmp call (an empty pattern has no first byte).
         if (pattern_len == 0 || slice[0] == pattern_bytes[0]) && slice == pattern_bytes {
@@ -4704,6 +4807,7 @@ impl<'a> PortableParser<'a> {
             .get(pos)
             .is_some_and(|&b| is_utf8_continuation(b))
         {
+            self.note_read(pos + 1);
             self.mark_failed_read(pos, pos + 1);
             self.note_terminal_failure(pos, pattern);
             return Err(ParseError::Failed { position: pos });
@@ -4727,12 +4831,13 @@ impl<'a> PortableParser<'a> {
                     }
                 };
                 if let Some(fixed) = fixed {
+                    let fixed_len = fixed.len();
                     let remaining = self.input.len().saturating_sub(pos);
                     if remaining == 0 {
                         if let Some((ascii, non_ascii)) = fixed.start_set() {
                             if let Some(p) = &mut self.probe {
                                 p.mark_eof_set(ascii, non_ascii);
-                                if fixed.len() == 1 {
+                                if fixed_len == 1 {
                                     p.mark_complete_ascii(ascii);
                                 }
                             }
@@ -4740,23 +4845,28 @@ impl<'a> PortableParser<'a> {
                         self.note_terminal_failure(pos, pattern);
                         return Err(ParseError::Failed { position: pos });
                     }
-                    match fixed.classify(self.input_bytes, pos, remaining) {
+                    let (verdict, read_end) = fixed.classify_read(self.input_bytes, pos, remaining);
+                    match verdict {
                         crate::portable::probe_regex::FixedMatch::Match => {
+                            self.note_read(read_end);
                             return Ok(AtomResult {
-                                value: self.arena.input_ref(pos, fixed.len()),
-                                end_pos: pos + fixed.len(),
+                                value: self.arena.input_ref(pos, fixed_len),
+                                end_pos: pos + fixed_len,
                                 capture_state: None,
                             });
                         }
                         crate::portable::probe_regex::FixedMatch::Partial { ascii, non_ascii } => {
+                            self.note_read(read_end);
                             if let Some(p) = &mut self.probe {
                                 p.mark_eof_set(ascii, non_ascii);
-                                if remaining + 1 == fixed.len() {
+                                if remaining + 1 == fixed_len {
                                     p.mark_complete_ascii(ascii);
                                 }
                             }
                         }
-                        crate::portable::probe_regex::FixedMatch::Mismatch => {}
+                        crate::portable::probe_regex::FixedMatch::Mismatch => {
+                            self.note_read(read_end);
+                        }
                         crate::portable::probe_regex::FixedMatch::Unknown => {
                             // A non-ASCII input byte: run the real regex below.
                             break 'probe_fixed;
@@ -4815,12 +4925,14 @@ impl<'a> PortableParser<'a> {
                         | CharacterPattern::NonWord => utf8_char_len(b),
                         _ => 1,
                     };
+                    self.note_read(pos + char_len);
                     return Ok(AtomResult {
                         value: self.arena.input_ref(pos, char_len),
                         end_pos: pos + char_len,
                         capture_state: None,
                     });
                 } else {
+                    self.note_read(pos + utf8_char_len(b));
                     self.mark_failed_read(pos, pos + utf8_char_len(b));
                     self.note_terminal_failure(pos, pattern);
                     return Err(ParseError::Failed { position: pos });
@@ -4849,12 +4961,16 @@ impl<'a> PortableParser<'a> {
             if let Some(class) = class {
                 let matched = class.match_at(self.input_bytes, pos);
                 return match matched {
-                    Some(char_len) => Ok(AtomResult {
-                        value: self.arena.input_ref(pos, char_len),
-                        end_pos: pos + char_len,
-                        capture_state: None,
-                    }),
+                    Some(char_len) => {
+                        self.note_read(pos + char_len);
+                        Ok(AtomResult {
+                            value: self.arena.input_ref(pos, char_len),
+                            end_pos: pos + char_len,
+                            capture_state: None,
+                        })
+                    }
                     None => {
+                        self.note_read(pos + utf8_char_len(b));
                         self.mark_failed_read(pos, pos + utf8_char_len(b));
                         self.note_terminal_failure(pos, pattern);
                         Err(ParseError::Failed { position: pos })
@@ -4865,6 +4981,9 @@ impl<'a> PortableParser<'a> {
 
         // General case: anchored at `pos` (an unanchored search scans to
         // the end of the input whenever the pattern does not match here).
+        // Both the scan and the probe observation depend on the whole
+        // remaining input (rs#1253 read reach).
+        self.note_read(self.input.len());
         if let Some(p) = &mut self.probe {
             p.mark_eof_all();
         }
@@ -5671,6 +5790,9 @@ impl<'a> PortableParser<'a> {
         // no span may split a codepoint. scan_run steps whole characters
         // when the class reaches non-ASCII and vectorizes otherwise.
         let end_pos = plan.scan_run(self.input_bytes, pos);
+        // Read-reach accounting (rs#1253): the scan examined every matched
+        // byte plus the byte that stopped it (or reached the input end).
+        self.note_read((end_pos + 1).min(self.input.len()));
         let non_ascii = self.input_bytes[pos..end_pos].iter().any(|&b| b >= 0x80);
         let (count, clipped_end) = if non_ascii {
             let text = &self.input[pos..end_pos];
@@ -5873,6 +5995,7 @@ impl<'a> PortableParser<'a> {
             .get(pos)
             .is_some_and(|&b| is_utf8_continuation(b))
         {
+            self.note_read((pos + 1).min(self.input.len()));
             return None;
         }
         let input_len = self.input.len();
@@ -5894,6 +6017,9 @@ impl<'a> PortableParser<'a> {
             if delims.iter().any(|d| {
                 let db = d.as_bytes();
                 let rem = input_len - cur;
+                // Read-reach accounting (rs#1253): the delimiter compare
+                // looked at up to this many bytes.
+                self.note_read((cur + db.len()).min(input_len));
                 if db.len() > rem && bytes[cur..] == db[..rem] {
                     neg_touched_eof = true;
                 }
@@ -5907,6 +6033,7 @@ impl<'a> PortableParser<'a> {
                 NegScanTerm::Lit(s) => {
                     let sb = s.as_bytes();
                     let rem = input_len - cur;
+                    self.note_read((cur + sb.len()).min(input_len));
                     if sb.len() > rem && bytes[cur..] == sb[..rem] {
                         neg_touched_eof = true;
                     }
@@ -5917,20 +6044,29 @@ impl<'a> PortableParser<'a> {
                     }
                 }
                 NegScanTerm::Ranges(r) => match r.match_at(bytes, cur) {
-                    Some(l) => l,
-                    None => break,
+                    Some(l) => {
+                        self.note_read((cur + l).min(input_len));
+                        l
+                    }
+                    None => {
+                        self.note_read((cur + utf8_char_len(bytes[cur])).min(input_len));
+                        break;
+                    }
                 },
                 NegScanTerm::CharPat(p) => {
                     let b = bytes[cur];
                     if p.matches(b) {
-                        match p {
+                        let len = match p {
                             CharacterPattern::Any
                             | CharacterPattern::NonDigit
                             | CharacterPattern::NonSpace
                             | CharacterPattern::NonWord => utf8_char_len(b),
                             _ => 1,
-                        }
+                        };
+                        self.note_read((cur + len).min(input_len));
+                        len
                     } else {
+                        self.note_read((cur + 1).min(input_len));
                         break;
                     }
                 }
@@ -6266,6 +6402,21 @@ impl<'a> PortableParser<'a> {
                 Err((p, clean)) => (Err(p), clean.then_some(self.input.len())),
             },
         };
+        // Read-reach accounting (rs#1253): a successful scan read up to
+        // its closing quote; a failed one inspected the breaking
+        // codepoint (at least its lead byte, `p` itself on EOF).
+        match &scanned {
+            Ok(end) => self.note_read(*end),
+            Err(p) => {
+                let end = if *p < self.input.len() {
+                    (*p + crate::portable::char_class::utf8_char_len(self.input_bytes[*p]))
+                        .min(self.input.len())
+                } else {
+                    self.input.len()
+                };
+                self.note_read(end);
+            }
+        }
         match scanned {
             Ok(end) => {
                 if self.value_free {
