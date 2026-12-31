@@ -39,6 +39,7 @@ fn bench_vocab(size: usize) -> Vec<Token> {
 }
 
 /// Calling-thread CPU nanoseconds (`CLOCK_THREAD_CPUTIME_ID`).
+#[cfg(unix)]
 fn thread_cpu_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -49,6 +50,17 @@ fn thread_cpu_ns() -> u64 {
     let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
     assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID)");
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// Windows has no `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` in `libc`: fall
+/// back to monotonic elapsed time from the probe's first call (the CPU
+/// comparator degrades to wall time; the receipt numbers come from the
+/// unix host).
+#[cfg(not(unix))]
+fn thread_cpu_ns() -> u64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
 fn median_ms(mut samples: Vec<u64>) -> f64 {
