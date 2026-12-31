@@ -987,6 +987,72 @@ this session; they follow the release train):
   (RSS flat over 40 000 alternating steps). Receipt:
   [the mask-cell margin receipt](../benchmarks/sota/results/2026-12-31-mask-cell-margin.md).
 
+## Constrained decoding — the multi-session concurrency receipt (rs#1230, 2026-12-31)
+
+The batch-serving axis: N = 32 concurrent `SessionOracle` sessions driven
+by W = 1, 2, 4, 8 worker threads over the official JSON artifact at 32k
+and 128k vocabulary (28-step trajectory, fixed-duration legs, 3
+interleaved rounds), against xgrammar 0.2.9 and llguidance 1.11.0
+(Python 3.11, published wheel 1.8.41.1) under the same protocol. Every
+leg records the host load and the process CPU (effective parallelism
+`par` = CPU s / wall s): the shared host ran at load 205–650 and
+delivered **0.01–0.34 cores** to the legs, so throughput is reported
+with its `par` and the measured scaling ratio is the host-share ratio,
+not an engine certificate.
+
+| step, 32k (published 1.8.41.1, compiled binding) | W=1 | W=2 | W=4 | W=8 |
+|---|---:|---:|---:|---:|
+| masks/s (median of 3 rounds) | 27,136 | 35,729 | 92,032 | 101,814 |
+| scale vs W=1 | 1.00× | 1.32× | 3.39× | 3.75× |
+| advance µs (median) / CPU µs per mask | 0.79 / 1.27 | 0.79 / 1.25 | 0.75 / 1.13 | 0.75 / 1.13 |
+| effective parallelism `par` | 0.03 | 0.04 | 0.11 | 0.12 |
+
+| step, 128k (published 1.8.41.1, compiled binding) | W=1 | W=2 | W=4 | W=8 |
+|---|---:|---:|---:|---:|
+| masks/s (median of 3 rounds) | 15,043 | 28,582 | 48,941 | 183,608 |
+| scale vs W=1 | 1.00× | 1.90× | 3.25× | 12.21× |
+| advance µs (median) / CPU µs per mask | 0.96 / 1.39 | 0.96 / 1.41 | 0.96 / 1.45 | 0.92 / 1.31 |
+| effective parallelism `par` | 0.02 | 0.04 | 0.08 | 0.24 |
+
+- **No shared lock on the step path** (engine audit in the receipt):
+  every stepping method takes `&mut self` over per-session state (the
+  persistent parser, arena, quotient trie, root index, frontier and
+  scratch buffers); the shared decoded artifact and tables are immutable
+  `Arc`s; the crate's only locks are the open-path `grammar_cache`
+  mutex and the VM front door, which the mask step never reaches. The
+  parity pin `concurrent_sessions_match_the_serial_wire` (8 threads,
+  both open paths) holds byte-identical wires to the serial reference;
+  the mask wire is unchanged.
+- **Per-step cost is flat from W = 1 to W = 8** at both vocabularies
+  (parsanol advance 0.75–0.79 / 0.92–0.96 µs, CPU 1.13–1.45 µs; the
+  ctypes C-ABI row 2.1–2.7 µs; xgrammar 1.25–1.62 µs; llguidance
+  7.6–25.4 µs) — the same band as the quiet-host receipts, with no
+  queueing or contention inflation. The measured wall scaling at W = 8
+  (parsanol 3.75× / 12.21×, ctypes 3.54× / 4.07×, xgrammar 3.21× /
+  5.29×, llguidance 5.97× / 8.75×) is exactly `par / cpu_us_per_mask`:
+  the host's CPU-share grant grew with the thread count (a GIL-bound
+  pure-Python control shows the same share growth), and the 1-core GIL
+  ceiling was never reached.
+- **What blocks more scaling:** (1) this host's load — the 1–8-thread
+  grid got 0.01–0.34 cores; (2) the compiled binding holds the GIL
+  across `mask_step`/`mask_advance` on GIL interpreters (the
+  parsanol-python#183 report measured 1.01× on GIL 3.14 vs 3.68× on
+  free-threaded 3.14t at 4 threads on a quiet host), while the ctypes
+  fallback releases the GIL per call at ~1.3–1.9 µs extra per call;
+  (3) the published 1.8.41.1 wheel's `mask_open` builds the vocabulary
+  JSON wire in Python (GIL-held; removed by parsanol-python#197,
+  rs#1206) — 1–2 s at 32k / 4–19 s at 128k per open on this host
+  against xgrammar's 26–45 ms compile and llguidance's 20–55 ms
+  matcher compile.
+- **Engine probe** (in-crate Rust threads over `SessionOracle`, N = 16
+  sessions, 200 passes, one process per leg): step 87,971 → 180,468 →
+  310,793 → 864,925 masks/s at 32k and 65,448 → 189,574 → 266,439 →
+  770,704 at 128k (W = 1/2/4/8; 9.83× / 11.78× at W = 8, at 0.20–0.85
+  useful cores; advance median 0.625 / 0.750 µs against the engine-core
+  0.583 / 0.708 µs); open 238.7 → 1,192.7 opens/s at 32k (`binding`)
+  and 8.3 → 63.1 at 128k.
+- Receipt: [the multi-session concurrency receipt](../benchmarks/sota/results/2026-12-31-mask-concurrency.md).
+
 ## Shaped-tree wire — the binary wire (rs#1172, 2026-12-30)
 
 The shaped-tree parse door now also returns a binary `PSW1` wire
@@ -1206,6 +1272,7 @@ These rounds landed on the 1.8.19/1.8.20 line without a section above; the files
 - [2026-12-31-mask-open-compile.md](../benchmarks/sota/results/2026-12-31-mask-open-compile.md) — the constrained-decoding `mask_open` compile latency: direct vocabulary-list open, streaming wire decode, single-pass hash-indexed trie build and lazy subtree masks (rs#1206, engine rs#1217).
 - [2026-12-31-mask-cell-margin.md](../benchmarks/sota/results/2026-12-31-mask-cell-margin.md) — the constrained-decoding official-cell margin: the tracked sparse mask wire (unchanged masks return the cached bytes, no wire materialisation) and sparse cached subtree masks (rs#1207, engine rs#1224).
 - [2026-12-31-artifact-load-1.8.41.1.md](../benchmarks/sota/results/2026-12-31-artifact-load-1.8.41.1.md) — the artifact-load lane on the published 1.8.41.1 wheel: the import/load split, parsanol-py#195's lazy `_native` and no `re`, and the same-host harness win vs tree-sitter (rs#1216).
+- [2026-12-31-mask-concurrency.md](../benchmarks/sota/results/2026-12-31-mask-concurrency.md) — the constrained-decoding multi-session concurrency receipt: N = 32 sessions on W = 1–8 threads over 32k/128k vocabularies, the engine audit (no shared lock on the step path), the parity pin, xgrammar 0.2.9 and llguidance 1.11.0 under the same protocol, and the host-load disclosure (rs#1230).
 
 ## Arena memory — the EXPRESS schema and the SRL corpus (2026-12-30)
 
