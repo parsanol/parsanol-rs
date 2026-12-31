@@ -1,0 +1,67 @@
+{
+ "cases": {
+  "json-main-001": {
+   "exact": true,
+   "ignoring_named_extras": true,
+   "ok": true,
+   "oracle": 15,
+   "oracle_named_extras": 0,
+   "ours": 15
+  },
+  "json-main-002": {
+   "exact": true,
+   "ignoring_named_extras": true,
+   "ok": true,
+   "oracle": 21,
+   "oracle_named_extras": 0,
+   "ours": 21
+  },
+  "json-main-003": {
+   "exact": true,
+   "ignoring_named_extras": true,
+   "ok": true,
+   "oracle": 2,
+   "oracle_named_extras": 0,
+   "ours": 2
+  },
+  "json-main-004": {
+   "exact": true,
+   "ignoring_named_extras": true,
+   "ok": true,
+   "oracle": 8,
+   "oracle_named_extras": 0,
+   "ours": 8
+  },
+  "json-main-005": {
+   "exact": true,
+   "ignoring_named_extras": true,
+   "ok": true,
+   "oracle": 2,
+   "oracle_named_extras": 0,
+   "ours": 2
+  },
+  "json-main-006": {
+   "exact": false,
+   "ignoring_named_extras": true,
+   "ok": true,
+   "oracle": 19,
+   "oracle_named_extras": 4,
+   "ours": 15
+  }
+ },
+ "summary": {
+  "cases": 6,
+  "errors": 0,
+  "exact": 5,
+  "hidden_types": [
+   "_value"
+  ],
+  "ignoring_named_extras": 6,
+  "language": "json",
+  "lowered": true,
+  "named_extras": [
+   "comment"
+  ],
+  "profile": "shape-captures"
+ }
+}

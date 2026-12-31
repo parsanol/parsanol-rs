@@ -1,0 +1,165 @@
+{
+ "agree": 22,
+ "agreement": 0.6111,
+ "artifact_checksum": "sha256:2fab61109c6c437c559499b01fd9058ee3b6a73b57507e7a0431c531933381ad",
+ "by_origin": {
+  "corpus": [
+   4,
+   9
+  ],
+  "mutation": [
+   18,
+   27
+  ]
+ },
+ "cases": 36,
+ "compiled": true,
+ "corpus_agree": 4,
+ "corpus_agreement": 0.4444,
+ "corpus_cases": 9,
+ "error": 0,
+ "false_accept": 1,
+ "false_reject": 13,
+ "language": "zig",
+ "lowered": true,
+ "mismatches": [
+  {
+   "id": "zig-fixes-002",
+   "kind": "false_reject",
+   "oracle_valid": true,
+   "origin": "corpus",
+   "parg_status": "reject"
+  },
+  {
+   "id": "zig-fixes-002-m2",
+   "kind": "false_reject",
+   "oracle_valid": true,
+   "origin": "mutation",
+   "parg_status": "reject"
+  },
+  {
+   "id": "zig-fixes-003",
+   "kind": "false_reject",
+   "oracle_valid": true,
+   "origin": "corpus",
+   "parg_status": "reject"
+  },
+  {
+   "id": "zig-fixes-003-m0",
+   "kind": "false_reject",
+   "oracle_valid": true,
+   "origin": "mutation",
+   "parg_status": "reject"
+  },
+  {
+   "id": "zig-fixes-005",
+   "kind": "false_reject",
+   "oracle_valid": true,
+   "origin": "corpus",
+   "parg_status": "reject"
+  },
+  {
+   "id": "zig-fixes-005-m0",
+   "kind": "false_reject",
+   "oracle_valid": true,
+   "origin": "mutation",
+   "parg_status": "reject"
+  },
+  {
+   "id": "zig-fixes-005-m1",
+   "kind": "false_reject",
+   "oracle_valid": true,
+   "origin": "mutation",
+   "parg_status": "reject"
+  },
+  {
+   "id": "zig-fixes-005-m2",
+   "kind": "false_reject",
+   "oracle_valid": true,
+   "origin": "mutation",
+   "parg_status": "reject"
+  },
+  {
+   "id": "zig-fixes-006-m2",
+   "kind": "false_accept",
+   "oracle_valid": false,
+   "origin": "mutation",
+   "parg_status": "accept"
+  },
+  {
+   "id": "zig-fixes-007",
+   "kind": "false_reject",
+   "oracle_valid": true,
+   "origin": "corpus",
+   "parg_status": "reject"
+  },
+  {
+   "id": "zig-fixes-007-m1",
+   "kind": "false_reject",
+   "oracle_valid": true,
+   "origin": "mutation",
+   "parg_status": "reject"
+  },
+  {
+   "id": "zig-fixes-009",
+   "kind": "false_reject",
+   "oracle_valid": true,
+   "origin": "corpus",
+   "parg_status": "reject"
+  },
+  {
+   "id": "zig-fixes-009-m0",
+   "kind": "false_reject",
+   "oracle_valid": true,
+   "origin": "mutation",
+   "parg_status": "reject"
+  },
+  {
+   "id": "zig-fixes-009-m2",
+   "kind": "false_reject",
+   "oracle_valid": true,
+   "origin": "mutation",
+   "parg_status": "reject"
+  }
+ ],
+ "stack": 0,
+ "statuses": {
+  "zig-fixes-001": "accept",
+  "zig-fixes-001-m0": "reject",
+  "zig-fixes-001-m1": "accept",
+  "zig-fixes-001-m2": "accept",
+  "zig-fixes-002": "reject",
+  "zig-fixes-002-m0": "reject",
+  "zig-fixes-002-m1": "reject",
+  "zig-fixes-002-m2": "reject",
+  "zig-fixes-003": "reject",
+  "zig-fixes-003-m0": "reject",
+  "zig-fixes-003-m1": "reject",
+  "zig-fixes-003-m2": "reject",
+  "zig-fixes-004": "accept",
+  "zig-fixes-004-m0": "reject",
+  "zig-fixes-004-m1": "reject",
+  "zig-fixes-004-m2": "reject",
+  "zig-fixes-005": "reject",
+  "zig-fixes-005-m0": "reject",
+  "zig-fixes-005-m1": "reject",
+  "zig-fixes-005-m2": "reject",
+  "zig-fixes-006": "accept",
+  "zig-fixes-006-m0": "reject",
+  "zig-fixes-006-m1": "reject",
+  "zig-fixes-006-m2": "accept",
+  "zig-fixes-007": "reject",
+  "zig-fixes-007-m0": "reject",
+  "zig-fixes-007-m1": "reject",
+  "zig-fixes-007-m2": "reject",
+  "zig-fixes-008": "accept",
+  "zig-fixes-008-m0": "reject",
+  "zig-fixes-008-m1": "accept",
+  "zig-fixes-008-m2": "reject",
+  "zig-fixes-009": "reject",
+  "zig-fixes-009-m0": "reject",
+  "zig-fixes-009-m1": "reject",
+  "zig-fixes-009-m2": "reject"
+ },
+ "timeout": 0
+}

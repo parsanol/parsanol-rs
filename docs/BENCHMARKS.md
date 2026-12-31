@@ -1351,6 +1351,41 @@ class-choice loops. Every affected rule parses byte-identically to the
 reference walker (packrat differential and warm front-door parity
 gates) and the F4 corpus gate and conformance suite are green. Receipt:
 [2026-12-31-lr-loop-rewind-1211.md](../benchmarks/sota/results/2026-12-31-lr-loop-rewind-1211.md).
+## tree-sitter `grammar.json` → PARG importer — first tranche (rs#1232, 2026-12-31)
+
+The importer at `tools/ts2parg/` reads a tree-sitter `grammar.json` (+
+`node-types.json`) and emits the PARG edition-2 grammar source and, through
+`parsanol parg compile`, its sealed compiled artifact; unsupported constructs
+fail loudly by name (`ts2parg.py constructs`). The census over
+tree-sitter-language-pack 2.4.0 (587 pinned languages, fetched 2026-12-31;
+580 `grammar.json` files) lowers **267 mechanically** (45.5% of the 587
+pinned, 46.0% of the 580 fetched), reports 313 unsupported with the first
+named construct (`external_scanner` 265, `grammar_inheritance` 47,
+`reserved_word_context` 1) and 7 unavailable upstream; ledger:
+[`tools/ts2parg/coverage/ledger.md`](../tools/ts2parg/coverage/ledger.md).
+The suggested JavaScript/Python/Rust tranche members declare external
+scanners and cannot lower mechanically; the first tranche is JSON, Clojure,
+Go, Java, Zig and C (upstream `test/corpus` cases + 3 seeded mutations each;
+oracle = tree-sitter-language-pack 2.4.0 `has_error`; artifacts, per-case
+corpus labels and parity in `tools/ts2parg/tranche/`):
+
+| language | corpus | corpus agree | all cases | agree | false accept | false reject | timeout | stack |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| json | 6 | 6/6 | 24 | 24/24 | 0 | 0 | 0 | 0 |
+| clojure | 110 | 109/110 | 440 | 433/440 | 4 | 3 | 0 | 0 |
+| go | 69 | 44/69 | 273 | 226/273 | 3 | 44 | 1 | 0 |
+| java | 109 | 70/109 | 436 | 349/436 | 1 | 86 | 15 | 289 |
+| zig | 9 | 4/9 | 36 | 22/36 | 1 | 13 | 0 | 0 |
+| c | 137 | 20/137 | 545 | 271/545 | 6 | 268 | 16 | 0 |
+
+Shape where the mapping is 1:1 (JSON — no aliases, no word-keyword
+extraction): 5/6 valid corpus cases have the identical named-node preorder,
+6/6 after discounting tree-sitter's `comment` named extras (PARG lowering
+glues trivia capture-free); the hidden supertype `_value` is dropped on both
+sides. Java's 289 `stack` statuses are `SystemStackError` in the Ruby PARG
+runtime on annotation and switch-pattern constructs; timeouts are 3 s wall
+limits under host load 200–350. Receipt:
+[2026-12-31-tree-sitter-importer.md](../benchmarks/sota/results/2026-12-31-tree-sitter-importer.md).
 
 ## Reproducing
 

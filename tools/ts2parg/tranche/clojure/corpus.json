@@ -1,0 +1,9355 @@
+{
+ "cases": [
+  {
+   "expected_valid": true,
+   "file": "anon_fn_lit.txt",
+   "id": "clojure-anon_fn_lit-001",
+   "name": "Empty Anonymous Function",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "anon_fn_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#()\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "anon_fn_lit.txt",
+   "id": "clojure-anon_fn_lit-001-m0",
+   "name": "Empty Anonymous Function (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "anon_fn_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "{#()\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "anon_fn_lit.txt",
+   "id": "clojure-anon_fn_lit-001-m1",
+   "name": "Empty Anonymous Function (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "()\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "anon_fn_lit.txt",
+   "id": "clojure-anon_fn_lit-001-m2",
+   "name": "Empty Anonymous Function (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "list_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "]()\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "anon_fn_lit.txt",
+   "id": "clojure-anon_fn_lit-002",
+   "name": "Anonymous Function",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "anon_fn_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#(+ % 8)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "anon_fn_lit.txt",
+   "id": "clojure-anon_fn_lit-002-m0",
+   "name": "Anonymous Function (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "anon_fn_lit",
+     "sym_lit",
+     "sym_name",
+     "map_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#(+{ % 8)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "anon_fn_lit.txt",
+   "id": "clojure-anon_fn_lit-002-m1",
+   "name": "Anonymous Function (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "(+ % 8)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "anon_fn_lit.txt",
+   "id": "clojure-anon_fn_lit-002-m2",
+   "name": "Anonymous Function (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "anon_fn_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#(+ % 8a)\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "bool_lit.txt",
+   "id": "clojure-bool_lit-003",
+   "name": "True",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "bool_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "true\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "bool_lit.txt",
+   "id": "clojure-bool_lit-003-m0",
+   "name": "True (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name",
+     "ERROR",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "t[rue\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "bool_lit.txt",
+   "id": "clojure-bool_lit-003-m1",
+   "name": "True (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "rue\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "bool_lit.txt",
+   "id": "clojure-bool_lit-003-m2",
+   "name": "True (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "bool_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "true"
+  },
+  {
+   "expected_valid": true,
+   "file": "bool_lit.txt",
+   "id": "clojure-bool_lit-004",
+   "name": "False",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "bool_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "false\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "bool_lit.txt",
+   "id": "clojure-bool_lit-004-m0",
+   "name": "False (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name",
+     "ERROR",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "f[alse\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "bool_lit.txt",
+   "id": "clojure-bool_lit-004-m1",
+   "name": "False (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "fals'\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "bool_lit.txt",
+   "id": "clojure-bool_lit-004-m2",
+   "name": "False (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "fals\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "char_lit.txt",
+   "id": "clojure-char_lit-005",
+   "name": "Simple Char",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "char_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "\\a\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "char_lit.txt",
+   "id": "clojure-char_lit-005-m0",
+   "name": "Simple Char (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "\na\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "char_lit.txt",
+   "id": "clojure-char_lit-005-m1",
+   "name": "Simple Char (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "=a\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "char_lit.txt",
+   "id": "clojure-char_lit-005-m2",
+   "name": "Simple Char (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "Za\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "char_lit.txt",
+   "id": "clojure-char_lit-006",
+   "name": "Octal Char",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "char_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "\\o377\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "char_lit.txt",
+   "id": "clojure-char_lit-006-m0",
+   "name": "Octal Char (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "char_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "\\o3*77\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "char_lit.txt",
+   "id": "clojure-char_lit-006-m1",
+   "name": "Octal Char (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "char_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "\\Zo377\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "char_lit.txt",
+   "id": "clojure-char_lit-006-m2",
+   "name": "Octal Char (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "char_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "\\o37\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "char_lit.txt",
+   "id": "clojure-char_lit-007",
+   "name": "Named Char",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "char_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "\\backspace\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "char_lit.txt",
+   "id": "clojure-char_lit-007-m0",
+   "name": "Named Char (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "char_lit",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "\\backspace{"
+  },
+  {
+   "expected_valid": null,
+   "file": "char_lit.txt",
+   "id": "clojure-char_lit-007-m1",
+   "name": "Named Char (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "char_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "\\{ackspace\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "char_lit.txt",
+   "id": "clojure-char_lit-007-m2",
+   "name": "Named Char (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "char_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "\\b ackspace\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "char_lit.txt",
+   "id": "clojure-char_lit-008",
+   "name": "Unicode Char",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "char_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "\\u611B\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "char_lit.txt",
+   "id": "clojure-char_lit-008-m0",
+   "name": "Unicode Char (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "char_lit",
+     "num_lit",
+     "ERROR",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "\\u6)1B\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "char_lit.txt",
+   "id": "clojure-char_lit-008-m1",
+   "name": "Unicode Char (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "u611B\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "char_lit.txt",
+   "id": "clojure-char_lit-008-m2",
+   "name": "Unicode Char (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "char_lit",
+     "num_lit",
+     "ERROR",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "\\u6)1B\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "comment.txt",
+   "id": "clojure-comment-009",
+   "name": "Simple Comment",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "comment"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "; a comment\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "comment.txt",
+   "id": "clojure-comment-009-m0",
+   "name": "Simple Comment (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "comment"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "; a commnt\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "comment.txt",
+   "id": "clojure-comment-009-m1",
+   "name": "Simple Comment (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "comment"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ";  comment\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "comment.txt",
+   "id": "clojure-comment-009-m2",
+   "name": "Simple Comment (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "comment"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "; a cmment\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "comment.txt",
+   "id": "clojure-comment-010",
+   "name": "Two semicolons",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "comment"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": ";; another comment\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "comment.txt",
+   "id": "clojure-comment-010-m0",
+   "name": "Two semicolons (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "comment"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ";; another commet\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "comment.txt",
+   "id": "clojure-comment-010-m1",
+   "name": "Two semicolons (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "comment"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ";; anothe comment\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "comment.txt",
+   "id": "clojure-comment-010-m2",
+   "name": "Two semicolons (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "comment"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ";\"; another comment\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "comment.txt",
+   "id": "clojure-comment-011",
+   "name": "Multiple lines",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "comment",
+     "comment"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": ";; first line\n;; second line\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "comment.txt",
+   "id": "clojure-comment-011-m0",
+   "name": "Multiple lines (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "comment",
+     "comment"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ";; first line\n;; seco}nd line\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "comment.txt",
+   "id": "clojure-comment-011-m1",
+   "name": "Multiple lines (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "comment",
+     "comment"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ";; firstline\n;; second line\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "comment.txt",
+   "id": "clojure-comment-011-m2",
+   "name": "Multiple lines (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "comment",
+     "comment"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ";; first ine\n;; second line\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "derefing_lit.txt",
+   "id": "clojure-derefing_lit-012",
+   "name": "Simple Deref",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "derefing_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "@x\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "derefing_lit.txt",
+   "id": "clojure-derefing_lit-012-m0",
+   "name": "Simple Deref (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "derefing_lit",
+     "MISSING"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "@\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "derefing_lit.txt",
+   "id": "clojure-derefing_lit-012-m1",
+   "name": "Simple Deref (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "derefing_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "@x"
+  },
+  {
+   "expected_valid": null,
+   "file": "derefing_lit.txt",
+   "id": "clojure-derefing_lit-012-m2",
+   "name": "Simple Deref (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "derefing_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "@ x\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "derefing_lit.txt",
+   "id": "clojure-derefing_lit-013",
+   "name": "Deref of Call",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "derefing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "@(ping y)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "derefing_lit.txt",
+   "id": "clojure-derefing_lit-013-m0",
+   "name": "Deref of Call (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "derefing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "quoting_lit",
+     "MISSING"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "@(ping y)'\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "derefing_lit.txt",
+   "id": "clojure-derefing_lit-013-m1",
+   "name": "Deref of Call (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "derefing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": " @(ping y)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "derefing_lit.txt",
+   "id": "clojure-derefing_lit-013-m2",
+   "name": "Deref of Call (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "derefing_lit",
+     "list_lit",
+     "quoting_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "@('ing y)\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "dis_expr.txt",
+   "id": "clojure-dis_expr-014",
+   "name": "Discard Number",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "dis_expr",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#_ 1\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "dis_expr.txt",
+   "id": "clojure-dis_expr-014-m0",
+   "name": "Discard Number (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "dis_expr",
+     "num_lit",
+     "quoting_lit",
+     "MISSING"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#_ 1'"
+  },
+  {
+   "expected_valid": null,
+   "file": "dis_expr.txt",
+   "id": "clojure-dis_expr-014-m1",
+   "name": "Discard Number (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "dis_expr",
+     "ERROR",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#_] 1\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "dis_expr.txt",
+   "id": "clojure-dis_expr-014-m2",
+   "name": "Discard Number (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "dis_expr",
+     "MISSING"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#_ \n"
+  },
+  {
+   "expected_valid": true,
+   "file": "dis_expr.txt",
+   "id": "clojure-dis_expr-015",
+   "name": "Discard List",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "dis_expr",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#_ (+ 1 1)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "dis_expr.txt",
+   "id": "clojure-dis_expr-015-m0",
+   "name": "Discard List (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#\n_ (+ 1 1)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "dis_expr.txt",
+   "id": "clojure-dis_expr-015-m1",
+   "name": "Discard List (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "dis_expr",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#_ (+ 11)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "dis_expr.txt",
+   "id": "clojure-dis_expr-015-m2",
+   "name": "Discard List (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "dis_expr",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#_ (+ 1 1)=\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "dis_expr.txt",
+   "id": "clojure-dis_expr-016",
+   "name": "Discard Map",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "dis_expr",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#_ {:a 1\n    :b 2}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "dis_expr.txt",
+   "id": "clojure-dis_expr-016-m0",
+   "name": "Discard Map (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "dis_expr",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#_ {:a*1\n    :b 2}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "dis_expr.txt",
+   "id": "clojure-dis_expr-016-m1",
+   "name": "Discard Map (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "dis_expr",
+     "map_lit",
+     "ERROR",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#_ {: 1\n    :b 2}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "dis_expr.txt",
+   "id": "clojure-dis_expr-016-m2",
+   "name": "Discard Map (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "dis_expr",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "list_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#_ {:a 1(    :b 2}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "dis_expr.txt",
+   "id": "clojure-dis_expr-017",
+   "name": "Discard Multiple",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "vec_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "dis_expr",
+     "dis_expr",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "(let [x 1\n      #_ #_ y 2]\n  (+ x 2))\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "dis_expr.txt",
+   "id": "clojure-dis_expr-017-m0",
+   "name": "Discard Multiple (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "vec_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "dis_expr",
+     "var_quoting_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "(let [x 1\n      #_ #' y 2]\n  (+ x 2))\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "dis_expr.txt",
+   "id": "clojure-dis_expr-017-m1",
+   "name": "Discard Multiple (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "vec_lit",
+     "vec_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "dis_expr",
+     "dis_expr",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "(let[[x 1\n      #_ #_ y 2]\n  (+ x 2))\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "dis_expr.txt",
+   "id": "clojure-dis_expr-017-m2",
+   "name": "Discard Multiple (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "vec_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "ERROR",
+     "dis_expr",
+     "dis_expr",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "(let [x 1\n   }   #_ #_ y 2]\n  (+ x 2))\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "evaling_lit.txt",
+   "id": "clojure-evaling_lit-018",
+   "name": "Not Officially Supported",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "evaling_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#=(+ 1 1)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "evaling_lit.txt",
+   "id": "clojure-evaling_lit-018-m0",
+   "name": "Not Officially Supported (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "evaling_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ",#=(+ 1 1)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "evaling_lit.txt",
+   "id": "clojure-evaling_lit-018-m1",
+   "name": "Not Officially Supported (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#-(+ 1 1)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "evaling_lit.txt",
+   "id": "clojure-evaling_lit-018-m2",
+   "name": "Not Officially Supported (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "evaling_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "vec_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#=(+ 1 [1)\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-019",
+   "name": "Keyword",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": ":smile\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-019-m0",
+   "name": "Keyword (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_name",
+     "ERROR",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": ":s[ile\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-019-m1",
+   "name": "Keyword (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_name",
+     "comment"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ":sm;le\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-019-m2",
+   "name": "Keyword (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ":smle\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-020",
+   "name": "Keyword with Prefix",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_ns",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": ":fun/day\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-020-m0",
+   "name": "Keyword with Prefix (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_ns",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ":fun/da\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-020-m1",
+   "name": "Keyword with Prefix (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_ns",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ":fu*/day\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-020-m2",
+   "name": "Keyword with Prefix (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_ns",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ":fun/day"
+  },
+  {
+   "expected_valid": true,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-021",
+   "name": "Autoresolving Keyword",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "::run\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-021-m0",
+   "name": "Autoresolving Keyword (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_name",
+     "ERROR",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "::r)n\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-021-m1",
+   "name": "Autoresolving Keyword (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ":+run\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-021-m2",
+   "name": "Autoresolving Keyword (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "::un\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-022",
+   "name": "Autoresolving Aliased Keyword",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_ns",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "::slow/dance\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-022-m0",
+   "name": "Autoresolving Aliased Keyword (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "sym_lit",
+     "sym_ns",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": ":: low/dance\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-022-m1",
+   "name": "Autoresolving Aliased Keyword (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_ns",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "::slow/-ance\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-022-m2",
+   "name": "Autoresolving Aliased Keyword (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_ns",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "::low/dance\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-023",
+   "name": "Division Symbol Keyword",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": ":/\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-023-m0",
+   "name": "Division Symbol Keyword (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ":/"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-023-m1",
+   "name": "Division Symbol Keyword (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "/\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-023-m2",
+   "name": "Division Symbol Keyword (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "-/\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-024",
+   "name": "Namespaced Division Symbol Keyword",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_ns",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": ":clojure.core//\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-024-m0",
+   "name": "Namespaced Division Symbol Keyword (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_ns",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "clojure.core//\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-024-m1",
+   "name": "Namespaced Division Symbol Keyword (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_ns",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ":Zlojure.core//\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-024-m2",
+   "name": "Namespaced Division Symbol Keyword (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_ns",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ":cloure.core//\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-025",
+   "name": "Autoresolving Division Symbol Keyword",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "::/\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-025-m0",
+   "name": "Autoresolving Division Symbol Keyword (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": ":/\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-025-m1",
+   "name": "Autoresolving Division Symbol Keyword (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "::/-\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-025-m2",
+   "name": "Autoresolving Division Symbol Keyword (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "::/"
+  },
+  {
+   "expected_valid": true,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-026",
+   "name": "Autoresolving Aliased Division Symbol Keyword",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_ns",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "::clojure//\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-026-m0",
+   "name": "Autoresolving Aliased Division Symbol Keyword (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_ns",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "::clojurZe//\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-026-m1",
+   "name": "Autoresolving Aliased Division Symbol Keyword (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_ns",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "::cloj-ure//\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "kwd_lit.txt",
+   "id": "clojure-kwd_lit-026-m2",
+   "name": "Autoresolving Aliased Division Symbol Keyword (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "kwd_lit",
+     "kwd_name",
+     "ERROR",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "::clojure(/\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-027",
+   "name": "Empty List",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "()\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-027-m0",
+   "name": "Empty List (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "=)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-027-m1",
+   "name": "Empty List (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "(/)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-027-m2",
+   "name": "Empty List (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "(\n\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-028",
+   "name": "List with Keywords",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "(:a :b :c)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-028-m0",
+   "name": "List with Keywords (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "(:a :b:c)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-028-m1",
+   "name": "List with Keywords (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "(:a+ :b :c)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-028-m2",
+   "name": "List with Keywords (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "ERROR",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_ns"
+    ],
+    "root": "ERROR",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "(:a :b :c/\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-029",
+   "name": "Call with Anonymous Function",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "anon_fn_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "(#(+ % 1) 1)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-029-m0",
+   "name": "Call with Anonymous Function (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "anon_fn_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "(#(+  1) 1)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-029-m1",
+   "name": "Call with Anonymous Function (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "anon_fn_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "(#( + % 1) 1)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-029-m2",
+   "name": "Call with Anonymous Function (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "anon_fn_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "(#(+ %1) 1)\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-030",
+   "name": "Map Lookup",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "({:a 1} :a)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-030-m0",
+   "name": "Map Lookup (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "list_lit",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "[({:a 1} :a)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-030-m1",
+   "name": "Map Lookup (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "({:a 1+} :a)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-030-m2",
+   "name": "Map Lookup (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "({:a 1} :a )\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-031",
+   "name": "Map Lookup Alternate",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "kwd_lit",
+     "kwd_name",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "(:b {:b 2})\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-031-m0",
+   "name": "Map Lookup Alternate (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "list_lit",
+     "kwd_lit",
+     "kwd_name",
+     "map_lit",
+     "ERROR",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "(:b {: 2})\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-031-m1",
+   "name": "Map Lookup Alternate (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "list_lit",
+     "kwd_lit",
+     "kwd_name",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "ERROR",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "(:b {:b)2})\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-031-m2",
+   "name": "Map Lookup Alternate (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "kwd_lit",
+     "kwd_name",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "(:b {:b 2*})\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-032",
+   "name": "Set Lookup",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "set_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "(#{:c :e} :e)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-032-m0",
+   "name": "Set Lookup (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "set_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "(#{:c :e}*:e)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-032-m1",
+   "name": "Set Lookup (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "list_lit",
+     "ERROR",
+     "ERROR",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "ERROR",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "(#:c :e} :e)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-032-m2",
+   "name": "Set Lookup (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "set_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "quoting_lit",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "(#{:c :e}':e)\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-033",
+   "name": "Call with Symbol with Metadata",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "meta_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "(.get ^ByteBuffer b)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-033-m0",
+   "name": "Call with Symbol with Metadata (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "map_lit",
+     "meta_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "(.get ^ByteBuff{r b)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-033-m1",
+   "name": "Call with Symbol with Metadata (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "meta_lit",
+     "sym_lit",
+     "sym_name",
+     "ERROR",
+     "kwd_name",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "(.get ^ByteBuf]er b)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "list_lit.txt",
+   "id": "clojure-list_lit-033-m2",
+   "name": "Call with Symbol with Metadata (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "meta_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "(.get ^Byteuffer b)\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "map_lit.txt",
+   "id": "clojure-map_lit-034",
+   "name": "Empty Map",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "map_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "{}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "map_lit.txt",
+   "id": "clojure-map_lit-034-m0",
+   "name": "Empty Map (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "map_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "({}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "map_lit.txt",
+   "id": "clojure-map_lit-034-m1",
+   "name": "Empty Map (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "{*\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "map_lit.txt",
+   "id": "clojure-map_lit-034-m2",
+   "name": "Empty Map (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "map_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "{0}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "map_lit.txt",
+   "id": "clojure-map_lit-035",
+   "name": "Simple Map",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "{:a 1 :b 2}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "map_lit.txt",
+   "id": "clojure-map_lit-035-m0",
+   "name": "Simple Map (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "{:a 1 :b +2}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "map_lit.txt",
+   "id": "clojure-map_lit-035-m1",
+   "name": "Simple Map (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "{:a\n1 :b 2}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "map_lit.txt",
+   "id": "clojure-map_lit-035-m2",
+   "name": "Simple Map (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "vec_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "{:a [ :b 2}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "map_lit.txt",
+   "id": "clojure-map_lit-036",
+   "name": "Deeper Map",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "vec_lit",
+     "str_lit",
+     "kwd_lit",
+     "kwd_name",
+     "map_lit",
+     "sym_lit",
+     "sym_ns",
+     "sym_name",
+     "map_lit",
+     "kwd_lit",
+     "kwd_ns",
+     "kwd_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "{:paths [\"src\"]\n :deps {clj-kondo/clj-kondo {:mvn/version \"2020.09.09\"}}}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "map_lit.txt",
+   "id": "clojure-map_lit-036-m0",
+   "name": "Deeper Map (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "vec_lit",
+     "str_lit",
+     "kwd_lit",
+     "kwd_name",
+     "map_lit",
+     "sym_lit",
+     "sym_ns",
+     "sym_name",
+     "map_lit",
+     "kwd_lit",
+     "kwd_ns",
+     "kwd_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "{:paths [\"src\"]\n :deps {cl--kondo/clj-kondo {:mvn/version \"2020.09.09\"}}}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "map_lit.txt",
+   "id": "clojure-map_lit-036-m1",
+   "name": "Deeper Map (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "vec_lit",
+     "str_lit",
+     "kwd_lit",
+     "kwd_name",
+     "map_lit",
+     "sym_lit",
+     "sym_ns",
+     "sym_name",
+     "map_lit",
+     "kwd_lit",
+     "kwd_ns",
+     "kwd_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "{:paths [\"src\"]\n :deps {clj-kondo/clj-kond- {:mvn/version \"2020.09.09\"}}}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "map_lit.txt",
+   "id": "clojure-map_lit-036-m2",
+   "name": "Deeper Map (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "vec_lit",
+     "str_lit",
+     "kwd_lit",
+     "kwd_name",
+     "map_lit",
+     "sym_lit",
+     "sym_name",
+     "ERROR",
+     "vec_lit",
+     "sym_lit",
+     "sym_name",
+     "map_lit",
+     "kwd_lit",
+     "kwd_ns",
+     "kwd_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "{:paths [\"src\"]\n :deps {clj-kondo/[clj-kondo {:mvn/version \"2020.09.09\"}}}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "map_lit.txt",
+   "id": "clojure-map_lit-037",
+   "name": "Map with Comma",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "{:x 1,\n :y 2}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "map_lit.txt",
+   "id": "clojure-map_lit-037-m0",
+   "name": "Map with Comma (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "{:x 1,\n :0 2}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "map_lit.txt",
+   "id": "clojure-map_lit-037-m1",
+   "name": "Map with Comma (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "map_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "{,x 1,\n :y 2}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "map_lit.txt",
+   "id": "clojure-map_lit-037-m2",
+   "name": "Map with Comma (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "list_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "{:x 1(,\n :y 2}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-038",
+   "name": "Symbol Metadata",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "meta_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "^String []\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-038-m0",
+   "name": "Symbol Metadata (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "meta_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "^Strin []\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-038-m1",
+   "name": "Symbol Metadata (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "meta_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "^String []"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-038-m2",
+   "name": "Symbol Metadata (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "meta_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "^Sting []\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-039",
+   "name": "Keyword Metadata",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "map_lit",
+     "meta_lit",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "^:private {}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-039-m0",
+   "name": "Keyword Metadata (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "map_lit",
+     "meta_lit",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "^:-rivate {}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-039-m1",
+   "name": "Keyword Metadata (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "meta_lit",
+     "kwd_lit",
+     "kwd_name",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "^:pri\"ate {}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-039-m2",
+   "name": "Keyword Metadata (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "map_lit",
+     "meta_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "^+private {}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-040",
+   "name": "String Metadata",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "map_lit",
+     "meta_lit",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "^\"gnarly\" {}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-040-m0",
+   "name": "String Metadata (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "map_lit",
+     "meta_lit",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "^\"gnarly\" { }\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-040-m1",
+   "name": "String Metadata (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "map_lit",
+     "meta_lit",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "^\"g*arly\" {}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-040-m2",
+   "name": "String Metadata (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "meta_lit",
+     "sym_lit",
+     "sym_name",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "^Zgnarly\" {}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-041",
+   "name": "Map Metadata",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "set_lit",
+     "meta_lit",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "^{:x 0 :y 1} #{}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-041-m0",
+   "name": "Map Metadata (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "set_lit",
+     "meta_lit",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "^{:x 0 :y } #{}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-041-m1",
+   "name": "Map Metadata (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "set_lit",
+     "meta_lit",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "ERROR",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "^{:x 0 )y 1} #{}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-041-m2",
+   "name": "Map Metadata (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "set_lit",
+     "meta_lit",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "^{:x 0 :y 1} #{(}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-042",
+   "name": "Reader Conditional Metadata",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "meta_lit",
+     "read_cond_lit",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "^#?(:clj \"vanilla\" :cljr \"strawberry\" :cljs \"chocolate\") []\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-042-m0",
+   "name": "Reader Conditional Metadata (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "meta_lit",
+     "read_cond_lit",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "^#?(:clj \"vanilla\" :cljr \"strawberry\" :aljs \"chocolate\") []\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-042-m1",
+   "name": "Reader Conditional Metadata (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "ERROR",
+     "kwd_lit",
+     "kwd_name",
+     "sym_lit",
+     "sym_name",
+     "str_lit",
+     "sym_lit",
+     "sym_name",
+     "str_lit",
+     "sym_ns",
+     "ERROR"
+    ],
+    "root": "ERROR",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "^#?(:clj vanilla\" :cljr \"strawberry\" :cljs \"chocolate\") []\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-042-m2",
+   "name": "Reader Conditional Metadata (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "meta_lit",
+     "read_cond_lit",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "^#?(:clj \"vanilla\" :cljr \"strawberry\" :cljs \"chocolat,\") []\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-043",
+   "name": "Multiple Bits of Metadata",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "set_lit",
+     "meta_lit",
+     "kwd_lit",
+     "kwd_name",
+     "meta_lit",
+     "kwd_lit",
+     "kwd_name",
+     "meta_lit",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "^:wake ^:sit ^:sleep #{}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-043-m0",
+   "name": "Multiple Bits of Metadata (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "set_lit",
+     "meta_lit",
+     "kwd_lit",
+     "kwd_name",
+     "meta_lit",
+     "kwd_lit",
+     "kwd_name",
+     "meta_lit",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "^:wak\n ^:sit ^:sleep #{}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-043-m1",
+   "name": "Multiple Bits of Metadata (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "tagged_or_ctor_lit",
+     "meta_lit",
+     "kwd_lit",
+     "kwd_name",
+     "meta_lit",
+     "kwd_lit",
+     "kwd_name",
+     "meta_lit",
+     "kwd_lit",
+     "kwd_name",
+     "sym_lit",
+     "sym_name",
+     "ERROR",
+     "MISSING"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "^:wake ^:sit ^:sleep #/}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-043-m2",
+   "name": "Multiple Bits of Metadata (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "meta_lit",
+     "kwd_lit",
+     "kwd_name",
+     "sym_name",
+     "set_lit",
+     "meta_lit",
+     "kwd_lit",
+     "kwd_name",
+     "meta_lit",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "^:wa\tke ^:sit ^:sleep #{}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-044",
+   "name": "Tagged Literal Metadata",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "meta_lit",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "^#/(data) thing\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-044-m0",
+   "name": "Tagged Literal Metadata (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "sym_lit",
+     "meta_lit",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_name",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "^#/(data) thin}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-044-m1",
+   "name": "Tagged Literal Metadata (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "sym_lit",
+     "meta_lit",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "ERROR",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "^#*/(data) thing\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-044-m2",
+   "name": "Tagged Literal Metadata (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "sym_lit",
+     "meta_lit",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_name",
+     "ERROR",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "^#/(data) thi}g\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-045",
+   "name": "Evaling Literal Metadata",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "meta_lit",
+     "evaling_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "^#=(keyword \"a\") []\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-045-m0",
+   "name": "Evaling Literal Metadata (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "vec_lit",
+     "meta_lit",
+     "evaling_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "str_lit",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "^#=(keyword \"a\") []["
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-045-m1",
+   "name": "Evaling Literal Metadata (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "meta_lit",
+     "evaling_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "^#=(keyaword \"a\") []\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "meta_lit.txt",
+   "id": "clojure-meta_lit-045-m2",
+   "name": "Evaling Literal Metadata (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "meta_lit",
+     "evaling_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "^#=(keyword\"a\") []\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "nil_lit.txt",
+   "id": "clojure-nil_lit-046",
+   "name": "Nil",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "nil_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "nil\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "nil_lit.txt",
+   "id": "clojure-nil_lit-046-m0",
+   "name": "Nil (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "nil0"
+  },
+  {
+   "expected_valid": null,
+   "file": "nil_lit.txt",
+   "id": "clojure-nil_lit-046-m1",
+   "name": "Nil (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "nil_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "{nil\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "nil_lit.txt",
+   "id": "clojure-nil_lit-046-m2",
+   "name": "Nil (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "+nil\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "ns_map_lit.txt",
+   "id": "clojure-ns_map_lit-047",
+   "name": "Simple Namespace Map",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "ns_map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#:prefix{:a 1 :b 2}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "ns_map_lit.txt",
+   "id": "clojure-ns_map_lit-047-m0",
+   "name": "Simple Namespace Map (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ns_map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "ERROR",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#:prefix{:(a 1 :b 2}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "ns_map_lit.txt",
+   "id": "clojure-ns_map_lit-047-m1",
+   "name": "Simple Namespace Map (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "kwd_lit",
+     "kwd_name",
+     "sym_lit",
+     "sym_name",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#:prefi{x{:a 1 :b 2}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "ns_map_lit.txt",
+   "id": "clojure-ns_map_lit-047-m2",
+   "name": "Simple Namespace Map (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "ns_map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#:prefix{:a01 :b 2}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "ns_map_lit.txt",
+   "id": "clojure-ns_map_lit-048",
+   "name": "Nested Namespace Maps",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "ns_map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit",
+     "kwd_lit",
+     "kwd_name",
+     "ns_map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#:outer{:first \"Terence\"\n        :last \"Tao\"\n        :area #:inner{:name \"Mathematics\"}}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "ns_map_lit.txt",
+   "id": "clojure-ns_map_lit-048-m0",
+   "name": "Nested Namespace Maps (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ns_map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit",
+     "ERROR",
+     "kwd_name",
+     "ns_map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#:outer{:first \"Terence\"\n        :last \"Tao\"\n        ):area #:inner{:name \"Mathematics\"}}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "ns_map_lit.txt",
+   "id": "clojure-ns_map_lit-048-m1",
+   "name": "Nested Namespace Maps (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "ns_map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit",
+     "kwd_lit",
+     "kwd_name",
+     "ns_map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#:outer{:first \"Terence\"\n        :last \"Tao\"\n        :area #:inner{:name \"Mathemaics\"}}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "ns_map_lit.txt",
+   "id": "clojure-ns_map_lit-048-m2",
+   "name": "Nested Namespace Maps (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "ns_map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit",
+     "kwd_lit",
+     "kwd_name",
+     "ns_map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#:outer{:first \"Terence\"\n       :last \"Tao\"\n        :area #:inner{:name \"Mathematics\"}}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "ns_map_lit.txt",
+   "id": "clojure-ns_map_lit-049",
+   "name": "Autoresolving Namespace Map",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "ns_map_lit",
+     "auto_res_mark"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#::{}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "ns_map_lit.txt",
+   "id": "clojure-ns_map_lit-049-m0",
+   "name": "Autoresolving Namespace Map (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "auto_res_mark"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#::{\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "ns_map_lit.txt",
+   "id": "clojure-ns_map_lit-049-m1",
+   "name": "Autoresolving Namespace Map (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "auto_res_mark"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#::{(\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "ns_map_lit.txt",
+   "id": "clojure-ns_map_lit-049-m2",
+   "name": "Autoresolving Namespace Map (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "map_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#=:{}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "ns_map_lit.txt",
+   "id": "clojure-ns_map_lit-050",
+   "name": "Namespace Map that Autoresolves with Alias",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "ns_map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#::s{:x 1 :y 2}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "ns_map_lit.txt",
+   "id": "clojure-ns_map_lit-050-m0",
+   "name": "Namespace Map that Autoresolves with Alias (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#a:s{:x 1 :y 2}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "ns_map_lit.txt",
+   "id": "clojure-ns_map_lit-050-m1",
+   "name": "Namespace Map that Autoresolves with Alias (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "ns_map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#::s{:x 1 :ay 2}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "ns_map_lit.txt",
+   "id": "clojure-ns_map_lit-050-m2",
+   "name": "Namespace Map that Autoresolves with Alias (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "ns_map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#::s{:x 1 :+ 2}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-051",
+   "name": "Integer",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "1\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-051-m0",
+   "name": "Integer (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "1*\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-051-m1",
+   "name": "Integer (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "1"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-051-m2",
+   "name": "Integer (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "1"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-052",
+   "name": "Negative Integer",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "-2\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-052-m0",
+   "name": "Negative Integer (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "-]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-052-m1",
+   "name": "Negative Integer (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "num_lit",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "-2}"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-052-m2",
+   "name": "Negative Integer (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "-2"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-053",
+   "name": "BigInt Integer",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "11N\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-053-m0",
+   "name": "BigInt Integer (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "11\t\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-053-m1",
+   "name": "BigInt Integer (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "11\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-053-m2",
+   "name": "BigInt Integer (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "11=N\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-054",
+   "name": "BigDecimal Integer",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "99M\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-054-m0",
+   "name": "BigDecimal Integer (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "quoting_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "9'M\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-054-m1",
+   "name": "BigDecimal Integer (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "9M\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-054-m2",
+   "name": "BigDecimal Integer (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "99M,"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-055",
+   "name": "Hex",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "0xaB\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-055-m0",
+   "name": "Hex (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "0xa\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-055-m1",
+   "name": "Hex (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "0*xaB\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-055-m2",
+   "name": "Hex (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "num_lit",
+     "ERROR",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "0xaB\""
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-056",
+   "name": "Negative Hex",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "-0xFF\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-056-m0",
+   "name": "Negative Hex (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "-0xaF\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-056-m1",
+   "name": "Negative Hex (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "-0x F\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-056-m2",
+   "name": "Negative Hex (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "-0x*F\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-057",
+   "name": "Shouting Hex",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "0XA\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-057-m0",
+   "name": "Shouting Hex (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "\nXA\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-057-m1",
+   "name": "Shouting Hex (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "num_lit",
+     "ERROR",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "0]XA\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-057-m2",
+   "name": "Shouting Hex (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "num_lit",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "0XA]\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-058",
+   "name": "BigInt Hex",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "0XeN\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-058-m0",
+   "name": "BigInt Hex (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "num_lit",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "0XeN("
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-058-m1",
+   "name": "BigInt Hex (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "num_lit",
+     "ERROR",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "0[XeN\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-058-m2",
+   "name": "BigInt Hex (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "0Xe+N\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-059",
+   "name": "Octal",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "013\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-059-m0",
+   "name": "Octal (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "01/\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-059-m1",
+   "name": "Octal (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "0a3\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-059-m2",
+   "name": "Octal (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "013-\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-060",
+   "name": "Negative Octal",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "-027\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-060-m0",
+   "name": "Negative Octal (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "num_lit",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "-027]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-060-m1",
+   "name": "Negative Octal (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "num_lit",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "-02[\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-060-m2",
+   "name": "Negative Octal (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "-27\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-061",
+   "name": "BigInt Octal",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "0377N\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-061-m0",
+   "name": "BigInt Octal (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "0377\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-061-m1",
+   "name": "BigInt Octal (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "0/377N\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-061-m2",
+   "name": "BigInt Octal (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "comment"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "0377N;\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-062",
+   "name": "Radix",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "2r0101010001\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-062-m0",
+   "name": "Radix (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": ")2r0101010001\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-062-m1",
+   "name": "Radix (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "2r010a010001\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-062-m2",
+   "name": "Radix (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "r0101010001\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-063",
+   "name": "Negative Radix",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "-10r256\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-063-m0",
+   "name": "Negative Radix (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "-10r56\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-063-m1",
+   "name": "Negative Radix (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "-10r2-56\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-063-m2",
+   "name": "Negative Radix (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "-10r2506\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-064",
+   "name": "Shouting Radix",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "36RBREATHESL0WLY\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-064-m0",
+   "name": "Shouting Radix (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "36RBR/ATHESL0WLY\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-064-m1",
+   "name": "Shouting Radix (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "+36RBREATHESL0WLY\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-064-m2",
+   "name": "Shouting Radix (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "36RBREATH-SL0WLY\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-065",
+   "name": "Ratio",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "22/7\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-065-m0",
+   "name": "Ratio (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "num_lit",
+     "ERROR",
+     "sym_lit",
+     "sym_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "2(/7\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-065-m1",
+   "name": "Ratio (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "22/7"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-065-m2",
+   "name": "Ratio (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "num_lit",
+     "quoting_lit",
+     "MISSING"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "22/7'\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-066",
+   "name": "Negative Ratio",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "-1/2\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-066-m0",
+   "name": "Negative Ratio (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "-1/2-\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-066-m1",
+   "name": "Negative Ratio (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "num_lit",
+     "ERROR",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "-1\"2\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-066-m2",
+   "name": "Negative Ratio (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "-10/2\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-067",
+   "name": "Double",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "1.0\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-067-m0",
+   "name": "Double (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "1.,0\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-067-m1",
+   "name": "Double (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "num_lit",
+     "ERROR",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "1).0\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-067-m2",
+   "name": "Double (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "num_lit",
+     "ERROR",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "1}.0\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-068",
+   "name": "Negative Double",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "-2.71828\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-068-m0",
+   "name": "Negative Double (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "-2.71828"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-068-m1",
+   "name": "Negative Double (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "comment"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "-2.71828;\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-068-m2",
+   "name": "Negative Double (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "num_lit",
+     "ERROR",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "-2.7182{8\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-069",
+   "name": "Double with Exponent",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "3e8\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-069-m0",
+   "name": "Double with Exponent (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "num_lit",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "3e8["
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-069-m1",
+   "name": "Double with Exponent (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "[e8\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-069-m2",
+   "name": "Double with Exponent (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "3e8"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-070",
+   "name": "Shouting Double with Exponent",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "1E9\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-070-m0",
+   "name": "Shouting Double with Exponent (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "1E9/"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-070-m1",
+   "name": "Shouting Double with Exponent (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "1E\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-070-m2",
+   "name": "Shouting Double with Exponent (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "1E\n\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-071",
+   "name": "Double with Negative Exponent",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "2e-1\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-071-m0",
+   "name": "Double with Negative Exponent (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "num_lit",
+     "sym_lit",
+     "sym_name",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "2e-[\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-071-m1",
+   "name": "Double with Negative Exponent (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "\n2e-1\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-071-m2",
+   "name": "Double with Negative Exponent (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "2-1\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-072",
+   "name": "BigDecimal Double with Exponent",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "3e1415926535M\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-072-m0",
+   "name": "BigDecimal Double with Exponent (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "3e141526535M\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-072-m1",
+   "name": "BigDecimal Double with Exponent (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "3e\n1415926535M\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "num_lit.txt",
+   "id": "clojure-num_lit-072-m2",
+   "name": "BigDecimal Double with Exponent (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "3e145926535M\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "quoting_lit.txt",
+   "id": "clojure-quoting_lit-073",
+   "name": "Quoted Symbol",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "quoting_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "'a-sym\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "quoting_lit.txt",
+   "id": "clojure-quoting_lit-073-m0",
+   "name": "Quoted Symbol (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "quoting_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "'a-ym\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "quoting_lit.txt",
+   "id": "clojure-quoting_lit-073-m1",
+   "name": "Quoted Symbol (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "quoting_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "'a-sym-"
+  },
+  {
+   "expected_valid": null,
+   "file": "quoting_lit.txt",
+   "id": "clojure-quoting_lit-073-m2",
+   "name": "Quoted Symbol (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "quoting_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "'=-sym\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "quoting_lit.txt",
+   "id": "clojure-quoting_lit-074",
+   "name": "Quoted List",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "quoting_lit",
+     "list_lit",
+     "num_lit",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "'(1 2 3)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "quoting_lit.txt",
+   "id": "clojure-quoting_lit-074-m0",
+   "name": "Quoted List (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "quoting_lit",
+     "list_lit",
+     "num_lit",
+     "num_lit",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "'(1 2 3=)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "quoting_lit.txt",
+   "id": "clojure-quoting_lit-074-m1",
+   "name": "Quoted List (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "quoting_lit",
+     "list_lit",
+     "vec_lit",
+     "num_lit",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "'([1 2 3)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "quoting_lit.txt",
+   "id": "clojure-quoting_lit-074-m2",
+   "name": "Quoted List (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "quoting_lit",
+     "list_lit",
+     "num_lit",
+     "quoting_lit",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "'(1' 2 3)\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "read_cond_lit.txt",
+   "id": "clojure-read_cond_lit-075",
+   "name": "Platform Reader Conditional",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "read_cond_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#?(:clj :clj\n   :cljr :cljr\n   :cljs :cljs)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "read_cond_lit.txt",
+   "id": "clojure-read_cond_lit-075-m0",
+   "name": "Platform Reader Conditional (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "read_cond_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#?(:lj :clj\n   :cljr :cljr\n   :cljs :cljs)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "read_cond_lit.txt",
+   "id": "clojure-read_cond_lit-075-m1",
+   "name": "Platform Reader Conditional (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "read_cond_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#?(:clj :Zclj\n   :cljr :cljr\n   :cljs :cljs)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "read_cond_lit.txt",
+   "id": "clojure-read_cond_lit-075-m2",
+   "name": "Platform Reader Conditional (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "MISSING",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#?(:clj :clj\n   :(ljr :cljr\n   :cljs :cljs)\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "regex_lit.txt",
+   "id": "clojure-regex_lit-076",
+   "name": "Simple Regular Expression",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "regex_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#\".\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "regex_lit.txt",
+   "id": "clojure-regex_lit-076-m0",
+   "name": "Simple Regular Expression (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "comment"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#;\".\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "regex_lit.txt",
+   "id": "clojure-regex_lit-076-m1",
+   "name": "Simple Regular Expression (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "regex_lit",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#\".\"("
+  },
+  {
+   "expected_valid": null,
+   "file": "regex_lit.txt",
+   "id": "clojure-regex_lit-076-m2",
+   "name": "Simple Regular Expression (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "regex_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#\"\"\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "regex_lit.txt",
+   "id": "clojure-regex_lit-077",
+   "name": "Hex Digits Regular Expression",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "regex_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#\"[0-9a-fA-F]+\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "regex_lit.txt",
+   "id": "clojure-regex_lit-077-m0",
+   "name": "Hex Digits Regular Expression (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "regex_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#\"[0-9a-fA-F]{\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "regex_lit.txt",
+   "id": "clojure-regex_lit-077-m1",
+   "name": "Hex Digits Regular Expression (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "regex_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#\"[0-9a-fA-;]+\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "regex_lit.txt",
+   "id": "clojure-regex_lit-077-m2",
+   "name": "Hex Digits Regular Expression (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "regex_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#\"[0-9a\tfA-F]+\"\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "regex_newline.txt",
+   "id": "clojure-regex_newline-078",
+   "name": "Regex with a backslash at the end of a line",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "regex_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#\"a\\\nb\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "regex_newline.txt",
+   "id": "clojure-regex_newline-078-m0",
+   "name": "Regex with a backslash at the end of a line (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "\"a\\\nb\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "regex_newline.txt",
+   "id": "clojure-regex_newline-078-m1",
+   "name": "Regex with a backslash at the end of a line (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "regex_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#\"a\\\nb\",\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "regex_newline.txt",
+   "id": "clojure-regex_newline-078-m2",
+   "name": "Regex with a backslash at the end of a line (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "str_lit",
+     "sym_lit",
+     "sym_name",
+     "char_lit",
+     "sym_lit",
+     "sym_name",
+     "ERROR",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "\"\"a\\\nb\"\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "set_lit.txt",
+   "id": "clojure-set_lit-079",
+   "name": "Empty Set",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "set_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#{}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "set_lit.txt",
+   "id": "clojure-set_lit-079-m0",
+   "name": "Empty Set (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "set_lit",
+     "ERROR",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#{}\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "set_lit.txt",
+   "id": "clojure-set_lit-079-m1",
+   "name": "Empty Set (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "num_lit",
+     "map_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#0{}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "set_lit.txt",
+   "id": "clojure-set_lit-079-m2",
+   "name": "Empty Set (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "set_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#{}+"
+  },
+  {
+   "expected_valid": true,
+   "file": "set_lit.txt",
+   "id": "clojure-set_lit-080",
+   "name": "Simple Set",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "set_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#{:i :j :k}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "set_lit.txt",
+   "id": "clojure-set_lit-080-m0",
+   "name": "Simple Set (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "MISSING",
+     "map_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#{:i :j :{k}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "set_lit.txt",
+   "id": "clojure-set_lit-080-m1",
+   "name": "Simple Set (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "set_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#{:i:j :k}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "set_lit.txt",
+   "id": "clojure-set_lit-080-m2",
+   "name": "Simple Set (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "set_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#{:i :j :]}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "set_lit.txt",
+   "id": "clojure-set_lit-081",
+   "name": "Nested Sets",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "set_lit",
+     "set_lit",
+     "num_lit",
+     "set_lit",
+     "set_lit",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#{#{1} #{#{0} 2}}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "set_lit.txt",
+   "id": "clojure-set_lit-081-m0",
+   "name": "Nested Sets (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "set_lit",
+     "set_lit",
+     "num_lit",
+     "sym_lit",
+     "sym_name",
+     "set_lit",
+     "set_lit",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#{#{1} /#{#{0} 2}}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "set_lit.txt",
+   "id": "clojure-set_lit-081-m1",
+   "name": "Nested Sets (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "set_lit",
+     "set_lit",
+     "num_lit",
+     "set_lit",
+     "set_lit",
+     "num_lit",
+     "num_lit",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#{#{1}} #{#{0} 2}}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "set_lit.txt",
+   "id": "clojure-set_lit-081-m2",
+   "name": "Nested Sets (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "set_lit",
+     "set_lit",
+     "num_lit",
+     "set_lit",
+     "set_lit",
+     "num_lit",
+     "ERROR",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#{#{1} #{#{0]} 2}}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "splicing_read_cond_lit.txt",
+   "id": "clojure-splicing_read_cond_lit-082",
+   "name": "Splicing Reader Conditional",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "quoting_lit",
+     "sym_lit",
+     "sym_name",
+     "splicing_read_cond_lit",
+     "kwd_lit",
+     "kwd_name",
+     "vec_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "vec_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "vec_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "(list '*\n      #?@(:clj [x y] :cljr [i j] :cljs [a b]))\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "splicing_read_cond_lit.txt",
+   "id": "clojure-splicing_read_cond_lit-082-m0",
+   "name": "Splicing Reader Conditional (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "quoting_lit",
+     "sym_lit",
+     "sym_name",
+     "splicing_read_cond_lit",
+     "kwd_lit",
+     "kwd_name",
+     "vec_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "vec_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "vec_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "(list '*\n  )    #?@(:clj [x y] :cljr [i j] :cljs [a b]))\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "splicing_read_cond_lit.txt",
+   "id": "clojure-splicing_read_cond_lit-082-m1",
+   "name": "Splicing Reader Conditional (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "quoting_lit",
+     "sym_lit",
+     "sym_name",
+     "splicing_read_cond_lit",
+     "kwd_lit",
+     "kwd_name",
+     "vec_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "vec_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "vec_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "(lis* '*\n      #?@(:clj [x y] :cljr [i j] :cljs [a b]))\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "splicing_read_cond_lit.txt",
+   "id": "clojure-splicing_read_cond_lit-082-m2",
+   "name": "Splicing Reader Conditional (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "quoting_lit",
+     "sym_lit",
+     "sym_name",
+     "splicing_read_cond_lit",
+     "kwd_lit",
+     "kwd_name",
+     "vec_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "vec_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "vec_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "(list '*\n      #?@(:clj [x y] :cljr [i j] :cljs[a b]))\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "str_lit.txt",
+   "id": "clojure-str_lit-083",
+   "name": "Simple String",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "\"hello there\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "str_lit.txt",
+   "id": "clojure-str_lit-083-m0",
+   "name": "Simple String (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "\"hello there\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "str_lit.txt",
+   "id": "clojure-str_lit-083-m1",
+   "name": "Simple String (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "\"hello tere\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "str_lit.txt",
+   "id": "clojure-str_lit-083-m2",
+   "name": "Simple String (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "(\"hello there\"\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "str_lit.txt",
+   "id": "clojure-str_lit-084",
+   "name": "String with Escapes",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "\"first line\\nsecond\\tline\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "str_lit.txt",
+   "id": "clojure-str_lit-084-m0",
+   "name": "String with Escapes (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "\"first line\\nsecond\\t\nline\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "str_lit.txt",
+   "id": "clojure-str_lit-084-m1",
+   "name": "String with Escapes (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "\"first linensecond\\tline\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "str_lit.txt",
+   "id": "clojure-str_lit-084-m2",
+   "name": "String with Escapes (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "\"=irst line\\nsecond\\tline\"\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "str_lit.txt",
+   "id": "clojure-str_lit-085",
+   "name": "Multiline String",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "\"this is the first line\nand what is this one?\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "str_lit.txt",
+   "id": "clojure-str_lit-085-m0",
+   "name": "Multiline String (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "\"this is the first line\nand what {s this one?\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "str_lit.txt",
+   "id": "clojure-str_lit-085-m1",
+   "name": "Multiline String (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "\"this is the first line\nan what is this one?\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "str_lit.txt",
+   "id": "clojure-str_lit-085-m2",
+   "name": "Multiline String (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "\"+this is the first line\nand what is this one?\"\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-086",
+   "name": "Simple Symbol",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "def\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-086-m0",
+   "name": "Simple Symbol (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "df\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-086-m1",
+   "name": "Simple Symbol (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "def0"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-086-m2",
+   "name": "Simple Symbol (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "de\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-087",
+   "name": "Symbol with Prefix",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_ns",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "clojure.string/blank?\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-087-m0",
+   "name": "Symbol with Prefix (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "clojure.stringblank?\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-087-m1",
+   "name": "Symbol with Prefix (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_ns",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "cloju=re.string/blank?\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-087-m2",
+   "name": "Symbol with Prefix (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_ns",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "clojure.strin/blank?\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-088",
+   "name": "Division Symbol",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "/\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-088-m0",
+   "name": "Division Symbol (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "/\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-088-m1",
+   "name": "Division Symbol (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "/"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-088-m2",
+   "name": "Division Symbol (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "/Z"
+  },
+  {
+   "expected_valid": true,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-089",
+   "name": "Namespaced Division Symbol",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_ns",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "clojure.core//\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-089-m0",
+   "name": "Namespaced Division Symbol (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name",
+     "ERROR",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "clo)ure.core//\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-089-m1",
+   "name": "Namespaced Division Symbol (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_ns",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "Zlojure.core//\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-089-m2",
+   "name": "Namespaced Division Symbol (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_ns",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "clojure.coare//\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-090",
+   "name": "Division Symbol followed by delimiter",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "(+ - * /)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-090-m0",
+   "name": "Division Symbol followed by delimiter (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "\"(+ - * /)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-090-m1",
+   "name": "Division Symbol followed by delimiter (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "(+ - */)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_lit.txt",
+   "id": "clojure-sym_lit-090-m2",
+   "name": "Division Symbol followed by delimiter (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "(+ - a /)\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "sym_val_lit.txt",
+   "id": "clojure-sym_val_lit-091",
+   "name": "Inf",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_val_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "##Inf\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_val_lit.txt",
+   "id": "clojure-sym_val_lit-091-m0",
+   "name": "Inf (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "sym_val_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "[##Inf\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_val_lit.txt",
+   "id": "clojure-sym_val_lit-091-m1",
+   "name": "Inf (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "sym_val_lit",
+     "sym_lit",
+     "sym_name",
+     "ERROR",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "##Inf\""
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_val_lit.txt",
+   "id": "clojure-sym_val_lit-091-m2",
+   "name": "Inf (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_val_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "##\nnf\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "sym_val_lit.txt",
+   "id": "clojure-sym_val_lit-092",
+   "name": "-Inf",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_val_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "##-Inf\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_val_lit.txt",
+   "id": "clojure-sym_val_lit-092-m0",
+   "name": "-Inf (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "sym_val_lit",
+     "sym_lit",
+     "sym_name",
+     "ERROR",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "##-I}f\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_val_lit.txt",
+   "id": "clojure-sym_val_lit-092-m1",
+   "name": "-Inf (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "sym_val_lit",
+     "sym_lit",
+     "sym_name",
+     "ERROR",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "##-Inf\""
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_val_lit.txt",
+   "id": "clojure-sym_val_lit-092-m2",
+   "name": "-Inf (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "sym_val_lit",
+     "sym_lit",
+     "sym_name",
+     "ERROR",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "##-I)nf\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "sym_val_lit.txt",
+   "id": "clojure-sym_val_lit-093",
+   "name": "NaN",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_val_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "##NaN\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_val_lit.txt",
+   "id": "clojure-sym_val_lit-093-m0",
+   "name": "NaN (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_val_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "\t##NaN\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_val_lit.txt",
+   "id": "clojure-sym_val_lit-093-m1",
+   "name": "NaN (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_val_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "##ZaN\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_val_lit.txt",
+   "id": "clojure-sym_val_lit-093-m2",
+   "name": "NaN (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_val_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "##Na\t\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "sym_val_lit.txt",
+   "id": "clojure-sym_val_lit-094",
+   "name": "Symbolic Value Literal with Evaling Literal",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_val_lit",
+     "evaling_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "###=(identity NaN)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_val_lit.txt",
+   "id": "clojure-sym_val_lit-094-m0",
+   "name": "Symbolic Value Literal with Evaling Literal (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_val_lit",
+     "evaling_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "###=(identity Na)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_val_lit.txt",
+   "id": "clojure-sym_val_lit-094-m1",
+   "name": "Symbolic Value Literal with Evaling Literal (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_val_lit",
+     "evaling_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "###=(identit NaN)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "sym_val_lit.txt",
+   "id": "clojure-sym_val_lit-094-m2",
+   "name": "Symbolic Value Literal with Evaling Literal (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "sym_val_lit",
+     "evaling_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "###=(identty NaN)\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "syn_quoting_lit.txt",
+   "id": "clojure-syn_quoting_lit-095",
+   "name": "Syntax Quoted Symbol",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "`a-sym\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "syn_quoting_lit.txt",
+   "id": "clojure-syn_quoting_lit-095-m0",
+   "name": "Syntax Quoted Symbol (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "sym_lit",
+     "sym_name",
+     "ERROR",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "`a-s(m\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "syn_quoting_lit.txt",
+   "id": "clojure-syn_quoting_lit-095-m1",
+   "name": "Syntax Quoted Symbol (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "sym_lit",
+     "sym_name",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "`a-sym["
+  },
+  {
+   "expected_valid": null,
+   "file": "syn_quoting_lit.txt",
+   "id": "clojure-syn_quoting_lit-095-m2",
+   "name": "Syntax Quoted Symbol (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "`a-sy-\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "syn_quoting_lit.txt",
+   "id": "clojure-syn_quoting_lit-096",
+   "name": "Syntax Quoted List",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "unquoting_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "`(+ ~a 1)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "syn_quoting_lit.txt",
+   "id": "clojure-syn_quoting_lit-096-m0",
+   "name": "Syntax Quoted List (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "unquoting_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "`(+ ~a 1) "
+  },
+  {
+   "expected_valid": null,
+   "file": "syn_quoting_lit.txt",
+   "id": "clojure-syn_quoting_lit-096-m1",
+   "name": "Syntax Quoted List (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "unquoting_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "`[(+ ~a 1)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "syn_quoting_lit.txt",
+   "id": "clojure-syn_quoting_lit-096-m2",
+   "name": "Syntax Quoted List (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "unquoting_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "`(+ ~a a)\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "tagged_or_ctor_lit.txt",
+   "id": "clojure-tagged_or_ctor_lit-097",
+   "name": "Tagged Literal",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#uuid \"00000000-0000-0000-0000-000000000000\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "tagged_or_ctor_lit.txt",
+   "id": "clojure-tagged_or_ctor_lit-097-m0",
+   "name": "Tagged Literal (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#uuid \"00000000-0000-000-0000-000000000000\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "tagged_or_ctor_lit.txt",
+   "id": "clojure-tagged_or_ctor_lit-097-m1",
+   "name": "Tagged Literal (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#uuid \"00000000-0000-0000-0000-00000000000\"\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "tagged_or_ctor_lit.txt",
+   "id": "clojure-tagged_or_ctor_lit-097-m2",
+   "name": "Tagged Literal (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "str_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#uuid \"000000]0-0000-0000-0000-000000000000\"\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "tagged_or_ctor_lit.txt",
+   "id": "clojure-tagged_or_ctor_lit-098",
+   "name": "Constructor",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "vec_lit",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#user.Fun [1 2]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "tagged_or_ctor_lit.txt",
+   "id": "clojure-tagged_or_ctor_lit-098-m0",
+   "name": "Constructor (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#user.Fun [1 2\t\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "tagged_or_ctor_lit.txt",
+   "id": "clojure-tagged_or_ctor_lit-098-m1",
+   "name": "Constructor (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "vec_lit",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#ser.Fun [1 2]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "tagged_or_ctor_lit.txt",
+   "id": "clojure-tagged_or_ctor_lit-098-m2",
+   "name": "Constructor (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "vec_lit",
+     "num_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#user.Fun [1+ 2]\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "tagged_or_ctor_lit.txt",
+   "id": "clojure-tagged_or_ctor_lit-099",
+   "name": "Constructor Alternate",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#user.Fun {:a 1 :b 2}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "tagged_or_ctor_lit.txt",
+   "id": "clojure-tagged_or_ctor_lit-099-m0",
+   "name": "Constructor Alternate (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#user.Fun {:a 1 :b }}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "tagged_or_ctor_lit.txt",
+   "id": "clojure-tagged_or_ctor_lit-099-m1",
+   "name": "Constructor Alternate (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#user.Fun {:a 1 :bZ2}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "tagged_or_ctor_lit.txt",
+   "id": "clojure-tagged_or_ctor_lit-099-m2",
+   "name": "Constructor Alternate (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "tagged_or_ctor_lit",
+     "sym_lit",
+     "sym_name",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#user.Fun {:a 1 :-b 2}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "unquote_splicing_lit.txt",
+   "id": "clojure-unquote_splicing_lit-100",
+   "name": "Unquote Splicing into List",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "unquote_splicing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "`(+ ~@(list 2 3))\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquote_splicing_lit.txt",
+   "id": "clojure-unquote_splicing_lit-100-m0",
+   "name": "Unquote Splicing into List (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "ERROR",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "`(+ ~@[list 2 3))\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquote_splicing_lit.txt",
+   "id": "clojure-unquote_splicing_lit-100-m1",
+   "name": "Unquote Splicing into List (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "unquote_splicing_lit",
+     "list_lit",
+     "ERROR",
+     "kwd_name",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "`(+ ~@(]ist 2 3))\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquote_splicing_lit.txt",
+   "id": "clojure-unquote_splicing_lit-100-m2",
+   "name": "Unquote Splicing into List (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "syn_quoting_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "unquote_splicing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "[`(+ ~@(list 2 3))\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "unquote_splicing_lit.txt",
+   "id": "clojure-unquote_splicing_lit-101",
+   "name": "Unquote Splicing into Vector",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "vec_lit",
+     "kwd_lit",
+     "kwd_name",
+     "unquote_splicing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "`[:a ~@(list :b :c)]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquote_splicing_lit.txt",
+   "id": "clojure-unquote_splicing_lit-101-m0",
+   "name": "Unquote Splicing into Vector (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "kwd_lit",
+     "kwd_name",
+     "unquote_splicing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "[:a ~@(list :b :c)]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquote_splicing_lit.txt",
+   "id": "clojure-unquote_splicing_lit-101-m1",
+   "name": "Unquote Splicing into Vector (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "vec_lit",
+     "kwd_lit",
+     "kwd_name",
+     "unquote_splicing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "`[:a ~@(list :b :ac)]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquote_splicing_lit.txt",
+   "id": "clojure-unquote_splicing_lit-101-m2",
+   "name": "Unquote Splicing into Vector (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "vec_lit",
+     "kwd_lit",
+     "kwd_name",
+     "unquote_splicing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "`[:a ~@(list :b :c)Z]\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "unquote_splicing_lit.txt",
+   "id": "clojure-unquote_splicing_lit-102",
+   "name": "Unquote Splicing into Set",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "set_lit",
+     "kwd_lit",
+     "kwd_name",
+     "unquote_splicing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "`#{:i ~@(list :j :k)}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquote_splicing_lit.txt",
+   "id": "clojure-unquote_splicing_lit-102-m0",
+   "name": "Unquote Splicing into Set (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "set_lit",
+     "kwd_lit",
+     "kwd_name",
+     "unquote_splicing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "map_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "`#{:i ~@(list :j :k{)}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquote_splicing_lit.txt",
+   "id": "clojure-unquote_splicing_lit-102-m1",
+   "name": "Unquote Splicing into Set (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "set_lit",
+     "kwd_lit",
+     "kwd_name",
+     "unquote_splicing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "vec_lit",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "`#{:i ~@(list [:j :k)}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquote_splicing_lit.txt",
+   "id": "clojure-unquote_splicing_lit-102-m2",
+   "name": "Unquote Splicing into Set (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "ERROR",
+     "kwd_lit",
+     "kwd_name",
+     "unquote_splicing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "kwd_lit",
+     "kwd_name",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "`#:i ~@(list :j :k)}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "unquote_splicing_lit.txt",
+   "id": "clojure-unquote_splicing_lit-103",
+   "name": "Unquote Splicing into Map",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "map_lit",
+     "unquote_splicing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "unquote_splicing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "`{~@(list :a 1) ~@(list :b 2)}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquote_splicing_lit.txt",
+   "id": "clojure-unquote_splicing_lit-103-m0",
+   "name": "Unquote Splicing into Map (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "map_lit",
+     "unquote_splicing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "unquote_splicing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "`{~@(list :a 1) ~@(l-ist :b 2)}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquote_splicing_lit.txt",
+   "id": "clojure-unquote_splicing_lit-103-m1",
+   "name": "Unquote Splicing into Map (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "map_lit",
+     "unquote_splicing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "unquote_splicing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "`{~@(list :a* 1) ~@(list :b 2)}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquote_splicing_lit.txt",
+   "id": "clojure-unquote_splicing_lit-103-m2",
+   "name": "Unquote Splicing into Map (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "unquoting_lit",
+     "map_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "unquote_splicing_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "`{~{(list :a 1) ~@(list :b 2)}\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "unquoting_lit.txt",
+   "id": "clojure-unquoting_lit-104",
+   "name": "Unquoting Symbol",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "unquoting_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "`~a\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquoting_lit.txt",
+   "id": "clojure-unquoting_lit-104-m0",
+   "name": "Unquoting Symbol (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "`a\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquoting_lit.txt",
+   "id": "clojure-unquoting_lit-104-m1",
+   "name": "Unquoting Symbol (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "ERROR",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "`~(a\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquoting_lit.txt",
+   "id": "clojure-unquoting_lit-104-m2",
+   "name": "Unquoting Symbol (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "unquoting_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "~a\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "unquoting_lit.txt",
+   "id": "clojure-unquoting_lit-105",
+   "name": "Unquoting List",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "unquoting_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "`(dec ~(+ 1 a))\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquoting_lit.txt",
+   "id": "clojure-unquoting_lit-105-m0",
+   "name": "Unquoting List (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "ERROR",
+     "unquoting_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "`(dec} ~(+ 1 a))\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquoting_lit.txt",
+   "id": "clojure-unquoting_lit-105-m1",
+   "name": "Unquoting List (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "unquoting_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "`(dec ~(+ \t a))\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "unquoting_lit.txt",
+   "id": "clojure-unquoting_lit-105-m2",
+   "name": "Unquoting List (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "syn_quoting_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "unquoting_lit",
+     "list_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "sym_lit",
+     "sym_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "`(dec ~(+ 1 a))a"
+  },
+  {
+   "expected_valid": true,
+   "file": "var_quoting_lit.txt",
+   "id": "clojure-var_quoting_lit-106",
+   "name": "Var Quoting a Symbol",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "var_quoting_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#'my-sym\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "var_quoting_lit.txt",
+   "id": "clojure-var_quoting_lit-106-m0",
+   "name": "Var Quoting a Symbol (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "var_quoting_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#'my-sym"
+  },
+  {
+   "expected_valid": null,
+   "file": "var_quoting_lit.txt",
+   "id": "clojure-var_quoting_lit-106-m1",
+   "name": "Var Quoting a Symbol (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "var_quoting_lit",
+     "sym_lit",
+     "sym_name",
+     "ERROR",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#'my-{sym\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "var_quoting_lit.txt",
+   "id": "clojure-var_quoting_lit-106-m2",
+   "name": "Var Quoting a Symbol (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "var_quoting_lit",
+     "sym_lit",
+     "sym_name",
+     "comment"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#'my-;sym\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "var_quoting_lit.txt",
+   "id": "clojure-var_quoting_lit-107",
+   "name": "Var Quoting with Reader Conditional",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "var_quoting_lit",
+     "read_cond_lit",
+     "kwd_lit",
+     "kwd_name",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "#'#?(:clj my-sym :cljr your-sym :cljs their-sym)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "var_quoting_lit.txt",
+   "id": "clojure-var_quoting_lit-107-m0",
+   "name": "Var Quoting with Reader Conditional (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "var_quoting_lit",
+     "read_cond_lit",
+     "kwd_lit",
+     "kwd_name",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#'#?(:clj ay-sym :cljr your-sym :cljs their-sym)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "var_quoting_lit.txt",
+   "id": "clojure-var_quoting_lit-107-m1",
+   "name": "Var Quoting with Reader Conditional (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "ERROR",
+     "kwd_lit",
+     "kwd_name",
+     "sym_ns",
+     "ERROR"
+    ],
+    "root": "ERROR",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "#'#?(:clj my-s\"m :cljr your-sym :cljs their-sym)\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "var_quoting_lit.txt",
+   "id": "clojure-var_quoting_lit-107-m2",
+   "name": "Var Quoting with Reader Conditional (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "var_quoting_lit",
+     "read_cond_lit",
+     "kwd_lit",
+     "kwd_name",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "sym_lit",
+     "sym_name",
+     "kwd_lit",
+     "kwd_name",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "#'#?(:clj my-sym :cljr your-sym :cljs thir-sym)\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "vec_lit.txt",
+   "id": "clojure-vec_lit-108",
+   "name": "Empty Vector",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "[]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "vec_lit.txt",
+   "id": "clojure-vec_lit-108-m0",
+   "name": "Empty Vector (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "[] \n"
+  },
+  {
+   "expected_valid": null,
+   "file": "vec_lit.txt",
+   "id": "clojure-vec_lit-108-m1",
+   "name": "Empty Vector (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "source",
+     "sym_lit",
+     "sym_name",
+     "ERROR"
+    ],
+    "root": "source",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "/]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "vec_lit.txt",
+   "id": "clojure-vec_lit-108-m2",
+   "name": "Empty Vector (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "[] "
+  },
+  {
+   "expected_valid": true,
+   "file": "vec_lit.txt",
+   "id": "clojure-vec_lit-109",
+   "name": "Vector with Numbers",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "num_lit",
+     "num_lit",
+     "num_lit",
+     "num_lit",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "[1 1 2 3 5 8]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "vec_lit.txt",
+   "id": "clojure-vec_lit-109-m0",
+   "name": "Vector with Numbers (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "num_lit",
+     "num_lit",
+     "num_lit",
+     "num_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "[1 1 2 3 / 8]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "vec_lit.txt",
+   "id": "clojure-vec_lit-109-m1",
+   "name": "Vector with Numbers (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "num_lit",
+     "num_lit",
+     "num_lit",
+     "num_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "[1 1 2 3 =5 8]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "vec_lit.txt",
+   "id": "clojure-vec_lit-109-m2",
+   "name": "Vector with Numbers (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "num_lit",
+     "sym_lit",
+     "sym_name",
+     "num_lit",
+     "num_lit",
+     "num_lit",
+     "num_lit",
+     "num_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "[1* 1 2 3 5 8]\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "vec_lit.txt",
+   "id": "clojure-vec_lit-110",
+   "name": "Vector with Different Types",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "quoting_lit",
+     "sym_lit",
+     "sym_name",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "set_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "[:a 1 'fun {:x 1 :y 2} #{}]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "vec_lit.txt",
+   "id": "clojure-vec_lit-110-m0",
+   "name": "Vector with Different Types (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "quoting_lit",
+     "sym_lit",
+     "sym_name",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "set_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "[:a 1 'fun {:x 1 :y 2}#{}]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "vec_lit.txt",
+   "id": "clojure-vec_lit-110-m1",
+   "name": "Vector with Different Types (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "quoting_lit",
+     "sym_lit",
+     "sym_name",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "set_lit",
+     "sym_lit",
+     "sym_name"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "[:a 1 'fun {:x 1 :y 2} #{}]="
+  },
+  {
+   "expected_valid": null,
+   "file": "vec_lit.txt",
+   "id": "clojure-vec_lit-110-m2",
+   "name": "Vector with Different Types (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "source",
+     "vec_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "quoting_lit",
+     "sym_lit",
+     "sym_name",
+     "map_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "kwd_lit",
+     "kwd_name",
+     "num_lit",
+     "set_lit"
+    ],
+    "root": "source",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "[:a 1 'fu, {:x 1 :y 2} #{}]\n"
+  }
+ ],
+ "language": "clojure"
+}
