@@ -301,7 +301,6 @@ class XgrammarAdapter(Adapter):
         )
 
     def compile(self, task):
-        xg = self.xg
         if self.lane == "maskbench":
             try:
                 self.compiled = self.compiler.compile_json_schema(

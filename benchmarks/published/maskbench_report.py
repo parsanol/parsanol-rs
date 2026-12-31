@@ -34,7 +34,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import collections
 import json
 import os
 import sys
@@ -243,8 +242,7 @@ def validity_table(results: dict, clock: str) -> str:
                 disagree = True
         rows.append((engine, (st, worker, disagree)))
     lines = [
-        "| engine | compiled / schemas | valid tests accepted | invalid tests rejected"
-        " | validation err schemas | invalidation err schemas | passing | legs agree |",
+        "| engine | compiled / schemas | valid tests accepted | invalid tests rejected | validation err schemas | invalidation err schemas | passing | legs agree |",
         "|---|---:|---:|---:|---:|---:|---:|---|",
     ]
     for engine, data in rows:

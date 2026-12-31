@@ -43,8 +43,9 @@ def check(artifact_path: str, vocab_size: int, doc: str, steps: int) -> list[dic
 
     head, fillers = build_vocab(vocab_size)
     vocab = head + fillers  # token id i -> token text; ids 0..255 are the single bytes
-    handle = mask_open(open(artifact_path).read(), "main",
-                       [(i, t) for i, t in enumerate(vocab)])
+    with open(artifact_path) as fh:
+        artifact_text = fh.read()
+    handle = mask_open(artifact_text, "main", [(i, t) for i, t in enumerate(vocab)])
     bad = []
     prefix = ""
     for i, ch in enumerate(doc[:steps]):
