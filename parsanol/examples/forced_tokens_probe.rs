@@ -18,6 +18,7 @@ use std::time::Instant;
 
 /// Thread CPU nanoseconds (hosts are shared: wall clock measures the
 /// scheduler, thread CPU measures the work).
+#[cfg(unix)]
 fn thread_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -28,6 +29,17 @@ fn thread_ns() -> u64 {
         libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts);
     }
     (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// Windows has no `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` in `libc`: fall
+/// back to monotonic elapsed time from the probe's first call (the CPU
+/// comparator degrades to wall time; the receipt numbers come from the
+/// unix host).
+#[cfg(not(unix))]
+fn thread_ns() -> u64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
 /// The greedy vocabulary tokenizer: the longest token that is a prefix of
