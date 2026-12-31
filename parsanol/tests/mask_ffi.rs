@@ -786,3 +786,127 @@ fn c_mask_update_refuses_a_rejected_prefix_loudly_and_transactionally() {
         parsanol_mask_free(fresh);
     }
 }
+/// rs#1229: `parsanol_mask_advance_forced_into` reports the forced run —
+/// the forced token ids, their text (the forced byte/char prefix) and the
+/// count — writes the mask at the reached branching state into the caller
+/// buffer (the same bytes `parsanol_mask_step_into` returns at that
+/// prefix), and refuses a short buffer WITHOUT advancing the prefix.
+#[test]
+fn c_mask_advance_forced_reports_the_run_and_matches_the_plain_wire() {
+    use parsanol::ffi::c::parsanol_mask_advance_forced_into;
+
+    let source = "grammar ForcedFfi version \"1.0.0\" edition 2 {\n\
+                  main = \"{\" %x22 \"n\" \"a\" \"m\" \"e\" %x22 \":\" \" \" value \"}\"\n\
+                  value = %x22 \"h\" \"i\" %x22 / %x30-39\n\
+                  entry main: main\n\
+                  }\n";
+    let envelope =
+        parsanol::parg::frontend::envelope::compile_source(source).expect("grammar compiles");
+    let artifact_raw = CString::new(serde_json::to_string(&envelope).unwrap()).expect("no NUL");
+    let vocab = [
+        (1u64, "{"),
+        (2, "\""),
+        (3, "name"),
+        (4, ":"),
+        (5, " "),
+        (6, "h"),
+        (7, "i"),
+        (8, "0"),
+        (9, "}"),
+    ];
+    let vocab_c = vocab_wire(&vocab);
+    let open =
+        || unsafe { parsanol_mask_open(artifact_raw.as_ptr(), std::ptr::null(), vocab_c.as_ptr()) };
+    let ref_handle = open();
+    assert!(!ref_handle.is_null(), "mask_open failed: {}", last_error());
+    let handle = open();
+    assert!(!handle.is_null(), "mask_open failed: {}", last_error());
+
+    let call_forced = |h: *mut ParsanolMask, token: &str, max_forced: usize, cap: usize| {
+        let mut buf = vec![0u8; cap];
+        let mut len = 0usize;
+        let mut result: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            parsanol_mask_advance_forced_into(
+                h,
+                token.as_ptr().cast::<c_char>(),
+                token.len(),
+                max_forced,
+                buf.as_mut_ptr(),
+                cap,
+                &mut len,
+                &mut result,
+            )
+        };
+        let json = if result.is_null() {
+            None
+        } else {
+            let text = unsafe { CStr::from_ptr(result) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { parsanol_parg_free(result) };
+            Some(serde_json::from_str::<serde_json::Value>(&text).expect("result json"))
+        };
+        (rc, buf, len, json)
+    };
+
+    // A zero-length buffer is a sizing call: refused, the prefix does not
+    // advance, and the reported wire length is the fixed wire length.
+    let (rc, _, len, json) = call_forced(handle, "", 64, 0);
+    assert_eq!(rc, PARSANOL_ERROR_BUFFER_TOO_SMALL);
+    assert!(json.is_none());
+    let wire = len;
+    assert_eq!(wire % 4, 0);
+
+    // From the empty prefix the grammar forces `{"name": ` in six tokens,
+    // stopping at the value branch with that state's plain mask wire.
+    let (rc, buf, len, json) = call_forced(handle, "", 64, wire);
+    assert_eq!(rc, PARSANOL_OK, "advance_forced failed: {}", last_error());
+    assert_eq!(len, wire);
+    let json = json.expect("forced result json");
+    assert_eq!(json["tokens"], serde_json::json!([1, 2, 3, 2, 4, 5]));
+    assert_eq!(json["text"], serde_json::json!("{\"name\": "));
+    assert_eq!(json["count"], 6);
+    assert_eq!(json["truncated"], false);
+    let want = c_step(ref_handle, "{\"name\": ");
+    assert_eq!(buf, want, "the forced step's wire must be the plain wire");
+
+    // The model samples a digit: the closing brace is then forced and the
+    // returned wire is the accepting state's mask.
+    let (rc, buf, _, json) = call_forced(handle, "0", 64, wire);
+    assert_eq!(rc, PARSANOL_OK, "advance_forced failed: {}", last_error());
+    let json = json.expect("forced result json");
+    assert_eq!(json["tokens"], serde_json::json!([9]));
+    assert_eq!(json["text"], serde_json::json!("}"));
+    assert_eq!(json["count"], 1);
+    let want = c_step(ref_handle, "{\"name\": 0}");
+    assert_eq!(buf, want, "the accepting state's wire");
+
+    // The cap truncates the run: with max_forced 3 the prefix stops at
+    // `{"name`, the wire is that state's plain mask, and a zero-length
+    // token call resumes the run.
+    let capped = open();
+    assert!(!capped.is_null());
+    let (rc, buf, _, json) = call_forced(capped, "", 3, wire);
+    assert_eq!(rc, PARSANOL_OK);
+    let json = json.expect("forced result json");
+    assert_eq!(json["tokens"], serde_json::json!([1, 2, 3]));
+    assert_eq!(json["text"], serde_json::json!("{\"name"));
+    assert_eq!(json["truncated"], true);
+    let want = c_step(ref_handle, "{\"name");
+    assert_eq!(buf, want, "the truncated state's wire");
+    let (rc, buf, _, json) = call_forced(capped, "", 64, wire);
+    assert_eq!(rc, PARSANOL_OK);
+    let json = json.expect("forced result json");
+    assert_eq!(json["tokens"], serde_json::json!([2, 4, 5]));
+    assert_eq!(json["text"], serde_json::json!("\": "));
+    assert_eq!(json["truncated"], false);
+    let want = c_step(ref_handle, "{\"name\": ");
+    assert_eq!(buf, want);
+
+    unsafe {
+        parsanol_mask_free(handle);
+        parsanol_mask_free(ref_handle);
+        parsanol_mask_free(capped);
+    }
+}

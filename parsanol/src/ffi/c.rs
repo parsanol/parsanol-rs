@@ -2811,6 +2811,89 @@ pub unsafe extern "C" fn parsanol_mask_update(
     }
 }
 
+/// The forced-token advance step (rs#1229): append `text` to the session's
+/// own prefix (`len == 0` is the state at the current prefix), then append
+/// the tokens the grammar forces — the vocabulary tokens spelling the
+/// allowed set's longest common prefix (the forced byte/char prefix) —
+/// until the next branching state or `max_forced` forced tokens. Writes the
+/// mask at the final state into `out_buf` (the same bytes
+/// `parsanol_mask_advance_into` returns at that prefix) and reports the
+/// forced run through `out_result`: a JSON object `{"tokens":[id,...],
+/// "text":"...","count":N,"truncated":bool}` in a fresh C-string (free it
+/// with `parsanol_parg_free`; NULL on failure).
+///
+/// `out_buf`/`out_cap`/`out_len` behave as in `parsanol_mask_advance_into`:
+/// a short buffer is refused with `PARSANOL_ERROR_BUFFER_TOO_SMALL` and the
+/// prefix is NOT advanced, so a sizing call with `out_cap == 0` can be
+/// retried.
+///
+/// # Safety
+/// - `mask` must come from `parsanol_mask_open` and not be freed
+/// - `text` must be valid for reads of `len` bytes (NULL or 0 = the empty
+///   token: the state at the current prefix)
+/// - `out_buf` must be valid for writes of `out_cap` bytes (when
+///   `out_cap` > 0)
+/// - `out_len` and `out_result` must be valid writable pointers
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_mask_advance_forced_into(
+    mask: *const ParsanolMask,
+    text: *const c_char,
+    len: usize,
+    max_forced: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    out_result: *mut *mut c_char,
+) -> c_int {
+    if mask.is_null()
+        || out_len.is_null()
+        || out_result.is_null()
+        || (out_cap > 0 && out_buf.is_null())
+    {
+        c_set_error("null mask handle or out pointer");
+        return PARSANOL_ERROR_NULL_POINTER;
+    }
+    *out_result = std::ptr::null_mut();
+    let token = match mask_prefix(text, len) {
+        Ok(t) => t,
+        Err(rc) => return rc,
+    };
+    let handle = &*mask;
+    let mut oracle = match handle.oracle.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let out: &mut [u8] = if out_cap == 0 {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut(out_buf, out_cap)
+    };
+    let needed = oracle.wire_len();
+    match oracle.mask_advance_forced_into(token, max_forced, out) {
+        Ok(run) => {
+            *out_len = needed;
+            let json = serde_json::json!({
+                "tokens": run.tokens,
+                "text": run.text,
+                "count": run.count,
+                "truncated": run.truncated,
+            });
+            *out_result = to_c(json.to_string());
+            if (*out_result).is_null() {
+                c_set_error("forced result serialization failed");
+                return PARSANOL_ERROR_PARSE_FAILED;
+            }
+            c_set_error("");
+            PARSANOL_OK
+        }
+        Err(needed) => {
+            *out_len = needed;
+            c_set_error("mask buffer too small");
+            PARSANOL_ERROR_BUFFER_TOO_SMALL
+        }
+    }
+}
+
 /// Release a mask handle from `parsanol_mask_open`. Safe with NULL
 /// (no-op). The handle is not the mask buffers: those belong to the
 /// caller after `parsanol_mask_step` and free with `parsanol_parg_free`.
