@@ -205,6 +205,38 @@ receipt](../benchmarks/sota/results/2026-12-31-wasm-shape-materialization.md)
 receipt, [benchmarks/2026-12-31-wasm-shape-binary-1-8-40.md](https://github.com/parsanol/parsanol-ts/blob/main/benchmarks/2026-12-31-wasm-shape-binary-1-8-40.md)
 (npm `parsanol` 1.8.400 binary lane; also the 1.8.410 re-check).
 
+### Wasm tier — small documents and cold start (2026-12-31, rs#1209)
+
+Candidate engine build of rs#1209 (crate 1.8.41 on base `f50ecf9` plus
+the branch; wasm 4,382,844 B sha256 `d293f8b5…`, the `wasm-headtohead.mjs`
+full capture on the shared host, load 96–114; interleaved A/B against
+the released 1.8.400 vendor and web-tree-sitter in the same sessions):
+
+| axis | parsanol 1.8.400 (quiet receipt) | parsanol + rs#1209 candidate | target |
+|---|---:|---:|---:|
+| doc2 `PargRuntime.parseShape` wall p50 | 0.0861 µs/B (129.7 µs) | **0.0709 µs/B (106.8 µs)** vs tree-sitter 0.0709 | ≤ 0.075 µs/B — **met** |
+| doc0 wall p50 | 0.0587 µs/B | **0.0510 µs/B** (tree-sitter 0.0635) | hold lead — **met** |
+| doc1 / doc3 | cpu min 0.0499 / 0.0507 µs/B | cpu min **0.0556 / 0.0500** (tree-sitter 0.0611 / 0.0667) | hold lead — **met** (host-spiked wall rows) |
+| warm `loadPacked` p50 | 160.9 µs | **101.4 µs** (min 90.0) | ≤ `Language.load(path)` 186.8 — **met** |
+| warm `loadPacked` + first parse `{ }` p50 | 274.3 µs | **153.0 µs** (min 142.2) | ≤ 168 µs — **met** |
+| cold ready p50 | 21.55 ms | not resolvable on the loaded host (capture min 26.2 vs tree-sitter min 22.4; interleaved candidate/1.8.400 min 0.645×; quiet estimate **~14–15 ms**) | ≤ 12 ms — **not met** |
+
+The per-call wins are a double grammar hash removed (precomputed
+`GrammarFacts`), the SWAR line index, the UTF-8 byte door
+(`parseShapeBinaryUtf8`), a lower shape-arena capacity floor, and the
+`parsanol-ts` iterative PSW1 decoder (18.4 → 15.0 µs on doc2). The load
+and first-parse wins are a direct MessagePack → `Grammar` deserializer
+over the packed block (no `serde_json::Value` tree, clone, or
+regex-syntax class decode), a compact MessagePack reader replacing
+`rmp_serde` on the load path, `runtimeEnvelopeJson` (no eager metadata
+blocks), and lazy schema/source reads. Cold start's remaining terms are
+structural: V8 validating the 4.38 MB module's 3.42 MB code section
+(~5.5 ms quiet) and Liftoff compiling 179 KiB of walker/transform body
+on the first parse; an LTO + `opt-level="s"`-deps rebuild shrank the
+wasm 13% but cut cold CPU only 2.5% and regressed the warm load, so it
+was rejected. Receipt: [the small-document and cold-start
+receipt](../benchmarks/sota/results/2026-12-31-wasm-small-doc-cold-start.md).
+
 ## Error recovery — corrupted JSON (61 rows, 2026-12-03 protocol)
 
 | metric | parsanol 1.5.39 / 1.8.9 | tree-sitter 0.25 |

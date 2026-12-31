@@ -871,6 +871,12 @@ pub struct PortableParser<'a> {
     /// runs (`ensure_walker_cache`).
     vm_front_door_placeholder: bool,
 
+    /// The front-door cache key `(content fingerprint, static-grammar)`
+    /// precomputed by a decoded entry (rs#1209): a parse then pays
+    /// neither the O(grammar) fingerprint hash nor the static scan.
+    /// `None` on constructors that compute the key on demand.
+    vm_front_door_key: Option<(u64, bool)>,
+
     /// Event counters (feature `perf-counters`; absent otherwise).
     #[cfg(feature = "perf-counters")]
     perf: PerfCounters,
@@ -1092,14 +1098,21 @@ fn atom_recursion_facts(grammar: &Grammar) -> (bool, bool) {
 
 /// Per-grammar constructor facts (rs#1040): pure functions of the atom
 /// list that a long-lived owner (the constrained-decoding session
-/// oracle) computes once and hands to
-/// [`PortableParser::new_with_cache_in_place_and_analysis_and_facts`],
-/// saving two O(atoms) scans from every per-step parse.
-#[derive(Clone, Copy)]
+/// oracle, a decoded PARG entry) computes once and hands to
+/// [`PortableParser::new_with_cache_in_place_and_analysis_and_facts`] /
+/// [`PortableParser::with_analysis_and_facts`], saving the O(atoms)
+/// scans — and, for the front door, the O(grammar) content fingerprint —
+/// from every per-parse construction (rs#1209).
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct GrammarFacts {
     pub has_lazy_rep: bool,
     pub defer_safe: bool,
     pub host_callback_free: bool,
+    /// The VM front door's cache key: the grammar's content fingerprint
+    /// (`Hash` over every atom and the root) and whether the grammar is
+    /// static (no host-callback or state atoms).
+    pub vm_fingerprint: u64,
+    pub vm_static: bool,
 }
 
 impl GrammarFacts {
@@ -1109,10 +1122,14 @@ impl GrammarFacts {
             .atoms
             .iter()
             .any(|a| matches!(a, Atom::LazyRepetition { .. }));
+        let vm_static = vm_front_door::is_static_grammar(grammar);
+        let vm_fingerprint = vm_front_door::grammar_fingerprint(grammar);
         Self {
             has_lazy_rep,
             defer_safe,
             host_callback_free,
+            vm_fingerprint,
+            vm_static,
         }
     }
 }
@@ -1568,13 +1585,39 @@ impl<'a> PortableParser<'a> {
         arena: &'a mut AstArena,
         analysis: &Arc<ParserAnalysis>,
     ) -> Self {
-        Self::with_limits_and_analysis(
+        Self::with_limits_and_analysis_facts(
             grammar,
             input,
             arena,
             DEFAULT_MAX_INPUT_SIZE,
             DEFAULT_MAX_RECURSION_DEPTH,
             Some(analysis),
+            None,
+        )
+    }
+
+    /// The artifact lane's constructor (rs#1209): [`Self::with_analysis`]
+    /// plus the decoded entry's precomputed [`GrammarFacts`], so a
+    /// per-parse construction pays no O(grammar) work — no recursion
+    /// facts pass, no lazy-repetition scan, no front-door content
+    /// fingerprint or static-grammar scan — and the parse reuses the
+    /// same key.
+    #[inline]
+    pub(crate) fn with_analysis_and_facts(
+        grammar: &'a Grammar,
+        input: &'a str,
+        arena: &'a mut AstArena,
+        analysis: &Arc<ParserAnalysis>,
+        facts: GrammarFacts,
+    ) -> Self {
+        Self::with_limits_and_analysis_facts(
+            grammar,
+            input,
+            arena,
+            DEFAULT_MAX_INPUT_SIZE,
+            DEFAULT_MAX_RECURSION_DEPTH,
+            Some(analysis),
+            Some(facts),
         )
     }
 
@@ -1801,6 +1844,7 @@ impl<'a> PortableParser<'a> {
             has_lazy_rep,
             vm_front_door: false,
             vm_front_door_placeholder: false,
+            vm_front_door_key: None,
             #[cfg(feature = "perf-counters")]
             perf: PerfCounters::default(),
         }
@@ -1834,8 +1878,33 @@ impl<'a> PortableParser<'a> {
         max_recursion_depth: usize,
         shared: Option<&Arc<ParserAnalysis>>,
     ) -> Self {
+        Self::with_limits_and_analysis_facts(
+            grammar,
+            input,
+            arena,
+            max_input_size,
+            max_recursion_depth,
+            shared,
+            None,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)] // mirrors the construction inputs
+    fn with_limits_and_analysis_facts(
+        grammar: &'a Grammar,
+        input: &'a str,
+        arena: &'a mut AstArena,
+        max_input_size: usize,
+        max_recursion_depth: usize,
+        shared: Option<&Arc<ParserAnalysis>>,
+        facts: Option<GrammarFacts>,
+    ) -> Self {
         let analysis: Arc<ParserAnalysis> =
             shared.map_or_else(|| Arc::new(ParserAnalysis::compute(grammar)), Arc::clone);
+        // rs#1040/rs#1209: the per-grammar constructor facts — a decoded
+        // entry hands them in; every other caller computes them here.
+        let facts = facts.unwrap_or_else(|| GrammarFacts::compute(grammar));
         // rs#1100: a plain parser of a grammar whose front-door program
         // is already cached is served by the VM, so the walker's
         // `for_input` memo cache (a 65536-slot table and its entry
@@ -1843,7 +1912,8 @@ impl<'a> PortableParser<'a> {
         // `ensure_walker_cache` the moment the walker actually runs.
         // rs#1176: the artifact lane (`with_analysis`) takes the same
         // door; its cache placeholder applies on the same condition.
-        let placeholder = vm_front_door::cached_program_ready(grammar);
+        let placeholder =
+            vm_front_door::cached_program_ready_with(facts.vm_fingerprint, facts.vm_static);
         let cache = if placeholder {
             DenseCache::new(1)
         } else {
@@ -1857,11 +1927,11 @@ impl<'a> PortableParser<'a> {
         // state-match atoms) and the recovery passes keep the collecting
         // note: their derivations feed recovery surfaces the deferral
         // would have to reproduce cold.
-        let (deferrable, host_callback_free) = atom_recursion_facts(grammar);
-        let has_lazy_rep = grammar
-            .atoms
-            .iter()
-            .any(|a| matches!(a, Atom::LazyRepetition { .. }));
+        let (deferrable, host_callback_free, has_lazy_rep) = (
+            facts.defer_safe,
+            facts.host_callback_free,
+            facts.has_lazy_rep,
+        );
 
         Self {
             grammar,
@@ -1950,6 +2020,7 @@ impl<'a> PortableParser<'a> {
             has_lazy_rep,
             vm_front_door: true,
             vm_front_door_placeholder: placeholder,
+            vm_front_door_key: Some((facts.vm_fingerprint, facts.vm_static)),
             #[cfg(feature = "perf-counters")]
             perf: PerfCounters::default(),
         }
@@ -2647,7 +2718,12 @@ impl<'a> PortableParser<'a> {
         if !self.vm_front_door_eligible() {
             return None;
         }
-        vm_front_door::run_vm_front_door(self.grammar, self.input, &mut *self.arena)
+        vm_front_door::run_vm_front_door_with(
+            self.grammar,
+            self.input,
+            &mut *self.arena,
+            self.vm_front_door_key,
+        )
     }
 
     /// Replace the placeholder memo cache the plain constructor built

@@ -662,6 +662,11 @@ struct AstEncoder<'a> {
     shapes: ShapeTable,
     shape_ids: Vec<u32>,
     string_ids: Vec<u32>,
+    /// The shape id of the five-key slice object every `InputRef`
+    /// renders (`value, line, column, offset, length`), resolved on the
+    /// first leaf: rs#1209 — a document with tens of thousands of leaves
+    /// paid the five key interns and the shape intern per leaf.
+    input_ref_shape: Option<u32>,
 }
 
 impl<'a> AstEncoder<'a> {
@@ -672,6 +677,7 @@ impl<'a> AstEncoder<'a> {
             shapes: ShapeTable::new(),
             shape_ids: Vec::new(),
             string_ids: Vec::new(),
+            input_ref_shape: None,
         }
     }
 
@@ -728,14 +734,21 @@ impl<'a> AstEncoder<'a> {
                 }
             }
             AstNode::InputRef { offset, length } => {
-                let ids = [
-                    self.keys.intern("value"),
-                    self.keys.intern("line"),
-                    self.keys.intern("column"),
-                    self.keys.intern("offset"),
-                    self.keys.intern("length"),
-                ];
-                let shape = self.shapes.intern(&ids);
+                let shape = match self.input_ref_shape {
+                    Some(shape) => shape,
+                    None => {
+                        let ids = [
+                            self.keys.intern("value"),
+                            self.keys.intern("line"),
+                            self.keys.intern("column"),
+                            self.keys.intern("offset"),
+                            self.keys.intern("length"),
+                        ];
+                        let shape = self.shapes.intern(&ids);
+                        self.input_ref_shape = Some(shape);
+                        shape
+                    }
+                };
                 self.shape_ids.push(shape);
                 let offset = *offset as usize;
                 let length = *length as usize;

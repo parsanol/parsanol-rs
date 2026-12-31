@@ -47,6 +47,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -61,6 +62,7 @@ mod export_tokens;
 pub mod frontend;
 pub mod generate;
 pub mod metadata;
+mod msgpack;
 pub mod packed;
 pub mod render;
 pub mod schema;
@@ -68,6 +70,7 @@ pub(crate) mod shape_json;
 pub mod suite;
 pub mod writer;
 
+use crate::portable::parser::GrammarFacts;
 use crate::portable::parser_analysis::ParserAnalysis;
 use crate::portable::prepared::PreparedGrammar;
 use crate::portable::Grammar;
@@ -435,13 +438,14 @@ pub struct PargArtifact {
 }
 
 /// One decoded, analyzed entry: the grammar, its ascii-state-match
-/// atoms, and the parser analyses — computed once per entry instead of
-/// per parse (rs#486).
+/// atoms, the parser analyses, and the constructor/VM front-door facts
+/// — computed once per entry instead of per parse (rs#486, rs#1209).
 #[derive(Debug)]
 pub(crate) struct DecodedEntry {
     pub(crate) grammar: Grammar,
     pub(crate) ascii_matches: Vec<usize>,
     pub(crate) analysis: Arc<ParserAnalysis>,
+    pub(crate) facts: GrammarFacts,
 }
 
 type EntryCache = Arc<Mutex<HashMap<String, Arc<DecodedEntry>>>>;
@@ -1069,13 +1073,16 @@ impl PargArtifact {
             return Ok(hit.clone());
         }
         let compile = LoadInstrument::start();
-        let value = self
-            .entry_value(entry, "grammar")
-            .cloned()
-            .ok_or_else(|| PargError::UnknownEntry(entry.to_owned()))?;
-        let (grammar, ascii_matches) = decode_ascii_state_grammar(value)?;
+        // rs#1209: a packed body block deserializes straight from its
+        // MessagePack bytes into `Grammar` — no `serde_json::Value` tree
+        // in between (neither the per-map `IndexMap` nor the
+        // arbitrary-precision number maps) and no clone. Only a grammar
+        // that spells `StateMatchAscii` needs the owned-tree rewrite, so
+        // that substring routes to the Value path.
+        let (grammar, ascii_matches) = self.decode_grammar(entry)?;
         let entry_decoded = Arc::new(DecodedEntry {
             analysis: Arc::new(ParserAnalysis::compute(&grammar)),
+            facts: GrammarFacts::compute(&grammar),
             grammar,
             ascii_matches,
         });
@@ -1087,6 +1094,24 @@ impl PargArtifact {
             .unwrap()
             .insert(entry.to_string(), entry_decoded.clone());
         Ok(entry_decoded)
+    }
+
+    /// The entry's grammar, decoded from the packed body block directly
+    /// when it carries one (rs#1209), else from the stored envelope.
+    fn decode_grammar(&self, entry: &str) -> Result<(Grammar, Vec<usize>), PargError> {
+        if let Some(packed) = &self.packed {
+            if let Some(bytes) = packed.field_bytes(entry, "grammar") {
+                if !msgpack::contains_bytes(bytes, b"StateMatchAscii") {
+                    let grammar =
+                        msgpack::deserialize::<Grammar>(bytes).map_err(PargError::Json)?;
+                    return Ok((grammar, Vec::new()));
+                }
+            }
+        }
+        let value = self
+            .entry_value(entry, "grammar")
+            .ok_or_else(|| PargError::UnknownEntry(entry.to_owned()))?;
+        decode_ascii_state_grammar_ref(value)
     }
 
     fn entry_value(&self, entry: &str, field: &str) -> Option<&Value> {
@@ -1136,6 +1161,27 @@ fn decode_ascii_state_grammar(mut value: Value) -> Result<(Grammar, Vec<usize>),
     }
     let grammar = serde_json::from_value(value).map_err(PargError::Json)?;
     Ok((grammar, indexes))
+}
+
+/// [`decode_ascii_state_grammar`] over a borrowed grammar value
+/// (rs#1209): the in-place `StateMatchAscii` → `StateMatch` rewrite
+/// needs an owned tree, so only a grammar that actually carries such an
+/// atom pays the clone; every other grammar deserializes straight from
+/// the stored `&Value`.
+fn decode_ascii_state_grammar_ref(value: &Value) -> Result<(Grammar, Vec<usize>), PargError> {
+    let needs_rewrite = value
+        .get("atoms")
+        .and_then(Value::as_array)
+        .is_some_and(|atoms| {
+            atoms
+                .iter()
+                .any(|atom| atom.get("StateMatchAscii").is_some())
+        });
+    if needs_rewrite {
+        return decode_ascii_state_grammar(value.clone());
+    }
+    let grammar = Grammar::deserialize(value).map_err(PargError::Json)?;
+    Ok((grammar, Vec::new()))
 }
 
 /// The byte-level checksum's fast tier: the bake hashed the file bytes

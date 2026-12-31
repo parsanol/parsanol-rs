@@ -5,7 +5,7 @@
 //! providing excellent cache locality and O(1) deallocation (just reset).
 
 use super::ast::AstNode;
-use std::collections::HashMap;
+use ahash::AHashMap;
 use std::mem;
 use std::sync::OnceLock;
 
@@ -790,7 +790,7 @@ pub struct AstArena {
     string_pool: Vec<StringPoolEntry>,
     /// Hash map for O(1) string lookup (hash -> pool index)
     /// Only used when string_pool.len() >= 64
-    string_hash: HashMap<u64, usize>,
+    string_hash: AHashMap<u64, usize>,
     /// Array pool - packed 8-byte slots (see [`NodePool`])
     array_pool: NodePool,
     /// Hash pool - packed key+value 8-byte slots (see [`HashPool`])
@@ -828,7 +828,7 @@ pub struct AstArena {
     /// `input_ref_index` — so a slot overwritten in place (the splice's
     /// spine patch) can move its entry in O(1). Hash-pool leaves need no
     /// entry: only array slots are overwritten.
-    leaf_pos: HashMap<u32, u32>,
+    leaf_pos: AHashMap<u32, u32>,
     /// Whether `leaf_pos` matches `input_ref_index` (the map is built
     /// lazily: the plain parse only pushes the index, and the splice's
     /// in-place patch — its only reader — rebuilds the map on first
@@ -1087,11 +1087,11 @@ impl AstArena {
         Self {
             string_data: Vec::with_capacity(4096),
             string_pool: Vec::with_capacity(capacity),
-            string_hash: HashMap::new(),
+            string_hash: AHashMap::new(),
             array_pool: NodePool::with_capacity(capacity * 4),
             input_ref_index: Vec::new(),
             ref_index_sorted: 0,
-            leaf_pos: HashMap::new(),
+            leaf_pos: AHashMap::new(),
             leaf_pos_exact: true,
             leaf_pos_tracked: false,
             pending_shifts: Vec::new(),
@@ -1152,11 +1152,11 @@ impl AstArena {
         Self {
             string_data: Vec::with_capacity(string_data_capacity),
             string_pool: Vec::with_capacity(string_capacity),
-            string_hash: HashMap::with_capacity(string_capacity),
+            string_hash: AHashMap::with_capacity(string_capacity),
             array_pool: NodePool::with_capacity(array_capacity),
             input_ref_index: Vec::new(),
             ref_index_sorted: 0,
-            leaf_pos: HashMap::new(),
+            leaf_pos: AHashMap::new(),
             leaf_pos_exact: true,
             leaf_pos_tracked: false,
             pending_shifts: Vec::new(),

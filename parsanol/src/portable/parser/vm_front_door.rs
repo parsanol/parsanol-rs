@@ -115,7 +115,7 @@ pub(crate) fn is_static_grammar(grammar: &Grammar) -> bool {
 
 /// Content fingerprint of the grammar (all atoms + root): the cache key
 /// for a compiled program. `Grammar` and `Atom` derive `Hash` for this.
-fn grammar_fingerprint(grammar: &Grammar) -> u64 {
+pub(crate) fn grammar_fingerprint(grammar: &Grammar) -> u64 {
     let mut hasher = ahash::AHasher::default();
     grammar.hash(&mut hasher);
     hasher.finish()
@@ -126,11 +126,19 @@ fn grammar_fingerprint(grammar: &Grammar) -> u64 {
 /// pick the small placeholder memo cache — the front door will serve
 /// the parse, so the walker's `for_input` cache is not built up front
 /// (`ensure_walker_cache` builds it if the front door declines).
+#[cfg(test)]
 pub(crate) fn cached_program_ready(grammar: &Grammar) -> bool {
-    if !is_static_grammar(grammar) {
+    cached_program_ready_with(grammar_fingerprint(grammar), is_static_grammar(grammar))
+}
+
+/// [`cached_program_ready`] from a grammar's precomputed front-door key
+/// (rs#1209): a decoded entry computes the fingerprint and the
+/// static-grammar verdict once, so neither the constructor nor the
+/// parse recomputes the O(grammar) hash.
+pub(crate) fn cached_program_ready_with(fingerprint: u64, is_static: bool) -> bool {
+    if !is_static {
         return false;
     }
-    let fingerprint = grammar_fingerprint(grammar);
     match front_door().lock() {
         Ok(guard) => {
             !guard.sticky_off.contains(&fingerprint)
@@ -172,7 +180,18 @@ fn warm_vm_program(grammar: &Grammar, input_len: usize) -> Option<Arc<Program>> 
     if !is_static_grammar(grammar) {
         return None;
     }
-    let fingerprint = grammar_fingerprint(grammar);
+    warm_vm_program_with(grammar, input_len, grammar_fingerprint(grammar))
+}
+
+/// [`warm_vm_program`] from a grammar's precomputed fingerprint and a
+/// known-static verdict (rs#1209): the parser carries the decoded
+/// entry's front-door key so a parse pays neither the O(grammar) hash
+/// nor the static-grammar scan.
+fn warm_vm_program_with(
+    grammar: &Grammar,
+    input_len: usize,
+    fingerprint: u64,
+) -> Option<Arc<Program>> {
     {
         let mut guard = front_door().lock().ok()?;
         if guard.sticky_off.contains(&fingerprint) {
@@ -239,12 +258,29 @@ pub(crate) fn mark_vm_sticky_off(grammar: &Grammar) {
 /// decides: ineligible parser/grammar, VM refusal, or budget overrun.
 /// `Some(result)` only for a VM parse that ran to a successful match
 /// (the caller applies its consume-all rule).
+#[cfg(test)]
 pub(crate) fn run_vm_front_door(
     grammar: &Grammar,
     input: &str,
     arena: &mut crate::portable::arena::AstArena,
 ) -> Option<crate::portable::ast::ParseResult> {
-    let program = warm_vm_program(grammar, input.len())?;
+    run_vm_front_door_with(grammar, input, arena, None)
+}
+
+/// [`run_vm_front_door`] with the grammar's precomputed front-door key
+/// `(fingerprint, is_static)` (rs#1209): `None` computes the key here,
+/// as before.
+pub(crate) fn run_vm_front_door_with(
+    grammar: &Grammar,
+    input: &str,
+    arena: &mut crate::portable::arena::AstArena,
+    key: Option<(u64, bool)>,
+) -> Option<crate::portable::ast::ParseResult> {
+    let program = match key {
+        Some((fingerprint, true)) => warm_vm_program_with(grammar, input.len(), fingerprint)?,
+        Some((_, false)) => return None,
+        None => warm_vm_program(grammar, input.len())?,
+    };
     match parse_with_vm_capped(&program, input, arena, vm_backtrack_budget(input.len())) {
         VmCappedOutcome::Parsed {
             result: Ok(result), ..
