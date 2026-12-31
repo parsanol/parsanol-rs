@@ -787,7 +787,7 @@ fn meets_drop(
     spans: &[(u32, u32)],
     probes: &mut SpanProbes,
 ) -> bool {
-    let start = probes.timed.then(std::time::Instant::now);
+    let start = probes.timed.then(crate::portable::clock::Clock::now);
     let answer = meets_drop_unclocked(arena, other, spans, probes);
     if let (Some(start), true) = (start, probes.timed) {
         probes.ns += start.elapsed().as_nanos() as u64;
@@ -2079,7 +2079,7 @@ impl<'a> IncrementalParser<'a> {
         self.last_edit = Some((cutoff, edit_end_old, delta));
         // The marks splice with the memo keys: the replaced span resets
         // (its bytes are new), the byte-identical suffix shifts.
-        let __t = sub.as_ref().map(|_| std::time::Instant::now());
+        let __t = sub.as_ref().map(|_| crate::portable::clock::Clock::now());
         if let Some(marks) = &mut self.read_marks {
             marks.splice(cutoff, edit_end_old as usize, delta);
         }
@@ -2109,7 +2109,7 @@ impl<'a> IncrementalParser<'a> {
                 self.deferred_frame_edits.push(edit);
                 return;
             }
-            let __t = sub.as_ref().map(|_| std::time::Instant::now());
+            let __t = sub.as_ref().map(|_| crate::portable::clock::Clock::now());
             // An immediate registration must not jump the queue: the
             // fast path's unregistered edits precede it.
             self.register_deferred_frame_edits();
@@ -2625,7 +2625,7 @@ impl<'a> IncrementalParser<'a> {
         if !self.cert.fastpath_ok() {
             return None;
         }
-        let __lookup_t = sub.as_ref().map(|_| std::time::Instant::now());
+        let __lookup_t = sub.as_ref().map(|_| crate::portable::clock::Clock::now());
         let Some(index) = self.leaf_table.row_index_at(es as u32) else {
             return self.try_fastpath_boundary(input, es, ee, delta);
         };
@@ -2664,7 +2664,7 @@ impl<'a> IncrementalParser<'a> {
         if let (Some(sub), Some(__t)) = (sub.as_deref_mut(), __lookup_t) {
             FpSub::add(&mut sub.lookup, __t.elapsed());
         }
-        let __pred_t = sub.as_ref().map(|_| std::time::Instant::now());
+        let __pred_t = sub.as_ref().map(|_| crate::portable::clock::Clock::now());
         let plan_opt = crate::portable::token_fastpath::plan_row(
             &self.grammar,
             row,
@@ -2797,7 +2797,7 @@ impl<'a> IncrementalParser<'a> {
             }
         }
         let plan = plan_opt?;
-        let __nex_t = sub.as_ref().map(|_| std::time::Instant::now());
+        let __nex_t = sub.as_ref().map(|_| crate::portable::clock::Clock::now());
         // N: the edited row's slot and the next row's each hold a leaf
         // at the offset the table names (a stale slot after a
         // compaction, or a diverged table, refuses here). The edited
@@ -2822,7 +2822,7 @@ impl<'a> IncrementalParser<'a> {
         }
         // The patch (checking the edited slot's leaf offset as it
         // rewrites the length: the own-slot coherence).
-        let __patch_t = sub.as_ref().map(|_| std::time::Instant::now());
+        let __patch_t = sub.as_ref().map(|_| crate::portable::clock::Clock::now());
         if !self
             .output_arena
             .set_leaf_length_at_offset(plan.slot, row.offset, plan.length)
@@ -2838,7 +2838,7 @@ impl<'a> IncrementalParser<'a> {
         if let (Some(sub), Some(__t)) = (sub.as_deref_mut(), __patch_t) {
             FpSub::add(&mut sub.patch, __t.elapsed());
         }
-        let __bounds_t = sub.as_ref().map(|_| std::time::Instant::now());
+        let __bounds_t = sub.as_ref().map(|_| crate::portable::clock::Clock::now());
         // The bookkeeping.
         self.leaf_table.set_length_at(index, plan.length);
         self.shift_item_bounds(es, ee, delta);
@@ -3220,11 +3220,11 @@ impl<'a> IncrementalParser<'a> {
     /// session's leaf records by exact span (the innermost certified
     /// record is the producer; a leaf without one is `Unsafe`).
     fn reseed_leaf_table(&mut self, root: &AstNode) {
-        let __t = std::time::Instant::now();
+        let __t = crate::portable::clock::Clock::now();
         let mut leaves: Vec<(u32, u32, u32)> = Vec::new();
         leaf_slots_of(&self.output_arena, root, &mut leaves);
         let records = self.seed_records();
-        let __t1 = std::time::Instant::now();
+        let __t1 = crate::portable::clock::Clock::now();
         let n_leaves = leaves.len();
         let n_records = records.len();
         let cert = self.cert.clone();
@@ -3278,7 +3278,7 @@ impl<'a> IncrementalParser<'a> {
             timed: fastpath_diag(),
             ..SpanProbes::default()
         };
-        let __p1_t = fastpath_diag().then(std::time::Instant::now);
+        let __p1_t = fastpath_diag().then(crate::portable::clock::Clock::now);
         for node in &r.nodes {
             region_walk(
                 &mut self.output_arena,
@@ -3305,7 +3305,7 @@ impl<'a> IncrementalParser<'a> {
         // Phase 2: the fresh leaves and the restores under the known
         // drops (a memo-hit subtree intersecting a drop span is
         // enumerated here and restored by slot below).
-        let __walks_t = fastpath_diag().then(std::time::Instant::now);
+        let __walks_t = fastpath_diag().then(crate::portable::clock::Clock::now);
         let mut fresh: Vec<(u32, u32, u32)> = Vec::new();
         let mut restore: Vec<(u32, u32, u32)> = Vec::new();
         for node in &r.nodes {
@@ -3331,7 +3331,7 @@ impl<'a> IncrementalParser<'a> {
         restore.sort_unstable_by_key(|&(slot, _, _)| slot);
         restore.dedup_by_key(|&mut (slot, _, _)| slot);
         let __sort_us = __walks_t.map(|t| t.elapsed().as_micros()).unwrap_or(0) - __p2_us;
-        let __table_t = fastpath_diag().then(std::time::Instant::now);
+        let __table_t = fastpath_diag().then(crate::portable::clock::Clock::now);
         let dropped = self.leaf_table.rows_in_spans(&drops);
         let __read_us = __table_t.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         let fresh_n = fresh.len();
@@ -3602,7 +3602,7 @@ impl<'a> IncrementalParser<'a> {
         // unconditional `Instant::now` pairs (and their elapsed reads)
         // were ~0.3 us on every fast-path step (rs#1099).
         let __timing = fastpath_diag();
-        let __inv_t0 = __timing.then(std::time::Instant::now);
+        let __inv_t0 = __timing.then(crate::portable::clock::Clock::now);
         // Budget guard first: a persistent output arena past the cap
         // is reset wholesale (retention with it) instead of growing
         // without bound across an edit session. Resetting BEFORE the
@@ -3625,11 +3625,13 @@ impl<'a> IncrementalParser<'a> {
         }
 
         __guard_us = __inv_t0.map_or(0, |t| t.elapsed().as_micros());
-        let __p0 = __timing.then(std::time::Instant::now);
+        let __p0 = __timing.then(crate::portable::clock::Clock::now);
         // The fast path's sub-phase timers (`PARG_FASTPATH_DIAG=2`).
         let mut fp_sub = fastpath_sub().then(FpSub::default);
         let before = self.cache.len();
-        let __cutoff_t = fp_sub.as_ref().map(|_| std::time::Instant::now());
+        let __cutoff_t = fp_sub
+            .as_ref()
+            .map(|_| crate::portable::clock::Clock::now());
         let cutoff = if fresh {
             // First (or cold) parse: no edit invalidated anything. A
             // fresh document history resets the read marks with it.
@@ -3654,7 +3656,7 @@ impl<'a> IncrementalParser<'a> {
         self.prev_input_len = input.len();
 
         // Same pre-parse invalidation as the snapshot tier.
-        let __prune_t = __timing.then(std::time::Instant::now);
+        let __prune_t = __timing.then(crate::portable::clock::Clock::now);
         if fresh {
             // Nothing to invalidate: seal the parse tail only.
             self.cache.seal_retained();
@@ -3691,7 +3693,7 @@ impl<'a> IncrementalParser<'a> {
         if __compact_ns > 0 {
             __frame_compact_us += __compact_ns as u128 / 1000;
         }
-        let __compact_t = __timing.then(std::time::Instant::now);
+        let __compact_t = __timing.then(crate::portable::clock::Clock::now);
         // Pool reclamation (the lazy-span-shift's bounded follow-up):
         // the splice stores fresh nodes per edit and nothing else
         // frees the superseded ones — the dead entries make the span
@@ -3754,7 +3756,7 @@ impl<'a> IncrementalParser<'a> {
                     if have_root {
                         roots.push(self.last_root.clone().expect("root"));
                     }
-                    let __t = std::time::Instant::now();
+                    let __t = crate::portable::clock::Clock::now();
                     let compacted = self.output_arena.compact(&mut roots);
                     self.last_compact_cost_ns = __t.elapsed().as_nanos() as u64;
                     if let Some(remap) = compacted {
@@ -3793,12 +3795,14 @@ impl<'a> IncrementalParser<'a> {
         if single_region && !fresh {
             let delta = input.len() as i64 - old_len as i64;
             if delta != 0 {
-                let __t = __timing.then(std::time::Instant::now);
+                let __t = __timing.then(crate::portable::clock::Clock::now);
                 self.output_arena.shift_input_refs(cutoff as u32, delta);
                 if let (Some(sub), Some(a)) = (fp_sub.as_mut(), __t) {
                     FpSub::add(&mut sub.ashift, a.elapsed());
                 }
-                let __t2 = fp_sub.as_ref().map(|_| std::time::Instant::now());
+                let __t2 = fp_sub
+                    .as_ref()
+                    .map(|_| crate::portable::clock::Clock::now());
                 if self.token_fastpath && self.leaf_table_exact {
                     self.leaf_table.shift(cutoff as u32, delta);
                 }
@@ -3833,14 +3837,16 @@ impl<'a> IncrementalParser<'a> {
         }
         if self.token_fastpath && single_region && !fresh && self.leaf_table_exact {
             if let Some((es, ee, delta)) = self.last_edit {
-                let __t = __timing.then(std::time::Instant::now);
+                let __t = __timing.then(crate::portable::clock::Clock::now);
                 if let Some(root) =
                     self.try_fastpath(input, es, ee as usize, delta, fp_sub.as_mut())
                 {
                     // The step's frame share (the sliced compaction's
                     // advance; a batch registration happens in
                     // `retain_suffix_shift`, before the fast-path try).
-                    let __frame_t = fp_sub.as_ref().map(|_| std::time::Instant::now());
+                    let __frame_t = fp_sub
+                        .as_ref()
+                        .map(|_| crate::portable::clock::Clock::now());
                     self.advance_frame_compaction_on_fastpath();
                     if let (Some(sub), Some(__t)) = (fp_sub.as_mut(), __frame_t) {
                         FpSub::add(&mut sub.frame, __t.elapsed());
@@ -3897,7 +3903,7 @@ impl<'a> IncrementalParser<'a> {
         self.flush_bound_edits();
         self.register_deferred_frame_edits();
         let __invalidate_us = __p0.map_or(0, |t| t.elapsed().as_micros());
-        let __p1 = std::time::Instant::now();
+        let __p1 = crate::portable::clock::Clock::now();
         let mut __probe_us: u128 = 0;
         // The parse-remainder decomposition (the bridge-parse lever's
         // instrument): per-splice sub-phase accumulators — the v1
@@ -3964,7 +3970,7 @@ impl<'a> IncrementalParser<'a> {
         }
         let mut path_plan: Option<PathPlan> = None;
         let mut spine_kept: Option<crate::portable::spine::Spine> = None;
-        let __nav = std::time::Instant::now();
+        let __nav = crate::portable::clock::Clock::now();
         let splice_gate = !fresh
             && self.dirty_tracker.regions().len() == 1
             && !self.has_dynamic
@@ -4139,7 +4145,7 @@ impl<'a> IncrementalParser<'a> {
             (k > 0).then_some((p, k, *max))
         });
 
-        let __t = std::time::Instant::now();
+        let __t = crate::portable::clock::Clock::now();
         // The step's pool watermark: nodes allocated from here on were
         // derived by this step (the item-scoped table repair's
         // fresh/old test); everything below is reused tree.
@@ -4199,7 +4205,7 @@ impl<'a> IncrementalParser<'a> {
                             break;
                         }
                     }
-                    let __t = std::time::Instant::now();
+                    let __t = crate::portable::clock::Clock::now();
                     let probed = parser.try_atom_impl(*body, s_pos, false);
                     __v1_suffix_us += __t.elapsed().as_micros();
                     match probed {
@@ -4311,7 +4317,7 @@ impl<'a> IncrementalParser<'a> {
                             }
                         }
                         if !self.path_chain.is_empty() {
-                            let __t = std::time::Instant::now();
+                            let __t = crate::portable::clock::Clock::now();
                             let mut below: Vec<(usize, usize)> = Vec::new();
                             let mut above: Vec<(usize, usize)> = Vec::new();
                             let mut straddler = None;
@@ -4384,7 +4390,7 @@ impl<'a> IncrementalParser<'a> {
                                                 })
                                                 .unwrap_or(false);
                                         for _level in 0..self.nesting_walk {
-                                            let __wl = std::time::Instant::now();
+                                            let __wl = crate::portable::clock::Clock::now();
                                             if __dw {
                                                 eprintln!(
                                                     "DEEP-WALK level {} body {} item {} span {} edit {}..{}+{} plans_before {}",
@@ -4403,7 +4409,7 @@ impl<'a> IncrementalParser<'a> {
                                                 // Memoized: each miss was a full
                                                 // grammar BFS per spine body per
                                                 // keystroke.
-                                                let __ws = std::time::Instant::now();
+                                                let __ws = crate::portable::clock::Clock::now();
                                                 let Some(steps) = self
                                                     .deep_paths
                                                     .entry((walk_body, *rep_d))
@@ -4440,7 +4446,7 @@ impl<'a> IncrementalParser<'a> {
                                                         }).collect::<Vec<_>>()
                                                     );
                                                 }
-                                                let __wc = std::time::Instant::now();
+                                                let __wc = crate::portable::clock::Clock::now();
                                                 let Some(containers) = walk_containers(
                                                     parser.arena(),
                                                     &walk_item,
@@ -4505,7 +4511,7 @@ impl<'a> IncrementalParser<'a> {
                                                 usize,
                                                 DeepCandidate,
                                             )> = None;
-                                            let __wc2 = std::time::Instant::now();
+                                            let __wc2 = crate::portable::clock::Clock::now();
                                             let mut __skip: Vec<String> = Vec::new();
                                             for LevelPlan {
                                                 body: b,
@@ -4736,7 +4742,7 @@ impl<'a> IncrementalParser<'a> {
                                             deepest = Some((ri, b, cand));
                                             __walk_us += __wl.elapsed().as_micros();
                                         }
-                                        let __cd = std::time::Instant::now();
+                                        let __cd = crate::portable::clock::Clock::now();
                                         if let Some((ri, body_d, cand)) = deepest {
                                             let DeepCandidate {
                                                 item_start: pd,
@@ -4792,7 +4798,8 @@ impl<'a> IncrementalParser<'a> {
                                                             delta,
                                                         },
                                                     ) {
-                                                        let __tt = std::time::Instant::now();
+                                                        let __tt =
+                                                            crate::portable::clock::Clock::now();
                                                         let trivia_cp = parser.trivia_checkpoint();
                                                         let relexed = parser.try_atom_impl(
                                                             tl.atom, tl.offset, false,
@@ -4872,7 +4879,9 @@ impl<'a> IncrementalParser<'a> {
                                                             &site,
                                                             edit,
                                                         ) {
-                                                            let __tt = std::time::Instant::now();
+                                                            let __tt =
+                                                                crate::portable::clock::Clock::now(
+                                                                );
                                                             let new_len = (edit_end_old as i64
                                                                 + delta
                                                                 - edit_start as i64)
@@ -4988,7 +4997,7 @@ impl<'a> IncrementalParser<'a> {
                                             // shift identity guards it like
                                             // the level-0 bridge.
                                             __cand_us += __cd.elapsed().as_micros();
-                                            let __t = std::time::Instant::now();
+                                            let __t = crate::portable::clock::Clock::now();
                                             let __hm0 = parser.cache_hit_miss();
                                             // The probe's own trace
                                             // refreshes the item's leaf run
@@ -5151,7 +5160,7 @@ impl<'a> IncrementalParser<'a> {
                                                 // gives the patched item's
                                                 // new end.
                                                 let new_e0 = ((e0 as i64 + delta).max(0)) as usize;
-                                                let __t = std::time::Instant::now();
+                                                let __t = crate::portable::clock::Clock::now();
                                                 bounds = below.clone();
                                                 bounds.push((p0, new_e0));
                                                 bounds.extend(above.clone());
@@ -5171,7 +5180,7 @@ impl<'a> IncrementalParser<'a> {
                                         // any other outcome means the item's
                                         // shape changed and a shifted-copy
                                         // rebuild would misalign.
-                                        let __t = std::time::Instant::now();
+                                        let __t = crate::portable::clock::Clock::now();
                                         let __bh0 = parser.cache_hit_miss();
                                         let probed = parser.try_atom_impl(body, p0, false);
                                         let __bh1 = parser.cache_hit_miss();
@@ -5195,7 +5204,7 @@ impl<'a> IncrementalParser<'a> {
                                         let expect_end = (e0 as i64 + delta).max(0) as usize;
                                         if let Ok(r) = probed {
                                             if r.end_pos == expect_end {
-                                                let __t = std::time::Instant::now();
+                                                let __t = crate::portable::clock::Clock::now();
                                                 bounds = below.clone();
                                                 bounds.push((p0, r.end_pos));
                                                 bounds.extend(above.clone());
@@ -5209,7 +5218,7 @@ impl<'a> IncrementalParser<'a> {
                                     // trailing tail region — the tails
                                     // parse fresh below, so the bounds
                                     // are the unbroken below-chain.
-                                    let __t = std::time::Instant::now();
+                                    let __t = crate::portable::clock::Clock::now();
                                     bounds = below.clone();
                                     __bounds_us += __t.elapsed().as_micros();
                                 }
@@ -5231,7 +5240,7 @@ impl<'a> IncrementalParser<'a> {
                         // No deep surgery ran and no level-0 bridge
                         // yet (e.g. a no-straddler edit): parse the
                         // item after the cut point as the bridge.
-                        let __t = std::time::Instant::now();
+                        let __t = crate::portable::clock::Clock::now();
                         let bridged = parser.try_atom_impl(body, splice_pos, false);
                         __bridge_us += __t.elapsed().as_micros();
                         if let Ok(r) = bridged {
@@ -5271,7 +5280,7 @@ impl<'a> IncrementalParser<'a> {
                         {
                             let mut vals = Vec::new();
                             for &atom in siblings_after.iter() {
-                                let __t = std::time::Instant::now();
+                                let __t = crate::portable::clock::Clock::now();
                                 let r = parser.try_atom_impl(atom, tail_cursor, false);
                                 __tails_us += __t.elapsed().as_micros();
                                 match r {
@@ -5331,7 +5340,7 @@ impl<'a> IncrementalParser<'a> {
                                 .as_ref()
                                 .map(|(item_idx, _)| (dp.run_idx, *item_idx))
                         });
-                        let __t = std::time::Instant::now();
+                        let __t = crate::portable::clock::Clock::now();
                         edit_recorded_items(
                             &mut self.spine_runs,
                             &mut self.leaf_stash,
@@ -5484,7 +5493,7 @@ impl<'a> IncrementalParser<'a> {
             __probe_us = __p1.elapsed().as_micros();
             let plan = path_plan.as_ref().expect("path data implies a plan");
             let spine = spine_kept.as_ref().expect("path data implies a spine");
-            let phase_t = std::time::Instant::now();
+            let phase_t = crate::portable::clock::Clock::now();
             self.read_marks = parser.read_marks.take();
             self.cache = parser.into_cache();
             self.spliced_parses += 1;
@@ -5496,7 +5505,7 @@ impl<'a> IncrementalParser<'a> {
             let bridge = match deep.as_ref() {
                 Some(dp) => {
                     self.spliced_deep += 1;
-                    let pt0 = std::time::Instant::now();
+                    let pt0 = crate::portable::clock::Clock::now();
                     let (patched, deepest) = self.deep_patch(dp);
                     // The patched member may hang inside a memo-hit
                     // old list (the in-place set_array_slot target):
@@ -5840,7 +5849,7 @@ impl<'a> IncrementalParser<'a> {
             self.body_chain = std::mem::take(&mut self.last_spine_trace);
         }
         let suffix_floor = self.applied_suffix_floor;
-        let __rt = std::time::Instant::now();
+        let __rt = crate::portable::clock::Clock::now();
         let __mid_us = __p1.elapsed().as_micros(); // probe print -> retain start: the patch/assembly/cache slice
                                                    // The one old entry the tail retention cannot skip: the
                                                    // root-at-start tree's match boundary is the old input length,
@@ -5872,7 +5881,7 @@ impl<'a> IncrementalParser<'a> {
         // keystroke's maintenance is O(window), not O(2M slots) — the
         // rs#464 late-band floor, now on the retained tier too.
         __retain_us = __rt.elapsed().as_micros();
-        let __st = std::time::Instant::now();
+        let __st = crate::portable::clock::Clock::now();
         self.cache.shrink_to_entries();
         __shrink_us = __st.elapsed().as_micros();
         self.dirty_tracker.clear();
@@ -5893,7 +5902,7 @@ impl<'a> IncrementalParser<'a> {
             // (compaction remapped the slots, the deep surgery, nothing
             // re-recorded) still takes the whole-tree re-seed.
             if self.token_fastpath {
-                let __rp = std::time::Instant::now();
+                let __rp = crate::portable::clock::Clock::now();
                 let repaired = match splice_repair.as_ref() {
                     Some(r) if table_exact_at_start => self.repair_leaf_table_region(r),
                     _ => false,
