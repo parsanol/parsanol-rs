@@ -7,27 +7,32 @@ corpora, traces, corrupted cases, and dated receipts live in
 current tables.
 
 **The claim, with receipts — every competitor measured on the receipt
-host in one session ([the 2026-12-27 same-host head-to-head](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md)).**
-parsanol's VM parses the JSON corpus **1.49× faster than tree-sitter**
-(0.021 vs 0.032 µs/B, same host), recovers corrupted JSON with **higher
-suffix coverage (97.3% vs 95.6%), higher structure recall (97.5% vs
-97.2%) and 3.6× tighter diagnostics**, edits documents **1.28× below
-tree-sitter on doc0 (10.5 vs 13.5 µs) and 3.27× below on doc3 (30.5 vs
-99.7 µs)**, and loads its artifact in **3.2 ms CPU — 2.44× below
-tree-sitter's verification-free `require` (7.8 ms) while still verifying
-the checksum** — with a typed AST, not a flat CST, in five runtimes. The
-constrained-decoding disclosure, with the same prominence: on the
-official mask cell with the compiled PyO3 binding, the published
-1.8.40.0 wheel now **leads xgrammar on the quiet legs** — **32k 0.83 vs
-1.00 µs min, 0.92 vs 1.08 µs median; 128k 1.12 vs 1.29 µs min, 1.35 vs
-1.42 µs median** (24 legs, shared-host load 33–67; the quietest 8-leg
-block reads 1.27 vs 1.38 µs median) — and is **8.2× faster than
-llguidance at 32k (0.92 vs 7.50 µs median) and ~15× faster at 128k
-(1.35 vs 20.62 µs)**. xgrammar still compiles its matcher faster
-(7.5–14 vs 46–52 ms at 32k) while using more memory (237–274 vs
-46–148 MB), and the 128k median sits at the box edge under shared-host
-load
-([the 2026-12-31 published 1.8.40.0 receipt](https://github.com/parsanol/parsanol-python/blob/main/benchmarks/receipts/2026-12-31-mask-step-1.8.40.md)).
+host in one session ([the 2026-12-31 same-host head-to-head](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md), engine 1.8.41 `f50ecf9`, host load 164–218).**
+parsanol's VM parses the JSON corpus **1.88× faster than tree-sitter**
+(0.017 vs 0.031 µs/B, same host; the interpreter reads 0.016 µs/B,
+1.89×), recovers corrupted JSON with a **numeric lead in suffix
+coverage (97.3% vs 95.6%) and structure recall (97.5% vs 97.2%) — both
+inside the ±10% ratio band, i.e. parity under the verdict rule — and a
+diagnostic-distance win (3.61× tighter than tree-sitter, 1.14× tighter
+than ANTLR)**, edits documents at **7.5 vs tree-sitter 12.9 µs on doc0
+(1.73×) and 12.6 vs 99.6 µs on doc3 (7.90×)** (same host, host load
+165–210; the quiet-window pooled interleaved A/B reads **3.38 µs wall /
+3.0 µs CPU on doc0** and **~12 µs on doc3** — [the 2026-12-30
+receipt](../benchmarks/sota/results/2026-12-30-keystroke-step-scan-buckets.md)),
+and loads its artifact in **7.9 ms packed CPU — 1.44× behind
+tree-sitter's verification-free `require` (5.5 ms) on this loaded host**
+(while still verifying the checksum; the 2026-12-27 session read 3.2 vs
+7.8 ms on the 1.8.26.0 ctypes-binding wheel) — with a typed AST, not a
+flat CST, in five runtimes. The constrained-decoding disclosure, with
+the same prominence: on the same-host table the published 1.8.41.0
+wheel reads **32k 2.00 vs xgrammar 1.12 µs/token (1.78× loss) and 128k
+2.46 vs 2.69 µs/token (parity, inside the ±10% band)** under the loaded
+host, and **3.75× faster than llguidance at 32k (2.00 vs 7.50 µs) and
+8.76× at 128k (2.46 vs 21.54 µs)**; the quiet-leg published 1.8.40.0
+receipt reads 0.92 vs 1.08 µs (32k) and 1.35 vs 1.42 µs (128k), and
+the 1.8.41 engine core is **0.583 / 0.708 µs/token**
+([the 2026-12-31 published 1.8.40.0 receipt](https://github.com/parsanol/parsanol-python/blob/main/benchmarks/receipts/2026-12-31-mask-step-1.8.40.md),
+[the 2026-12-31 engine-core receipt](../benchmarks/sota/results/2026-12-31-mask-engine-core-1.8.41.md)).
 Every competitor row below cites its receipt; the dated history of each
 lane stays in its own receipt.
 
@@ -41,40 +46,44 @@ lane stays in its own receipt.
   complete and error-free before its timing counts.
 - **min-of-N per document** (N=15).
 - **Same-host head-to-head.** The current competitor rows below come from
-  [the 2026-12-27 same-host receipt](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md):
+  [the 2026-12-31 same-host receipt](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md):
   every competitor and both parsanol engines built and measured in one
   session on one host with the legs rotated/alternating, the host state
-  (load average, CPU, OS) and every version recorded in the receipt
-  header, one command (`benchmarks/sota/same_host_headtohead.py`). The
-  dated history of each lane (its original host and session) stays in the
-  earlier receipts linked below.
+  (load average, CPU, OS), the engine commit and every version recorded
+  in the receipt header, one command
+  (`benchmarks/sota/same_host_headtohead.py`). The dated history of each
+  lane (its original host and session) stays in the earlier receipts
+  linked below.
 - **The honesty clause.** Losses publish with the same prominence as
   wins, with the profile of where the bytes go.
 
-## Raw parse throughput — JSON corpus (447,801 B — same-host, 2026-12-27)
+## Raw parse throughput — JSON corpus (447,801 B — same-host, 2026-12-31)
 
 | engine | µs/byte | vs parsanol VM |
 |---|---|---|
-| **parsanol 1.8.26 VM (rust)** | **0.021** | 1.0× |
-| tree-sitter 0.25.10 (rust binding, C automaton) | 0.032 | 1.49× slower |
-| **parsanol 1.8.26 interpreter (rust, compiled front door)** | **0.024** | 1.11× slower |
-| Lark 1.3.1 LALR (python) | 5.575 | 261× slower |
-| ANTLR 4.13.2 (python3 target) | 5.349 | 251× slower |
+| **parsanol 1.8.41 VM (rust)** | **0.017** | 1.0× |
+| tree-sitter 0.25.10 (rust binding, C automaton) | 0.031 | 1.88× slower |
+| **parsanol 1.8.41 interpreter (rust, compiled front door)** | **0.016** | 1.00× the VM's µs/B |
+| Lark 1.3.1 LALR (python) | 1.794 | 109× slower |
+| ANTLR 4.13.2 (python3 target) | 10.249 | 620× slower |
 
-Every row is from the 2026-12-27 same-host head-to-head: all five
+Every row is from the 2026-12-31 same-host head-to-head: all five
 engines in one session on one host (2 `bench.py` passes, min-of-15 per
-document per pass; host load 126–206, recorded in the receipt header).
-On this loaded host the python engines read higher absolutes than on
-their own quiet hosts (Lark 5.58 vs 3.528, ANTLR 5.35 vs 1.860 from
-the 2026-12-14 receipt); the parsanol/tree-sitter gap held — 1.49×
-faster VM (0.0213 vs 0.0318) and 1.34× faster interpreter (0.0237 vs
-0.0318), same run.
+document per pass; host load 164–184, recorded in the receipt header).
+On this loaded host the python engines read noisy absolutes (Lark legs
+4.530 / 1.794, ANTLR legs 22.355 / 10.249 — the row is the leg
+minimum); the parsanol/tree-sitter gap held — 1.88× faster VM (0.0165
+vs 0.0311) and 1.89× faster interpreter (0.0165 vs 0.0311), same run.
+The 2026-12-27 session at engine 1.8.26 read VM 0.021, interpreter
+0.024, tree-sitter 0.032, Lark 5.575, ANTLR 5.349
+([the 2026-12-27 receipt](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md)).
 
 Since rs#1100 (the warm front door and the per-parse diet) the
 interpreter lane reads **0.0229 µs/B** — at the VM's number — in the
 3-run interleaved A/B (base 1.8.26: VM 0.0233, interpreter 0.0246;
 candidate: VM 0.0241, interpreter 0.0229; shared host, load 270–350,
 recorded in [the walker-lanes receipt](../benchmarks/sota/results/2026-12-27-walker-lanes.md)).
+The 2026-12-31 same-host receipt reads both at **0.0165 µs/B** (1.8.41).
 
 The reversal. The first receipt of this corpus (2026-11-15, parsanol
 1.5.1) read the VM at 1.073 µs/B — **37× behind** tree-sitter's 0.029.
@@ -88,11 +97,13 @@ itself measured 0.029 → 0.032 across the same period — within its own
 noise; the reversal is parsanol's engine work, not the competitor's
 regression.
 
-The interpreter row (the tree-walker tier) is **0.023 µs/B** since
+The interpreter row (the tree-walker tier) is at the VM's number since
 1.8.24's compiled front door ([the front-door
 receipt](../benchmarks/sota/results/2026-12-26-interpreter-front-door.md))
 and rs#1100's warm-up front door ([the walker-lanes
-receipt](../benchmarks/sota/results/2026-12-27-walker-lanes.md)): a
+receipt](../benchmarks/sota/results/2026-12-27-walker-lanes.md)) — 0.023
+µs/B at the 2026-12-27 receipt, **0.0165 µs/B** in the 2026-12-31
+same-host run (1.8.41): a
 static grammar's first large parse compiles the same bytecode program
 the VM runs and memoizes it by grammar content, and a cached program
 now serves every input size (the 8 KiB threshold gates only the first
@@ -113,19 +124,21 @@ Caveats (carried from the first receipt): tree-sitter parses a
 CONCRETE syntax tree (every token a node) while parsanol produces a
 typed AST from the grammar's rule structure — the comparison
 understates parsanol's per-node work. All five rows are this session's:
-the 2026-12-27 same-host receipt's `bench.py` passes at engine 1.8.26
+the 2026-12-31 same-host receipt's `bench.py` passes at engine 1.8.41
 (the interpreter row is the compiled front door; the walker alone
-measured 0.0910 µs/B and the front door 0.0229 in [the front-door
-receipt](../benchmarks/sota/results/2026-12-26-interpreter-front-door.md)).
-The earlier hosts' numbers (2026-12-14: tree-sitter 0.032, Lark 3.528,
-ANTLR 1.860; 2026-12-26: parsanol 0.020 / 0.023) stay in those dated
+measured 0.0910 µs/B in the 2026-12-26 receipt). The earlier same-host
+session's numbers (2026-12-27: parsanol VM 0.021, interpreter 0.024,
+tree-sitter 0.032, Lark 5.575, ANTLR 5.349 at engine 1.8.26) and the
+earlier hosts' (2026-12-14: tree-sitter 0.032, Lark 3.528, ANTLR
+1.860; 2026-12-26: parsanol 0.020 / 0.023) stay in those dated
 receipts. The post-rs#1100 interpreter number above is the 2026-12-27
 interleaved `run_parsanol` A/B (3 runs per arm, min-of-15 per
 document, shared host — load average 270–350; base = 1.8.26 `e1d4943`:
 VM 0.0233 median, interpreter 0.0246; candidate: VM 0.0241,
 interpreter 0.0229, process CPU 0.0229).
 
-Receipts: [the same-host head-to-head (2026-12-27)](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md);
+Receipts: [the same-host head-to-head (2026-12-31)](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md);
+[the same-host head-to-head (2026-12-27)](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md);
 [the walker-lanes receipt](../benchmarks/sota/results/2026-12-27-walker-lanes.md);
 [the front-door receipt](../benchmarks/sota/results/2026-12-26-interpreter-front-door.md);
 [the 1.8.6 head-to-head](../benchmarks/sota/results/2026-12-14-json-186.md);
@@ -202,11 +215,14 @@ receipt, [benchmarks/2026-12-31-wasm-shape-binary-1-8-40.md](https://github.com/
 | diagnostic vs ANTLR (42 paired cases) | **±13,608 B** | ±16,231 B (ANTLR) |
 | diagnostic on truncation | **±1 byte** | root-ERROR at 0 |
 
-parsanol leads suffix recovery, diagnostic precision and structure
-recall on the honest 2026-11-30 protocol (clean parses score `—`, not
-`|0 − site|`): its deepest-failure position tracks the corruption
-cause; ts's ERROR regions start far from it, and parsanol's first
-error sits at or inside ANTLR's distance on every paired case. The
+parsanol recovers corrupted JSON with a numeric lead in suffix coverage
+(97.3% vs 95.6%) and structure recall (97.5% vs 97.2%) — both inside
+the ±10% ratio band, i.e. parity under the verdict rule — and a
+diagnostic-distance win of 3.61× vs tree-sitter and 1.14× vs ANTLR on
+the honest 2026-11-30 protocol (clean parses score `—`, not `|0 −
+site|`): its deepest-failure position tracks the corruption cause; ts's
+ERROR regions start far from it, and parsanol's first error sits at or
+inside ANTLR's distance on every paired case. The
 shape-wire contract (member-level spans) closed the 2026-11-30 gap at
 the 2026-12-15 re-score: the additive opt-in `shape_spans` side table
 carries the raw-derivation extents (container delimiters, member/key/
@@ -216,14 +232,15 @@ side table alone 96.9%). The windowed-TED edge parsanol held at the
 2026-11-18 protocol was the scorer artifact named above; the
 recall/quality columns here supersede it.
 
-Re-measured in the 2026-12-27 same-host session (same 61-row corpus,
-same scorer — a deterministic quality axis, so the numbers are
-identical): parsanol 97.3% / 97.5% / ±14,202 B, tree-sitter 95.6% /
-97.2% / ±51,208 B, ANTLR ±16,231 B over 42 reported-error cases (paired
-parsanol ±13,608 B), ANTLR's ErrorNode-accounted suffix coverage 54.2%.
-Verdicts: suffix recovery parity (1.02×, inside the ±10% band),
-structure recall parity (1.00×), diagnostic distance **win** vs
-tree-sitter (3.61×) and vs ANTLR (1.14×).
+Re-measured in the 2026-12-31 same-host session (engine 1.8.41; same
+61-row corpus, same scorer — a deterministic quality axis, so the
+numbers are identical to the 2026-12-27 session's): parsanol 97.3% /
+97.5% / ±14,202 B, tree-sitter 95.6% / 97.2% / ±51,208 B, ANTLR
+±16,231 B over 42 reported-error cases (paired parsanol ±13,608 B),
+ANTLR's ErrorNode-accounted suffix coverage 54.2%. Verdicts: suffix
+recovery parity (1.02×, inside the ±10% band), structure recall parity
+(1.00×), diagnostic distance **win** vs tree-sitter (3.61×) and vs
+ANTLR (1.14×).
 
 Peak RSS on the load leg (CPython 3.10.5, the published wheel):
 **parsanol 15.3–15.5 MB** vs ANTLR 4.13.2's 15.8–16.0 MB — at parity,
@@ -234,7 +251,8 @@ The structure-recall row is the 1.8.9 (2026-12-15) span re-score; the
 other cells are the 1.5.39 / 2026-12-03 measurements (suffix and
 diagnostics unchanged across the span work).
 
-Receipts: [the same-host head-to-head (2026-12-27)](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md),
+Receipts: [the same-host head-to-head (2026-12-31)](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md),
+[the same-host head-to-head (2026-12-27)](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md),
 [recall spans (2026-12-15)](../benchmarks/sota/results/2026-12-15-recall-spans.md),
 [recovery and edges at the frame build](../benchmarks/sota/results/2026-12-03-recovery-and-edges.md)
 (supersedes [the recovery-shape receipt](../benchmarks/sota/results/2026-11-18-recovery-ted-shape.md)).
@@ -244,13 +262,15 @@ Receipts: [the same-host head-to-head (2026-12-27)](../benchmarks/sota/results/2
 The token-width fast path (an edit strictly inside one certified leaf
 is one pool write) is the **default** since 1.7.3; the incumbent deep
 steps repair the leaf table item-scoped, and the table shifts by
-binary search. The top two rows are the 2026-12-27 same-host
-head-to-head (both columns from that session, 2 alternating legs, wall
-p50 per step, identity 0 on all 400 steps per document); the rows
-below are the dated history.
+binary search. The top two rows are the 2026-12-31 same-host
+head-to-head (engine 1.8.41; both columns from that session, 2
+alternating legs, wall p50 per step, identity 0 on all 400 steps per
+document; host load 165–210); the rows below are the dated history.
 
 | lane | parsanol p50 | tree-sitter p50 | identity |
 |---|---|---|---|
+| doc0 (13 KB) step — same-host 2026-12-31 | **7.5 µs** (cpu 7.5) | 12.9 µs | 0 |
+| doc3 (152 KB) step — same-host 2026-12-31 | **12.6 µs** (cpu 12.5) | 99.6 µs | 0 |
 | doc0 (13 KB) step — same-host 2026-12-27 | **10.5 µs** (cpu 10.5) | 13.5 µs | 0 |
 | doc3 (152 KB) step — same-host 2026-12-27 | **30.5 µs** (cpu 29.5) | 99.7 µs | 0 |
 | doc0 (13 KB) fast-path step (200/200 edits) | **9.0–13.0 µs** (cpu; 9.0 on the CI receipts runner, 13.0 on the loaded rs#1099 A/B host where the base read 13.0) | ~12 µs | 0 |
@@ -261,9 +281,16 @@ below are the dated history.
 | doc3 default step, lazy frame | 160–186 µs | 78.6–87 µs | 0 |
 | doc3 incumbent steps after the binary-search table (1.8.6) | repair walks 29–34 µs (was 735–935) | — | 0 |
 
-Same-host verdicts (2026-12-27): doc0 **win**, 1.28× faster than
-tree-sitter (10.5 vs 13.5 µs); doc3 **win**, 3.27× faster (30.5 vs
-99.7 µs); identity 0 on both sides. In the quiet-band history, the
+Same-host verdicts (2026-12-31): doc0 **win**, 1.73× faster than
+tree-sitter (7.5 vs 12.9 µs); doc3 **win**, 7.90× faster (12.6 vs
+99.6 µs); identity 0 on both sides. Same-host verdicts (2026-12-27,
+engine 1.8.26): doc0 **win**, 1.28× faster than tree-sitter (10.5 vs
+13.5 µs); doc3 **win**, 3.27× faster (30.5 vs 99.7 µs); identity 0 on
+both sides. The quiet-window pooled interleaved A/B on the 1.8.34 line
+reads doc0 **3.38 µs wall / 3.0 µs CPU** (base 4.25 / 4.0) and doc3
+**~12 µs** ([the 2026-12-30
+receipt](../benchmarks/sota/results/2026-12-30-keystroke-step-scan-buckets.md)).
+In the quiet-band history, the
 dominant step on both traces is at tree-sitter's band: doc0
 inside/below the ~12 µs criterion, doc3 at parity. The 1.8.7 fast-path
 band (deferred frame edits, frame scratch reuse, single-pass monotone
@@ -480,7 +507,8 @@ which is quadratic under 1.8.35+ packed pool slots (`ParsedTree::parse`
 pins 1.8.34). Receipt:
 [the incremental normalize](../benchmarks/sota/results/2026-12-30-incremental-normalize.md).
 
-Receipts: [the incremental normalize (2026-12-30)](../benchmarks/sota/results/2026-12-30-incremental-normalize.md),
+Receipts: [the same-host head-to-head (2026-12-31)](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md),
+[the incremental normalize (2026-12-30)](../benchmarks/sota/results/2026-12-30-incremental-normalize.md),
 [the edit-aware VM session (2026-12-30)](../benchmarks/sota/results/2026-12-30-incremental-vm-reuse.md),
 [the keystroke-step scan and buckets (2026-12-30)](../benchmarks/sota/results/2026-12-30-keystroke-step-scan-buckets.md),
 [the keystroke-step frame diet (2026-12-29)](../benchmarks/sota/results/2026-12-29-keystroke-step-frame-lazy.md),
@@ -640,6 +668,8 @@ clean-host ~10.0 µs) while llguidance reads 31.88 µs (its clean-host
 xgrammar 0.46 / 0.83 s, llguidance 1.01 / 5.61 s; peak RSS: parsanol
 51 / 141 MB, xgrammar 295 / 309 MB, llguidance 44 / 97 MB. Receipt:
 [the same-host head-to-head](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md).
+The current engine's same-host table (1.8.41) is under the 1.8.41
+engine-core section below.
 The 2026-12-27 residual-diet round (rs#1079, after the frontier resume)
 bounds the step's remaining ~29 dispatches and ~290 ns of per-step parser
 lifecycle before building: the verified-definitive **alternative-tail
@@ -707,7 +737,9 @@ published wheel (5 legs per vocab, median of 28 steps per leg):
 | 128k | **2.04 / 2.08 µs** | 1.29 / 1.33 | 20.46 / 20.67 |
 
 32k **≤ 2 µs/token met**, 128k **≤ 3 µs/token met** (engine core
-0.83 / 1.02 µs/token). parsanol is 4.6× faster than llguidance at 32k
+0.83 / 1.02 µs/token; the 1.8.41 engine core is 0.583 / 0.708 µs/token
+— see [the engine-core section](#the-mask-engine-core-on-1841-2026-1231)).
+parsanol is 4.6× faster than llguidance at 32k
 and 9.9× at 128k; xgrammar stays ~1.5× ahead on the quiet legs — the
 remaining ~0.75 µs is binding/wire overhead plus the core floor,
 tracked in rs#1168. Receipt:
@@ -781,6 +813,45 @@ xgrammar compiles faster (7.5–14 ms at 32k, 28–215 ms at 128k) and uses
 more memory (237–274 MB); llguidance is 8.2× behind at 32k and ~15× at
 128k. Receipt:
 [the published 1.8.40.0 receipt](https://github.com/parsanol/parsanol-python/blob/main/benchmarks/receipts/2026-12-31-mask-step-1.8.40.md).
+
+### The mask engine core on 1.8.41 (2026-12-31)
+
+The 0.83 / 1.02 µs/token engine-core figure in the 2026-12-29 class-leaf
+receipt was measured on the 1.8.32 line, before the rs#1190/rs#1195
+mask rounds. Re-measured in-crate on the 1.8.41 engine (`f50ecf9`) with
+the same `perf_mask_step_medians` probe (the #1091 profile, 7 invocations
+at 32k / 10 at 128k): **32k 0.583 µs/token** (583 ns median; runs
+583–708) and **128k 0.708 µs/token** (708 ns median; runs 708–750) —
+1.43× / 1.44× below the 1.8.32-line 0.83 / 1.02 figure. Receipt:
+[the engine-core receipt](../benchmarks/sota/results/2026-12-31-mask-engine-core-1.8.41.md).
+
+### The same-host constrained table (2026-12-31, both sides)
+
+All three mask engines in one session on the receipt host
+(`constrained_decode_bench.py`, 28-step json trajectory, 2 legs per
+vocab, median µs/token; host load 183–218, recorded in the receipt):
+
+| vocab | parsanol 1.8.41.0 (published py binding) | xgrammar 0.2.9 | llguidance 1.9.1 | verdict |
+|---|---|---|---|---|
+| 32k | 2.00 µs | **1.12 µs** | 7.50 µs | **loss** vs xgrammar (1.78×); **win** vs llguidance (3.75×) |
+| 128k | 2.46 µs | 2.69 µs | 21.54 µs | **parity** vs xgrammar (0.91×, inside the ±10% band); **win** vs llguidance (8.76×) |
+
+On this heavily loaded host (load 183–218) the per-step wall times
+inflate: the 2026-12-31 published 1.8.40.0 receipt on a quieter host
+(load 33–67) reads 0.92 / 1.35 µs/token median for the same engine
+generation. The 128k xgrammar legs read 3.92 / 1.46 µs (median 2.69)
+and the parsanol legs 1.79 / 3.12 µs (median 2.46); the 32k legs read
+parsanol 2.17 / 1.83, xgrammar 1.12 / 1.12, llguidance 7.46 / 7.54.
+Compile (median over legs, wall under the loaded host): parsanol
+1.42 s (32k) / 4.82 s (128k) `mask_open` (the 1.8.40.0 quiet-host
+receipt reads 46–52 ms at 32k), xgrammar 0.39 / 0.07 s, llguidance
+1.06 / 2.56 s; peak RSS: parsanol 54 / 145 MB, xgrammar 232 / 260 MB,
+llguidance 42 / 95 MB. Receipt:
+[the same-host head-to-head](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md).
+
+The 2026-12-27 same-host session at engine 1.8.26.0 (the ctypes-binding
+wheel, before PyO3) read parsanol 6.83 / 18.46 µs/token on the same
+comparator pair.
 
 ## Shaped-tree wire — the binary wire (rs#1172, 2026-12-30)
 
@@ -876,6 +947,29 @@ Verdicts (both sides, this run): parsanol packed **win** vs tree-sitter
 CPU while still verifying the artifact checksum. Receipt:
 [the same-host head-to-head](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md).
 
+### The same-host load table (2026-12-31, both sides)
+
+`competitor_matrix.py load-packed 2` (2 rotated legs inside each of 2
+invocations, a fresh process per engine per leg; process CPU the
+comparator, peak RSS `ru_maxrss`; host load 180–183).
+
+| engine (on the 9 KB SOTA json artifact) | load CPU (min over legs) | peak RSS |
+|---|---:|---:|
+| tree-sitter 0.21.1 (npm `require`, no artifact, no checksum) | **5.5 ms** | 45.7 MB |
+| **parsanol 1.8.41.0 packed (`.pargc`)** | **7.9 ms** | 17.2 MB |
+| parsanol 1.8.41.0 JSON | 8.2 ms | 17.3 MB |
+| ANTLR 4.13.2 (runtime + lexer + parser) | 15.3 ms | 16.0 MB |
+| Lark 1.3.1 (grammar build) | 45.9 ms | 26.0 MB |
+
+Verdicts (both sides, this run): parsanol packed **win** vs ANTLR
+(1.94×) and vs Lark (5.81×), **loss** vs tree-sitter's verification-free
+`require` (1.44× slower, 7.9 vs 5.5 ms) — the 2026-12-27 session read
+3.2 vs 7.8 ms on the 1.8.26.0 ctypes-binding wheel; the 1.8.41.0
+wheel's `import parsanol` loads the compiled PyO3 `_native` extension
+and is heavier (inside the lane's timed region: import + load +
+`entry_names`). Receipt:
+[the same-host head-to-head](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md).
+
 ## Operational receipts and linearity budgets (rs#1011)
 
 `benchmarks/receipts/run.py` is the one-command harness for operational
@@ -931,6 +1025,8 @@ These rounds landed on the 1.8.19/1.8.20 line without a section above; the files
 - [2026-12-30-mask-advance-contract.md](../benchmarks/sota/results/2026-12-30-mask-advance-contract.md) — the incremental mask step (token delta, flat advance) and the PyO3 cell diet (rs#1168).
 - [2026-12-31-mask-step-floor.md](../benchmarks/sota/results/2026-12-31-mask-step-floor.md) — the constrained-decoding mask-step floor: the shared wire-open path, the precomputed string-shape / Re-class tables, the boxed cache edit frame and the inlined frontier machine (rs#1168, engine rs#1190).
 - [2026-12-31-mask-step-persistent-parser.md](../benchmarks/sota/results/2026-12-31-mask-step-persistent-parser.md) — the persistent session-owned `PortableParser`, the cheap machine-path step reset and the precomputed Re-class ASCII bitmap (rs#1168, engine rs#1195).
+- [2026-12-31-mask-engine-core-1.8.41.md](../benchmarks/sota/results/2026-12-31-mask-engine-core-1.8.41.md) — the constrained-decoding mask engine core on the 1.8.41 engine: 0.583 / 0.708 µs/token in-crate (rs#1213).
+- [2026-12-31-same-host-headtohead-1.8.41.md](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md) — the same-host head-to-head refreshed on engine 1.8.41: every competitor and both parsanol engines in one session on one host, with explicit per-axis verdicts (rs#1213).
 
 ## Arena memory — the EXPRESS schema and the SRL corpus (2026-12-30)
 
@@ -1003,4 +1099,5 @@ command per suite, every runner asserts full consumption before timing.
 The complete matrix (every competitor, one session, one host) is one
 command: `python3 benchmarks/sota/same_host_headtohead.py` — the
 `workflow_dispatch` recipe and the exact runner invocations live in the
-[2026-12-27 same-host receipt](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md).
+[2026-12-31 same-host receipt](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md)
+(the 2026-12-27 session's is [here](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md)).

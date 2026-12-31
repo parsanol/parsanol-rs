@@ -11,7 +11,7 @@
 # (the resolved versions live in that runner's Cargo.lock and in the receipt
 # header); its node binding — used only by the load lane's `require` row — by
 # the receipt's reproduce section (tree-sitter 0.21.1, tree-sitter-json 0.24.8).
-parsanol==1.8.26.0
+parsanol==1.8.41.0
 xgrammar==0.2.9
 llguidance==1.9.1
 lark==1.3.1

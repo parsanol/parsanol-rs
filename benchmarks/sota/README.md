@@ -45,8 +45,9 @@ victories is marketing, not measurement.
   decoding, artifact load, recovery quality) with every competitor and
   both parsanol engines in one session on one host — the engines' legs
   rotated/alternating — and writes the dated receipt: the host header
-  (load average, CPU/OS, every version, input hashes), one table per
-  axis with both sides from that run, and an explicit verdict.
+  (load average, CPU/OS, the engine commit and every version, input
+  hashes), one table per axis with both sides from that run, and an
+  explicit verdict.
   `requirements-headtohead.txt` pins the python competitors; the
   `workflow_dispatch` recipe is `.github/workflows/same-host-headtohead.yml`
   (never scheduled — a quiet host is part of the method).
