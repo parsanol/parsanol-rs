@@ -3194,8 +3194,7 @@ mod tests {
                                 rewinds += 1;
                                 for token in tokens {
                                     let t0 = Instant::now();
-                                    let n =
-                                        session.mask_advance_into(token.as_str(), &mut out);
+                                    let n = session.mask_advance_into(token.as_str(), &mut out);
                                     let elapsed = t0.elapsed().as_nanos() as u64;
                                     assert_eq!(n, wire_len);
                                     assert!(
@@ -3236,7 +3235,10 @@ mod tests {
                 .map(|result| result.1)
                 .max()
                 .expect("at least one worker");
-            (end.saturating_duration_since(start).as_nanos() as u64, results)
+            (
+                end.saturating_duration_since(start).as_nanos() as u64,
+                results,
+            )
         });
 
         let mut advance: Vec<u64> = Vec::new();
