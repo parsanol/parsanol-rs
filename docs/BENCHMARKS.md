@@ -16,14 +16,18 @@ tree-sitter on doc0 (10.5 vs 13.5 µs) and 3.27× below on doc3 (30.5 vs
 99.7 µs)**, and loads its artifact in **3.2 ms CPU — 2.44× below
 tree-sitter's verification-free `require` (7.8 ms) while still verifying
 the checksum** — with a typed AST, not a flat CST, in five runtimes. The
-disclosed loss, with the same prominence: with the compiled PyO3 binding
-(the published 1.8.36.0 wheel), xgrammar's constrained-decoding mask
-still edges parsanol's official cell on quiet legs — **32k 1.04 vs
-1.58 µs, 128k 1.29 vs 2.04 µs** (min of 5 legs; parsanol's engine core
-leads at 0.83/1.02 µs/token) — while against llguidance parsanol is
-**4.6× faster at 32k (1.62 vs 7.50 µs median) and 9.9× faster at 128k
-(2.08 vs 20.67 µs)**
-([the 2026-12-30 official-cell receipt](../benchmarks/sota/results/2026-12-30-mask-pyo3-official-cell.md)).
+constrained-decoding disclosure, with the same prominence: on the
+official mask cell with the compiled PyO3 binding, the published
+1.8.40.0 wheel now **leads xgrammar on the quiet legs** — **32k 0.83 vs
+1.00 µs min, 0.92 vs 1.08 µs median; 128k 1.12 vs 1.29 µs min, 1.35 vs
+1.42 µs median** (24 legs, shared-host load 33–67; the quietest 8-leg
+block reads 1.27 vs 1.38 µs median) — and is **8.2× faster than
+llguidance at 32k (0.92 vs 7.50 µs median) and ~15× faster at 128k
+(1.35 vs 20.62 µs)**. xgrammar still compiles its matcher faster
+(7.5–14 vs 46–52 ms at 32k) while using more memory (237–274 vs
+46–148 MB), and the 128k median sits at the box edge under shared-host
+load
+([the 2026-12-31 published 1.8.40.0 receipt](https://github.com/parsanol/parsanol-python/blob/main/benchmarks/receipts/2026-12-31-mask-step-1.8.40.md)).
 Every competitor row below cites its receipt; the dated history of each
 lane stays in its own receipt.
 
@@ -175,9 +179,16 @@ corpus gate green). Native direct shape render: 0.030 (JSON) / 0.029
 (binary) µs/B vs 0.070 baseline. The engine-only wasm binding is now
 ~0.047–0.048 µs/B CPU min; JS `JSON.parse` (0.0135 µs/B) is halved by
 the PSW1 decoder (0.0068 µs/B), which is the binary-wired lane's ~12%
-win. Wiring `PargRuntime.parseShape` to `parseShapeBinary` is the
-parsanol-ts ride; the remaining size-class gap is the 1.5 KB doc2
-fixed overhead. Receipt: [the shape-materialization receipt](../benchmarks/sota/results/2026-12-31-wasm-shape-materialization.md).
+win. The ride landed: `PargRuntime.parseShape` takes the PSW1 binary
+lane on the released npm **parsanol 1.8.400** (parsanol-ts#192, both
+wasm tiers built from the 1.8.40 release commit). The released 1.8.400
+vendor through the same runner (host load 18.9–21.0) reads **wall p50
+0.052 µs/B vs web-tree-sitter wasm 0.061 (CPU 0.056 vs 0.061)** — a
+~15% wall lead (1.17×; 1.09× CPU) on the full 447,801 B corpus (wall
+min 0.050 vs 0.060). The 1.5 KB doc2's fixed overhead remains behind
+(0.086 vs 0.071 µs/B wall p50). Receipt: [the shape-materialization
+receipt](../benchmarks/sota/results/2026-12-31-wasm-shape-materialization.md)
+and the parsanol-ts#192 1.8.400 ride.
 
 ## Error recovery — corrupted JSON (61 rows, 2026-12-03 protocol)
 
@@ -727,6 +738,48 @@ binding):
   the Python call frame. Receipt:
   [the incremental-mask-step receipt](../benchmarks/sota/results/2026-12-30-mask-advance-contract.md).
 
+## Constrained decoding — the persistent session parser and the published 1.8.40.0 cell (2026-12-31)
+
+Two engine rounds closed the rs#1168 official cell:
+
+- **rs#1190 (1.8.39)** — the shared `SessionOracle::open_wire` /
+  `parse_token_wire` open path and `pub mask_for_wire_into` /
+  `mask_advance_into` for in-process bindings; the precomputed
+  `string_span_table` and `re_class` session tables; the boxed
+  `DenseCache` edit frame; `#[inline]` on the frontier machine and its
+  hot helpers. Receipt:
+  [the mask-step floor receipt](../benchmarks/sota/results/2026-12-31-mask-step-floor.md).
+- **rs#1195 (1.8.40)** — one session-owned persistent `PortableParser`
+  living for the session's lifetime (memo cache, arena borrow, tables
+  and probe box kept in place; the per-step construct/teardown removed);
+  a cheap machine-path step reset for the certified combinator class;
+  and the `Re`-class ASCII bitmap precomputed in the session table for
+  the probe's EOF mark (replacing the per-evaluation 128-byte class
+  scans). Receipt:
+  [the persistent-parser receipt](../benchmarks/sota/results/2026-12-31-mask-step-persistent-parser.md).
+
+Candidate build against the 1.8.40 engine (shared host, load 13–26;
+official `constrained_decode_bench.py`, interleaved A/B against the
+published 1.8.39.0 wheel, µs/token): 32k 0.92 vs 1.08 median; 128k 1.19
+vs 1.48 median.
+
+**Published 1.8.40.0 wheel** (PyPI cp39-abi3; fresh venv; official
+bench, one subprocess per engine, median of 28 steps; shared host load
+36–38 at 32k and 33–67 at 128k):
+
+| vocab | parsanol 1.8.40.0 min / median | xgrammar 0.2.9 min / median | llguidance 1.9.1 min / median | compile (parsanol) | peak RSS (parsanol) |
+|---|---:|---:|---:|---:|---:|
+| 32k (8 legs) | **0.83 / 0.92 µs** | 1.00 / 1.08 | 7.38 / 7.50 | 46–52 ms | 46–49 MB |
+| 128k (24 legs) | **1.12 / 1.35 µs** | 1.29 / 1.42 | 20.46 / 20.62 | 183–626 ms | 131–148 MB |
+
+At 128k the 24 legs ran in three 8-leg blocks as the host load climbed
+(33–50, 41–48, 59–67): parsanol block medians 1.375, 1.27, 1.38 µs
+(xgrammar 1.42, 1.38, 1.44); 10 of the 24 legs read 1.12–1.29 µs.
+xgrammar compiles faster (7.5–14 ms at 32k, 28–215 ms at 128k) and uses
+more memory (237–274 MB); llguidance is 8.2× behind at 32k and ~15× at
+128k. Receipt:
+[the published 1.8.40.0 receipt](https://github.com/parsanol/parsanol-python/blob/main/benchmarks/receipts/2026-12-31-mask-step-1.8.40.md).
+
 ## Shaped-tree wire — the binary wire (rs#1172, 2026-12-30)
 
 The shaped-tree parse door now also returns a binary `PSW1` wire
@@ -874,6 +927,8 @@ These rounds landed on the 1.8.19/1.8.20 line without a section above; the files
 - [2026-12-27-mask-residual-diet.md](../benchmarks/sota/results/2026-12-27-mask-residual-diet.md) — the constrained-decoding mask residual diet: the verified-definitive alternative-tail skip, the wire filled in place, the session tables moved (rs#1079).
 - [2026-12-29-mask-class-leaf.md](../benchmarks/sota/results/2026-12-29-mask-class-leaf.md) — the constrained-decoding mask step's merged class-leaf Alternative and class-leaf repetition bulk scan (rs#1079).
 - [2026-12-30-mask-advance-contract.md](../benchmarks/sota/results/2026-12-30-mask-advance-contract.md) — the incremental mask step (token delta, flat advance) and the PyO3 cell diet (rs#1168).
+- [2026-12-31-mask-step-floor.md](../benchmarks/sota/results/2026-12-31-mask-step-floor.md) — the constrained-decoding mask-step floor: the shared wire-open path, the precomputed string-shape / Re-class tables, the boxed cache edit frame and the inlined frontier machine (rs#1168, engine rs#1190).
+- [2026-12-31-mask-step-persistent-parser.md](../benchmarks/sota/results/2026-12-31-mask-step-persistent-parser.md) — the persistent session-owned `PortableParser`, the cheap machine-path step reset and the precomputed Re-class ASCII bitmap (rs#1168, engine rs#1195).
 
 ## Arena memory — the EXPRESS schema and the SRL corpus (2026-12-30)
 
