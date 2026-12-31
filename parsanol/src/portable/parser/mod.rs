@@ -246,8 +246,6 @@ pub(crate) struct ProbeState {
     pub boundary: usize,
     pub touched_eof: bool,
     pub early_live: bool,
-    pub string_eof_quote: Option<u32>,
-    pub non_string_eof: bool,
     pub collect_frontier: bool,
     pub frontier_ascii: [u64; 2],
     pub frontier_all: bool,
@@ -266,14 +264,23 @@ pub(crate) struct ProbeState {
     /// by the bytes before the end stays a failure on any extension.
     pub retain_definitive_failures: bool,
     /// Completion certificate (rs#982): the ASCII bytes whose single-byte
-    /// append at the input end makes some terminal succeed past the
-    /// boundary (end > boundary), so the probe outcome for that byte has
-    /// exact_live. Populated only by the prefix parse (`collect_frontier`).
+    /// append at the input end advances the parse past the boundary — a
+    /// terminal succeeds (end > boundary), or the string-scan kernel
+    /// consumes the byte (rs#1241) — so the probe outcome for that byte
+    /// has exact_live. Populated only by the prefix parse
+    /// (`collect_frontier`).
     pub complete_ascii: [u64; 2],
+    /// The non-ASCII half of the completion certificate: every
+    /// non-ASCII codepoint advances the parse past the boundary
+    /// (rs#1241; the clean string-interior state whose interior covers
+    /// `0x80..=0x10FFFF`). Sound one way only: when false a non-ASCII
+    /// probe is not certified and runs.
+    pub complete_non_ascii_all: bool,
     /// Some EOF-terminating observation is not captured by
-    /// `complete_ascii` (general regex, unclosed string interior, a
-    /// consume-all success, a state/custom/dynamic atom): no probe may be
-    /// certified from this parse's observations.
+    /// `complete_ascii` (general regex, a string scan broken inside an
+    /// escape form at the input end, a consume-all success, a
+    /// state/custom/dynamic atom): no probe may be certified from this
+    /// parse's observations.
     pub complete_unknown: bool,
 }
 
@@ -290,7 +297,6 @@ impl ProbeState {
     pub(crate) fn mark_eof_all(&mut self) {
         self.eof_events = self.eof_events.wrapping_add(1);
         self.touched_eof = true;
-        self.non_string_eof = true;
         self.frontier_all = true;
         self.complete_unknown = true;
     }
@@ -299,7 +305,6 @@ impl ProbeState {
     pub(crate) fn mark_eof_byte(&mut self, b: u8) {
         self.eof_events = self.eof_events.wrapping_add(1);
         self.touched_eof = true;
-        self.non_string_eof = true;
         if self.collect_frontier {
             if b < 128 {
                 self.frontier_ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
@@ -309,16 +314,16 @@ impl ProbeState {
         }
     }
 
+    /// Record an EOF observation inside a whole-string span (the
+    /// string-scan kernel). The frontier stays conservative: an open
+    /// string admits interior characters, the closing quote and the
+    /// escape byte, and the kernel's `early_live` (rs#1241) carries
+    /// the candidates the scan itself certified.
     #[inline]
-    pub(crate) fn mark_eof_string_interior(&mut self, quote: u32) {
+    pub(crate) fn mark_eof_string_interior(&mut self) {
         self.eof_events = self.eof_events.wrapping_add(1);
         self.touched_eof = true;
         self.frontier_all = true;
-        match self.string_eof_quote {
-            None => self.string_eof_quote = Some(quote),
-            Some(q) if q == quote => {}
-            Some(_) => self.non_string_eof = true,
-        }
     }
 
     /// Record an ASCII byte set whose append at the input end makes some
@@ -343,6 +348,15 @@ impl ProbeState {
         }
     }
 
+    /// Record that a single appended non-ASCII codepoint advances the
+    /// parse past the boundary (rs#1241).
+    #[inline]
+    pub(crate) fn mark_complete_non_ascii_all(&mut self) {
+        if self.collect_frontier {
+            self.complete_non_ascii_all = true;
+        }
+    }
+
     /// Record an exact EOF byte-set observation (rs#955): the ASCII bytes
     /// that could continue a partially matched fixed-shape regex. When the
     /// next position also admits non-ASCII characters (a case-folded class)
@@ -352,22 +366,12 @@ impl ProbeState {
     pub(crate) fn mark_eof_set(&mut self, set: [u64; 2], may_non_ascii: bool) {
         self.eof_events = self.eof_events.wrapping_add(1);
         self.touched_eof = true;
-        self.non_string_eof = true;
         if self.collect_frontier {
             self.frontier_ascii[0] |= set[0];
             self.frontier_ascii[1] |= set[1];
             if may_non_ascii {
                 self.frontier_all = true;
             }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn string_only_eof_quote(&self) -> Option<u32> {
-        if self.touched_eof && !self.non_string_eof {
-            self.string_eof_quote
-        } else {
-            None
         }
     }
 }
@@ -5687,7 +5691,6 @@ impl<'a> PortableParser<'a> {
             if let Some(p) = &mut self.probe {
                 p.eof_events = p.eof_events.wrapping_add(1);
                 p.touched_eof = true;
-                p.non_string_eof = true;
                 if p.collect_frontier {
                     let mut set = [0u64; 2];
                     for b in 0u8..128 {
@@ -6333,6 +6336,28 @@ impl<'a> PortableParser<'a> {
                 )
             }
             Err(break_pos) => {
+                // rs#1241: the scan's reach is what the per-char lowering
+                // recorded as successful atom ends — every interior
+                // character was its own match — so record it into the
+                // recovery bound the failure bypassed the dispatch tail
+                // for: the recovery envelope's `consumed_upto` and the
+                // probe's `max_end > boundary` test both read it.
+                // A scan that starts at or before the probe boundary and
+                // breaks past it consumed the candidate text: every token
+                // continuing down the trie path shares the class-equivalent
+                // characters the scan accepted, so the scan reaches past
+                // the boundary for the whole subtree — the probe's
+                // `early_live` certificate marks it without re-probing.
+                if self.track_max_end && break_pos > self.max_end_pos {
+                    self.max_end_pos = break_pos;
+                }
+                if self.dbg_depth + 128 < self.governor.max_recursion_depth() as u64 {
+                    if let Some(p) = &mut self.probe {
+                        if pos <= p.boundary && break_pos > p.boundary {
+                            p.early_live = true;
+                        }
+                    }
+                }
                 if break_pos >= self.input.len() {
                     // Single-byte completion certificate (rs#982): does
                     // appending the quote at the input end close this
@@ -6363,11 +6388,36 @@ impl<'a> PortableParser<'a> {
                         if pos >= self.input.len() {
                             if spec.quote < 128 {
                                 p.mark_eof_byte(spec.quote as u8);
+                                // rs#1241: appending the quote opens the
+                                // span and advances the scan past the
+                                // boundary — part of the single-byte
+                                // exact_live set (the completion
+                                // certificate).
+                                p.mark_complete_byte(spec.quote as u8);
                             } else {
                                 p.mark_eof_all();
                             }
                         } else {
-                            p.mark_eof_string_interior(spec.quote);
+                            p.mark_eof_string_interior();
+                            if clean_stop.is_some() {
+                                // rs#1241: clean interior state at the
+                                // input end — a single appended byte
+                                // advances the scan past the boundary iff
+                                // it is the quote, the escape byte or an
+                                // interior character (the per-char
+                                // lowering's exact_live set). Record it
+                                // as the probe's completion certificate.
+                                p.mark_complete_ascii(spec.eof_continuation_ascii());
+                                if spec.eof_continuation_all_non_ascii() {
+                                    p.mark_complete_non_ascii_all();
+                                }
+                            } else if p.collect_frontier {
+                                // Broken inside an escape form at the
+                                // input end: the single-byte
+                                // continuation set is state-dependent,
+                                // so no leaf may be certified.
+                                p.complete_unknown = true;
+                            }
                             if complete_quote {
                                 p.mark_complete_byte(spec.quote as u8);
                             }

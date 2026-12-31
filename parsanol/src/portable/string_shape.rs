@@ -126,6 +126,57 @@ fn decode_at(input: &[u8], pos: usize) -> Option<(u32, usize)> {
 }
 
 impl StringSpanSpec {
+    /// The ASCII bytes whose single-byte append at the input end advances
+    /// the scan past the boundary while it stands in the clean interior
+    /// state: the closing quote, the escape byte, and the interior's
+    /// ASCII codepoints (rs#1241). This is the exact single-byte
+    /// `exact_live` set for an ASCII leaf probe at such a prefix — the
+    /// probe's `max_end > boundary` test holds for each of them.
+    pub fn eof_continuation_ascii(&self) -> [u64; 2] {
+        let mut bits = [0u64; 2];
+        let mut add = |cp: u32| {
+            if cp < 128 {
+                bits[(cp >> 6) as usize] |= 1u64 << (cp & 63);
+            }
+        };
+        add(self.quote);
+        if let Some(esc) = &self.escape {
+            add(esc.byte);
+        }
+        for &(lo, hi) in &self.interior {
+            let hi = hi.min(127);
+            let mut cp = lo;
+            while cp <= hi {
+                add(cp);
+                cp += 1;
+            }
+        }
+        bits
+    }
+
+    /// Whether the clean interior state at the input end admits EVERY
+    /// non-ASCII codepoint (the single-byte continuation covers
+    /// `0x80..=0x10FFFF`, the closing quote and escape byte included):
+    /// the exact non-ASCII half of the continuation certificate
+    /// (rs#1241).
+    pub fn eof_continuation_all_non_ascii(&self) -> bool {
+        let mut covered_to = 0x7Fu32;
+        let mut ranges: Vec<(u32, u32)> = self.interior.clone();
+        ranges.push((self.quote, self.quote));
+        if let Some(esc) = &self.escape {
+            ranges.push((esc.byte, esc.byte));
+        }
+        ranges.retain(|&(lo, hi)| hi > 0x7F && lo <= char::MAX as u32);
+        ranges.sort_unstable();
+        for (lo, hi) in ranges {
+            if lo > covered_to + 1 {
+                return false;
+            }
+            covered_to = covered_to.max(hi);
+        }
+        covered_to >= char::MAX as u32
+    }
+
     /// Scan a whole-string span from `start` (at the open quote).
     /// `Ok(end)` = the offset just past the closing quote;
     /// `Err(pos)` = the deepest offset the scan reached when the rule
