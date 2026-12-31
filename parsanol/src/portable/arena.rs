@@ -2628,7 +2628,7 @@ impl AstArena {
                         let length = (payload >> 28) as u32;
                         if length > 0 {
                             let child = ((tag == TAG_HASH) as u64) << 63
-                                | (((payload & HASH_MAX_INDEX) as u64) << 31)
+                                | ((payload & HASH_MAX_INDEX) << 31)
                                 | length as u64;
                             ranges.push(child);
                         }
