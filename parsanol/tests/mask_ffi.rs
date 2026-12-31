@@ -8,8 +8,8 @@
 use parsanol::constrain::{MaskEmitter, Token, TokenOracle};
 use parsanol::ffi::c::{
     parsanol_c_last_error, parsanol_mask_advance_into, parsanol_mask_free, parsanol_mask_open,
-    parsanol_mask_step, parsanol_mask_step_into, parsanol_parg_free, ParsanolMask,
-    PARSANOL_ERROR_BUFFER_TOO_SMALL, PARSANOL_OK,
+    parsanol_mask_step, parsanol_mask_step_into, parsanol_mask_update, parsanol_parg_free,
+    ParsanolMask, PARSANOL_ERROR_BUFFER_TOO_SMALL, PARSANOL_ERROR_PARSE_FAILED, PARSANOL_OK,
 };
 use parsanol::parg::PargArtifact;
 use std::ffi::{CStr, CString};
@@ -531,5 +531,258 @@ fn c_mask_advance_into_matches_step_into_and_refuses_short_buffers_atomically() 
     unsafe {
         parsanol_mask_free(handle);
         parsanol_mask_free(ref_handle);
+    }
+}
+
+/// The runtime-grammar-update scenario's schema versions (rs#1231): the
+/// same committed artifacts the benchmark drives.
+fn tool_fixture(version: usize) -> &'static str {
+    match version {
+        0 => include_str!("../../benchmarks/sota/schema-update/tool_v00.json"),
+        1 => include_str!("../../benchmarks/sota/schema-update/tool_v01.json"),
+        _ => unreachable!("the C ABI specs use v00 and v01"),
+    }
+}
+
+/// The tool-schema vocabulary: the 256 single-character head plus
+/// multi-character tokens spanning the trie edges and tool names.
+fn tool_vocab() -> Vec<(u64, String)> {
+    let mut vocab: Vec<(u64, String)> = (0..256u32)
+        .map(|b| (b as u64, char::from_u32(b).expect("a scalar").to_string()))
+        .collect();
+    let extras = [
+        "\"search\"",
+        "\"weather\"",
+        "\"calc\"",
+        "\"alpha\"",
+        "\"beta\"",
+        "\"query\"",
+        "\"limit\"",
+        "\"opt01\"",
+        "\"tool\"",
+        "\"args\"",
+        "\"alpha",
+        "lpha\"",
+        "\"beta",
+        "eta\"",
+        "\"sea",
+        "rch\"",
+        "\": ",
+        "\", ",
+        "123",
+        // The literal completions that cross the committed boundary at the
+        // tool-value prefix (the opening quote is already consumed: the
+        // tool name plus its closing quote is what the grammar matches).
+        "search\"",
+        "weather\"",
+        "calc\"",
+        "alpha\"",
+        "query\"",
+        "limit\"",
+        "city\"",
+    ];
+    for (index, text) in extras.iter().enumerate() {
+        vocab.push((100_000 + index as u64 * 7, text.to_string()));
+    }
+    vocab
+}
+
+fn vocab_wire_strings(vocab: &[(u64, String)]) -> CString {
+    let items: Vec<serde_json::Value> = vocab
+        .iter()
+        .map(|(id, text)| serde_json::json!({"id": id, "text": text}))
+        .collect();
+    CString::new(serde_json::Value::Array(items).to_string()).expect("vocab wire has no NUL")
+}
+
+/// rs#1231: `parsanol_mask_update` re-targets a live handle to a new
+/// artifact entry over its committed prefix. The mask it writes is
+/// byte-identical to a fresh `parsanol_mask_open(new)` stepped at the
+/// committed prefix; the updated handle keeps stepping identically, and
+/// the mask shows the new schema (the added `alpha` tool).
+#[test]
+fn c_mask_update_matches_a_fresh_open_over_the_committed_prefix() {
+    let old_raw = CString::new(tool_fixture(0)).expect("no NUL");
+    let new_raw = CString::new(tool_fixture(1)).expect("no NUL");
+    let entry_c = CString::new("main").expect("no NUL");
+    let vocab = tool_vocab();
+    let vocab_c = vocab_wire_strings(&vocab);
+
+    let live = unsafe { parsanol_mask_open(old_raw.as_ptr(), entry_c.as_ptr(), vocab_c.as_ptr()) };
+    assert!(!live.is_null(), "mask_open(v00) failed: {}", last_error());
+    let fresh = unsafe { parsanol_mask_open(new_raw.as_ptr(), entry_c.as_ptr(), vocab_c.as_ptr()) };
+    assert!(!fresh.is_null(), "mask_open(v01) failed: {}", last_error());
+
+    let prefix = "{\"tool\": \"";
+    let old_mask = c_step(live, prefix);
+    let want = c_step(fresh, prefix);
+    let alpha_id = vocab
+        .iter()
+        .find(|(_, text)| text == "alpha\"")
+        .expect("the vocab has the alpha literal completion")
+        .0 as usize;
+    let allows = |wire: &[u8], id: usize| wire[id / 8] & (1 << (id % 8)) != 0;
+    assert!(
+        !allows(&old_mask, alpha_id),
+        "v00 has no alpha tool: the mask must not allow the alpha\" completion"
+    );
+    assert!(
+        allows(&want, alpha_id),
+        "v01 adds alpha: the mask allows the alpha\" completion"
+    );
+    assert_ne!(old_mask, want, "the two schema versions' masks differ");
+
+    let mut buf = vec![0u8; want.len()];
+    let mut len = 0usize;
+    let rc = unsafe {
+        parsanol_mask_update(
+            live,
+            new_raw.as_ptr(),
+            entry_c.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut len,
+        )
+    };
+    assert_eq!(rc, PARSANOL_OK, "mask_update failed: {}", last_error());
+    assert_eq!(len, want.len());
+    assert_eq!(
+        buf, want,
+        "the update mask must equal the fresh open's at {prefix:?}"
+    );
+
+    // Both handles advance identically past the committed prefix.
+    let mut live_wire = vec![0u8; want.len()];
+    let mut fresh_wire = vec![0u8; want.len()];
+    for token in ["a", "l", "p", "h", "a", "\""] {
+        let mut live_len = 0usize;
+        let mut fresh_len = 0usize;
+        let live_rc = unsafe {
+            parsanol_mask_advance_into(
+                live,
+                token.as_ptr().cast::<c_char>(),
+                token.len(),
+                live_wire.as_mut_ptr(),
+                live_wire.len(),
+                &mut live_len,
+            )
+        };
+        let fresh_rc = unsafe {
+            parsanol_mask_advance_into(
+                fresh,
+                token.as_ptr().cast::<c_char>(),
+                token.len(),
+                fresh_wire.as_mut_ptr(),
+                fresh_wire.len(),
+                &mut fresh_len,
+            )
+        };
+        assert_eq!(live_rc, PARSANOL_OK, "advance failed: {}", last_error());
+        assert_eq!(fresh_rc, PARSANOL_OK, "advance failed: {}", last_error());
+        assert_eq!(live_len, fresh_len);
+        assert_eq!(
+            live_wire, fresh_wire,
+            "the updated handle diverged after advancing {token:?}"
+        );
+    }
+
+    unsafe {
+        parsanol_mask_free(live);
+        parsanol_mask_free(fresh);
+    }
+}
+
+/// rs#1231: a committed prefix the new grammar rejects fails loudly
+/// (`PARSANOL_ERROR_PARSE_FAILED`, the error naming the byte position),
+/// writes no mask, and leaves the handle on its old grammar; a short
+/// buffer is refused without updating; a compatible prefix updates.
+#[test]
+fn c_mask_update_refuses_a_rejected_prefix_loudly_and_transactionally() {
+    let v00_raw = CString::new(tool_fixture(0)).expect("no NUL");
+    let v01_raw = CString::new(tool_fixture(1)).expect("no NUL");
+    let entry_c = CString::new("main").expect("no NUL");
+    let vocab = tool_vocab();
+    let vocab_c = vocab_wire_strings(&vocab);
+    let live = unsafe { parsanol_mask_open(v01_raw.as_ptr(), entry_c.as_ptr(), vocab_c.as_ptr()) };
+    assert!(!live.is_null(), "mask_open(v01) failed: {}", last_error());
+
+    // Accepted by v01, rejected by v00: `alpha` is a v01 tool.
+    let prefix = "{\"tool\": \"alpha";
+    let old_mask = c_step(live, prefix);
+    assert!(
+        old_mask.iter().any(|&byte| byte != 0),
+        "v01 accepts the prefix"
+    );
+
+    let mut buf = vec![0xAAu8; old_mask.len()];
+    let mut len = 0usize;
+    let rc = unsafe {
+        parsanol_mask_update(
+            live,
+            v00_raw.as_ptr(),
+            entry_c.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut len,
+        )
+    };
+    assert_eq!(rc, PARSANOL_ERROR_PARSE_FAILED);
+    let message = last_error();
+    assert!(
+        message.contains("byte 10"),
+        "the error names the byte position: {message}"
+    );
+    assert!(
+        buf.iter().all(|&byte| byte == 0xAA),
+        "the refused update writes no mask"
+    );
+
+    // Transactional: the handle stays on v01's grammar.
+    assert_eq!(c_step(live, prefix), old_mask);
+
+    // A short buffer is refused without updating either.
+    let mut short = vec![0xAAu8; old_mask.len() - 1];
+    let mut len = 0usize;
+    let rc = unsafe {
+        parsanol_mask_update(
+            live,
+            v00_raw.as_ptr(),
+            entry_c.as_ptr(),
+            short.as_mut_ptr(),
+            short.len(),
+            &mut len,
+        )
+    };
+    assert_eq!(rc, PARSANOL_ERROR_BUFFER_TOO_SMALL);
+    assert_eq!(len, old_mask.len());
+    assert!(short.iter().all(|&byte| byte == 0xAA));
+    assert_eq!(c_step(live, prefix), old_mask);
+
+    // Rewound to a prefix both grammars accept, the same handle updates
+    // (NULL entry = the artifact's default entry).
+    let compatible = "{\"tool\": \"";
+    let _ = c_step(live, compatible);
+    let fresh = unsafe { parsanol_mask_open(v00_raw.as_ptr(), entry_c.as_ptr(), vocab_c.as_ptr()) };
+    assert!(!fresh.is_null(), "mask_open(v00) failed: {}", last_error());
+    let want = c_step(fresh, compatible);
+    let mut buf = vec![0u8; want.len()];
+    let mut len = 0usize;
+    let rc = unsafe {
+        parsanol_mask_update(
+            live,
+            v00_raw.as_ptr(),
+            std::ptr::null(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut len,
+        )
+    };
+    assert_eq!(rc, PARSANOL_OK, "mask_update failed: {}", last_error());
+    assert_eq!(len, want.len());
+    assert_eq!(buf, want, "the default-entry update mask diverged");
+
+    unsafe {
+        parsanol_mask_free(live);
+        parsanol_mask_free(fresh);
     }
 }

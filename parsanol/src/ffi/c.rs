@@ -2711,6 +2711,106 @@ pub unsafe extern "C" fn parsanol_mask_advance_into(
     PARSANOL_OK
 }
 
+/// Re-target a live mask session to a new artifact entry over its
+/// committed prefix (rs#1231): the runtime grammar-evolution door an
+/// agentic tool-schema change takes mid-generation.
+///
+/// The committed prefix is the text the session last stepped
+/// (`parsanol_mask_step[_into]`) or advanced past
+/// (`parsanol_mask_advance_into`). The new entry is decoded with the
+/// session's own vocabulary (no vocabulary argument) and the committed
+/// prefix is re-validated against it. On success the session is
+/// re-targeted and the next-step mask at the committed prefix is written
+/// to `out_buf` — the same window `parsanol_mask_step_into` writes, with
+/// the same buffer rule: `out_len` reports the wire's full byte length
+/// (unchanged by an update: the vocabulary is fixed) and a short
+/// `out_cap` returns `PARSANOL_ERROR_BUFFER_TOO_SMALL` with the session
+/// NOT updated.
+///
+/// On any failure the session stays on its old grammar, unchanged, and
+/// nothing is written to `out_buf`: `PARSANOL_ERROR_PARSE_FAILED` for a
+/// committed prefix the new grammar rejects — `parsanol_c_last_error()`
+/// then names the byte position in the committed prefix where the new
+/// grammar's parse fails — or `PARSANOL_ERROR_INVALID_JSON` for an
+/// artifact or entry that does not open, with the error text naming the
+/// reason.
+///
+/// # Safety
+/// - `mask` must come from `parsanol_mask_open` and not be freed
+/// - `artifact_json` (and `entry` when non-NULL) must be valid UTF-8
+///   NUL-terminated C strings
+/// - `out_buf` must be valid for writes of `out_cap` bytes (when
+///   `out_cap` > 0)
+/// - `out_len` must be a valid writable pointer
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_mask_update(
+    mask: *mut ParsanolMask,
+    artifact_json: *const c_char,
+    entry: *const c_char,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    if mask.is_null()
+        || artifact_json.is_null()
+        || out_len.is_null()
+        || (out_cap > 0 && out_buf.is_null())
+    {
+        c_set_error("null mask handle, artifact or out pointer");
+        return PARSANOL_ERROR_NULL_POINTER;
+    }
+    let artifact = match CStr::from_ptr(artifact_json).to_str() {
+        Ok(text) => text,
+        Err(_) => {
+            c_set_error("artifact is not valid UTF-8");
+            return PARSANOL_ERROR_INVALID_JSON;
+        }
+    };
+    let entry = if entry.is_null() {
+        None
+    } else {
+        match CStr::from_ptr(entry).to_str() {
+            Ok(name) => Some(name),
+            Err(_) => {
+                c_set_error("entry is not valid UTF-8");
+                return PARSANOL_ERROR_INVALID_JSON;
+            }
+        }
+    };
+    let handle = &*mask;
+    let mut oracle = match handle.oracle.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let out: &mut [u8] = if out_cap == 0 {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut(out_buf, out_cap)
+    };
+    match oracle.update_wire_into(artifact, entry, out) {
+        Ok(needed) => {
+            *out_len = needed;
+            if out_cap < needed {
+                c_set_error("mask buffer too small");
+                return PARSANOL_ERROR_BUFFER_TOO_SMALL;
+            }
+            c_set_error("");
+            PARSANOL_OK
+        }
+        Err(error) => {
+            *out_len = oracle.wire_len();
+            c_set_error(&error.to_string());
+            match error {
+                crate::constrain::SessionUpdateError::Open(_) => PARSANOL_ERROR_INVALID_JSON,
+                crate::constrain::SessionUpdateError::PrefixRejected { .. }
+                | crate::constrain::SessionUpdateError::PrefixAborted => {
+                    PARSANOL_ERROR_PARSE_FAILED
+                }
+            }
+        }
+    }
+}
+
 /// Release a mask handle from `parsanol_mask_open`. Safe with NULL
 /// (no-op). The handle is not the mask buffers: those belong to the
 /// caller after `parsanol_mask_step` and free with `parsanol_parg_free`.
