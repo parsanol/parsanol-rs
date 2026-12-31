@@ -53,6 +53,7 @@ pub mod bytecode;
 pub mod cache;
 pub mod capture_state;
 pub mod char_class;
+pub(crate) mod clock;
 pub mod custom;
 pub mod debug;
 pub mod diagnostic;
