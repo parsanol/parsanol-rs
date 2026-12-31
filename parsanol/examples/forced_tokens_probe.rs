@@ -77,14 +77,15 @@ impl Greedy {
 
 fn wire_allows(out: &[u8], id: u64) -> bool {
     let i = id as usize;
-    out.get(i / 8)
-        .is_some_and(|&b| b & (1 << (i % 8)) != 0)
+    out.get(i / 8).is_some_and(|&b| b & (1 << (i % 8)) != 0)
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 5 {
-        panic!("usage: forced_tokens_probe <artifacts-dir> <instances.json> <vocab.json> <out.json>");
+        panic!(
+            "usage: forced_tokens_probe <artifacts-dir> <instances.json> <vocab.json> <out.json>"
+        );
     }
     let artifacts_dir = std::path::Path::new(&args[1]);
     let instances: serde_json::Value =
@@ -278,11 +279,14 @@ fn main() {
             totals["model_calls"] = (totals["model_calls"].as_u64().unwrap() + model_calls).into();
             totals["forced_bytes"] =
                 (totals["forced_bytes"].as_u64().unwrap() + forced_bytes).into();
-            totals["total_bytes"] = (totals["total_bytes"].as_u64().unwrap() + text.len() as u64).into();
+            totals["total_bytes"] =
+                (totals["total_bytes"].as_u64().unwrap() + text.len() as u64).into();
             totals["baseline_tokens"] =
                 (totals["baseline_tokens"].as_u64().unwrap() + baseline_tokens).into();
-            totals["forced_calls"] = (totals["forced_calls"].as_u64().unwrap() + forced_calls).into();
-            totals["advance_calls"] = (totals["advance_calls"].as_u64().unwrap() + advance_calls).into();
+            totals["forced_calls"] =
+                (totals["forced_calls"].as_u64().unwrap() + forced_calls).into();
+            totals["advance_calls"] =
+                (totals["advance_calls"].as_u64().unwrap() + advance_calls).into();
             totals["forced_fills"] =
                 (totals["forced_fills"].as_u64().unwrap() + forced_fills).into();
             totals["truncated_runs"] =
