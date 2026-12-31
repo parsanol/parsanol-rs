@@ -853,6 +853,39 @@ The 2026-12-27 same-host session at engine 1.8.26.0 (the ctypes-binding
 wheel, before PyO3) read parsanol 6.83 / 18.46 µs/token on the same
 comparator pair.
 
+## Constrained decoding — the `mask_open` compile latency (rs#1206, 2026-12-31)
+
+`mask_open` used to compile the vocabulary twice — Python `json.dumps`
+of every `(id, text)` pair (19 ms at 32k, 77 ms at 128k) and the engine
+parsing it back into a `serde_json::Value` tree — and then built the
+quotient trie with per-node hash maps and a dense subtree mask per
+shallow subtree (18 MB at 128k). Engine parsanol-rs#1217 (`1b20669f`):
+`SessionOracle::open_with_vocab`/`wire_len` (additive), a streaming
+`parse_token_wire`, a single-pass hash-indexed trie build and lazy
+subtree masks; binding parsanol-python#197: the compiled open reads the
+`(id, text)` list straight through the CPython sequence API (wire path
+kept as the fallback). Targets: **≤ 25 ms at 32k, ≤ 100 ms at 128k**.
+
+Candidate build, `mask_open` decomposition (thread CPU, minimum over legs;
+shared host load ~190):
+
+| vocab | build | pairs list | Python wire | engine open | total |
+|---|---:|---:|---:|---:|---:|
+| 32k | published 1.8.40.0 | 2.3 ms | 19.0 ms | 24.6 ms | 55.1 ms |
+| 32k | engine #1217 + binding #197 | 2.3 ms | — | 2.9 ms | **6.7 ms** |
+| 128k | published 1.8.40.0 | 8.6 ms | 77.5 ms | 101.8 ms | 212.5 ms |
+| 128k | engine #1217 + binding #197 | 8.6 ms | — | 10.9 ms | **24.9 ms** |
+
+Engine-only (JSON-wire open, candidate engine): 5.0 ms (32k) / 19.2 ms
+(128k) native; with the Python wire 25.3 / 96.6 ms — the binding change
+is required for the 32k box. Official `constrained_decode_bench.py`
+legs (load 100–160): candidate compile 82–120 ms (32k) / 534–868 ms
+(128k) vs baseline 560–1787 / 2764–2972 ms; peak RSS 28.7–29.1 MB vs
+50.6–54.2 MB (32k) and 55.6–56.1 MB vs 144.3–147.6 MB (128k). Wire
+byte-identical to 1.8.40.0 across 41 prefixes at both vocabularies; the
+published-wheel confirmation follows the release train. Receipt:
+[the mask-open compile receipt](../benchmarks/sota/results/2026-12-31-mask-open-compile.md).
+
 ## Shaped-tree wire — the binary wire (rs#1172, 2026-12-30)
 
 The shaped-tree parse door now also returns a binary `PSW1` wire
@@ -1027,6 +1060,7 @@ These rounds landed on the 1.8.19/1.8.20 line without a section above; the files
 - [2026-12-31-mask-step-persistent-parser.md](../benchmarks/sota/results/2026-12-31-mask-step-persistent-parser.md) — the persistent session-owned `PortableParser`, the cheap machine-path step reset and the precomputed Re-class ASCII bitmap (rs#1168, engine rs#1195).
 - [2026-12-31-mask-engine-core-1.8.41.md](../benchmarks/sota/results/2026-12-31-mask-engine-core-1.8.41.md) — the constrained-decoding mask engine core on the 1.8.41 engine: 0.583 / 0.708 µs/token in-crate (rs#1213).
 - [2026-12-31-same-host-headtohead-1.8.41.md](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md) — the same-host head-to-head refreshed on engine 1.8.41: every competitor and both parsanol engines in one session on one host, with explicit per-axis verdicts (rs#1213).
+- [2026-12-31-mask-open-compile.md](../benchmarks/sota/results/2026-12-31-mask-open-compile.md) — the constrained-decoding `mask_open` compile latency: direct vocabulary-list open, streaming wire decode, single-pass hash-indexed trie build and lazy subtree masks (rs#1206, engine rs#1217).
 
 ## Arena memory — the EXPRESS schema and the SRL corpus (2026-12-30)
 
