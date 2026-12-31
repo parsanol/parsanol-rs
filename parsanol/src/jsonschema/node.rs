@@ -321,13 +321,9 @@ impl ObjLang {
         // A required set larger than maxProperties cannot be satisfied
         // when names repeat-free; duplicates are not modelled, so a
         // required count above the max is unsatisfiable.
-        if self
+        Ok(self
             .max_props
-            .is_some_and(|m| self.required.len() as u32 > m)
-        {
-            return Ok(true);
-        }
-        Ok(false)
+            .is_some_and(|m| self.required.len() as u32 > m))
     }
 
     /// Whether the language is structurally empty (an unsupported

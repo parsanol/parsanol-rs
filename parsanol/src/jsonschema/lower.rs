@@ -2249,7 +2249,7 @@ impl<'a> Lowerer<'a> {
                         match dfa.states[ps as usize]
                             .trans
                             .iter()
-                            .find(|&&(tlo, thi, _)| (tlo..=thi).contains(&c))
+                            .find(|&&(tlo, t_hi, _)| (tlo..=t_hi).contains(&c))
                         {
                             Some(&(_, _, t)) => t as u32,
                             None => DEAD,
@@ -2268,7 +2268,7 @@ impl<'a> Lowerer<'a> {
                             match f.states[filter_state as usize]
                                 .trans
                                 .iter()
-                                .find(|&&(tlo, thi, _)| (tlo..=thi).contains(&c))
+                                .find(|&&(tlo, t_hi, _)| (tlo..=t_hi).contains(&c))
                             {
                                 Some(&(_, _, t)) => t as u32,
                                 None => DEAD,
