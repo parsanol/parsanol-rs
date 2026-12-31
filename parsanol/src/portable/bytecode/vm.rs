@@ -733,6 +733,15 @@ pub struct BytecodeVM<'a> {
     /// edits). Off for ordinary parses, which pay no extent cost.
     memo_session: bool,
 
+    /// Whether the rs#1134 adaptive gate governs memo LOOKUPS. True for
+    /// ordinary parses and for a session's cold parse (empty carried
+    /// memo): the gate retires rules that never re-enter at the same
+    /// position, matching a fresh parse's cost. False on an edit parse,
+    /// where the carried memo makes even the gated rules hit. A session
+    /// edit parse still stores every success (session mode never gates
+    /// stores), so the carried table stays complete.
+    memo_gate_lookups: bool,
+
     /// Session mode only: indices into `backtrack_stack` of the active
     /// `FrameKind::Return` frames, innermost last. Reads extend the
     /// innermost frame's `read_hi`.
@@ -833,6 +842,7 @@ impl<'a> BytecodeVM<'a> {
             memo_enabled: !program.has_invoke_dynamic(),
             memo_pos_fits: input.len() <= u32::MAX as usize,
             memo_session: false,
+            memo_gate_lookups: true,
             call_frames: Vec::new(),
             session_hits: 0,
             session_misses: 0,
@@ -872,6 +882,11 @@ impl<'a> BytecodeVM<'a> {
         memo: MemoMap,
     ) -> Self {
         let mut vm = Self::new(program, input, arena, config);
+        // A cold session parse (empty carried memo) runs the adaptive
+        // gate on lookups exactly like a fresh parse; an edit parse
+        // (non-empty memo) keeps every lookup open so the carried
+        // entries hit. Session mode never gates stores either way.
+        vm.memo_gate_lookups = memo.is_empty();
         vm.memo = memo;
         vm.memo_session = true;
         vm.call_frames.clear();
@@ -2371,9 +2386,10 @@ impl<'a> BytecodeVM<'a> {
                 // after MEMO_GATE_MISSES consecutive no-hit lookups —
                 // the rule is not being re-entered at the same
                 // position, so the probes and stores are pure cost.
-                let can_memo = self.memo_pos_fits
-                    && (self.memo_enabled || self.program.is_rule_memoizable(target))
-                    && (self.memo_session || self.memo_gate[target] != MEMO_GATE_OFF);
+                let memoable = self.memo_pos_fits
+                    && (self.memo_enabled || self.program.is_rule_memoizable(target));
+                let can_memo = memoable
+                    && (!self.memo_gate_lookups || self.memo_gate[target] != MEMO_GATE_OFF);
                 if can_memo {
                     if self.memo_per_rule.is_some() {
                         if let Some(r) = self
@@ -2412,7 +2428,7 @@ impl<'a> BytecodeVM<'a> {
                         self.value_stack.push(entry_value);
                         Ok(ExecutionResult::Continue)
                     } else {
-                        if !self.memo_session {
+                        if self.memo_gate_lookups {
                             let miss = self.memo_gate[target].saturating_add(1);
                             self.memo_gate[target] = if miss >= MEMO_GATE_MISSES {
                                 MEMO_GATE_OFF
@@ -2435,6 +2451,13 @@ impl<'a> BytecodeVM<'a> {
                 } else {
                     let mut frame = self.frame_snapshot(self.ip + 1, FrameKind::Return);
                     frame.rule_pc = Some(target);
+                    if self.memo_session && memoable {
+                        // The adaptive gate closed this rule's lookups for
+                        // the parse; the session still stores every
+                        // success so the carried table stays complete
+                        // for later edits (parsanol-rs#1212).
+                        frame.memo_rule = Some(target);
+                    }
                     self.backtrack_stack.push(frame);
                     self.note_call_pushed();
                     Ok(ExecutionResult::Jump(*offset))

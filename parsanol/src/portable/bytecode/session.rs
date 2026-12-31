@@ -76,8 +76,8 @@
 
 use super::instruction::Instruction;
 use super::program::Program;
-use super::vm::{memo_key, BytecodeVM, MemoMap, VMConfig};
-use crate::portable::arena::{AstArena, PoolRemap};
+use super::vm::{memo_key, BytecodeVM, MemoEntry, MemoMap, VMConfig};
+use crate::portable::arena::{AstArena, CompactMap};
 use crate::portable::ast::{AstNode, ParseError, ParseResult};
 use crate::portable::incremental::Edit;
 use crate::portable::parslet_transform::{NormalizeCache, NormalizeStats};
@@ -338,8 +338,8 @@ impl VmSession {
         if old_len as i64 + delta != input.len() as i64 {
             return self.parse(input);
         }
-        let diag = diag_enabled().then(std::time::Instant::now);
-        let mut t = diag.map(|_| std::time::Instant::now());
+        let diag = diag_enabled();
+        let mut t = diag.then(cpu_micros);
         // Bring the arena's stored input and pooled spans into the new
         // coordinate system. `patch_input` refuses a span that is not
         // in the stored buffer (fall back to a cold parse).
@@ -348,61 +348,140 @@ impl VmSession {
         }
         let input_us = phase_us(&mut t);
         if delta != 0 {
+            // The span shift stays deferred: the pools hold leaves in
+            // the pre-edit frame and stores map fresh leaves into it
+            // (`AstArena::write_frame_node`), so an edit no longer pays
+            // the O(moved leaves) pass up front (parsanol-rs#1212).
             self.arena.shift_input_refs(old_end as u32, delta);
-            // Materialize the pending span shift eagerly: the first
-            // fresh store of the VM parse would run the same pass.
-            // Doing it here keeps the phase measurable.
-            self.arena.materialize_shifts();
         }
         let shift_us = phase_us(&mut t);
 
-        // Translate the carried memo table.
-        let old_memo = std::mem::take(&mut self.memo);
-        let mut memo = MemoMap::default();
-        memo.reserve(old_memo.len());
+        // Translate the carried memo table. The untouched prefix keeps
+        // its keys verbatim and the entries the edit met are dropped.
+        // The suffix is re-keyed by the delta: in place when it is a
+        // small tail (a middle edit moves ~2k of 104k keys, so remove
+        // plus insert beats rebuilding), or in ONE move pass into a
+        // pre-reserved table when the edit re-keys a large share (a
+        // prefix insertion re-keys every entry: 104k in-place removes
+        // measured 6-14 ms against a fraction of that for one build,
+        // parsanol-rs#1212). A 64-key sample of the table estimates
+        // the shifted share; the keys hash (rule, pos), so iteration
+        // order carries no position bias.
+        let mut memo = std::mem::take(&mut self.memo);
         let mut kept_prefix = 0usize;
         let mut shifted_suffix = 0usize;
         let mut dropped = 0usize;
-        for (key, mut entry) in old_memo {
-            let pos = (key & 0xFFFF_FFFF) as u32;
-            let rule_pc = (key >> 32) as usize;
-            if pos as usize >= old_end {
-                // Wholly in the byte-identical suffix: re-key by delta.
-                let npos = pos as i64 + delta;
-                let nend = entry.end_pos as i64 + delta;
-                let nread = entry.read_hi as i64 + delta;
-                if let AstNode::InputRef { offset, length } = entry.value {
-                    let no = offset as i64 + delta;
-                    if no < 0 || no > u32::MAX as i64 {
+        let mut sample_len = 0usize;
+        let mut sample_after = 0usize;
+        for &key in memo.keys().take(64) {
+            sample_len += 1;
+            if ((key & 0xFFFF_FFFF) as usize) >= old_end {
+                sample_after += 1;
+            }
+        }
+        let rebuild = delta != 0 && sample_len == 64 && sample_after > 16;
+        if rebuild {
+            let mut fresh = MemoMap::with_capacity_and_hasher(memo.len(), Default::default());
+            for (key, entry) in memo {
+                let pos = (key & 0xFFFF_FFFF) as u32;
+                let rule_pc = (key >> 32) as usize;
+                if pos as usize >= old_end {
+                    let npos = pos as i64 + delta;
+                    let nend = entry.end_pos as i64 + delta;
+                    let nread = entry.read_hi as i64 + delta;
+                    if npos < 0
+                        || npos > u32::MAX as i64
+                        || nend < 0
+                        || nend > u32::MAX as i64
+                        || nread < 0
+                        || nread > u32::MAX as i64
+                    {
                         dropped += 1;
                         continue;
                     }
-                    entry.value = AstNode::InputRef {
-                        offset: no as u32,
-                        length,
-                    };
-                }
-                if npos < 0
-                    || npos > u32::MAX as i64
-                    || nend < 0
-                    || nend > u32::MAX as i64
-                    || nread < 0
-                    || nread > u32::MAX as i64
-                {
+                    let mut shifted = entry;
+                    if let AstNode::InputRef { offset, length } = shifted.value {
+                        let no = offset as i64 + delta;
+                        if no < 0 || no > u32::MAX as i64 {
+                            dropped += 1;
+                            continue;
+                        }
+                        shifted.value = AstNode::InputRef {
+                            offset: no as u32,
+                            length,
+                        };
+                    }
+                    shifted.end_pos = nend as u32;
+                    shifted.read_hi = nread as u32;
+                    fresh.insert(memo_key(rule_pc, npos as usize), shifted);
+                    shifted_suffix += 1;
+                } else if entry.read_hi as usize <= edit.offset {
+                    fresh.insert(key, entry);
+                    kept_prefix += 1;
+                } else {
                     dropped += 1;
-                    continue;
                 }
-                entry.end_pos = nend as u32;
-                entry.read_hi = nread as u32;
-                memo.insert(memo_key(rule_pc, npos as usize), entry);
-                shifted_suffix += 1;
-            } else if entry.read_hi as usize <= edit.offset {
-                // Wholly before the edit: unchanged bytes, unchanged keys.
+            }
+            memo = fresh;
+        } else {
+            let mut to_remove: Vec<u64> = Vec::new();
+            let mut to_insert: Vec<(u64, MemoEntry)> = Vec::new();
+            for (&key, entry) in memo.iter() {
+                let pos = (key & 0xFFFF_FFFF) as u32;
+                let rule_pc = (key >> 32) as usize;
+                if pos as usize >= old_end {
+                    // Wholly in the byte-identical suffix: re-key by delta.
+                    let npos = pos as i64 + delta;
+                    let nend = entry.end_pos as i64 + delta;
+                    let nread = entry.read_hi as i64 + delta;
+                    if npos < 0
+                        || npos > u32::MAX as i64
+                        || nend < 0
+                        || nend > u32::MAX as i64
+                        || nread < 0
+                        || nread > u32::MAX as i64
+                    {
+                        to_remove.push(key);
+                        dropped += 1;
+                        continue;
+                    }
+                    let mut shifted = entry.clone();
+                    if let AstNode::InputRef { offset, length } = shifted.value {
+                        let no = offset as i64 + delta;
+                        if no < 0 || no > u32::MAX as i64 {
+                            to_remove.push(key);
+                            dropped += 1;
+                            continue;
+                        }
+                        shifted.value = AstNode::InputRef {
+                            offset: no as u32,
+                            length,
+                        };
+                    }
+                    shifted.end_pos = nend as u32;
+                    shifted.read_hi = nread as u32;
+                    let nkey = memo_key(rule_pc, npos as usize);
+                    if nkey != key {
+                        to_remove.push(key);
+                        to_insert.push((nkey, shifted));
+                    }
+                    shifted_suffix += 1;
+                } else if entry.read_hi as usize <= edit.offset {
+                    // Wholly before the edit: unchanged bytes, unchanged keys.
+                    kept_prefix += 1;
+                } else {
+                    // The edit met the entry's span or one of its probes.
+                    to_remove.push(key);
+                    dropped += 1;
+                }
+            }
+            // Remove first, then insert: a shifted entry's new key may equal
+            // another shifted entry's old key when the delta bridges them.
+            for key in to_remove {
+                memo.remove(&key);
+            }
+            for (key, entry) in to_insert {
                 memo.insert(key, entry);
-                kept_prefix += 1;
-            } else {
-                // The edit met the entry's span or one of its probes.
-                dropped += 1;
             }
         }
         self.memo = memo;
@@ -434,7 +513,7 @@ impl VmSession {
             cold: false,
             compacted,
         };
-        if diag.is_some() {
+        if diag {
             eprintln!(
                 "SESSION-EDIT input={input_us}us shift={shift_us}us translate={translate_us}us compact={compact_us}us({compacted}) run={run_us}us kept={kept_prefix} shifted={shifted_suffix} dropped={dropped} hits={hits} misses={misses} entries={entries}"
             );
@@ -501,6 +580,8 @@ impl VmSession {
         // the arena reachable. The session's raw root and the current
         // normalized tree are roots too: the normalized subtrees the
         // normalize cache hands out across edits live behind them.
+        let diag = diag_enabled();
+        let mut t = diag.then(cpu_micros);
         let mut roots: Vec<AstNode> = Vec::with_capacity(self.memo.len() + 2);
         for entry in self.memo.values() {
             if is_nonempty_container(&entry.value) {
@@ -517,9 +598,12 @@ impl VmSession {
                 roots.push(root.clone());
             }
         }
-        let Some(remap) = self.arena.compact(&mut roots) else {
+        let roots_us = phase_us(&mut t);
+        let epoch_before = self.arena.layout_epoch();
+        let Some(remap) = self.arena.compact_ranked(&mut roots) else {
             return false;
         };
+        let arena_us = phase_us(&mut t);
         for entry in self.memo.values_mut() {
             remap_container_handle(&mut entry.value, &remap);
         }
@@ -529,7 +613,22 @@ impl VmSession {
         if let Some(root) = &mut self.normalized_root {
             remap_container_handle(root, &remap);
         }
-        self.normalize_cache.remap(&remap);
+        let memo_us = phase_us(&mut t);
+        self.normalize_cache.remap_slots(&remap);
+        // Keep the ranked old→new map on the arena so identity caches
+        // outside the session (the model-wire splice) can translate
+        // their handles instead of rebuilding after a compaction. The
+        // dense fallback map is too large to retain; it leaves the
+        // history cleared and those caches rebuild.
+        if matches!(remap, CompactMap::Ranks { .. }) {
+            self.arena.record_compact_remap(epoch_before, remap);
+        }
+        let cache_us = phase_us(&mut t);
+        if diag {
+            eprintln!(
+                "SESSION-COMPACT roots={roots_us}us arena={arena_us}us memo={memo_us}us cache={cache_us}us"
+            );
+        }
         self.compactions += 1;
         self.live_pool = self.pool_entries();
         true
@@ -546,21 +645,17 @@ fn is_nonempty_container(node: &AstNode) -> bool {
     )
 }
 
-/// Rewrite a container handle through a compaction's old→new maps.
-fn remap_container_handle(node: &mut AstNode, remap: &PoolRemap) {
+/// Rewrite a container handle through a compaction's old→new mapping.
+fn remap_container_handle(node: &mut AstNode, remap: &CompactMap) {
     match node {
         AstNode::Array { pool_index, length } if *length > 0 => {
-            if let Some(&new) = remap.array.get(*pool_index as usize) {
-                if new != u32::MAX {
-                    *pool_index = new;
-                }
+            if let Some(new) = remap.array(*pool_index) {
+                *pool_index = new;
             }
         }
         AstNode::Hash { pool_index, length } if *length > 0 => {
-            if let Some(&new) = remap.hash.get(*pool_index as usize) {
-                if new != u32::MAX {
-                    *pool_index = new;
-                }
+            if let Some(new) = remap.hash(*pool_index) {
+                *pool_index = new;
             }
         }
         _ => {}
@@ -575,12 +670,47 @@ fn diag_enabled() -> bool {
     *DIAG.get_or_init(|| std::env::var("PARSANOL_SESSION_DIAG").is_ok())
 }
 
+/// Microseconds of thread CPU time: the phase diagnostics must be
+/// load-immune (a shared host's wall clock measures scheduler
+/// contention on a 1 ms phase).
+#[cfg(unix)]
+fn cpu_micros() -> u128 {
+    use std::ffi::c_int;
+    #[repr(C)]
+    struct Timespec {
+        sec: i64,
+        nsec: i64,
+    }
+    extern "C" {
+        fn clock_gettime(clk: c_int, tp: *mut Timespec) -> c_int;
+    }
+    #[cfg(target_os = "macos")]
+    const CLOCK_THREAD_CPUTIME_ID: c_int = 16;
+    #[cfg(not(target_os = "macos"))]
+    const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
+    let mut ts = Timespec { sec: 0, nsec: 0 };
+    unsafe {
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts);
+    }
+    (ts.sec as u128) * 1_000_000 + (ts.nsec as u128) / 1_000
+}
+
+/// Non-unix hosts fall back to a monotonic wall clock.
+#[cfg(not(unix))]
+fn cpu_micros() -> u128 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros()
+}
+
 /// Microseconds since `t` (advancing the timer) when diagnostics are on.
-fn phase_us(t: &mut Option<std::time::Instant>) -> u128 {
+fn phase_us(t: &mut Option<u128>) -> u128 {
     match t.as_mut() {
         Some(start) => {
-            let now = std::time::Instant::now();
-            let us = now.duration_since(*start).as_micros();
+            let now = cpu_micros();
+            let us = now.saturating_sub(*start);
             *start = now;
             us
         }
