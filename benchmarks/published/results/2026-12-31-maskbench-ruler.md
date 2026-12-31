@@ -459,14 +459,32 @@ checked them), so parsanol's per-step cost here is measured on a
 degenerate mask.  Receipt:
 [2026-12-31-maskbench-constrained-refresh.md](2026-12-31-maskbench-constrained-refresh.md).
 
+**Superseded (rs#1241 fixed).**  The engine defect diagnosed above is
+fixed in parsanol-rs#1248: the string-scan kernel records its progress
+past the boundary, the completion certificate covers the kernel's exact
+single-byte continuation set, and the quote-only root filter and child
+prune are removed.  The corrected mask allows the opening `"` at `{`,
+every id >= 32 at `{"k`, and all 28 trajectory steps; the masked
+`string_span.json` walk passes 9/9.  Corrected-mask cost (candidate
+build, host load 230-330): 32k 1.50 us/token overall (string-interior
+steps 3.08 vs 0.67 degenerate; other steps 1.17 vs 1.08) and 128k
+1.58 us/token (3.54 vs 0.88; 1.29 vs 1.25) -- the parsanol column of the
+constrained-refresh table above is therefore **not** the corrected-mask
+cell; see the rs#1241 receipt
+[2026-12-31-mask-string-span-fix-1241.md](2026-12-31-mask-string-span-fix-1241.md).
+The published-wheel re-measure follows the next all-runtimes train
+(1.8.43).
+
 ## Findings
 
 1. **The ruler is JSON Schema only.**  MaskBench's 11,306 tasks are
    JSON Schema tasks; upstream has no regex or Lark tasks.  The
    "regex / Lark / grammar lanes" are parsanol-side lanes: the export
    lane above (PARG artifacts → xgrammar EBNF / llguidance Lark), and
-   the regex lane from MaskBench `pattern` values through rs#1227's
-   `lower_regex` (harness support ready; pending #1227).
+   a regex lane from MaskBench `pattern` values through rs#1227's
+   `lower_regex_to_json` — the lowering helper's request protocol
+   already takes a `regex` request, but the harness has no regex-lane
+   task builder or report, so no regex-lane numbers are claimed here.
 2. **`export` to the decoder-facing dialects is not consumable as-is**
    (see the four points in the grammar lane): xgrammar EBNF needs
    `root_rule_name`; llguidance Lark needs `/.../`-wrapped classes, an
