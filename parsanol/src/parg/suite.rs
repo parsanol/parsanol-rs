@@ -1678,7 +1678,7 @@ mod tests {
         use crate::portable::PortableParser;
 
         let artifact =
-            PargArtifact::from_json(include_str!("../../../benchmarks/sota/json-artifact.json"))
+            PargArtifact::from_json(include_str!("../../../benchmarks/published/json-artifact.json"))
                 .expect("the bench artifact loads");
         let decoded = artifact.decoded_entry("main").expect("main entry");
         // Warm the process-wide front-door program so every input below
@@ -1726,7 +1726,7 @@ mod tests {
     #[test]
     fn direct_shape_json_matches_the_value_wire_on_corpus_and_tests() {
         let artifact =
-            PargArtifact::from_json(include_str!("../../../benchmarks/sota/json-artifact.json"))
+            PargArtifact::from_json(include_str!("../../../benchmarks/published/json-artifact.json"))
                 .expect("the bench artifact loads");
         let warm = format!("{{\"a\":\"{}\"}}", "x".repeat(9000));
         artifact.parse_shape("main", &warm).expect("warm parse");
@@ -1734,19 +1734,19 @@ mod tests {
         for (name, text) in [
             (
                 "doc0",
-                include_str!("../../../benchmarks/sota/corpora/json/doc0.json"),
+                include_str!("../../../benchmarks/published/corpora/json/doc0.json"),
             ),
             (
                 "doc1",
-                include_str!("../../../benchmarks/sota/corpora/json/doc1.json"),
+                include_str!("../../../benchmarks/published/corpora/json/doc1.json"),
             ),
             (
                 "doc2",
-                include_str!("../../../benchmarks/sota/corpora/json/doc2.json"),
+                include_str!("../../../benchmarks/published/corpora/json/doc2.json"),
             ),
             (
                 "doc3",
-                include_str!("../../../benchmarks/sota/corpora/json/doc3.json"),
+                include_str!("../../../benchmarks/published/corpora/json/doc3.json"),
             ),
         ] {
             let value = artifact.parse_shape("main", text).expect("corpus parses");
@@ -1813,13 +1813,13 @@ mod tests {
     #[test]
     fn parse_shape_binary_utf8_matches_the_string_door() {
         let artifact =
-            PargArtifact::from_json(include_str!("../../../benchmarks/sota/json-artifact.json"))
+            PargArtifact::from_json(include_str!("../../../benchmarks/published/json-artifact.json"))
                 .expect("the bench artifact loads");
         for input in [
             "{}",
             r#"{"a": [1, true, null], "b": "x\nA"}"#,
             "\"é😀\\u00e9\"",
-            include_str!("../../../benchmarks/sota/corpora/json/doc2.json"),
+            include_str!("../../../benchmarks/published/corpora/json/doc2.json"),
         ] {
             let by_str = artifact
                 .parse_shape_binary("main", input)

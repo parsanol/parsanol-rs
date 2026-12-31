@@ -4,7 +4,7 @@
 One command produces machine-readable receipts (JSON) and a dated
 markdown summary covering:
 
-  * artifact load  — small `benchmarks/sota/json-artifact.json` and the
+  * artifact load  — small `benchmarks/published/json-artifact.json` and the
                      large synthetic EXPRESS-sized artifact, JSON + packed
                      `.pargc`, fresh subprocess per sample (process CPU,
                      peak RSS, cold-start allocations)
@@ -747,7 +747,7 @@ def main() -> int:
     out_md = (
         Path(args.out_md)
         if args.out_md
-        else ROOT / "benchmarks" / "sota" / "results" / f"{args.date}-benchmark-receipts.md"
+        else ROOT / "benchmarks" / "published" / "results" / f"{args.date}-benchmark-receipts.md"
     )
     fixtures_dir = Path(args.fixtures_dir)
     manifest = verify_fixture_manifest(fixtures_dir)
@@ -757,10 +757,10 @@ def main() -> int:
     runner = binaries["receipts"]
     load_bin = binaries["load"]
 
-    json_artifact = ROOT / "benchmarks" / "sota" / "json-artifact.json"
-    json_corpus = ROOT / "benchmarks" / "sota" / "corpora" / "json"
-    traces_dir = ROOT / "benchmarks" / "sota" / "corpora" / "traces"
-    corrupted_dir = ROOT / "benchmarks" / "sota" / "corpora" / "json-corrupted"
+    json_artifact = ROOT / "benchmarks" / "published" / "json-artifact.json"
+    json_corpus = ROOT / "benchmarks" / "published" / "corpora" / "json"
+    traces_dir = ROOT / "benchmarks" / "published" / "corpora" / "traces"
+    corrupted_dir = ROOT / "benchmarks" / "published" / "corpora" / "json-corrupted"
     express_artifact = fixtures_dir / "express_sized.artifact.json"
     express_input = fixtures_dir / "express_sized.input"
     express_half = fixtures_dir / "express_sized.half.input"
@@ -789,7 +789,7 @@ def main() -> int:
         commit = "unknown"
         worktree_clean = False
 
-    # Fixture records (existing sota fixtures + generated manifest).
+    # Fixture records (existing published fixtures + generated manifest).
     corpus_docs = sorted(json_corpus.glob("*.json"))
     corpus_token_map = {
         p.name: count_tokens(p.read_text(encoding="utf-8"), JSON_TOKEN_RE)
@@ -896,7 +896,7 @@ def main() -> int:
                 "name": "json_artifact",
                 "format": "json",
                 "path": str(json_artifact),
-                "display": "benchmarks/sota/json-artifact.json",
+                "display": "benchmarks/published/json-artifact.json",
                 "bytes": json_artifact.stat().st_size,
                 "sha256": sha256_file(json_artifact),
             },
@@ -904,7 +904,7 @@ def main() -> int:
                 "name": "json_artifact",
                 "format": "pargc",
                 "path": str(packed_json),
-                "display": "generated .pargc of benchmarks/sota/json-artifact.json",
+                "display": "generated .pargc of benchmarks/published/json-artifact.json",
                 "bytes": packed_json.stat().st_size,
                 "sha256": sha256_file(packed_json),
             },

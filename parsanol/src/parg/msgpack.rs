@@ -1249,7 +1249,7 @@ mod tests {
     #[test]
     fn deserializes_grammars_straight_from_msgpack() {
         check_grammar(
-            include_str!("../../../benchmarks/sota/json-artifact.json"),
+            include_str!("../../../benchmarks/published/json-artifact.json"),
             "main",
         );
         check_grammar(

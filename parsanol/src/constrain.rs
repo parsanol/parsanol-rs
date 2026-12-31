@@ -3794,7 +3794,7 @@ mod tests {
     /// the mask wire is unchanged).
     #[test]
     fn concurrent_sessions_match_the_serial_wire() {
-        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let raw = include_str!("../../benchmarks/published/json-artifact.json");
         let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
         let entry = artifact.default_entry().unwrap_or("main").to_string();
         let vocab = bench_vocab(512);
@@ -3858,7 +3858,7 @@ mod tests {
     }
 
     /// The official constrained-decoding benchmark's vocabulary shape
-    /// (`benchmarks/sota/constrained_decode_bench.py::build_vocab`): all
+    /// (`benchmarks/published/constrained_decode_bench.py::build_vocab`): all
     /// 256 one-character tokens plus distinct `zzNNNNNN` fillers up to
     /// `size`. The fillers are json-inert — they exist to give the mask
     /// its real width.
@@ -3891,7 +3891,7 @@ mod tests {
     #[test]
     #[ignore = "perf probe (rs#1079): the per-step mask medians"]
     fn perf_mask_step_medians() {
-        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let raw = include_str!("../../benchmarks/published/json-artifact.json");
         let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
         let env_num = |name: &str, default: usize| -> usize {
             std::env::var(name)
@@ -3961,7 +3961,7 @@ mod tests {
         use std::sync::Barrier;
         use std::time::Instant;
 
-        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let raw = include_str!("../../benchmarks/published/json-artifact.json");
         let env_num = |name: &str, default: usize| -> usize {
             std::env::var(name)
                 .ok()
@@ -4149,7 +4149,7 @@ mod tests {
         use std::sync::Barrier;
         use std::time::Instant;
 
-        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let raw = include_str!("../../benchmarks/published/json-artifact.json");
         let env_num = |name: &str, default: usize| -> usize {
             std::env::var(name)
                 .ok()
@@ -4251,7 +4251,7 @@ mod tests {
     /// non-ASCII tokens, and the benchmark's own byte trajectory.
     #[test]
     fn the_root_indexed_walk_matches_the_stateless_wire() {
-        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let raw = include_str!("../../benchmarks/published/json-artifact.json");
         let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
         let entry = artifact.default_entry().unwrap_or("main").to_string();
 
@@ -4362,7 +4362,7 @@ mod tests {
     /// the closing quote alone).
     #[test]
     fn a_non_ascii_leading_token_does_not_panic_the_recovery_walk() {
-        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let raw = include_str!("../../benchmarks/published/json-artifact.json");
         let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
         let entry = artifact.default_entry().unwrap_or("main").to_string();
 
@@ -4436,7 +4436,7 @@ mod tests {
     /// masked out) and `{"k` allowed only the closing quote.
     #[test]
     fn the_string_span_mask_allows_the_json_string_interiors() {
-        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let raw = include_str!("../../benchmarks/published/json-artifact.json");
         let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
         let entry = artifact.default_entry().unwrap_or("main").to_string();
         // The bench vocabulary: 256 single-character tokens (ids 0..=255)
@@ -4555,7 +4555,7 @@ mod tests {
     /// `"value"`).
     #[test]
     fn the_bench_trajectory_is_allowed_at_every_step() {
-        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let raw = include_str!("../../benchmarks/published/json-artifact.json");
         let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
         let entry = artifact.default_entry().unwrap_or("main").to_string();
         let vocab = bench_vocab(300);
@@ -6554,7 +6554,7 @@ mod tests {
     /// floor), with the C ABI's error messages kept.
     #[test]
     fn open_wire_and_parse_token_wire_build_the_same_session() {
-        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let raw = include_str!("../../benchmarks/published/json-artifact.json");
         let vocab = bench_vocab(280);
         let wire = serde_json::to_string(
             &vocab
@@ -6687,7 +6687,7 @@ mod tests {
         );
 
         // The direct-vocabulary open matches the wire open.
-        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let raw = include_str!("../../benchmarks/published/json-artifact.json");
         let vocab = bench_vocab(64);
         let wire = serde_json::to_string(
             &vocab
@@ -6764,7 +6764,7 @@ mod tests {
     /// non-ASCII tokens of all three UTF-8 lengths, and ids out of order.
     #[test]
     fn the_quotient_trie_build_matches_the_token_sets() {
-        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let raw = include_str!("../../benchmarks/published/json-artifact.json");
         let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
         let entry = artifact.default_entry().unwrap_or("main").to_string();
         let mut vocab = vec![
@@ -6955,7 +6955,7 @@ mod tests {
     /// byte-identical to the stateless oracle across the walk.
     #[test]
     fn the_lazy_subtree_masks_match_the_token_sets() {
-        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let raw = include_str!("../../benchmarks/published/json-artifact.json");
         let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
         let entry = artifact.default_entry().unwrap_or("main").to_string();
         let mut vocab = bench_vocab(280);
@@ -7096,7 +7096,7 @@ mod tests {
     /// the comparison.
     #[test]
     fn the_tracked_wire_matches_the_stateless_wire_and_reports_unchanged() {
-        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let raw = include_str!("../../benchmarks/published/json-artifact.json");
         let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
         let entry = artifact.default_entry().unwrap_or("main").to_string();
         let mut vocab = bench_vocab(280);
@@ -7204,7 +7204,7 @@ mod tests {
     /// trajectory step and reports `Unchanged` where the mask repeats.
     #[test]
     fn the_tracked_advance_wire_matches_the_stateless_wire() {
-        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let raw = include_str!("../../benchmarks/published/json-artifact.json");
         let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
         let entry = artifact.default_entry().unwrap_or("main").to_string();
         let vocab = bench_vocab(280);
@@ -7259,7 +7259,7 @@ mod tests {
     /// byte-identical.
     #[test]
     fn a_dense_mask_untracks_and_the_direct_path_stays_byte_identical() {
-        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let raw = include_str!("../../benchmarks/published/json-artifact.json");
         let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
         let entry = artifact.default_entry().unwrap_or("main").to_string();
         // 256 single-character tokens plus 700 tokens that close a
@@ -7783,14 +7783,14 @@ mod tests {
     }
 
     /// Fixture writer (rs#1231): compiles the benchmark schema versions
-    /// to `benchmarks/sota/schema-update/tool_vNN.json`. Run from the
+    /// to `benchmarks/published/schema-update/tool_vNN.json`. Run from the
     /// repository root:
     /// `cargo test -p parsanol --lib write_schema_update_artifacts -- --ignored --nocapture`
     #[test]
-    #[ignore = "fixture writer (rs#1231): writes benchmarks/sota/schema-update/"]
+    #[ignore = "fixture writer (rs#1231): writes benchmarks/published/schema-update/"]
     fn write_schema_update_artifacts() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../benchmarks/sota/schema-update");
+            .join("../benchmarks/published/schema-update");
         std::fs::create_dir_all(&dir).expect("the output directory is writable");
         for version in 0..=ADDED_TOOLS.len() {
             let source = schema_update_source(version);

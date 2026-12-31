@@ -538,8 +538,8 @@ fn c_mask_advance_into_matches_step_into_and_refuses_short_buffers_atomically() 
 /// same committed artifacts the benchmark drives.
 fn tool_fixture(version: usize) -> &'static str {
     match version {
-        0 => include_str!("../../benchmarks/sota/schema-update/tool_v00.json"),
-        1 => include_str!("../../benchmarks/sota/schema-update/tool_v01.json"),
+        0 => include_str!("../../benchmarks/published/schema-update/tool_v00.json"),
+        1 => include_str!("../../benchmarks/published/schema-update/tool_v01.json"),
         _ => unreachable!("the C ABI specs use v00 and v01"),
     }
 }

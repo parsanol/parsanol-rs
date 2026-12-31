@@ -3932,7 +3932,7 @@ mod tests {
         load_file(
             &root
                 .join("benchmarks")
-                .join("sota")
+                .join("published")
                 .join("json-artifact.json"),
             "json",
             &mut grammars,

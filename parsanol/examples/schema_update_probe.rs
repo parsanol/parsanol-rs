@@ -1,7 +1,7 @@
 //! The schema-update latency decomposition (rs#1231): where the first-seen
 //! runtime-grammar-update time goes, over the benchmark schema family
 //! (`v00` -> `v01` -> ... -> `v15`, the committed artifacts under
-//! `benchmarks/sota/schema-update/`).
+//! `benchmarks/published/schema-update/`).
 //!
 //! Run from the repository root:
 //!
@@ -75,7 +75,7 @@ fn main() {
     const VERSIONS: usize = 16;
     let jsons: Vec<String> = (0..VERSIONS)
         .map(|v| {
-            std::fs::read_to_string(format!("benchmarks/sota/schema-update/tool_v{v:02}.json"))
+            std::fs::read_to_string(format!("benchmarks/published/schema-update/tool_v{v:02}.json"))
                 .expect("run from the repository root")
         })
         .collect();

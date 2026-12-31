@@ -921,9 +921,9 @@ mod tests {
         use crate::PargArtifact;
         let Ok(text) = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../benchmarks/sota/json-artifact.json"
+            "/../benchmarks/published/json-artifact.json"
         )) else {
-            eprintln!("skip: no sibling benchmarks/sota checkout");
+            eprintln!("skip: no sibling benchmarks/published checkout");
             return;
         };
         struct M(String);

@@ -164,4 +164,4 @@ parity).
 
 Shape (JSON): 5/6 exact, 6/6 ignoring the `comment` named extras; the
 hidden supertype `_value` is dropped on both sides. Receipt:
-`benchmarks/sota/results/2026-12-31-tree-sitter-importer.md`.
+`benchmarks/published/results/2026-12-31-tree-sitter-importer.md`.

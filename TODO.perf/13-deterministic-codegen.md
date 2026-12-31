@@ -80,7 +80,7 @@ per-node tag intern + `BuildHash`'s per-capture name intern, the
 regrowing the pools per parse. All four fixed; trees identical by
 construction. Interleaved A/B min-of-15×6: **−35.0%**
 (0.0599 → 0.0418 µs/B; tree-sitter gap 1.93× → 1.35×).
-Receipt: `benchmarks/sota/results/2026-11-20-memo-pooled-writes.md`.
+Receipt: `benchmarks/published/results/2026-11-20-memo-pooled-writes.md`.
 Next profile-ranked blocks: the dispatch loop itself and the per-char
 scan kernels; the Phase 2 LR routing stays the structural endgame.
 
@@ -1142,4 +1142,4 @@ trains. That is the artifact API's per-call fixed cost, invisible on
 large inputs (+0 on the doc0/doc3 fresh p50 across the same tags) and
 whole on every small-input consumer; a lever (construct once, reuse
 the session) for a caller that needs it, not a defect.
-Receipt: benchmarks/sota/results/2026-12-03-quiet-bake-frame-build.md.
+Receipt: benchmarks/published/results/2026-12-03-quiet-bake-frame-build.md.

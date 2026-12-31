@@ -166,7 +166,7 @@ scales them ×200 for debug builds): JSON `2.0 ms floor + 0.02 ms/KB`,
 packed `.pargc` `0.5 ms floor + 0.002 ms/KB`. The EXPRESS-sized
 measurements, the small/medium/express bench (`benches/artifact-load.rs`)
 and the probe (`parsanol/examples/artifact_load_probe.rs`) are in
-`benchmarks/sota/results/2026-12-18-artifact-metadata-load.md`.
+`benchmarks/published/results/2026-12-18-artifact-metadata-load.md`.
 
 ## Rust
 
@@ -297,4 +297,4 @@ both loads with identical trees, bound maps, renders and derivations.
 The metadata-skipping load path, the index format 2 metadata blocks, the
 stripping helper / `parg.lint-meta` sidecar, the load budgets and the
 EXPRESS-sized load gate landed in rs#1009 (engine 1.8.15); the receipt is
-`benchmarks/sota/results/2026-12-18-artifact-metadata-load.md`.
+`benchmarks/published/results/2026-12-18-artifact-metadata-load.md`.

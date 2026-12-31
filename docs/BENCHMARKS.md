@@ -3,11 +3,11 @@
 Industry head-to-head receipts for parsanol against established parsers
 (tree-sitter, Lark, ANTLR), plus both parsanol engines. The harness,
 corpora, traces, corrupted cases, and dated receipts live in
-[`benchmarks/sota/`](../benchmarks/sota/); this page publishes the
+[`benchmarks/published/`](../benchmarks/published/); this page publishes the
 current tables.
 
 **The claim, with receipts — every competitor measured on the receipt
-host in one session ([the 2026-12-31 same-host head-to-head](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md), engine 1.8.41 `f50ecf9`, host load 164–218).**
+host in one session ([the 2026-12-31 same-host head-to-head](../benchmarks/published/results/2026-12-31-same-host-headtohead-1.8.41.md), engine 1.8.41 `f50ecf9`, host load 164–218).**
 parsanol's VM parses the JSON corpus **1.88× faster than tree-sitter**
 (0.017 vs 0.031 µs/B, same host; the interpreter reads 0.016 µs/B,
 1.89×), recovers corrupted JSON with a **numeric lead in suffix
@@ -18,11 +18,11 @@ than ANTLR)**, edits documents at **7.5 vs tree-sitter 12.9 µs on doc0
 (1.73×) and 12.6 vs 99.6 µs on doc3 (7.90×)** (same host, host load
 165–210; the quiet-window pooled interleaved A/B reads **3.38 µs wall /
 3.0 µs CPU on doc0** and **~12 µs on doc3** — [the 2026-12-30
-receipt](../benchmarks/sota/results/2026-12-30-keystroke-step-scan-buckets.md)),
+receipt](../benchmarks/published/results/2026-12-30-keystroke-step-scan-buckets.md)),
 and loads its artifact in **3.8 ms packed CPU — a 1.47× win over
 tree-sitter's verification-free `require` (5.6 ms) — on the published
 1.8.41.1 wheel** (same host, host load 287–312, while still verifying
-the checksum; [the artifact-load receipt](../benchmarks/sota/results/2026-12-31-artifact-load-1.8.41.1.md);
+the checksum; [the artifact-load receipt](../benchmarks/published/results/2026-12-31-artifact-load-1.8.41.1.md);
 the 1.8.41.0 wheel read 7.9 vs 5.5 ms — a 1.44× loss — its `import
 parsanol` loading the PyO3 extension and `re`, fixed in parsanol-py#195)
 — with a typed AST, not a flat CST, in five runtimes. The
@@ -44,14 +44,14 @@ median µs and 128k 3.63 / 7.25 µs at host load 230–330 against
 xgrammar 1.04 / 1.42 µs and llguidance 7.46 / 21.63 µs (minima), so the
 corrected mask **loses to xgrammar at both vocabularies (2.4× / 2.6× on
 leg minima) and beats llguidance (3.0× at 32k, 6.0× at 128k)**
-([the string-span fix receipt](../benchmarks/sota/results/2026-12-31-mask-string-span-fix-1241.md)).
+([the string-span fix receipt](../benchmarks/published/results/2026-12-31-mask-string-span-fix-1241.md)).
 The pre-fix same-host table read 32k 2.00 vs xgrammar 1.12 (1.78× loss)
 and 128k 2.46 vs 2.69 (parity, inside the ±10% band), the quiet-leg
 published 1.8.40.0 receipt 0.92 vs 1.08 µs (32k) and 1.35 vs 1.42 µs
 (128k), and the 1.8.41 engine core 0.583 / 0.708 µs/token — all on the
 degenerate mask
 ([the 2026-12-31 published 1.8.40.0 receipt](https://github.com/parsanol/parsanol-python/blob/main/benchmarks/receipts/2026-12-31-mask-step-1.8.40.md),
-[the 2026-12-31 engine-core receipt](../benchmarks/sota/results/2026-12-31-mask-engine-core-1.8.41.md)).
+[the 2026-12-31 engine-core receipt](../benchmarks/published/results/2026-12-31-mask-engine-core-1.8.41.md)).
 Every competitor row below cites its receipt; the dated history of each
 lane stays in its own receipt.
 
@@ -65,14 +65,14 @@ lane stays in its own receipt.
   complete and error-free before its timing counts.
 - **min-of-N per document** (N=15).
 - **Same-host head-to-head.** The current competitor rows below come from
-  [the 2026-12-31 same-host receipt](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md):
+  [the 2026-12-31 same-host receipt](../benchmarks/published/results/2026-12-31-same-host-headtohead-1.8.41.md):
   every competitor and both parsanol engines built and measured in one
   session on one host with the legs rotated/alternating, the host state
   (load average, CPU, OS), the engine commit and every version recorded
   in the receipt header, one command
-  (`benchmarks/sota/same_host_headtohead.py`). The artifact-load lane's
+  (`benchmarks/published/same_host_headtohead.py`). The artifact-load lane's
   published 1.8.41.1 re-measure is
-  [its own receipt](../benchmarks/sota/results/2026-12-31-artifact-load-1.8.41.1.md).
+  [its own receipt](../benchmarks/published/results/2026-12-31-artifact-load-1.8.41.1.md).
   The dated history of each lane (its original host and session) stays
   in the earlier receipts linked below.
 - **The honesty clause.** Losses publish with the same prominence as
@@ -97,13 +97,13 @@ minimum); the parsanol/tree-sitter gap held — 1.88× faster VM (0.0165
 vs 0.0311) and 1.89× faster interpreter (0.0165 vs 0.0311), same run.
 The 2026-12-27 session at engine 1.8.26 read VM 0.021, interpreter
 0.024, tree-sitter 0.032, Lark 5.575, ANTLR 5.349
-([the 2026-12-27 receipt](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md)).
+([the 2026-12-27 receipt](../benchmarks/published/results/2026-12-27-same-host-headtohead.md)).
 
 Since rs#1100 (the warm front door and the per-parse diet) the
 interpreter lane reads **0.0229 µs/B** — at the VM's number — in the
 3-run interleaved A/B (base 1.8.26: VM 0.0233, interpreter 0.0246;
 candidate: VM 0.0241, interpreter 0.0229; shared host, load 270–350,
-recorded in [the walker-lanes receipt](../benchmarks/sota/results/2026-12-27-walker-lanes.md)).
+recorded in [the walker-lanes receipt](../benchmarks/published/results/2026-12-27-walker-lanes.md)).
 The 2026-12-31 same-host receipt reads both at **0.0165 µs/B** (1.8.41).
 
 The reversal. The first receipt of this corpus (2026-11-15, parsanol
@@ -120,9 +120,9 @@ regression.
 
 The interpreter row (the tree-walker tier) is at the VM's number since
 1.8.24's compiled front door ([the front-door
-receipt](../benchmarks/sota/results/2026-12-26-interpreter-front-door.md))
+receipt](../benchmarks/published/results/2026-12-26-interpreter-front-door.md))
 and rs#1100's warm-up front door ([the walker-lanes
-receipt](../benchmarks/sota/results/2026-12-27-walker-lanes.md)) — 0.023
+receipt](../benchmarks/published/results/2026-12-27-walker-lanes.md)) — 0.023
 µs/B at the 2026-12-27 receipt, **0.0165 µs/B** in the 2026-12-31
 same-host run (1.8.41): a
 static grammar's first large parse compiles the same bytecode program
@@ -158,13 +158,13 @@ document, shared host — load average 270–350; base = 1.8.26 `e1d4943`:
 VM 0.0233 median, interpreter 0.0246; candidate: VM 0.0241,
 interpreter 0.0229, process CPU 0.0229).
 
-Receipts: [the same-host head-to-head (2026-12-31)](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md);
-[the same-host head-to-head (2026-12-27)](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md);
-[the walker-lanes receipt](../benchmarks/sota/results/2026-12-27-walker-lanes.md);
-[the front-door receipt](../benchmarks/sota/results/2026-12-26-interpreter-front-door.md);
-[the 1.8.6 head-to-head](../benchmarks/sota/results/2026-12-14-json-186.md);
-the climb's history: [the pooled-writes receipt](../benchmarks/sota/results/2026-11-20-memo-pooled-writes.md),
-[the dispatch-depth receipt](../benchmarks/sota/results/2026-11-19-dispatch-depth.md).
+Receipts: [the same-host head-to-head (2026-12-31)](../benchmarks/published/results/2026-12-31-same-host-headtohead-1.8.41.md);
+[the same-host head-to-head (2026-12-27)](../benchmarks/published/results/2026-12-27-same-host-headtohead.md);
+[the walker-lanes receipt](../benchmarks/published/results/2026-12-27-walker-lanes.md);
+[the front-door receipt](../benchmarks/published/results/2026-12-26-interpreter-front-door.md);
+[the 1.8.6 head-to-head](../benchmarks/published/results/2026-12-14-json-186.md);
+the climb's history: [the pooled-writes receipt](../benchmarks/published/results/2026-11-20-memo-pooled-writes.md),
+[the dispatch-depth receipt](../benchmarks/published/results/2026-11-19-dispatch-depth.md).
 
 ### Wasm tier — JSON corpus (2026-12-30, rs#1176)
 
@@ -189,7 +189,7 @@ engine-only binding is ~0.11–0.12 µs/B CPU min on doc0/doc3 and JS
 `JSON.parse` 10–23%. Follow-up: [parsanol-rs#1189](https://github.com/parsanol/parsanol-rs/issues/1189)
 — PSW1 binary shaped-tree wire from the wasm binding (rs#1172 doors),
 direct AST→JSON streaming, and a `to_parslet_compatible` allocation diet.
-Receipt: [the wasm raw-parse receipt](../benchmarks/sota/results/2026-12-30-wasm-raw-parse.md).
+Receipt: [the wasm raw-parse receipt](../benchmarks/published/results/2026-12-30-wasm-raw-parse.md).
 
 ### Wasm tier — shape materialization (2026-12-31, rs#1189)
 
@@ -221,7 +221,7 @@ vendor through the same runner (host load 18.9–21.0) reads **wall p50
 ~15% wall lead (1.17×; 1.09× CPU) on the full 447,801 B corpus (wall
 min 0.050 vs 0.060). The 1.5 KB doc2's fixed overhead remains behind
 (0.086 vs 0.071 µs/B wall p50). Receipt: [the shape-materialization
-receipt](../benchmarks/sota/results/2026-12-31-wasm-shape-materialization.md)
+receipt](../benchmarks/published/results/2026-12-31-wasm-shape-materialization.md)
 (engine candidate and prototype) and the parsanol-ts released-vendor
 receipt, [benchmarks/2026-12-31-wasm-shape-binary-1-8-40.md](https://github.com/parsanol/parsanol-ts/blob/main/benchmarks/2026-12-31-wasm-shape-binary-1-8-40.md)
 (npm `parsanol` 1.8.400 binary lane; also the 1.8.410 re-check).
@@ -256,7 +256,7 @@ structural: V8 validating the 4.38 MB module's 3.42 MB code section
 on the first parse; an LTO + `opt-level="s"`-deps rebuild shrank the
 wasm 13% but cut cold CPU only 2.5% and regressed the warm load, so it
 was rejected. Receipt: [the small-document and cold-start
-receipt](../benchmarks/sota/results/2026-12-31-wasm-small-doc-cold-start.md).
+receipt](../benchmarks/published/results/2026-12-31-wasm-small-doc-cold-start.md).
 
 ### Wasm tier — incremental parse session (2026-12-31, rs#1208)
 
@@ -295,7 +295,7 @@ Disclosed end-to-end `edit + parseShape` p50 CPU is
 parse's wire; tree-sitter's `Tree` is a lazy handle), not part of the
 edit+parse box. ascii-state-match entries stay on the artifact path
 (`mode: "fallback"`). Receipts: [the wasm incremental session
-receipt](../benchmarks/sota/results/2026-12-31-wasm-incremental-session.md)
+receipt](../benchmarks/published/results/2026-12-31-wasm-incremental-session.md)
 (engine) and the parsanol-ts released-vendor receipt,
 [benchmarks/2026-12-31-wasm-incremental-1-8-42.md](https://github.com/parsanol/parsanol-ts/blob/main/benchmarks/2026-12-31-wasm-incremental-1-8-42.md).
 
@@ -345,11 +345,11 @@ The structure-recall row is the 1.8.9 (2026-12-15) span re-score; the
 other cells are the 1.5.39 / 2026-12-03 measurements (suffix and
 diagnostics unchanged across the span work).
 
-Receipts: [the same-host head-to-head (2026-12-31)](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md),
-[the same-host head-to-head (2026-12-27)](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md),
-[recall spans (2026-12-15)](../benchmarks/sota/results/2026-12-15-recall-spans.md),
-[recovery and edges at the frame build](../benchmarks/sota/results/2026-12-03-recovery-and-edges.md)
-(supersedes [the recovery-shape receipt](../benchmarks/sota/results/2026-11-18-recovery-ted-shape.md)).
+Receipts: [the same-host head-to-head (2026-12-31)](../benchmarks/published/results/2026-12-31-same-host-headtohead-1.8.41.md),
+[the same-host head-to-head (2026-12-27)](../benchmarks/published/results/2026-12-27-same-host-headtohead.md),
+[recall spans (2026-12-15)](../benchmarks/published/results/2026-12-15-recall-spans.md),
+[recovery and edges at the frame build](../benchmarks/published/results/2026-12-03-recovery-and-edges.md)
+(supersedes [the recovery-shape receipt](../benchmarks/published/results/2026-11-18-recovery-ted-shape.md)).
 
 ## Keystroke-scale incremental editing (200-keystroke traces)
 
@@ -383,7 +383,7 @@ engine 1.8.26): doc0 **win**, 1.28× faster than tree-sitter (10.5 vs
 both sides. The quiet-window pooled interleaved A/B on the 1.8.34 line
 reads doc0 **3.38 µs wall / 3.0 µs CPU** (base 4.25 / 4.0) and doc3
 **~12 µs** ([the 2026-12-30
-receipt](../benchmarks/sota/results/2026-12-30-keystroke-step-scan-buckets.md)).
+receipt](../benchmarks/published/results/2026-12-30-keystroke-step-scan-buckets.md)).
 In the quiet-band history, the
 dominant step on both traces is at tree-sitter's band: doc0
 inside/below the ~12 µs criterion, doc3 at parity. The 1.8.7 fast-path
@@ -391,7 +391,7 @@ band (deferred frame edits, frame scratch reuse, single-pass monotone
 leaf shift) took the whole-trace step p50 to **12.3 µs on doc0** (cpu
 12.0, every interleaved leg at/below ts's 12.5–14.3 band) and **84.8 µs
 on doc3** (at ts's 84.4 median) — 4 rotated legs, identity 0 across
-1,600 edits ([the band receipt](../benchmarks/sota/results/2026-12-14-deferred-frame-band.md)).
+1,600 edits ([the band receipt](../benchmarks/published/results/2026-12-14-deferred-frame-band.md)).
 Per-trace sums (every step, fast path on): doc0 **1.3–1.4×** and doc3
 **1.1–1.2×** over the switch-off build. Tree identity held at **0
 failures across every trace and every receipted build** (byte-identical
@@ -399,7 +399,7 @@ to a from-scratch parse on all 200 keystrokes, all four documents). The
 fast-path coverage on these traces is 184/200 (doc0) and 170/200
 (doc3) — the refusals are boundary deletions, which need the item-level
 splice the incumbent steps already perform. The arena-identity arc
-(#798) closed as measured-out ([the receipt](../benchmarks/sota/results/2026-12-14-l3-identity.md)):
+(#798) closed as measured-out ([the receipt](../benchmarks/published/results/2026-12-14-l3-identity.md)):
 doc3's incumbent deep step reads 330–360 µs p50 today (2.5–2.7× down
 from the ~906–1155 µs when it was priced), and the O(1)-span primitive
 measured a wash against the cache-hot descents it replaces.
@@ -412,7 +412,7 @@ legs/doc, identity 0 in all 12 runs) the doc3 incumbent step read p50
 doc0 incumbent p50 **114 → 95 µs** (p95 455 → 175 µs; sum −40%), the
 all-step sums doc3 38.49 → 30.53 ms and doc0 6.64 → 5.18 ms (both
 −21–22%), and the repair table ops median 79 → 59 µs
-([the memo-diet receipt](../benchmarks/sota/results/2026-12-15-memo-diet.md)).
+([the memo-diet receipt](../benchmarks/published/results/2026-12-15-memo-diet.md)).
 
 The 2026-12-16 boundary-edit fast path (the 1.8.10 train) extends the
 token-width fast path to the boundary edits it refused: a whole-leaf
@@ -423,7 +423,7 @@ place and fresh rows append to a side list. **200/200 steps on doc0–doc3
 take the fast path** (identity 0 in all 12 interleaved runs): the
 former-incumbent steps read p50 **99 → 25 µs** (doc0) and **291 → 104 µs**
 (doc3); all-step sums −8.2% (doc0) and −11.3% (doc3). Receipt:
-[the boundary-edit fast-path receipt](../benchmarks/sota/results/2026-12-16-boundary-edit-fast-path.md).
+[the boundary-edit fast-path receipt](../benchmarks/published/results/2026-12-16-boundary-edit-fast-path.md).
 
 The 2026-12-21 keystroke-step diet trims four per-step maintenance
 passes under the fast path: the arena's leaf index is sorted at priming
@@ -438,7 +438,7 @@ Interleaved process-CPU A/B (identity 0 in all 12 runs): doc0 p50
 (doc0) / 110.8–113.5 µs (doc3) — doc3 is **1.38–1.41× below
 tree-sitter**, doc0 at parity. The remaining step cost is the arena
 span shift's ~half-document offset rewrite. Receipt:
-[the keystroke-step diet](../benchmarks/sota/results/2026-12-21-keystroke-diet.md).
+[the keystroke-step diet](../benchmarks/published/results/2026-12-21-keystroke-diet.md).
 
 The 2026-12-27 arena anchor shift removes the last O(document) pass in
 the step: `shift_input_refs` is a PUSH onto an ordered `(cutoff, delta)`
@@ -462,7 +462,7 @@ doc3's fast-path step is now **2.6–2.9× below tree-sitter's 79–87 µs**
 on the A/B host (3.6× on the CI receipts runner, which read doc0 at
 9.0 µs and doc3 at 22.0 µs with identity 0 — doc0 inside its 10 µs box
 outright there). Receipt:
-[the arena anchor shift](../benchmarks/sota/results/2026-12-27-arena-anchor-shift.md).
+[the arena anchor shift](../benchmarks/published/results/2026-12-27-arena-anchor-shift.md).
 
 The 2026-12-27 keystroke-step diet (rs#1099) decomposes the fast-path
 step's own bookkeeping to the nanosecond and removes its largest
@@ -492,7 +492,7 @@ is **not met**: the doc3 cpu p50 moved −26% but stays above 20 on the
 loaded A/B host, and the doc0 median step is a cache-cold ledger (a
 dozen 0.1–1.5 µs phases) that ledger edits no longer move measurably.
 Receipt:
-[the keystroke-step bookkeeping](../benchmarks/sota/results/2026-12-27-keystroke-bookkeeping.md).
+[the keystroke-step bookkeeping](../benchmarks/published/results/2026-12-27-keystroke-bookkeeping.md).
 
 The 2026-12-29 keystroke-step frame diet (rs#1099 round 2) attacks
 the bookkeeping receipt's §7 list: the edit frame's two `PieceShift`
@@ -519,7 +519,7 @@ the 20 µs box**; doc1 22 → 16 µs, doc2 4 → 3 µs cpu p50. The doc0
 host (10 cores, 96 users, load 25-52 throughout) adds 2-3× scheduling
 and memory interference to both arms (base read 9.2 µs when briefly
 quiet, 12.3 µs an hour later, same binary). Receipt:
-[the keystroke-step frame diet](../benchmarks/sota/results/2026-12-29-keystroke-step-frame-lazy.md).
+[the keystroke-step frame diet](../benchmarks/published/results/2026-12-29-keystroke-step-frame-lazy.md).
 
 The 2026-12-30 keystroke-step scan and index round (rs#1099 round 3)
 re-decomposes the quiet step at nanosecond granularity and lands its
@@ -543,7 +543,7 @@ is **met in the pooled A/B** (3.38 / 3.0 µs); the residual swing
 (per-leg p50 2.2–6.6 µs for the unchanged base arm, the previous
 receipt's 7.2 reading of this code, vs 2.9–3.0 in one quiet window) is
 host state, not code. Receipt:
-[the keystroke-step scan and buckets](../benchmarks/sota/results/2026-12-30-keystroke-step-scan-buckets.md).
+[the keystroke-step scan and buckets](../benchmarks/published/results/2026-12-30-keystroke-step-scan-buckets.md).
 
 The 2026-12-30 edit-aware bytecode-VM session (rs#1155) brings the
 same reuse economics to whole-document reparse sessions on the VM
@@ -570,7 +570,7 @@ pure-edit steps grow the arena 47% (no compaction);
 normalize-into-the-session-arena adds ~180 k pool entries per call
 and compactions bound it at ~2× live. Cold open is ~1.2-1.3× a plain
 VM parse (gate-off lookups and stores). Receipt:
-[the edit-aware VM session](../benchmarks/sota/results/2026-12-30-incremental-vm-reuse.md).
+[the edit-aware VM session](../benchmarks/published/results/2026-12-30-incremental-vm-reuse.md).
 
 The 2026-12-30 incremental normalize (rs#1169) extends the session to
 the rest of the edit. `VmSession::normalize` runs the Parslet-compatible
@@ -599,7 +599,7 @@ delete (design in the receipt). Consumer note: expressir main's own
 which is quadratic under 1.8.35+ packed pool slots (`ParsedTree::parse`
 14.8–16.1 s wall on this schema with parsanol 1.8.36; its Cargo.toml
 pins 1.8.34). Receipt:
-[the incremental normalize](../benchmarks/sota/results/2026-12-30-incremental-normalize.md).
+[the incremental normalize](../benchmarks/published/results/2026-12-30-incremental-normalize.md).
 
 The 2026-12-31 wire splice (rs#1212, engine parsanol-rs#1225) closes the
 edit's last wall. `ModelJsonSplice` caches one serialized fragment per
@@ -625,23 +625,23 @@ after every edit. Residuals: prefix edits 6.6–8.3 ms (whole-memo
 re-key plus leading-trivia gap store), cold open +11.0% (carried memo
 and normalize cache), dense-compaction fallback retains no map.
 Receipt:
-[the incremental wire splice](../benchmarks/sota/results/2026-12-31-incremental-wire-splice.md).
+[the incremental wire splice](../benchmarks/published/results/2026-12-31-incremental-wire-splice.md).
 
-Receipts: [the incremental wire splice (2026-12-31)](../benchmarks/sota/results/2026-12-31-incremental-wire-splice.md),
-[the same-host head-to-head (2026-12-31)](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md),
-[the incremental normalize (2026-12-30)](../benchmarks/sota/results/2026-12-30-incremental-normalize.md),
-[the edit-aware VM session (2026-12-30)](../benchmarks/sota/results/2026-12-30-incremental-vm-reuse.md),
-[the keystroke-step scan and buckets (2026-12-30)](../benchmarks/sota/results/2026-12-30-keystroke-step-scan-buckets.md),
-[the keystroke-step frame diet (2026-12-29)](../benchmarks/sota/results/2026-12-29-keystroke-step-frame-lazy.md),
-[the same-host head-to-head (2026-12-27)](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md),
-[the keystroke-step bookkeeping](../benchmarks/sota/results/2026-12-27-keystroke-bookkeeping.md),
-[the arena anchor shift](../benchmarks/sota/results/2026-12-27-arena-anchor-shift.md),
-[the fast-path band](../benchmarks/sota/results/2026-12-14-deferred-frame-band.md),
-[the keystroke-step diet](../benchmarks/sota/results/2026-12-21-keystroke-diet.md),
-[the token-width fast path](../benchmarks/sota/results/2026-12-08-token-width-fast-path.md),
-[the lazy edit frame](../benchmarks/sota/results/2026-12-03-lazy-frame.md),
-[the L3 measured-out closure](../benchmarks/sota/results/2026-12-14-l3-identity.md),
-[the memo-diet receipt](../benchmarks/sota/results/2026-12-15-memo-diet.md).
+Receipts: [the incremental wire splice (2026-12-31)](../benchmarks/published/results/2026-12-31-incremental-wire-splice.md),
+[the same-host head-to-head (2026-12-31)](../benchmarks/published/results/2026-12-31-same-host-headtohead-1.8.41.md),
+[the incremental normalize (2026-12-30)](../benchmarks/published/results/2026-12-30-incremental-normalize.md),
+[the edit-aware VM session (2026-12-30)](../benchmarks/published/results/2026-12-30-incremental-vm-reuse.md),
+[the keystroke-step scan and buckets (2026-12-30)](../benchmarks/published/results/2026-12-30-keystroke-step-scan-buckets.md),
+[the keystroke-step frame diet (2026-12-29)](../benchmarks/published/results/2026-12-29-keystroke-step-frame-lazy.md),
+[the same-host head-to-head (2026-12-27)](../benchmarks/published/results/2026-12-27-same-host-headtohead.md),
+[the keystroke-step bookkeeping](../benchmarks/published/results/2026-12-27-keystroke-bookkeeping.md),
+[the arena anchor shift](../benchmarks/published/results/2026-12-27-arena-anchor-shift.md),
+[the fast-path band](../benchmarks/published/results/2026-12-14-deferred-frame-band.md),
+[the keystroke-step diet](../benchmarks/published/results/2026-12-21-keystroke-diet.md),
+[the token-width fast path](../benchmarks/published/results/2026-12-08-token-width-fast-path.md),
+[the lazy edit frame](../benchmarks/published/results/2026-12-03-lazy-frame.md),
+[the L3 measured-out closure](../benchmarks/published/results/2026-12-14-l3-identity.md),
+[the memo-diet receipt](../benchmarks/published/results/2026-12-15-memo-diet.md).
 
 ## Constrained decoding (llguidance-compatible masks)
 
@@ -673,14 +673,14 @@ Receipts: [the incremental wire splice (2026-12-31)](../benchmarks/sota/results/
 > official-cell legs (host load 230–330) 32k 2.46 min / 3.25 median µs
 > and 128k 3.63 / 7.25 µs — a loss to xgrammar (2.4× / 2.6× on leg
 > minima) and a win over llguidance (3.0× / 6.0×). Receipt:
-> [the string-span fix receipt](../benchmarks/sota/results/2026-12-31-mask-string-span-fix-1241.md).
+> [the string-span fix receipt](../benchmarks/published/results/2026-12-31-mask-string-span-fix-1241.md).
 
 Grammar-valid token masks from the checksummed artifact: validity
 **200/200 (100%)** on both grammars (isbn + json); the end-to-end
 constrained loop costs 5.8% of a 10 ms/token model forward pass on
 isbn. The dead-end rollout (a closed brace with no live continuation)
 recovers through the colon branch — FSM mask compilers cannot.
-Receipt: [the mask receipt](../benchmarks/sota/results/2026-11-19-constrain-mask-receipt.md).
+Receipt: [the mask receipt](../benchmarks/published/results/2026-11-19-constrain-mask-receipt.md).
 
 The 2026-11-28 head-to-head (28-step json trajectory, 32k/128k vocab)
 placed the stateful `SessionOracle` at ~1.27 ms/token against xgrammar
@@ -693,8 +693,8 @@ cache) took the **128k-vocab wall from ~6,000–8,600 → ~2,040 µs/token
 (289-token differential × 19 prefixes); the 32k lane is a wash on a
 loaded host (~1,580–2,240 µs) — the remaining cost is the per-probe
 derivation, and the suffix-only resume stays the named unbuilt lever
-([the trie receipt](../benchmarks/sota/results/2026-12-14-candidate-trie-mask.md),
-[the head-to-head](../benchmarks/sota/results/2026-11-28-constrained-headtohead.md)).
+([the trie receipt](../benchmarks/published/results/2026-12-14-candidate-trie-mask.md),
+[the head-to-head](../benchmarks/published/results/2026-11-28-constrained-headtohead.md)).
 
 The 2026-12-15 probe-frontier round (the 1.8.9 train) cut the mask walk
 from ~ms to tens of µs: a fixed-length regex HIR analysis decides the
@@ -710,7 +710,7 @@ every fresh parser construction. Interleaved A/B on the official
 and **still 5.3× behind llguidance (7.38 µs) at 32k and 3.8× at 128k**
 (xgrammar 1.17/1.54 µs). The mask wire stays byte-identical to the
 stateless oracle. Receipt:
-[the probe-frontier receipt](../benchmarks/sota/results/2026-12-15-constrain-resume.md).
+[the probe-frontier receipt](../benchmarks/published/results/2026-12-15-constrain-resume.md).
 
 The 2026-12-16 memoized partial resume (the 1.8.10 train) built the
 arena-alive probe: `SessionOracle` checkpoints the arena after retention
@@ -723,7 +723,7 @@ mask wire is byte-identical to the stateless oracle. Interleaved A/B:
 **32k 39.23 → 24.25 µs/token (1.62×)**, **128k 45.12 → 26.94 µs/token
 (1.68×)** — still ~3.3× behind llguidance at 32k and ~1.3× at 128k
 (xgrammar 1.17/1.54 µs). Receipt:
-[the partial-resume receipt](../benchmarks/sota/results/2026-12-16-constrain-partial-resume.md).
+[the partial-resume receipt](../benchmarks/published/results/2026-12-16-constrain-partial-resume.md).
 
 The 2026-12-17 completion-certificate round (the 1.8.11 train) removes
 the probe parse from the benchmark trajectory: the prefix parse records,
@@ -740,7 +740,7 @@ step, 5 legs): **32k 27.33 → 9.08 µs/token (3.01×)**, **128k 31.62 →
 llguidance 7.62 (~1.15× behind, was ~3.3×); **128k 11.46 µs vs
 llguidance 20.88 — ~1.8× faster than llguidance**. xgrammar (receipted
 1.17/1.54) remains below. Receipt:
-[the mask-gap receipt](../benchmarks/sota/results/2026-12-17-constrain-mask-gap.md).
+[the mask-gap receipt](../benchmarks/published/results/2026-12-17-constrain-mask-gap.md).
 
 The 2026-12-17 definitive-failure retention + probe-table diet (the
 1.8.12 train) profiles the post-#982 residual and cuts it: retained
@@ -755,7 +755,7 @@ step): **32k 12.29 → 10.69 µs/token (1.15×)**, 128k 16.21 → 15.40
 (1.05×) — the delta applied to the clean-host receipt puts 32k at
 ~7.0 µs (at/below llguidance's 7.38 receipted) and 128k at ~10.0 µs
 (~2× faster than llguidance's 20.58). Receipt:
-[the mask-32k receipt](../benchmarks/sota/results/2026-12-17-constrain-mask-32k.md).
+[the mask-32k receipt](../benchmarks/published/results/2026-12-17-constrain-mask-32k.md).
 
 The 2026-12-27 mask-engine round (rs#1079's engine half, the 1.8.24
 line) takes the per-step fixed costs out of the walk and the parser
@@ -774,7 +774,7 @@ binding's per-call constant. rs#1079's ≤2 µs acceptance is **not** met:
 the remainder is the boundary-spanning spine re-derivation and the
 per-step retention, which need the frontier resume or the automaton
 engine. Receipt:
-[the mask-engine receipt](../benchmarks/sota/results/2026-12-27-mask-engine.md).
+[the mask-engine receipt](../benchmarks/published/results/2026-12-27-mask-engine.md).
 
 The 2026-12-27 frontier-resume round (rs#1079's second engine slice)
 adds the **boundary-frontier resume**: an explicit-stack evaluator for
@@ -798,7 +798,7 @@ acceptance (32k ≤ 2 µs/token) is **met**; the cell-level ≤ 2 µs is not
 reached on this host — the remainder is the binding constant and ~29
 dispatches/step of boundary exploration plus parser
 construction/teardown. Receipt:
-[the frontier-resume receipt](../benchmarks/sota/results/2026-12-27-mask-frontier-resume.md).
+[the frontier-resume receipt](../benchmarks/published/results/2026-12-27-mask-frontier-resume.md).
 
 ### The same-host constrained table (2026-12-27, both sides)
 
@@ -818,7 +818,7 @@ clean-host ~10.0 µs) while llguidance reads 31.88 µs (its clean-host
 (median over legs): parsanol ~1.05 s (32k) / ~6.96 s (128k) mask_open,
 xgrammar 0.46 / 0.83 s, llguidance 1.01 / 5.61 s; peak RSS: parsanol
 51 / 141 MB, xgrammar 295 / 309 MB, llguidance 44 / 97 MB. Receipt:
-[the same-host head-to-head](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md).
+[the same-host head-to-head](../benchmarks/published/results/2026-12-27-same-host-headtohead.md).
 The current engine's same-host table (1.8.41) is under the 1.8.41
 engine-core section below.
 The 2026-12-27 residual-diet round (rs#1079, after the frontier resume)
@@ -845,7 +845,7 @@ the next exact levers are a merged character-class-alternative leaf
 a `PortableParser` refactor). A pre-existing char-boundary panic in the
 stateless `TokenOracle` recovery path (non-ASCII-leading tokens) is
 recorded in the receipt, not fixed here. Receipt:
-[the residual-diet receipt](../benchmarks/sota/results/2026-12-27-mask-residual-diet.md).
+[the residual-diet receipt](../benchmarks/published/results/2026-12-27-mask-residual-diet.md).
 
 The 2026-12-29 merged class-leaf round (rs#1079, after the residual
 diet) instruments the remaining step and **bounds every named lever
@@ -873,7 +873,7 @@ official ≤ 2 µs cell is **not** reachable engine-side on this host —
 the binding's per-call constant alone exceeds it, so the cell target
 needs the compiled Python binding (an owner requirements decision).
 Receipt:
-[the merged class-leaf receipt](../benchmarks/sota/results/2026-12-29-mask-class-leaf.md).
+[the merged class-leaf receipt](../benchmarks/published/results/2026-12-29-mask-class-leaf.md).
 
 ## Constrained decoding — the PyO3 official cell (2026-12-30)
 
@@ -894,7 +894,7 @@ parsanol is 4.6× faster than llguidance at 32k
 and 9.9× at 128k; xgrammar stays ~1.5× ahead on the quiet legs — the
 remaining ~0.75 µs is binding/wire overhead plus the core floor,
 tracked in rs#1168. Receipt:
-[the PyO3 official-cell receipt](../benchmarks/sota/results/2026-12-30-mask-pyo3-official-cell.md).
+[the PyO3 official-cell receipt](../benchmarks/published/results/2026-12-30-mask-pyo3-official-cell.md).
 
 ## Constrained decoding — the incremental mask step and the cell diet (2026-12-30)
 
@@ -921,7 +921,7 @@ binding):
   min, 128k 1333 → 1166 ns min. What remains is the per-step engine core
   (`PortableParser` lifecycle ~240 ns, wire zero + trie walk ~125 ns) and
   the Python call frame. Receipt:
-  [the incremental-mask-step receipt](../benchmarks/sota/results/2026-12-30-mask-advance-contract.md).
+  [the incremental-mask-step receipt](../benchmarks/published/results/2026-12-30-mask-advance-contract.md).
 
 ## Constrained decoding — the persistent session parser and the published 1.8.40.0 cell (2026-12-31)
 
@@ -933,7 +933,7 @@ Two engine rounds closed the rs#1168 official cell:
   `string_span_table` and `re_class` session tables; the boxed
   `DenseCache` edit frame; `#[inline]` on the frontier machine and its
   hot helpers. Receipt:
-  [the mask-step floor receipt](../benchmarks/sota/results/2026-12-31-mask-step-floor.md).
+  [the mask-step floor receipt](../benchmarks/published/results/2026-12-31-mask-step-floor.md).
 - **rs#1195 (1.8.40)** — one session-owned persistent `PortableParser`
   living for the session's lifetime (memo cache, arena borrow, tables
   and probe box kept in place; the per-step construct/teardown removed);
@@ -941,7 +941,7 @@ Two engine rounds closed the rs#1168 official cell:
   and the `Re`-class ASCII bitmap precomputed in the session table for
   the probe's EOF mark (replacing the per-evaluation 128-byte class
   scans). Receipt:
-  [the persistent-parser receipt](../benchmarks/sota/results/2026-12-31-mask-step-persistent-parser.md).
+  [the persistent-parser receipt](../benchmarks/published/results/2026-12-31-mask-step-persistent-parser.md).
 
 Candidate build against the 1.8.40 engine (shared host, load 13–26;
 official `constrained_decode_bench.py`, interleaved A/B against the
@@ -974,7 +974,7 @@ the same `perf_mask_step_medians` probe (the #1091 profile, 7 invocations
 at 32k / 10 at 128k): **32k 0.583 µs/token** (583 ns median; runs
 583–708) and **128k 0.708 µs/token** (708 ns median; runs 708–750) —
 1.43× / 1.44× below the 1.8.32-line 0.83 / 1.02 figure. Receipt:
-[the engine-core receipt](../benchmarks/sota/results/2026-12-31-mask-engine-core-1.8.41.md).
+[the engine-core receipt](../benchmarks/published/results/2026-12-31-mask-engine-core-1.8.41.md).
 
 ### The same-host constrained table (2026-12-31, both sides)
 
@@ -998,7 +998,7 @@ Compile (median over legs, wall under the loaded host): parsanol
 receipt reads 46–52 ms at 32k), xgrammar 0.39 / 0.07 s, llguidance
 1.06 / 2.56 s; peak RSS: parsanol 54 / 145 MB, xgrammar 232 / 260 MB,
 llguidance 42 / 95 MB. Receipt:
-[the same-host head-to-head](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md).
+[the same-host head-to-head](../benchmarks/published/results/2026-12-31-same-host-headtohead-1.8.41.md).
 
 The 2026-12-27 same-host session at engine 1.8.26.0 (the ctypes-binding
 wheel, before PyO3) read parsanol 6.83 / 18.46 µs/token on the same
@@ -1035,7 +1035,7 @@ legs (load 100–160): candidate compile 82–120 ms (32k) / 534–868 ms
 50.6–54.2 MB (32k) and 55.6–56.1 MB vs 144.3–147.6 MB (128k). Wire
 byte-identical to 1.8.40.0 across 41 prefixes at both vocabularies; the
 published-wheel confirmation is in the next subsection. Receipt:
-[the mask-open compile receipt](../benchmarks/sota/results/2026-12-31-mask-open-compile.md).
+[the mask-open compile receipt](../benchmarks/published/results/2026-12-31-mask-open-compile.md).
 
 ### The published-wheel confirmation (2027-01-01, 1.8.42.0 wheel)
 
@@ -1054,7 +1054,7 @@ with peak RSS **28.3–28.5 / 55.0–55.4 MB**, vs 302.7 / 818.0 ms and
 52.3–53.2 / 141.6–145.5 MB on 1.8.40.0. The separate rs#1241 mask
 string-span defect affects the mask contents, not `mask_open`'s compile
 timing. Receipt:
-[the published-wheel mask-open receipt](../benchmarks/sota/results/2027-01-01-mask-open-compile-published-1.8.42.0.md).
+[the published-wheel mask-open receipt](../benchmarks/published/results/2027-01-01-mask-open-compile-published-1.8.42.0.md).
 
 ## Constrained decoding — the official-cell margin under host load (rs#1207, 2026-12-31)
 
@@ -1091,7 +1091,7 @@ this session; they follow the release train):
   step through PyO3's deferred reference pool on the fastcall path; the
   cached reference is now a raw owned pointer with direct refcounting
   (RSS flat over 40 000 alternating steps). Receipt:
-  [the mask-cell margin receipt](../benchmarks/sota/results/2026-12-31-mask-cell-margin.md).
+  [the mask-cell margin receipt](../benchmarks/published/results/2026-12-31-mask-cell-margin.md).
 
 ## Constrained decoding — the multi-session concurrency receipt (rs#1230, 2026-12-31)
 
@@ -1157,7 +1157,7 @@ not an engine certificate.
   useful cores; advance median 0.625 / 0.750 µs against the engine-core
   0.583 / 0.708 µs); open 238.7 → 1,192.7 opens/s at 32k (`binding`)
   and 8.3 → 63.1 at 128k.
-- Receipt: [the multi-session concurrency receipt](../benchmarks/sota/results/2026-12-31-mask-concurrency.md).
+- Receipt: [the multi-session concurrency receipt](../benchmarks/published/results/2026-12-31-mask-concurrency.md).
 
 ## Constrained decoding — runtime grammar evolution (rs#1231, 2027-01-01)
 
@@ -1172,7 +1172,7 @@ on its old grammar), and the session is primed exactly as a fresh
 `mask_open(new)` stepped at that prefix: the next mask is byte-identical,
 every word, to fresh open + prefix replay.
 
-Scenario (`benchmarks/sota/schema_update_bench.py`, 16 committed
+Scenario (`benchmarks/published/schema_update_bench.py`, 16 committed
 tool-schema versions `tool_v00` .. `tool_v15` — version k adds a tool and
 an args field): K = 15 updates, committed prefix growing along a tool call
 (`trajectory`) or pinned at the tool-value opener (`tool`, the mask gains
@@ -1195,7 +1195,7 @@ artifact JSON decode is 0.13 ms and the committed-prefix replay 10–11 µs;
 the remaining gap to GramDelta is the rebuild. Candidate numbers are the
 engine branch's release cdylib over the ctypes binding; the published-wheel
 confirmation follows the release train. Receipt:
-[the runtime-grammar-updates receipt](../benchmarks/sota/results/2027-01-01-runtime-grammar-updates.md).
+[the runtime-grammar-updates receipt](../benchmarks/published/results/2027-01-01-runtime-grammar-updates.md).
 
 ## Constrained decoding — forced-token / jump-forward detection (rs#1229, 2027-01-01)
 
@@ -1213,7 +1213,7 @@ MaskBench-class sample (bench-local schema→PARG emitter subset, 120 schemas / 
 | model calls skipped vs greedy baseline (4846) | **1186 (24.5%)** | 1184 (24.4%) |
 
 Cost, thread CPU at load 442–524: forced steps 3788 calls / 10583 mask builds (3788 call-ending + 6795 forced-state builds) / 2.454 s = 232 µs per build and 451 µs per emitted token; plain advance chain 4846 calls / 4846 builds / 2.265 s = 467 µs per call. +8.4% mask CPU for the same instances while emitting 12.2% more tokens (finer forced runs); each skipped model step costs 160 µs of extra mask CPU against a full model forward pass. The target (≥ llguidance's 12.1–12.7% MaskBench figure) is met on the sample by both engines (llguidance reads 24.4% here: the emitter subset is literal-heavy, so the same-sample llguidance run is the comparator). Receipt:
-[the forced-token receipt](../benchmarks/sota/results/2027-01-01-forced-tokens.md).
+[the forced-token receipt](../benchmarks/published/results/2027-01-01-forced-tokens.md).
 
 Note (rs#1241, see the honesty clause above): the 1.8.41.1 wheel
 measured here carries the degenerate string-interior mask, so its
@@ -1252,7 +1252,7 @@ the rs#1206/#1207 binding wins (28–29 / 54–55 MB RSS). Wire format
 unchanged; the string-interior wire bytes change (corrected), the
 session and stateless oracles stay byte-identical. The published-wheel
 re-measure follows the next all-runtimes train (1.8.43). Receipt:
-[the mask string-span fix receipt](../benchmarks/sota/results/2026-12-31-mask-string-span-fix-1241.md).
+[the mask string-span fix receipt](../benchmarks/published/results/2026-12-31-mask-string-span-fix-1241.md).
 
 ## Shaped-tree wire — the binary wire (rs#1172, 2026-12-30)
 
@@ -1273,7 +1273,7 @@ Python-side (cell − handoff) is **5.97 µs** at 1k (≤ 8 µs met) and
 16.6–18.9 µs / 5.77 ms. Engine-side, binary encode is 5.22 µs vs
 4.44 µs JSON at 1k and 1.70 ms vs 1.58 ms at 100k, on the worker.
 Receipts:
-[engine wire + probe](../benchmarks/sota/results/2026-12-30-shaped-wire-floor.md)
+[engine wire + probe](../benchmarks/published/results/2026-12-30-shaped-wire-floor.md)
 and the Python harness receipt (`parsanol-python/benchmarks/receipts/2026-12-30-shaped-wire-floor.md`).
 
 ## Ruby Thread and Ractor scaling — the GVL released around the native parse (2026-12-26)
@@ -1290,7 +1290,7 @@ on a 10-core Ruby 4.1.0 host). The derivation now runs under
 | 2 / 4 / 8 Ractors | 0.99× / 0.99× / 0.77× (the issue's receipt) | **2.57× / 2.64× / 6.07×** |
 
 Identical trees from every worker. Receipt:
-[the GVL release](../benchmarks/sota/results/2026-12-26-ruby-gvl-release.md).
+[the GVL release](../benchmarks/published/results/2026-12-26-ruby-gvl-release.md).
 
 ## Artifact load — the packed carrier (2026-12-15)
 
@@ -1314,7 +1314,7 @@ the packed carrier's win is on real-size artifacts —
 `ieee` artifact loads at **4.44 → 0.32 ms CPU (−93%)**, load plus first
 use −31–37%. parsanol's load IS the checksum verification; no
 competitor performs one. Receipt:
-[the load-lane receipt](../benchmarks/sota/results/2026-12-15-load-lane-pargc.md).
+[the load-lane receipt](../benchmarks/published/results/2026-12-15-load-lane-pargc.md).
 
 The 2026-12-16 load-lane cut (`parsanol-python#134`, the **1.8.9.1**
 wheel) took `import parsanol` from 9.03 to 2.01 ms — stdlib imports
@@ -1327,7 +1327,7 @@ parsanol-json 4.5, antlr 15.4, lark 52.0, **tree-sitter 6.2** [6.2–12.5]
 but parsanol-packed is now **below tree-sitter's verification-free
 `require`** while still verifying the checksum — the sha256 gate is
 0.055 ms and untouched). Receipt:
-[the load-lane cut](../benchmarks/sota/results/2026-12-16-load-lane-cut.md).
+[the load-lane cut](../benchmarks/published/results/2026-12-16-load-lane-cut.md).
 
 ### The same-host load table (2026-12-27, both sides)
 
@@ -1346,7 +1346,7 @@ comparator, peak RSS `ru_maxrss`; host load 149–160).
 Verdicts (both sides, this run): parsanol packed **win** vs tree-sitter
 (2.44×), **win** vs ANTLR (5.66×), **win** vs Lark (17.25×) — 3.2 ms
 CPU while still verifying the artifact checksum. Receipt:
-[the same-host head-to-head](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md).
+[the same-host head-to-head](../benchmarks/published/results/2026-12-27-same-host-headtohead.md).
 
 ### The same-host load table (2026-12-31, both sides)
 
@@ -1369,7 +1369,7 @@ Verdicts (both sides, this run): parsanol packed **win** vs ANTLR
 wheel's `import parsanol` loads the compiled PyO3 `_native` extension
 and is heavier (inside the lane's timed region: import + load +
 `entry_names`). Receipt:
-[the same-host head-to-head](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md).
+[the same-host head-to-head](../benchmarks/published/results/2026-12-31-same-host-headtohead-1.8.41.md).
 The fix and the published-wheel re-measure are in the next section.
 
 ### The same-host load table (2026-12-31, published 1.8.41.1 wheel)
@@ -1411,7 +1411,7 @@ checksum. The phase split on the published wheels: `import parsanol`
 20.0 → 8.3 ms with the engine load (2.5 ms) unchanged at this load;
 on a lower-load window the same code read 2.6 ms import + 1.0–1.2 ms
 load (3.79–3.82 ms total). Receipt:
-[the artifact-load receipt](../benchmarks/sota/results/2026-12-31-artifact-load-1.8.41.1.md).
+[the artifact-load receipt](../benchmarks/published/results/2026-12-31-artifact-load-1.8.41.1.md).
 
 ## Operational receipts and linearity budgets (rs#1011)
 
@@ -1426,7 +1426,7 @@ large-grammar linearity); CI
 ([`benchmark-receipts.yml`](../.github/workflows/benchmark-receipts.yml))
 fails on a budget regression and publishes the JSON receipt as the
 `benchmark-receipts` artifact. Dated summary:
-[the 2026-12-18 receipt](../benchmarks/sota/results/2026-12-18-benchmark-receipts.md).
+[the 2026-12-18 receipt](../benchmarks/published/results/2026-12-18-benchmark-receipts.md).
 
 See [`benchmarks/receipts/README.md`](../benchmarks/receipts/README.md) for
 the lanes, fixture hashes, token definition and per-runtime matrix.
@@ -1450,32 +1450,32 @@ artifact (canonical tier, metadata in the checksum payload) reads
 packed `0.5 ms + 0.002 ms/KB` (enforced by
 `parsanol/tests/parg_load_budget.rs`, plus the small/medium/express
 criterion bench `benches/artifact-load.rs`). Receipt:
-[the artifact-metadata receipt](../benchmarks/sota/results/2026-12-18-artifact-metadata-load.md).
+[the artifact-metadata receipt](../benchmarks/published/results/2026-12-18-artifact-metadata-load.md).
 
 ### More receipts (2026-12-16 .. 2026-12-21)
 
 These rounds landed on the 1.8.19/1.8.20 line without a section above; the files carry the measurements:
 
-- [2026-12-16-boundary-edit-fast-path.md](../benchmarks/sota/results/2026-12-16-boundary-edit-fast-path.md) — the item-level splice for boundary edits (200/200 trace steps on the fast path).
-- [2026-12-18-benchmark-receipts.md](../benchmarks/sota/results/2026-12-18-benchmark-receipts.md) — the load/parse/incremental/recovery budget receipt (parsanol 1.8.14).
-- [2026-12-21-constrain-mask-value-free.md](../benchmarks/sota/results/2026-12-21-constrain-mask-value-free.md) — the value-free constrained-decoding session parse and construction diet (rs#1040).
-- [2026-12-21-keystroke-diet.md](../benchmarks/sota/results/2026-12-21-keystroke-diet.md) — the incremental keystroke-step diet (#1052).
-- [2026-12-27-mask-engine.md](../benchmarks/sota/results/2026-12-27-mask-engine.md) — the constrained-decoding mask fixed-cost diet: the byte-indexed root walk and the session's precomputed parse tables (rs#1079).
-- [2026-12-27-mask-frontier-resume.md](../benchmarks/sota/results/2026-12-27-mask-frontier-resume.md) — the constrained-decoding boundary-frontier resume: the explicit-stack parse state at the first EOF observation persisted across steps (rs#1079).
-- [2026-12-27-same-host-headtohead.md](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md) — the same-host head-to-head: every competitor and both parsanol engines measured in one session on one host, with explicit per-axis verdicts (rs#1101).
-- [2026-12-27-mask-residual-diet.md](../benchmarks/sota/results/2026-12-27-mask-residual-diet.md) — the constrained-decoding mask residual diet: the verified-definitive alternative-tail skip, the wire filled in place, the session tables moved (rs#1079).
-- [2026-12-29-mask-class-leaf.md](../benchmarks/sota/results/2026-12-29-mask-class-leaf.md) — the constrained-decoding mask step's merged class-leaf Alternative and class-leaf repetition bulk scan (rs#1079).
-- [2026-12-30-mask-advance-contract.md](../benchmarks/sota/results/2026-12-30-mask-advance-contract.md) — the incremental mask step (token delta, flat advance) and the PyO3 cell diet (rs#1168).
-- [2026-12-31-mask-step-floor.md](../benchmarks/sota/results/2026-12-31-mask-step-floor.md) — the constrained-decoding mask-step floor: the shared wire-open path, the precomputed string-shape / Re-class tables, the boxed cache edit frame and the inlined frontier machine (rs#1168, engine rs#1190).
-- [2026-12-31-mask-step-persistent-parser.md](../benchmarks/sota/results/2026-12-31-mask-step-persistent-parser.md) — the persistent session-owned `PortableParser`, the cheap machine-path step reset and the precomputed Re-class ASCII bitmap (rs#1168, engine rs#1195).
-- [2026-12-31-mask-engine-core-1.8.41.md](../benchmarks/sota/results/2026-12-31-mask-engine-core-1.8.41.md) — the constrained-decoding mask engine core on the 1.8.41 engine: 0.583 / 0.708 µs/token in-crate (rs#1213).
-- [2026-12-31-same-host-headtohead-1.8.41.md](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md) — the same-host head-to-head refreshed on engine 1.8.41: every competitor and both parsanol engines in one session on one host, with explicit per-axis verdicts (rs#1213).
-- [2026-12-31-mask-open-compile.md](../benchmarks/sota/results/2026-12-31-mask-open-compile.md) — the constrained-decoding `mask_open` compile latency: direct vocabulary-list open, streaming wire decode, single-pass hash-indexed trie build and lazy subtree masks (rs#1206, engine rs#1217).
-- [2027-01-01-forced-tokens.md](../benchmarks/sota/results/2027-01-01-forced-tokens.md) — the forced-token / jump-forward step on the mask session: forced share 32.7% vs llguidance 24.4% on the same MaskBench-class sample, model calls skipped 24.5%, one mask build per forced state (rs#1229, engine rs#1245).
-- [2026-12-31-mask-cell-margin.md](../benchmarks/sota/results/2026-12-31-mask-cell-margin.md) — the constrained-decoding official-cell margin: the tracked sparse mask wire (unchanged masks return the cached bytes, no wire materialisation) and sparse cached subtree masks (rs#1207, engine rs#1224).
-- [2026-12-31-artifact-load-1.8.41.1.md](../benchmarks/sota/results/2026-12-31-artifact-load-1.8.41.1.md) — the artifact-load lane on the published 1.8.41.1 wheel: the import/load split, parsanol-py#195's lazy `_native` and no `re`, and the same-host harness win vs tree-sitter (rs#1216).
-- [2026-12-31-mask-concurrency.md](../benchmarks/sota/results/2026-12-31-mask-concurrency.md) — the constrained-decoding multi-session concurrency receipt: N = 32 sessions on W = 1–8 threads over 32k/128k vocabularies, the engine audit (no shared lock on the step path), the parity pin, xgrammar 0.2.9 and llguidance 1.11.0 under the same protocol, and the host-load disclosure (rs#1230).
-- [2027-01-01-mask-open-compile-published-1.8.42.0.md](../benchmarks/sota/results/2027-01-01-mask-open-compile-published-1.8.42.0.md) — the constrained-decoding `mask_open` compile latency confirmed on the published 1.8.42.0 wheel: 9.24 / 29.44 ms thread CPU (box ≤ 25 / ≤ 100 ms), official harness 9.1 / 77.2 ms min (rs#1206).
+- [2026-12-16-boundary-edit-fast-path.md](../benchmarks/published/results/2026-12-16-boundary-edit-fast-path.md) — the item-level splice for boundary edits (200/200 trace steps on the fast path).
+- [2026-12-18-benchmark-receipts.md](../benchmarks/published/results/2026-12-18-benchmark-receipts.md) — the load/parse/incremental/recovery budget receipt (parsanol 1.8.14).
+- [2026-12-21-constrain-mask-value-free.md](../benchmarks/published/results/2026-12-21-constrain-mask-value-free.md) — the value-free constrained-decoding session parse and construction diet (rs#1040).
+- [2026-12-21-keystroke-diet.md](../benchmarks/published/results/2026-12-21-keystroke-diet.md) — the incremental keystroke-step diet (#1052).
+- [2026-12-27-mask-engine.md](../benchmarks/published/results/2026-12-27-mask-engine.md) — the constrained-decoding mask fixed-cost diet: the byte-indexed root walk and the session's precomputed parse tables (rs#1079).
+- [2026-12-27-mask-frontier-resume.md](../benchmarks/published/results/2026-12-27-mask-frontier-resume.md) — the constrained-decoding boundary-frontier resume: the explicit-stack parse state at the first EOF observation persisted across steps (rs#1079).
+- [2026-12-27-same-host-headtohead.md](../benchmarks/published/results/2026-12-27-same-host-headtohead.md) — the same-host head-to-head: every competitor and both parsanol engines measured in one session on one host, with explicit per-axis verdicts (rs#1101).
+- [2026-12-27-mask-residual-diet.md](../benchmarks/published/results/2026-12-27-mask-residual-diet.md) — the constrained-decoding mask residual diet: the verified-definitive alternative-tail skip, the wire filled in place, the session tables moved (rs#1079).
+- [2026-12-29-mask-class-leaf.md](../benchmarks/published/results/2026-12-29-mask-class-leaf.md) — the constrained-decoding mask step's merged class-leaf Alternative and class-leaf repetition bulk scan (rs#1079).
+- [2026-12-30-mask-advance-contract.md](../benchmarks/published/results/2026-12-30-mask-advance-contract.md) — the incremental mask step (token delta, flat advance) and the PyO3 cell diet (rs#1168).
+- [2026-12-31-mask-step-floor.md](../benchmarks/published/results/2026-12-31-mask-step-floor.md) — the constrained-decoding mask-step floor: the shared wire-open path, the precomputed string-shape / Re-class tables, the boxed cache edit frame and the inlined frontier machine (rs#1168, engine rs#1190).
+- [2026-12-31-mask-step-persistent-parser.md](../benchmarks/published/results/2026-12-31-mask-step-persistent-parser.md) — the persistent session-owned `PortableParser`, the cheap machine-path step reset and the precomputed Re-class ASCII bitmap (rs#1168, engine rs#1195).
+- [2026-12-31-mask-engine-core-1.8.41.md](../benchmarks/published/results/2026-12-31-mask-engine-core-1.8.41.md) — the constrained-decoding mask engine core on the 1.8.41 engine: 0.583 / 0.708 µs/token in-crate (rs#1213).
+- [2026-12-31-same-host-headtohead-1.8.41.md](../benchmarks/published/results/2026-12-31-same-host-headtohead-1.8.41.md) — the same-host head-to-head refreshed on engine 1.8.41: every competitor and both parsanol engines in one session on one host, with explicit per-axis verdicts (rs#1213).
+- [2026-12-31-mask-open-compile.md](../benchmarks/published/results/2026-12-31-mask-open-compile.md) — the constrained-decoding `mask_open` compile latency: direct vocabulary-list open, streaming wire decode, single-pass hash-indexed trie build and lazy subtree masks (rs#1206, engine rs#1217).
+- [2027-01-01-forced-tokens.md](../benchmarks/published/results/2027-01-01-forced-tokens.md) — the forced-token / jump-forward step on the mask session: forced share 32.7% vs llguidance 24.4% on the same MaskBench-class sample, model calls skipped 24.5%, one mask build per forced state (rs#1229, engine rs#1245).
+- [2026-12-31-mask-cell-margin.md](../benchmarks/published/results/2026-12-31-mask-cell-margin.md) — the constrained-decoding official-cell margin: the tracked sparse mask wire (unchanged masks return the cached bytes, no wire materialisation) and sparse cached subtree masks (rs#1207, engine rs#1224).
+- [2026-12-31-artifact-load-1.8.41.1.md](../benchmarks/published/results/2026-12-31-artifact-load-1.8.41.1.md) — the artifact-load lane on the published 1.8.41.1 wheel: the import/load split, parsanol-py#195's lazy `_native` and no `re`, and the same-host harness win vs tree-sitter (rs#1216).
+- [2026-12-31-mask-concurrency.md](../benchmarks/published/results/2026-12-31-mask-concurrency.md) — the constrained-decoding multi-session concurrency receipt: N = 32 sessions on W = 1–8 threads over 32k/128k vocabularies, the engine audit (no shared lock on the step path), the parity pin, xgrammar 0.2.9 and llguidance 1.11.0 under the same protocol, and the host-load disclosure (rs#1230).
+- [2027-01-01-mask-open-compile-published-1.8.42.0.md](../benchmarks/published/results/2027-01-01-mask-open-compile-published-1.8.42.0.md) — the constrained-decoding `mask_open` compile latency confirmed on the published 1.8.42.0 wheel: 9.24 / 29.44 ms thread CPU (box ≤ 25 / ≤ 100 ms), official harness 9.1 / 77.2 ms min (rs#1206).
 
 ## Arena memory — the EXPRESS schema and the SRL corpus (2026-12-30)
 
@@ -1516,7 +1516,7 @@ two A/B rounds disagree in sign while instructions are lower than
 base). The residual compaction marking pass is +0.26% instructions
 pre-rebase (89.27 -> 89.50 B), offset after #1188; the earlier +3.7%
 compaction regression is gone. Receipt:
-[the arena-memory receipt](../benchmarks/sota/results/2026-12-30-arena-memory-1170.md).
+[the arena-memory receipt](../benchmarks/published/results/2026-12-30-arena-memory-1170.md).
 
 ## Grammar fidelity — the ANTLR-port ledger (rs#1171, 2026-12-30)
 
@@ -1595,7 +1595,7 @@ sit on the classic `ScanClass` class-run lane for their non-ASCII
 class-choice loops. Every affected rule parses byte-identically to the
 reference walker (packrat differential and warm front-door parity
 gates) and the F4 corpus gate and conformance suite are green. Receipt:
-[2026-12-31-lr-loop-rewind-1211.md](../benchmarks/sota/results/2026-12-31-lr-loop-rewind-1211.md).
+[2026-12-31-lr-loop-rewind-1211.md](../benchmarks/published/results/2026-12-31-lr-loop-rewind-1211.md).
 ## tree-sitter `grammar.json` → PARG importer — first tranche (rs#1232, 2026-12-31)
 
 The importer at `tools/ts2parg/` reads a tree-sitter `grammar.json` (+
@@ -1630,14 +1630,14 @@ glues trivia capture-free); the hidden supertype `_value` is dropped on both
 sides. Java's 289 `stack` statuses are `SystemStackError` in the Ruby PARG
 runtime on annotation and switch-pattern constructs; timeouts are 3 s wall
 limits under host load 200–350. Receipt:
-[2026-12-31-tree-sitter-importer.md](../benchmarks/sota/results/2026-12-31-tree-sitter-importer.md).
+[2026-12-31-tree-sitter-importer.md](../benchmarks/published/results/2026-12-31-tree-sitter-importer.md).
 
 ## Reproducing
 
-See [`benchmarks/sota/README.md`](../benchmarks/sota/README.md) — one
+See [`benchmarks/published/README.md`](../benchmarks/published/README.md) — one
 command per suite, every runner asserts full consumption before timing.
 The complete matrix (every competitor, one session, one host) is one
-command: `python3 benchmarks/sota/same_host_headtohead.py` — the
+command: `python3 benchmarks/published/same_host_headtohead.py` — the
 `workflow_dispatch` recipe and the exact runner invocations live in the
-[2026-12-31 same-host receipt](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md)
-(the 2026-12-27 session's is [here](../benchmarks/sota/results/2026-12-27-same-host-headtohead.md)).
+[2026-12-31 same-host receipt](../benchmarks/published/results/2026-12-31-same-host-headtohead-1.8.41.md)
+(the 2026-12-27 session's is [here](../benchmarks/published/results/2026-12-27-same-host-headtohead.md)).

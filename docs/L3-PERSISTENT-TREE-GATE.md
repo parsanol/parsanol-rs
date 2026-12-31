@@ -2,7 +2,7 @@
 
 #798 asks three design questions before the arc can start. The
 token-width fast path's arc (receipt
-`benchmarks/sota/results/2026-12-08-token-width-fast-path.md`,
+`benchmarks/published/results/2026-12-08-token-width-fast-path.md`,
 sections 1-12) hit the SAME structural wall three times from three
 directions; the walls' shape IS the answer.
 

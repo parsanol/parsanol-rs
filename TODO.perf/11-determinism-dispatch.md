@@ -37,7 +37,7 @@ choices interleaved (the un-gated attempt measured 18x on json ws —
 specs pin both sides in `dispatch_shape.rs`). VM 0.153 -> 0.125 us/B
 on the JSON receipt. Open from this item: the Scan instruction for
 class-run repetitions (the profile's remaining per-char dispatch).
-Receipt: `benchmarks/sota/results/2026-11-16-determinism-dispatch.md`.
+Receipt: `benchmarks/published/results/2026-11-16-determinism-dispatch.md`.
 
 ## Scan instruction design (next round, 2026-11-16)
 
@@ -75,7 +75,7 @@ already there, json's ws just missed the guard); recovery harness
 byte-identical; spec pins ONE Span + ZERO Choices for the ws shape. The remaining per-char cost is the repetition loop's
 own iteration control (Choice/RepCount/PartialCommit) — the Scan
 instruction (bulk runs) removes it.
-Receipt: `benchmarks/sota/results/2026-11-16-charset-merge.md`.
+Receipt: `benchmarks/published/results/2026-11-16-charset-merge.md`.
 
 ## Round 2026-11-27: the Entity-extraction leg — the Scan remainder lands
 
