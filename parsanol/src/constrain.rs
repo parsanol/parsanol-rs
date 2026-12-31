@@ -649,7 +649,18 @@ struct TrieNode {
     child_end: u32,
     sub_ascii: [u64; 2],
     sub_has_non_ascii: bool,
-    precomp_mask: Option<Vec<u32>>,
+    precomp_mask: Option<PrecompMask>,
+}
+
+/// A subtree's cached mask (rs#1206, rs#1207): the nonzero words of the
+/// node's whole subtree. A subtree whose tokens land in few words — the
+/// common case for a character class over a vocabulary's small-id head —
+/// is kept as `(word index, word)` pairs, so marking it touches only its
+/// words instead of scanning the vocabulary-wide word vector. A subtree
+/// spread over most of the wire keeps the dense vector.
+enum PrecompMask {
+    Sparse(Vec<(u32, u32)>),
+    Dense(Vec<u32>),
 }
 
 impl TrieNode {
@@ -670,6 +681,69 @@ impl TrieNode {
             ((self.edge_ascii[word] | self.sub_ascii[word]) & bit) != 0
         } else {
             self.edge_non_ascii || self.sub_has_non_ascii
+        }
+    }
+}
+
+/// The number of nonzero mask words past which a session stops tracking
+/// its mask sparsely (rs#1207): a mask spread over more than this many
+/// vocabulary words takes the direct wire path, where zeroing and marking
+/// the caller's buffer costs no more than tracking would.
+const MASK_TRACK_MAX_NZ: usize = 512;
+
+/// The mask words of one step, plus the optional record of the words that
+/// turned from zero to nonzero (rs#1207). The sparse record lets a
+/// tracked step compare its mask with the previous step's by touching
+/// only the masks' nonzero words instead of the vocabulary-wide wire.
+struct MaskWords<'a> {
+    words: &'a mut [u32],
+    nz: Option<&'a mut Vec<u32>>,
+}
+
+impl<'a> MaskWords<'a> {
+    #[inline]
+    fn untracked(words: &'a mut [u32]) -> Self {
+        Self { words, nz: None }
+    }
+
+    /// Set `bits` in word `index` (`bits` nonzero), recording the word
+    /// the first time it turns nonzero.
+    #[inline]
+    fn or_word(&mut self, index: usize, bits: u32) {
+        let word = &mut self.words[index];
+        if *word == 0 {
+            if let Some(nz) = self.nz.as_deref_mut() {
+                nz.push(index as u32);
+            }
+            *word = bits;
+        } else {
+            *word |= bits;
+        }
+    }
+
+    /// OR the nonzero words of `mask` into the target, recording each
+    /// target word that turns nonzero.
+    #[inline]
+    fn or_mask(&mut self, mask: &[u32]) {
+        match self.nz.as_deref_mut() {
+            Some(nz) => {
+                for (index, (word, &src)) in self.words.iter_mut().zip(mask.iter()).enumerate() {
+                    if src == 0 {
+                        continue;
+                    }
+                    if *word == 0 {
+                        nz.push(index as u32);
+                        *word = src;
+                    } else {
+                        *word |= src;
+                    }
+                }
+            }
+            None => {
+                for (word, &src) in self.words.iter_mut().zip(mask.iter()) {
+                    *word |= src;
+                }
+            }
         }
     }
 }
@@ -923,11 +997,11 @@ impl QuotientTrie {
     }
 
     #[inline]
-    fn mark_exact(&self, node_idx: usize, words: &mut [u32]) {
+    fn mark_exact(&self, node_idx: usize, words: &mut MaskWords<'_>) {
         let node = &self.nodes[node_idx];
         for &id in &self.token_ids[node.exact_start as usize..node.exact_end as usize] {
             let i = id as usize;
-            words[i / 32] |= 1u32 << (i % 32);
+            words.or_word(i / 32, 1u32 << (i % 32));
         }
     }
 
@@ -936,17 +1010,14 @@ impl QuotientTrie {
     /// built on the first mark (rs#1206: building it at open made the
     /// open cost linear in the vocabulary's shallow subtrees — 18 MB of
     /// masks at 128k — while the probes that use it never run on a
-    /// certificate-resolved trajectory) and cached on the node.
+    /// certificate-resolved trajectory) and cached on the node. It is
+    /// kept sparse (nonzero words only) unless the subtree covers more
+    /// than half the wire (rs#1207): marking a sparse subtree then costs
+    /// its own words, not a scan of the vocabulary-wide word vector.
     #[inline]
-    fn mark_subtree(&mut self, node_idx: usize, words: &mut [u32]) {
-        if self.nodes[node_idx].precomp_mask.is_some() {
-            let pre = self.nodes[node_idx]
-                .precomp_mask
-                .as_deref()
-                .expect("checked just above");
-            for (dst, &src) in words.iter_mut().zip(pre.iter()) {
-                *dst |= src;
-            }
+    fn mark_subtree(&mut self, node_idx: usize, words: &mut MaskWords<'_>) {
+        if let Some(pre) = self.nodes[node_idx].precomp_mask.as_ref() {
+            Self::or_precomp(pre, words);
             return;
         }
         let (start, end) = (
@@ -959,15 +1030,37 @@ impl QuotientTrie {
                 let i = id as usize;
                 mask[i / 32] |= 1u32 << (i % 32);
             }
-            for (dst, &src) in words.iter_mut().zip(mask.iter()) {
-                *dst |= src;
-            }
-            self.nodes[node_idx].precomp_mask = Some(mask);
+            let nonzero = mask.iter().filter(|&&word| word != 0).count();
+            let pre = if nonzero * 2 <= self.word_count {
+                let mut pairs = Vec::with_capacity(nonzero);
+                for (index, &value) in mask.iter().enumerate() {
+                    if value != 0 {
+                        pairs.push((index as u32, value));
+                    }
+                }
+                PrecompMask::Sparse(pairs)
+            } else {
+                PrecompMask::Dense(mask)
+            };
+            Self::or_precomp(&pre, words);
+            self.nodes[node_idx].precomp_mask = Some(pre);
         } else {
             for &id in &self.token_ids[start..end] {
                 let i = id as usize;
-                words[i / 32] |= 1u32 << (i % 32);
+                words.or_word(i / 32, 1u32 << (i % 32));
             }
+        }
+    }
+
+    #[inline]
+    fn or_precomp(pre: &PrecompMask, words: &mut MaskWords<'_>) {
+        match pre {
+            PrecompMask::Sparse(pairs) => {
+                for &(index, value) in pairs {
+                    words.or_word(index as usize, value);
+                }
+            }
+            PrecompMask::Dense(mask) => words.or_mask(mask),
         }
     }
 }
@@ -1527,6 +1620,23 @@ impl Drop for ArenaOwner {
     }
 }
 
+/// The outcome of a tracked mask-wire step (rs#1207): see
+/// [`SessionOracle::mask_for_wire_update`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaskWireUpdate {
+    /// The step's mask is byte-identical to the previous tracked step's
+    /// mask: a caller holding the wire it last emitted may return it again
+    /// without materialising a new one.
+    Unchanged,
+    /// The step's mask differs from the previous tracked step's: write it
+    /// with [`SessionOracle::write_mask_wire`].
+    Changed,
+    /// The session's masks are too dense to track sparsely; the step was
+    /// NOT computed. Use `mask_for_wire_into` (or `mask_advance_into`) for
+    /// this step and the following ones.
+    Untracked,
+}
+
 /// Stateful constrained-decoding mask oracle (rs#743): decodes the artifact
 /// entry and indexes the vocabulary once at open time, then evaluates each
 /// `mask_for(prefix)` step over a grammar-equivalence quotient trie with
@@ -1591,6 +1701,26 @@ pub struct SessionOracle {
     /// per-step words are zero-filled and computed in place, and the wire
     /// bytes are copied out once.
     mask_scratch: Vec<u32>,
+    /// The tracked mask wire (rs#1207): the latest tracked step's mask
+    /// words and the indices of its nonzero words, plus the previous
+    /// tracked step's nonzero words as (index, value) pairs the next
+    /// step compares against. `wire_seen` and `wire_stamp` answer the set
+    /// membership of the new nonzero words without clearing a dense
+    /// scratch every step.
+    wire_words: Vec<u32>,
+    wire_nz: Vec<u32>,
+    wire_prev: Vec<(u32, u32)>,
+    wire_seen: Vec<u32>,
+    wire_stamp: u32,
+    /// Whether the session still tracks its masks sparsely: cleared once a
+    /// tracked step's mask spans more than `MASK_TRACK_MAX_NZ` nonzero
+    /// words, after which the tracked entries answer
+    /// [`MaskWireUpdate::Untracked`].
+    wire_tracking: bool,
+    /// Whether `wire_prev` describes the session's latest wire-producing
+    /// step: the direct step entries clear it, so the next tracked step
+    /// reports [`MaskWireUpdate::Changed`].
+    wire_prev_valid: bool,
     /// The boundary-frontier resume state (rs#1079): the explicit-stack
     /// parse state at the previous step's first EOF observation. A step
     /// whose prefix extends the previous one resumes from it and derives
@@ -1763,6 +1893,7 @@ impl SessionOracle {
         let state_ok = parser
             .set_ascii_state_match_atoms(&decoded.ascii_matches)
             .is_ok();
+        let trie_word_count = trie.word_count;
         Ok(Self {
             parser,
             _arena_owner: ArenaOwner(arena_raw),
@@ -1779,6 +1910,13 @@ impl SessionOracle {
             state_ok,
             retained_below: 0,
             mask_scratch: Vec::new(),
+            wire_words: vec![0u32; trie_word_count],
+            wire_nz: Vec::new(),
+            wire_prev: Vec::new(),
+            wire_seen: vec![0u32; trie_word_count],
+            wire_stamp: 0,
+            wire_tracking: true,
+            wire_prev_valid: false,
             frontier: crate::portable::parser::MaskFrontier::default(),
             machine_eligible,
             machine_resumes: 0,
@@ -2052,7 +2190,7 @@ impl SessionOracle {
         boundary: usize,
         base_mark: (usize, u64, usize),
         arena_cp: crate::portable::arena::ArenaCheckpoint,
-        words: &mut [u32],
+        words: &mut MaskWords<'_>,
         cert: Option<[u64; 2]>,
     ) {
         let rep = self.trie.nodes[node_idx].rep;
@@ -2203,6 +2341,144 @@ impl SessionOracle {
         needed
     }
 
+    /// The per-step mask, tracked instead of materialised (rs#1207).
+    ///
+    /// Computes the mask at `prefix` exactly as `mask_for_wire_into` does
+    /// — the same parse, frontier and cache evolution, the same wire —
+    /// but keeps the wire's nonzero words in the session instead of
+    /// writing them out, and reports whether the mask differs from the
+    /// session's previous tracked step's mask: `Unchanged` means a caller
+    /// holding the last wire may return it again without
+    /// `write_mask_wire` (skipping the vocabulary-wide wire zero-fill and
+    /// buffer allocation entirely).
+    ///
+    /// A grammar's mask is usually sparse — a handful of nonzero words in
+    /// a vocabulary-wide wire — so the comparison touches only the masks'
+    /// nonzero words. Once a step's mask spans more than
+    /// `MASK_TRACK_MAX_NZ` nonzero words the session stops tracking and
+    /// later updates answer [`MaskWireUpdate::Untracked`] without
+    /// computing the step: the caller takes the direct `mask_for_wire_into`
+    /// path for that step and the following ones. A direct step
+    /// (`mask_for_wire_into`, `mask_advance_into`, `mask_for`,
+    /// `mask_for_wire`) invalidates the comparison, so the next tracked
+    /// step reports `Changed`.
+    pub fn mask_for_wire_update(&mut self, prefix: &str) -> MaskWireUpdate {
+        if !self.wire_tracking {
+            self.wire_prev_valid = false;
+            return MaskWireUpdate::Untracked;
+        }
+        self.fill_mask_words_tracked(prefix, None)
+    }
+
+    /// The incremental token step of [`SessionOracle::mask_for_wire_update`]
+    /// (rs#1168, rs#1207): appends `token` to the session's own prefix,
+    /// tracks the mask at the extended prefix and reports whether it
+    /// differs from the previous tracked step's mask.
+    pub fn mask_advance_wire_update(&mut self, token: &str) -> MaskWireUpdate {
+        if !self.wire_tracking {
+            self.wire_prev_valid = false;
+            return MaskWireUpdate::Untracked;
+        }
+        let prev_len = self.last_text.len();
+        let mut prefix = std::mem::take(&mut self.last_text);
+        prefix.push_str(token);
+        let update = self.fill_mask_words_tracked(&prefix, Some(prev_len));
+        self.last_text = prefix;
+        update
+    }
+
+    /// Write the wire of the latest tracked step (see
+    /// [`SessionOracle::mask_for_wire_update`]) into `out`: the same
+    /// little-endian word wire `mask_for_wire_into` produces. Returns the
+    /// wire's full byte length; when `out` is shorter than that nothing is
+    /// written.
+    pub fn write_mask_wire(&self, out: &mut [u8]) -> usize {
+        let bytes = self.trie.word_count * 4;
+        if out.len() < bytes {
+            return bytes;
+        }
+        out[..bytes].fill(0);
+        for &idx in &self.wire_nz {
+            let value = self.wire_words[idx as usize];
+            let offset = idx as usize * 4;
+            out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// The tracked whole-prefix / advance step (rs#1207): compute the mask
+    /// into `wire_words` (clearing only the previous mask's nonzero words
+    /// and recording the new nonzero words), compare it with the previous
+    /// tracked mask, and keep the new one as the baseline.
+    fn fill_mask_words_tracked(
+        &mut self,
+        prefix: &str,
+        append_prev: Option<usize>,
+    ) -> MaskWireUpdate {
+        let mut words = std::mem::take(&mut self.wire_words);
+        let mut nz = std::mem::take(&mut self.wire_nz);
+        for &idx in &nz {
+            words[idx as usize] = 0;
+        }
+        nz.clear();
+        {
+            let mut sink = MaskWords {
+                words: &mut words,
+                nz: Some(&mut nz),
+            };
+            self.fill_mask_words_step(prefix, &mut sink, append_prev);
+        }
+        self.wire_words = words;
+        if nz.len() > MASK_TRACK_MAX_NZ {
+            // Too dense to track: this step is still computed (the caller
+            // writes it with `write_mask_wire`), and later tracked steps
+            // answer `Untracked`.
+            self.wire_tracking = false;
+            self.wire_nz = nz;
+            self.wire_prev.clear();
+            self.wire_prev_valid = false;
+            return MaskWireUpdate::Changed;
+        }
+        let mut changed = !self.wire_prev_valid;
+        if !changed {
+            if self.wire_prev.len() != nz.len() {
+                changed = true;
+            } else {
+                self.wire_stamp = self.wire_stamp.wrapping_add(1);
+                if self.wire_stamp == 0 {
+                    self.wire_seen.fill(0);
+                    self.wire_stamp = 1;
+                }
+                let stamp = self.wire_stamp;
+                for &idx in &nz {
+                    self.wire_seen[idx as usize] = stamp;
+                }
+                for &(idx, value) in &self.wire_prev {
+                    let i = idx as usize;
+                    if self.wire_seen[i] != stamp || self.wire_words[i] != value {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        self.wire_prev.clear();
+        if self.wire_prev.capacity() < nz.len() {
+            self.wire_prev.reserve(nz.len());
+        }
+        for &idx in &nz {
+            let value = self.wire_words[idx as usize];
+            self.wire_prev.push((idx, value));
+        }
+        self.wire_nz = nz;
+        self.wire_prev_valid = true;
+        if changed {
+            MaskWireUpdate::Changed
+        } else {
+            MaskWireUpdate::Unchanged
+        }
+    }
+
     fn mask_for_wire_into_step(
         &mut self,
         prefix: &str,
@@ -2211,6 +2487,7 @@ impl SessionOracle {
     ) -> usize {
         let word_count = self.trie.word_count;
         let bytes = word_count * 4;
+        self.wire_prev_valid = false;
         // The caller's buffer IS the word store (rs#1079): zeroed once and
         // filled in place, with no copy-out. The same 4-byte-alignment
         // check keeps the cast sound; a shorter, unaligned or
@@ -2222,17 +2499,21 @@ impl SessionOracle {
                 // SAFETY: `out[..bytes]` is 4-byte-aligned (checked just
                 // above) and live for `word_count` u32 words, and no other
                 // reference to it is live while `words` is.
-                let words = unsafe {
+                let slice = unsafe {
                     std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u32>(), word_count)
                 };
-                self.fill_mask_words_step(prefix, words, append_prev);
+                let mut words = MaskWords::untracked(slice);
+                self.fill_mask_words_step(prefix, &mut words, append_prev);
                 return bytes;
             }
         }
         let mut words = std::mem::take(&mut self.mask_scratch);
         words.clear();
         words.resize(word_count, 0);
-        self.fill_mask_words_step(prefix, &mut words, append_prev);
+        {
+            let mut sink = MaskWords::untracked(&mut words);
+            self.fill_mask_words_step(prefix, &mut sink, append_prev);
+        }
         if out.len() >= bytes {
             #[cfg(target_endian = "little")]
             {
@@ -2257,7 +2538,9 @@ impl SessionOracle {
     /// the per-step mask at `prefix` (the same wire semantics as
     /// `MaskEmitter::mask_for`: id-indexed bits over the largest id).
     fn fill_mask_words(&mut self, prefix: &str, words: &mut [u32]) {
-        self.fill_mask_words_step(prefix, words, None);
+        self.wire_prev_valid = false;
+        let mut words = MaskWords::untracked(words);
+        self.fill_mask_words_step(prefix, &mut words, None);
     }
 
     /// `append_prev`: `Some(prev_len)` on the incremental advance path
@@ -2269,7 +2552,7 @@ impl SessionOracle {
     fn fill_mask_words_step(
         &mut self,
         prefix: &str,
-        words: &mut [u32],
+        words: &mut MaskWords<'_>,
         append_prev: Option<usize>,
     ) {
         let boundary = prefix.len();
@@ -4816,14 +5099,20 @@ mod tests {
             big_expected[i / 32] |= 1u32 << (i % 32);
         }
         let mut words = vec![0u32; word_count];
-        session.trie.mark_subtree(big, &mut words);
+        {
+            let mut sink = MaskWords::untracked(&mut words);
+            session.trie.mark_subtree(big, &mut sink);
+        }
         assert_eq!(words, big_expected, "the first mark sets the subtree bits");
         assert!(
             session.trie.nodes[big].precomp_mask.is_some(),
             "the dense mask is cached on the node"
         );
         words.fill(0);
-        session.trie.mark_subtree(big, &mut words);
+        {
+            let mut sink = MaskWords::untracked(&mut words);
+            session.trie.mark_subtree(big, &mut sink);
+        }
         assert_eq!(words, big_expected, "the cached mask sets the same bits");
 
         // A small subtree is marked in place and stays uncached.
@@ -4845,7 +5134,10 @@ mod tests {
             small_expected[i / 32] |= 1u32 << (i % 32);
         }
         let mut words = vec![0u32; word_count];
-        session.trie.mark_subtree(small, &mut words);
+        {
+            let mut sink = MaskWords::untracked(&mut words);
+            session.trie.mark_subtree(small, &mut sink);
+        }
         assert_eq!(
             words, small_expected,
             "the small subtree mark sets its bits"
@@ -4863,5 +5155,272 @@ mod tests {
                 "the lazy subtree mask wire diverged at {prefix:?}"
             );
         }
+    }
+
+    /// The benchmark trajectory's prefixes followed by branches and
+    /// rewinds (rs#1207): the tracked-wire differential walk.
+    fn tracked_walk_prefixes() -> Vec<String> {
+        let mut prefixes = Vec::new();
+        let mut prefix = String::new();
+        prefixes.push(prefix.clone());
+        for ch in BENCH_DOC.chars().take(28) {
+            prefix.push(ch);
+            prefixes.push(prefix.clone());
+        }
+        for extra in [
+            "[",
+            "[{",
+            "\"",
+            "\"\\",
+            "\"\\u00",
+            "{\"key\": 1, \"v",
+            "{\"key\": 2",
+            "{\"key\": t",
+            "",
+            "\"",
+            "{\"key\": \"z",
+            "\"\\u00",
+            "",
+        ] {
+            prefixes.push(extra.to_string());
+        }
+        prefixes
+    }
+
+    /// Differential pin (rs#1207): the tracked mask wire
+    /// (`mask_for_wire_update` + `write_mask_wire`) is byte-identical to
+    /// the stateless oracle's wire at every step of the trajectory walk
+    /// (branches and rewinds included), reports `Unchanged` exactly when
+    /// the wire repeats the previous step's, and a direct step invalidates
+    /// the comparison.
+    #[test]
+    fn the_tracked_wire_matches_the_stateless_wire_and_reports_unchanged() {
+        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
+        let entry = artifact.default_entry().unwrap_or("main").to_string();
+        let mut vocab = bench_vocab(280);
+        for (i, text) in [
+            "\\\"",
+            "\\u0041\"",
+            "\u{00e9}\"",
+            "\u{4e2d}\"",
+            "\u{1F600}\"",
+            "ey\": 1",
+            "true",
+            "false",
+            "null",
+            "12.34e+5",
+            "-0",
+        ]
+        .iter()
+        .enumerate()
+        {
+            vocab.push(Token {
+                id: 100_000 + i as u64 * 7,
+                text: (*text).to_string(),
+            });
+        }
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        let prefixes = tracked_walk_prefixes();
+        let mut last_wire: Option<Vec<u8>> = None;
+        let mut unchanged_steps = 0usize;
+        for prefix in &prefixes {
+            let want = stateless.mask_for(prefix).to_wire();
+            let update = session.mask_for_wire_update(prefix);
+            let changed = last_wire.as_ref() != Some(&want);
+            match update {
+                MaskWireUpdate::Unchanged => {
+                    assert!(
+                        !changed,
+                        "Unchanged reported at {prefix:?} where the wire changed"
+                    );
+                    unchanged_steps += 1;
+                }
+                MaskWireUpdate::Changed => {
+                    assert!(
+                        changed,
+                        "Changed reported at {prefix:?} where the wire repeated"
+                    );
+                    let mut out = vec![0u8; want.len()];
+                    assert_eq!(session.write_mask_wire(&mut out), want.len());
+                    assert_eq!(out, want, "the tracked wire diverged at {prefix:?}");
+                    last_wire = Some(out);
+                }
+                MaskWireUpdate::Untracked => panic!("the sparse vocabulary never untracks"),
+            }
+            assert_eq!(
+                last_wire.as_deref(),
+                Some(want.as_slice()),
+                "the last emitted wire diverged at {prefix:?}"
+            );
+        }
+        assert!(
+            unchanged_steps >= 10,
+            "the trajectory repeats masks ({unchanged_steps} unchanged steps)"
+        );
+
+        // A direct step invalidates the comparison: the next tracked step
+        // at the same prefix reports Changed with the same wire, and once
+        // re-baselined the repeated prefix is Unchanged.
+        let prefix = "{\"key\": 1, \"v";
+        let want = stateless.mask_for(prefix).to_wire();
+        let mut direct = vec![0u8; want.len()];
+        assert_eq!(session.mask_for_wire_into(prefix, &mut direct), want.len());
+        assert_eq!(direct, want);
+        assert_eq!(
+            session.mask_for_wire_update(prefix),
+            MaskWireUpdate::Changed
+        );
+        assert_eq!(
+            session.mask_for_wire_update(prefix),
+            MaskWireUpdate::Unchanged
+        );
+        let mut out = vec![0u8; want.len()];
+        assert_eq!(session.write_mask_wire(&mut out), want.len());
+        assert_eq!(out, want);
+        // A short output buffer reports the wire length without writing.
+        let mut tiny = [0u8; 4];
+        assert_eq!(session.write_mask_wire(&mut tiny), want.len());
+        assert_eq!(tiny, [0u8; 4]);
+
+        // The tracked path after a divergence matches the stateless wire.
+        let other = "{\"key\": 1, \"vz";
+        let want_other = stateless.mask_for(other).to_wire();
+        let update = session.mask_for_wire_update(other);
+        if update == MaskWireUpdate::Changed {
+            let mut out = vec![0u8; want_other.len()];
+            assert_eq!(session.write_mask_wire(&mut out), want_other.len());
+            assert_eq!(out, want_other, "the diverged wire diverged at {other:?}");
+        } else {
+            assert_eq!(want_other, want, "the diverged prefix repeats the wire");
+        }
+    }
+
+    /// Differential pin (rs#1207): the tracked incremental token step
+    /// (`mask_advance_wire_update`) matches the stateless wire at every
+    /// trajectory step and reports `Unchanged` where the mask repeats.
+    #[test]
+    fn the_tracked_advance_wire_matches_the_stateless_wire() {
+        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
+        let entry = artifact.default_entry().unwrap_or("main").to_string();
+        let vocab = bench_vocab(280);
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        let mut prefix = String::new();
+        let mut last: Option<Vec<u8>> = None;
+        let mut unchanged_steps = 0usize;
+        for ch in BENCH_DOC.chars().take(28) {
+            prefix.push(ch);
+            let want = stateless.mask_for(&prefix).to_wire();
+            let update = session.mask_advance_wire_update(&ch.to_string());
+            let changed = last.as_ref() != Some(&want);
+            match update {
+                MaskWireUpdate::Unchanged => {
+                    assert!(!changed, "Unchanged at {prefix:?} where the wire changed");
+                    unchanged_steps += 1;
+                }
+                MaskWireUpdate::Changed => {
+                    assert!(changed, "Changed at {prefix:?} where the wire repeated");
+                    let mut out = vec![0u8; want.len()];
+                    assert_eq!(session.write_mask_wire(&mut out), want.len());
+                    assert_eq!(out, want, "the tracked advance diverged at {prefix:?}");
+                    last = Some(out);
+                }
+                MaskWireUpdate::Untracked => panic!("the sparse vocabulary never untracks"),
+            }
+        }
+        assert!(
+            unchanged_steps >= 5,
+            "the trajectory repeats masks ({unchanged_steps} unchanged advance steps)"
+        );
+
+        // The advance state stays in step with the whole-prefix step: the
+        // next direct advance matches the stateless wire at the extended
+        // prefix.
+        let next = BENCH_DOC
+            .chars()
+            .nth(28)
+            .expect("the trajectory has 29 chars");
+        let mut out = vec![0u8; last.as_ref().expect("a wire was emitted").len()];
+        session.mask_advance_into(&next.to_string(), &mut out);
+        prefix.push(next);
+        assert_eq!(out, stateless.mask_for(&prefix).to_wire());
+    }
+
+    /// Pin (rs#1207): a mask that spans more than `MASK_TRACK_MAX_NZ`
+    /// nonzero words untracks the session — the transition step's wire is
+    /// written complete and byte-identical, later tracked steps answer
+    /// `Untracked` without computing, and the direct path stays
+    /// byte-identical.
+    #[test]
+    fn a_dense_mask_untracks_and_the_direct_path_stays_byte_identical() {
+        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
+        let entry = artifact.default_entry().unwrap_or("main").to_string();
+        // 256 single-character tokens plus 700 tokens that close a
+        // string (`a0000"`..`a0699"`), their ids spread 37 apart: at the
+        // empty prefix (value starts only) none is allowed and the mask
+        // stays sparse, while at an open string every one of them is —
+        // the mask reaches 700 distinct words, past the tracking limit.
+        let mut vocab = bench_vocab(256);
+        for k in 0..700u64 {
+            vocab.push(Token {
+                id: 50_000 + k * 37,
+                text: format!("a{k:04}\""),
+            });
+        }
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        assert_eq!(session.mask_for_wire_update(""), MaskWireUpdate::Changed);
+        let want0 = stateless.mask_for("").to_wire();
+        let mut out = vec![0u8; want0.len()];
+        session.write_mask_wire(&mut out);
+        assert_eq!(out, want0);
+        assert_eq!(session.mask_for_wire_update(""), MaskWireUpdate::Unchanged);
+
+        // Inside an open string the fillers are allowed: the mask turns
+        // dense and the transition step is still written complete.
+        let prefix = "\"";
+        let want = stateless.mask_for(prefix).to_wire();
+        assert_eq!(
+            session.mask_for_wire_update(prefix),
+            MaskWireUpdate::Changed
+        );
+        let mut out = vec![0u8; want.len()];
+        assert_eq!(session.write_mask_wire(&mut out), want.len());
+        assert_eq!(out, want, "the dense transition wire diverged");
+        assert!(
+            !session.wire_tracking,
+            "the dense mask untracks the session"
+        );
+
+        // Later tracked steps refuse without computing the step.
+        let next = "\"a";
+        assert_eq!(
+            session.mask_for_wire_update(next),
+            MaskWireUpdate::Untracked
+        );
+        assert_eq!(
+            session.mask_for_wire_update(next),
+            MaskWireUpdate::Untracked
+        );
+
+        // The direct path stays byte-identical, before and after the
+        // session moves on.
+        let want_next = stateless.mask_for(next).to_wire();
+        let mut direct = vec![0u8; want_next.len()];
+        assert_eq!(
+            session.mask_for_wire_into(next, &mut direct),
+            want_next.len()
+        );
+        assert_eq!(direct, want_next, "the untracked direct wire diverged");
+        let want_more = stateless.mask_for("\"a0").to_wire();
+        session.mask_for_wire_into("\"a0", &mut direct);
+        assert_eq!(direct, want_more);
     }
 }
