@@ -19,11 +19,14 @@ than ANTLR)**, edits documents at **7.5 vs tree-sitter 12.9 µs on doc0
 165–210; the quiet-window pooled interleaved A/B reads **3.38 µs wall /
 3.0 µs CPU on doc0** and **~12 µs on doc3** — [the 2026-12-30
 receipt](../benchmarks/sota/results/2026-12-30-keystroke-step-scan-buckets.md)),
-and loads its artifact in **7.9 ms packed CPU — 1.44× behind
-tree-sitter's verification-free `require` (5.5 ms) on this loaded host**
-(while still verifying the checksum; the 2026-12-27 session read 3.2 vs
-7.8 ms on the 1.8.26.0 ctypes-binding wheel) — with a typed AST, not a
-flat CST, in five runtimes. The constrained-decoding disclosure, with
+and loads its artifact in **3.8 ms packed CPU — a 1.47× win over
+tree-sitter's verification-free `require` (5.6 ms) — on the published
+1.8.41.1 wheel** (same host, host load 287–312, while still verifying
+the checksum; [the artifact-load receipt](../benchmarks/sota/results/2026-12-31-artifact-load-1.8.41.1.md);
+the 1.8.41.0 wheel read 7.9 vs 5.5 ms — a 1.44× loss — its `import
+parsanol` loading the PyO3 extension and `re`, fixed in parsanol-py#195)
+— with a typed AST, not a flat CST, in five runtimes. The
+constrained-decoding disclosure, with
 the same prominence: on the same-host table the published 1.8.41.0
 wheel reads **32k 2.00 vs xgrammar 1.12 µs/token (1.78× loss) and 128k
 2.46 vs 2.69 µs/token (parity, inside the ±10% band)** under the loaded
@@ -51,9 +54,11 @@ lane stays in its own receipt.
   session on one host with the legs rotated/alternating, the host state
   (load average, CPU, OS), the engine commit and every version recorded
   in the receipt header, one command
-  (`benchmarks/sota/same_host_headtohead.py`). The dated history of each
-  lane (its original host and session) stays in the earlier receipts
-  linked below.
+  (`benchmarks/sota/same_host_headtohead.py`). The artifact-load lane's
+  published 1.8.41.1 re-measure is
+  [its own receipt](../benchmarks/sota/results/2026-12-31-artifact-load-1.8.41.1.md).
+  The dated history of each lane (its original host and session) stays
+  in the earlier receipts linked below.
 - **The honesty clause.** Losses publish with the same prominence as
   wins, with the profile of where the bytes go.
 
@@ -1098,6 +1103,48 @@ wheel's `import parsanol` loads the compiled PyO3 `_native` extension
 and is heavier (inside the lane's timed region: import + load +
 `entry_names`). Receipt:
 [the same-host head-to-head](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md).
+The fix and the published-wheel re-measure are in the next section.
+
+### The same-host load table (2026-12-31, published 1.8.41.1 wheel)
+
+The 1.8.41.0 loss above was the Python import, not the engine load:
+`import parsanol` on 1.8.41.0 eagerly imported the PyO3 `_native`
+extension (a ~14 MB dlopen the packed load never uses — it runs through
+the ctypes library) and `re` (for the schema-version regex). The fix
+(parsanol-py#195, merged `188c550`; wheel 1.8.41.1, #196, merged
+`5d37a62`, release run 52958279964 audited on ubuntu-22.04 / macos-15 /
+windows-2022) resolves `_native` and the mask dispatch entries lazily
+and parses schema versions without `re`; `import parsanol` +
+`from_path(.pargc)` imports neither. Engine 1.8.41 and the C ABI are
+unchanged. (The 2026-12-27 3.2 ms 1.8.26.0 read came from a venv whose
+editable-install `.pth` finder hooks preloaded `re` at startup; on a
+clean venv the 1.8.26.0 ctypes wheel imports like 1.8.41.0 — 7.76 vs
+8.12 ms total at host load ~101.)
+
+`competitor_matrix.py load-packed 2` (three invocations per wheel,
+alternating the 1.8.41.1 and 1.8.41.0 venvs in one window; 2 rotated
+legs per invocation; process CPU min over legs, peak RSS `ru_maxrss`;
+host load 287–312).
+
+| engine (on the 9 KB SOTA json artifact) | 1.8.41.1 load CPU (min [range]) | peak RSS | 1.8.41.0, same window |
+|---|---:|---:|---:|
+| **parsanol 1.8.41.1 packed (`.pargc`)** | **3.8 ms [3.8–4.3]** | 15.0 MB | 9.2 ms [9.2–18.5] |
+| parsanol 1.8.41.1 JSON | 4.5 ms [4.5–5.6] | 15.7 MB | 8.6 ms [8.6–17.5] |
+| tree-sitter 0.21.1 (`require`, no artifact, no checksum) | 5.6 ms [5.6–8.7] | 45.2 MB | 4.7 ms [4.7–16.7] |
+| ANTLR 4.13.2 (runtime + lexer + parser) | 14.4 ms [14.4–16.7] | 16.2 MB | 13.7 ms [13.7–39.3] |
+| Lark 1.3.1 (grammar build) | 42.3 ms [42.3–48.7] | 23.0 MB | 47.4 ms [47.4–126.3] |
+
+Verdicts (both sides, published 1.8.41.1, this run): parsanol packed
+**win** vs tree-sitter's verification-free `require` (1.47×; the three
+1.8.41.1 invocations paired 4.3 vs 5.6, 4.1 vs 7.3, 3.8 vs 8.7 ms —
+tree-sitter's overall minimum in the window, from a 1.8.41.0
+invocation, was 4.7 ms, still above 3.8), **win** vs ANTLR (3.79×),
+**win** vs Lark (11.1×) — 3.8 ms CPU while still verifying the
+checksum. The phase split on the published wheels: `import parsanol`
+20.0 → 8.3 ms with the engine load (2.5 ms) unchanged at this load;
+on a lower-load window the same code read 2.6 ms import + 1.0–1.2 ms
+load (3.79–3.82 ms total). Receipt:
+[the artifact-load receipt](../benchmarks/sota/results/2026-12-31-artifact-load-1.8.41.1.md).
 
 ## Operational receipts and linearity budgets (rs#1011)
 
@@ -1158,6 +1205,7 @@ These rounds landed on the 1.8.19/1.8.20 line without a section above; the files
 - [2026-12-31-same-host-headtohead-1.8.41.md](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md) — the same-host head-to-head refreshed on engine 1.8.41: every competitor and both parsanol engines in one session on one host, with explicit per-axis verdicts (rs#1213).
 - [2026-12-31-mask-open-compile.md](../benchmarks/sota/results/2026-12-31-mask-open-compile.md) — the constrained-decoding `mask_open` compile latency: direct vocabulary-list open, streaming wire decode, single-pass hash-indexed trie build and lazy subtree masks (rs#1206, engine rs#1217).
 - [2026-12-31-mask-cell-margin.md](../benchmarks/sota/results/2026-12-31-mask-cell-margin.md) — the constrained-decoding official-cell margin: the tracked sparse mask wire (unchanged masks return the cached bytes, no wire materialisation) and sparse cached subtree masks (rs#1207, engine rs#1224).
+- [2026-12-31-artifact-load-1.8.41.1.md](../benchmarks/sota/results/2026-12-31-artifact-load-1.8.41.1.md) — the artifact-load lane on the published 1.8.41.1 wheel: the import/load split, parsanol-py#195's lazy `_native` and no `re`, and the same-host harness win vs tree-sitter (rs#1216).
 
 ## Arena memory — the EXPRESS schema and the SRL corpus (2026-12-30)
 
