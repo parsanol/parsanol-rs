@@ -13,13 +13,17 @@
 //! conflicts refuse (the classic keeps the rule).
 //!
 //! Loop rewind (rs#1211): a shift-preference conflict at a repetition
-//! TAIL is an [`LrAction::Attempt`]. The shift tries one iteration;
-//! when the iteration fails before its body completes, the executor
-//! rewinds the parse stack to the conflict state and applies the tail
-//! reduce — the PEG loop's "rewind the failed iteration and end the
-//! loop" rule. A completed iteration commits (its attempt frame is
-//! dropped), so a later follower failure never rewinds a greedy loop;
-//! ordered-choice conflict arms keep the plain shift-preference law.
+//! TAIL is turned into an attempt — the shift action's symbol id points
+//! at a synthetic entry in [`LrTable::symbols`] carrying the real
+//! shifted symbol and the tail reduce production (plus the body
+//! nonterminal for a structured body; the public `LrAction`/`Symbol`
+//! shapes gain no variant). The shift tries one iteration; when it
+//! fails before the body completes, the executor rewinds the parse
+//! stack to the conflict state and applies the tail reduce — the PEG
+//! loop's "rewind the failed iteration and end the loop" rule. A
+//! completed iteration commits (its attempt frame is dropped), so a
+//! later follower failure never rewinds a greedy loop; ordered-choice
+//! conflict arms keep the plain shift-preference law.
 //!
 //! Slice 1: the table type + the LR(1) item-set builder. The
 //! `LrRun` executor = slice 2.
@@ -43,25 +47,6 @@ pub enum LrAction {
     /// Reduce by production `p` (produce its value, pop its symbols,
     /// goto on the production's nonterminal).
     Reduce(u32),
-    /// The loop-tail attempt (rs#1211): a shift-preference conflict
-    /// where the reduce arm ENDS a repetition (an aux/optional tail
-    /// ε, or the class-run base) rather than an ordered-choice arm.
-    /// The shift arm is ONE iteration's attempt: it is tried greedily,
-    /// and when the attempt fails before the iteration completes, the
-    /// executor rewinds to this state and applies `reduce` — the PEG
-    /// loop's "rewind the failed iteration and end the loop" rule.
-    Attempt {
-        /// The shift target (the state after the body's first byte).
-        next: u32,
-        /// The shifted symbol (its id indexes [`LrTable::symbols`]).
-        symbol: u32,
-        /// The body nonterminal whose reduction commits one successful
-        /// iteration; `None` when the body is a single terminal symbol
-        /// (the shift itself completes the iteration).
-        body: Option<u32>,
-        /// The loop-tail reduce applied when the attempt fails.
-        reduce: u32,
-    },
     /// The entry rule's production completed: accept.
     Accept,
 }
@@ -79,7 +64,7 @@ struct LoopTail {
     plain_shift: bool,
     /// The body's rhs symbols (the continue production's prefix), used
     /// at table construction to derive the body's FIRST-byte bitmap: the
-    /// Attempt upgrade only fires on bytes that actually start an
+    /// attempt upgrade only fires on bytes that actually start an
     /// iteration (a same-state shift of another context keeps the old
     /// shift-preference law).
     body_syms: Vec<Symbol>,
@@ -107,7 +92,10 @@ pub struct LrTable {
     /// (`ProductionKind::Named` indexes this table).
     pub names: Vec<String>,
     /// The distinct terminal symbols (the Shift actions' `symbol`
-    /// ids index this).
+    /// ids index this). A loop-tail attempt shift points at a synthetic
+    /// `Symbol::Ranges` marker entry (the first range is the reserved
+    /// sentinel `ATTEMPT_SYMBOL_SENTINEL`) that carries the real
+    /// shifted symbol, the tail reduce, and the body nonterminal.
     pub symbols: Vec<Symbol>,
     /// The start state.
     /// The start state.
@@ -146,6 +134,50 @@ pub enum Symbol {
     Ranges(Vec<(u32, u32)>),
     /// A nonterminal reference (the goto).
     NonTerminal(u32),
+}
+
+/// The reserved first-range sentinel of a loop-tail attempt entry in
+/// [`LrTable::symbols`]. Above the Unicode scalar maximum (0x10FFFF),
+/// so no grammar class can ever produce it; the attempt encoding keeps
+/// the public `LrAction`/`Symbol` shapes unchanged.
+const ATTEMPT_SYMBOL_SENTINEL: u32 = u32::MAX;
+
+/// The decoded loop-tail attempt shift (rs#1211): the real shifted
+/// symbol, the body nonterminal whose reduction commits one iteration
+/// (`None` for a single-symbol body), and the tail reduce applied when
+/// the attempted iteration fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AttemptShift {
+    symbol: u32,
+    body: Option<u32>,
+    reduce: u32,
+}
+
+/// Encode a loop-tail attempt shift as a synthetic `Symbol::Ranges`
+/// entry: `[(SENTINEL, real_symbol), (body_code, reduce)]` where
+/// `body_code == 0` is `body: None` and `Some(b)` is `b + 1`.
+fn encode_attempt_symbol(symbol: u32, body: Option<u32>, reduce: u32) -> Symbol {
+    let body_code = body.map_or(0, |b| b + 1);
+    Symbol::Ranges(vec![(ATTEMPT_SYMBOL_SENTINEL, symbol), (body_code, reduce)])
+}
+
+/// Decode a synthetic attempt entry; `None` for every real grammar
+/// symbol.
+fn decode_attempt_symbol(symbol: &Symbol) -> Option<AttemptShift> {
+    let Symbol::Ranges(ranges) = symbol else {
+        return None;
+    };
+    if ranges.len() != 2 || ranges[0].0 != ATTEMPT_SYMBOL_SENTINEL {
+        return None;
+    }
+    Some(AttemptShift {
+        symbol: ranges[0].1,
+        body: match ranges[1].0 {
+            0 => None,
+            code => Some(code - 1),
+        },
+        reduce: ranges[1].1,
+    })
 }
 
 /// The value shape a reduce produces (the v2 named law's kinds).
@@ -368,6 +400,49 @@ fn class_symbol(ranges: &[(u32, u32)]) -> Symbol {
     }
 }
 
+/// Whether the classic lowering owns an unlimited repetition over this
+/// atom with ONE bulk `ScanClass` run: a single codepoint class or a
+/// choice of them whose union has non-ASCII members. Mirrors
+/// `Compiler::try_get_class_ranges_for_atom` (Entity-transparent,
+/// Named refused).
+fn scan_class_choice_body(grammar: &Grammar, atom_idx: usize) -> bool {
+    fn collect(grammar: &Grammar, atom_idx: usize, out: &mut Vec<(u32, u32)>, depth: u8) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        let mut atom_idx = atom_idx;
+        for _ in 0..16 {
+            match grammar.get_atom(atom_idx) {
+                Some(Atom::Entity { atom }) => atom_idx = *atom,
+                _ => break,
+            }
+        }
+        match grammar.get_atom(atom_idx) {
+            Some(Atom::Re { pattern }) => {
+                let Some(ranges) = CharRanges::from_pattern(pattern) else {
+                    return false;
+                };
+                out.extend(ranges.codepoint_ranges());
+                true
+            }
+            Some(Atom::Str { pattern }) => {
+                let mut chars = pattern.chars();
+                let (Some(c), None) = (chars.next(), chars.next()) else {
+                    return false;
+                };
+                out.push((c as u32, c as u32));
+                true
+            }
+            Some(Atom::Alternative { atoms }) => {
+                atoms.iter().all(|&a| collect(grammar, a, out, depth + 1))
+            }
+            _ => false,
+        }
+    }
+    let mut ranges = Vec::new();
+    collect(grammar, atom_idx, &mut ranges, 0) && ranges.iter().any(|&(_, hi)| hi > 0x7F)
+}
+
 /// Fixed-sequence regex lowering via `regex_syntax`: decodes literals,
 /// case-folded literals (`(?i:café)`, `(?i:true)`), and concatenations
 /// of literals and Unicode character classes into exact LR symbols
@@ -451,8 +526,8 @@ pub(crate) fn reaches_named_capture(grammar: &Grammar, atom_idx: usize) -> bool 
 /// merge is exact for it). Wrappers (Entity/Named), single-child
 /// sequences, alternatives whose arms are all atomic, and a `1*`-form
 /// repetition over an atomic terminal keep the property. Any other
-/// body takes the generic aux chain with an [`LrAction::Attempt`]
-/// loop tail (rs#1211), which rewinds a failed iteration.
+/// body takes the generic aux chain with an attempt loop tail
+/// (rs#1211), which rewinds a failed iteration.
 fn atomic_loop_body(grammar: &Grammar, atom_idx: usize, depth: u8) -> bool {
     if depth > 64 {
         return false;
@@ -617,8 +692,8 @@ impl Lowering {
                 // rs#1211: a STRUCTURED body no longer merges into one
                 // span (it is not a class run; per-iteration values
                 // must survive) and the no-rewind gate is lifted — the
-                // loop tail now carries an `LrAction::Attempt` that
-                // rewinds a failed iteration. See `loop_tails`.
+                // loop tail now carries an attempt shift that rewinds
+                // a failed iteration. See `loop_tails`.
                 //
                 // Errors PROPAGATE: falling through on a real refusal
                 // would retry against a poisoned rule_nt memo and build
@@ -706,12 +781,25 @@ impl Lowering {
                         }
                     }
                 }
+                // The classic bulk ScanClass run keeps priority over
+                // the LR lane for its shape: an unlimited repetition
+                // over a non-ASCII class-choice (an Alternative of
+                // classes). The classic lowering folds the branches
+                // into ONE exact ScanClass instruction (the
+                // dispatch-shape gate pins it); the LR table would
+                // inline the choice as separate productions and lose
+                // the bulk run. Refuse the table so the classic path
+                // owns the rule. A single Ranges terminal stays on
+                // the merge path above.
+                if max.is_none() && scan_class_choice_body(grammar, *atom) {
+                    return Err(self.refuse(idx, "scan-class"));
+                }
                 // The generic loop body: one iteration's symbols. A
                 // multi-symbol raw body (a multi-byte Str / literal
                 // sequence) wraps into ONE Span nonterminal so the
                 // iteration still carries a single span value. The
                 // `tail_body`/`plain_shift` classification feeds the
-                // loop-tail Attempt: a structured (or fallible Ranges)
+                // loop-tail attempt: a structured (or fallible Ranges)
                 // body rewinds a failed iteration; an atomic terminal
                 // body keeps the plain greedy shift.
                 let raw_body = self.lower_fragment(grammar, *atom, depth + 1)?;
@@ -1049,7 +1137,7 @@ fn lr1_construct(
         }
     }
 
-    // The loop-tail FIRST bytes: an Attempt upgrade applies only on
+    // The loop-tail FIRST bytes: an attempt upgrade applies only on
     // bytes that actually start an iteration body (`None` when the body
     // is nullable — a zero-width body cannot be attempted).
     let tail_first: std::collections::HashMap<usize, Option<[bool; 256]>> = loop_tails
@@ -1400,10 +1488,19 @@ fn lr1_construct(
                                 worklist - 1
                             )));
                         }
+                        // Another reduce colliding at an already-encoded
+                        // attempt shift keeps the attempt: the
+                        // shift-preference law already discarded this
+                        // reduce at this byte (the class-run min-0 merge
+                        // has both the base and the ε reduce in its
+                        // closure; either ends the run identically).
+                        if decode_attempt_symbol(&symbols[symbol as usize]).is_some() {
+                            continue;
+                        }
                         // rs#1211: when this reduce is a LOOP TAIL
                         // (an aux/optional ε or the class-run base)
                         // and the byte starts the loop body, the shift
-                        // becomes an Attempt: the executor rewinds a
+                        // becomes an attempt: the executor rewinds a
                         // failed iteration back to this state and
                         // applies the tail reduce — the PEG loop's
                         // rewind. Other shift/reduce conflicts
@@ -1420,27 +1517,13 @@ fn lr1_construct(
                                     .is_some_and(|bits| bits[b]);
                             if starts_body {
                                 let body = loop_tails[&prod_idx].body;
-                                actions[slot_idx] = LrAction::Attempt {
+                                let attempt_sym = symbols.len() as u32;
+                                symbols.push(encode_attempt_symbol(symbol, body, *prod));
+                                actions[slot_idx] = LrAction::Shift {
                                     next,
-                                    symbol,
-                                    body,
-                                    reduce: *prod,
+                                    symbol: attempt_sym,
                                 };
                             }
-                        }
-                        continue;
-                    }
-                    if matches!(&actions[slot_idx], LrAction::Attempt { .. }) {
-                        // Another reduce colliding at an Attempt slot: the
-                        // shift-preference law already discarded it at this
-                        // byte (the class-run min-0 merge has both the
-                        // base and the ε reduce in its closure; either
-                        // ends the run identically). Keep the Attempt.
-                        if strict == Strictness::Strict {
-                            return Err(LrBuildError(format!(
-                                "resolved conflict at state {} byte {b}",
-                                worklist - 1
-                            )));
                         }
                         continue;
                     }
@@ -1735,12 +1818,13 @@ fn lr_reduce(
 /// the accept/reduce-at-EOF actions, and byte 0 never appears in
 /// valid UTF-8 input.
 ///
-/// rs#1211: a shift-preference conflict at a loop tail is an
-/// [`LrAction::Attempt`] — the shift tries one iteration, and a
-/// failure before the body completes rewinds the parse stack to the
-/// conflict and applies the tail reduce (the PEG loop's rewind). A
-/// completed iteration commits: its frame is dropped, so a later
-/// follower failure never rewinds the loop (PEG loops are greedy).
+/// rs#1211: a shift-preference conflict at a loop tail is an attempt
+/// shift (a synthetic symbol-table marker carrying the tail reduce) —
+/// the shift tries one iteration, and a failure before the body
+/// completes rewinds the parse stack to the conflict and applies the
+/// tail reduce (the PEG loop's rewind). A completed iteration commits:
+/// its frame is dropped, so a later follower failure never rewinds the
+/// loop (PEG loops are greedy).
 pub fn lr_run(table: &LrTable, input: &[u8]) -> Result<(LrValue, usize), LrRunError> {
     // The parse stack: one state + one value + one span-start per
     // stack symbol.
@@ -1802,81 +1886,88 @@ pub fn lr_run(table: &LrTable, input: &[u8]) -> Result<(LrValue, usize), LrRunEr
         }
         match &table.actions[slot as usize] {
             LrAction::Shift { next, symbol } => {
-                match lr_shift(
-                    table,
-                    input,
-                    pos,
-                    *next,
-                    *symbol,
-                    &mut states,
-                    &mut values,
-                    &mut starts,
-                ) {
-                    Ok(new_pos) => pos = new_pos,
-                    Err(err) => {
-                        note_failure(err.clone(), &mut deepest);
-                        if let Some(frame) = frames.pop() {
-                            if states.len() < frame.saved_states {
-                                return Err(LrRunError {
+                let attempt = table
+                    .symbols
+                    .get(*symbol as usize)
+                    .and_then(decode_attempt_symbol);
+                match attempt {
+                    // A single-symbol body: the shift itself completes
+                    // the iteration. Only a fallible `Ranges` check can
+                    // fail; it fails without consuming, so the tail
+                    // reduce runs in place.
+                    Some(AttemptShift {
+                        symbol: real_symbol,
+                        body: None,
+                        reduce,
+                    }) => {
+                        match lr_shift(
+                            table,
+                            input,
+                            pos,
+                            *next,
+                            real_symbol,
+                            &mut states,
+                            &mut values,
+                            &mut starts,
+                        ) {
+                            Ok(new_pos) => pos = new_pos,
+                            Err(err) => {
+                                note_failure(err, &mut deepest);
+                                lr_reduce(
+                                    table,
+                                    reduce,
                                     pos,
-                                    msg: format!("loop attempt rewind underflow at byte {pos}"),
-                                });
+                                    &mut states,
+                                    &mut values,
+                                    &mut starts,
+                                )?;
                             }
-                            states.truncate(frame.saved_states);
-                            values.truncate(frame.saved_states - 1);
-                            starts.truncate(frame.saved_states - 1);
-                            pos = frame.saved_pos;
-                            lr_reduce(
-                                table,
-                                frame.reduce,
-                                pos,
-                                &mut states,
-                                &mut values,
-                                &mut starts,
-                            )?;
-                            continue;
                         }
-                        return Err(deepest.unwrap_or(err));
                     }
-                }
-            }
-            LrAction::Attempt {
-                next,
-                symbol,
-                body,
-                reduce,
-            } => match body {
-                // A single-symbol body: the shift itself completes the
-                // iteration. Only a fallible `Ranges` check can fail;
-                // it fails without consuming, so the tail reduce runs
-                // in place.
-                None => match lr_shift(
-                    table,
-                    input,
-                    pos,
-                    *next,
-                    *symbol,
-                    &mut states,
-                    &mut values,
-                    &mut starts,
-                ) {
-                    Ok(new_pos) => pos = new_pos,
-                    Err(err) => {
-                        note_failure(err, &mut deepest);
-                        lr_reduce(table, *reduce, pos, &mut states, &mut values, &mut starts)?;
+                    // A structured body: try one iteration. The frame
+                    // commits when the body nonterminal reduces from
+                    // the conflict state; any earlier failure rewinds.
+                    Some(AttemptShift {
+                        symbol: real_symbol,
+                        body: Some(body_nt),
+                        reduce,
+                    }) => {
+                        frames.push(AttemptFrame {
+                            saved_states: states.len(),
+                            saved_pos: pos,
+                            body: body_nt,
+                            reduce,
+                        });
+                        match lr_shift(
+                            table,
+                            input,
+                            pos,
+                            *next,
+                            real_symbol,
+                            &mut states,
+                            &mut values,
+                            &mut starts,
+                        ) {
+                            Ok(new_pos) => pos = new_pos,
+                            Err(err) => {
+                                note_failure(err.clone(), &mut deepest);
+                                let frame = frames.pop().expect("just pushed");
+                                states.truncate(frame.saved_states);
+                                values.truncate(frame.saved_states - 1);
+                                starts.truncate(frame.saved_states - 1);
+                                pos = frame.saved_pos;
+                                lr_reduce(
+                                    table,
+                                    frame.reduce,
+                                    pos,
+                                    &mut states,
+                                    &mut values,
+                                    &mut starts,
+                                )?;
+                            }
+                        }
                     }
-                },
-                // A structured body: try one iteration. The frame
-                // commits when the body nonterminal reduces from the
-                // conflict state; any earlier failure rewinds.
-                Some(body_nt) => {
-                    frames.push(AttemptFrame {
-                        saved_states: states.len(),
-                        saved_pos: pos,
-                        body: *body_nt,
-                        reduce: *reduce,
-                    });
-                    match lr_shift(
+                    None => match lr_shift(
                         table,
                         input,
                         pos,
@@ -1889,23 +1980,32 @@ pub fn lr_run(table: &LrTable, input: &[u8]) -> Result<(LrValue, usize), LrRunEr
                         Ok(new_pos) => pos = new_pos,
                         Err(err) => {
                             note_failure(err.clone(), &mut deepest);
-                            let frame = frames.pop().expect("just pushed");
-                            states.truncate(frame.saved_states);
-                            values.truncate(frame.saved_states - 1);
-                            starts.truncate(frame.saved_states - 1);
-                            pos = frame.saved_pos;
-                            lr_reduce(
-                                table,
-                                frame.reduce,
-                                pos,
-                                &mut states,
-                                &mut values,
-                                &mut starts,
-                            )?;
+                            if let Some(frame) = frames.pop() {
+                                if states.len() < frame.saved_states {
+                                    return Err(LrRunError {
+                                        pos,
+                                        msg: format!("loop attempt rewind underflow at byte {pos}"),
+                                    });
+                                }
+                                states.truncate(frame.saved_states);
+                                values.truncate(frame.saved_states - 1);
+                                starts.truncate(frame.saved_states - 1);
+                                pos = frame.saved_pos;
+                                lr_reduce(
+                                    table,
+                                    frame.reduce,
+                                    pos,
+                                    &mut states,
+                                    &mut values,
+                                    &mut starts,
+                                )?;
+                                continue;
+                            }
+                            return Err(deepest.unwrap_or(err));
                         }
-                    }
+                    },
                 }
-            },
+            }
             LrAction::Reduce(p) => {
                 // Commit the innermost attempt whose body this reduce
                 // completes (the rhs sits exactly on the attempt's base
@@ -2467,7 +2567,7 @@ mod tests {
     }
 
     /// Defect 1 (rs#1198) / rs#1211: a loop over a structured body
-    /// compiles to the LR table again — the loop-tail `Attempt` rewinds
+    /// compiles to the LR table again — the loop-tail attempt rewinds
     /// a failed iteration (`-x` after consuming `-`). The rule shape
     /// `[1*("-" digit) as s] rest` on `-1-2-x` stops the loop at `-1-2`
     /// and leaves `-x` to `rest` (the strict construction still refuses
@@ -2623,7 +2723,7 @@ mod tests {
         assert!(lr_run(&table, "aΩ".as_bytes()).is_err());
     }
 
-    /// rs#1211: only LOOP-TAIL conflicts become Attempts. A shift/reduce
+    /// rs#1211: only LOOP-TAIL conflicts become attempts. A shift/reduce
     /// conflict between ordered-choice arms keeps the plain
     /// shift-preference commitment — `("ab" / "a") "b"` on `"ab"` picks
     /// arm 1 (`"ab"`), so the follower `"b"` fails; a rewind to the arm

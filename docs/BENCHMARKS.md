@@ -1133,29 +1133,37 @@ repetition body it could not rewind — structured loop bodies and
 non-ASCII `Ranges` classes — so the routing census fell from 61/90
 conformance and 1831/2482 fleet rule sites on `LrRun` to 57/90 and
 1759/2482. rs#1211 gives the machine the PEG loop's rewind: a
-shift-preference conflict at a repetition tail becomes an
-`LrAction::Attempt`; the shift tries one iteration, and a failure before
-the body completes rewinds the parse stack to the conflict state and
-applies the tail reduce. A completed iteration commits, so a follower
-failure never rewinds a greedy loop; ordered-choice conflicts keep the
-plain shift-preference commitment. Structured body trees stay
-per-iteration (the class-run Span merge is limited to span-shaped
-terminals), `Ranges` member misses rewind instead of erroring, and
-multi-byte literal bodies wrap into one Span body nonterminal.
+shift-preference conflict at a repetition tail becomes a loop-tail
+attempt shift — the action's symbol id points at a synthetic
+`Symbol::Ranges` sentinel entry in the LR table carrying the real
+shifted symbol, the tail reduce and the body nonterminal, so the
+public `LrAction`/`Symbol` shapes gain no variant. The shift tries one
+iteration, and a failure before the body completes rewinds the parse
+stack to the conflict state and applies the tail reduce. A completed
+iteration commits, so a follower failure never rewinds a greedy loop;
+ordered-choice conflicts keep the plain shift-preference commitment.
+Structured body trees stay per-iteration (the class-run Span merge is
+limited to span-shaped terminals), `Ranges` member misses rewind
+instead of erroring, and multi-byte literal bodies wrap into one Span
+body nonterminal. The classic bulk `ScanClass` run keeps priority for
+an unlimited non-ASCII class-choice loop: the LR lowering refuses that
+shape (`scan-class`), so the classic lowering keeps the ONE ScanClass
+instruction the dispatch-shape gate pins.
 
 | set | before (1.8.41) | after (rs#1211) |
 |---|---:|---:|
 | conformance | 57/90 | **63/90** |
-| fleet | 1759/2482 | **1905/2482** |
+| fleet | 1759/2482 | **1880/2482** |
 | JSON | 0/5 | 0/5 |
 | EXPRESS fixture | 0/128 | 0/128 |
 
 The `loop-body` refusal class is gone (343 sites); the remaining
 refusals are the documented classes (unsupported atoms / neg-lookahead,
-capture-loop, unroll, ordered-choice shift/shift). Every affected rule
-parses byte-identically to the reference walker (packrat differential
-and warm front-door parity gates) and the F4 corpus gate and conformance
-suite are green. Receipt:
+capture-loop, unroll, ordered-choice shift/shift), and 26 fleet sites
+sit on the classic `ScanClass` class-run lane for their non-ASCII
+class-choice loops. Every affected rule parses byte-identically to the
+reference walker (packrat differential and warm front-door parity
+gates) and the F4 corpus gate and conformance suite are green. Receipt:
 [2026-12-31-lr-loop-rewind-1211.md](../benchmarks/sota/results/2026-12-31-lr-loop-rewind-1211.md).
 
 ## Reproducing
