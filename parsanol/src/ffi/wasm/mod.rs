@@ -447,7 +447,7 @@ impl PargArtifactJs {
     /// same tree and error surface, no reuse).
     #[wasm_bindgen(js_name = openSession)]
     pub fn open_session(&self, entry: &str) -> Result<PargSessionJs, JsValue> {
-        PargSessionJs::open(&self.artifact, entry).map_err(SessionError::to_js)
+        PargSessionJs::open(&self.artifact, entry).map_err(SessionError::into_js)
     }
 
     /// Structured parse diagnostic (rs#1010): `{"ok": true, "shape": ...}`
@@ -662,12 +662,12 @@ enum SessionEngine {
     /// splices only the edited region (the token-width fast path on the
     /// JSON corpus, the deep splice elsewhere) and keeps the untouched
     /// subtrees and their memo entries.
-    Retained(RetainedSession),
+    Retained(Box<RetainedSession>),
     /// Fallback for an entry grammar whose ascii-state-match policy the
     /// retained session does not carry: every edit is a full parse
     /// through the artifact's own parse path (same tree and error
     /// surface, no reuse).
-    Fallback(PargArtifact, String),
+    Fallback(Box<PargArtifact>, String),
 }
 
 /// The retained-session state: the engine session plus the raw root of
@@ -695,7 +695,7 @@ enum SessionError {
 }
 
 impl SessionError {
-    fn to_js(self) -> JsValue {
+    fn into_js(self) -> JsValue {
         match self {
             SessionError::Message(message) => JsValue::from_str(&message),
             SessionError::Parg(error) => parg_error_to_js(error),
@@ -753,7 +753,7 @@ impl PargSessionJs {
     #[wasm_bindgen]
     pub fn edit(&mut self, offset: u32, delete_len: u32, insert: &str) -> Result<(), JsValue> {
         self.edit_native(offset as usize, delete_len as usize, insert)
-            .map_err(SessionError::to_js)
+            .map_err(SessionError::into_js)
     }
 
     /// The shaped tree of the session's current text as shape JSON text
@@ -763,7 +763,7 @@ impl PargSessionJs {
     pub fn parse_shape(&mut self) -> Result<JsString, JsValue> {
         self.parse_shape_json_string()
             .map(JsString::from)
-            .map_err(SessionError::to_js)
+            .map_err(SessionError::into_js)
     }
 
     /// The shaped tree of the session's current text as the `PSW1`
@@ -771,7 +771,8 @@ impl PargSessionJs {
     /// `PargArtifactJs.parseShapeBinary(entry, text)` of that text).
     #[wasm_bindgen(js_name = parseShapeBinary)]
     pub fn parse_shape_binary(&mut self) -> Result<Vec<u8>, JsValue> {
-        self.parse_shape_binary_bytes().map_err(SessionError::to_js)
+        self.parse_shape_binary_bytes()
+            .map_err(SessionError::into_js)
     }
 
     /// Session counters of the most recent parse, as JSON text: `mode`
@@ -795,14 +796,14 @@ impl PargSessionJs {
             .decoded_entry(entry)
             .map_err(|error| SessionError::Message(error.to_string()))?;
         let engine = if decoded.ascii_matches.is_empty() {
-            SessionEngine::Retained(RetainedSession {
+            SessionEngine::Retained(Box::new(RetainedSession {
                 parser: IncrementalParser::owned(decoded.grammar.clone()),
                 root: None,
                 seeded: false,
                 cold: false,
-            })
+            }))
         } else {
-            SessionEngine::Fallback(artifact.clone(), entry.to_string())
+            SessionEngine::Fallback(Box::new(artifact.clone()), entry.to_string())
         };
         Ok(PargSessionJs {
             engine,
