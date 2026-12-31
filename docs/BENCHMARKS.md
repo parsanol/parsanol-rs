@@ -988,8 +988,27 @@ legs (load 100–160): candidate compile 82–120 ms (32k) / 534–868 ms
 (128k) vs baseline 560–1787 / 2764–2972 ms; peak RSS 28.7–29.1 MB vs
 50.6–54.2 MB (32k) and 55.6–56.1 MB vs 144.3–147.6 MB (128k). Wire
 byte-identical to 1.8.40.0 across 41 prefixes at both vocabularies; the
-published-wheel confirmation follows the release train. Receipt:
+published-wheel confirmation is in the next subsection. Receipt:
 [the mask-open compile receipt](../benchmarks/sota/results/2026-12-31-mask-open-compile.md).
+
+### The published-wheel confirmation (2027-01-01, 1.8.42.0 wheel)
+
+On the published PyPI wheel **parsanol 1.8.42.0** (engine 1.8.42,
+`parsanol-1.8.42.0-cp39-abi3-macosx_11_0_universal2.whl`, sha256
+`566512027ec03dc01858d5e1f6b04fefc6742ab3fa9ba13fa50274ffb045eafb`;
+parsanol-py release run 53000620969, parsanol-py#197 in the line),
+`mask_open` reads **9.24 ms at 32k** (box ≤ 25 ms) and **29.44 ms at
+128k** (box ≤ 100 ms) calling-thread CPU, minimum over 4 interleaved
+fresh-process legs (shared host load 168–200; fresh Python 3.10.5 venv,
+`_native_ready()` True, xgrammar 0.2.9, llguidance 1.9.1). The published
+1.8.40.0 wheel in the same window reads 57.34 / 236.49 ms (the candidate
+build read 6.7 / 24.9 ms). Official `constrained_decode_bench.py` legs
+(wall, load 154–171) read **9.1 ms min (32k) / 77.2 ms min (128k)**
+with peak RSS **28.3–28.5 / 55.0–55.4 MB**, vs 302.7 / 818.0 ms and
+52.3–53.2 / 141.6–145.5 MB on 1.8.40.0. The separate rs#1241 mask
+string-span defect affects the mask contents, not `mask_open`'s compile
+timing. Receipt:
+[the published-wheel mask-open receipt](../benchmarks/sota/results/2027-01-01-mask-open-compile-published-1.8.42.0.md).
 
 ## Constrained decoding — the official-cell margin under host load (rs#1207, 2026-12-31)
 
@@ -1352,6 +1371,7 @@ These rounds landed on the 1.8.19/1.8.20 line without a section above; the files
 - [2026-12-31-mask-cell-margin.md](../benchmarks/sota/results/2026-12-31-mask-cell-margin.md) — the constrained-decoding official-cell margin: the tracked sparse mask wire (unchanged masks return the cached bytes, no wire materialisation) and sparse cached subtree masks (rs#1207, engine rs#1224).
 - [2026-12-31-artifact-load-1.8.41.1.md](../benchmarks/sota/results/2026-12-31-artifact-load-1.8.41.1.md) — the artifact-load lane on the published 1.8.41.1 wheel: the import/load split, parsanol-py#195's lazy `_native` and no `re`, and the same-host harness win vs tree-sitter (rs#1216).
 - [2026-12-31-mask-concurrency.md](../benchmarks/sota/results/2026-12-31-mask-concurrency.md) — the constrained-decoding multi-session concurrency receipt: N = 32 sessions on W = 1–8 threads over 32k/128k vocabularies, the engine audit (no shared lock on the step path), the parity pin, xgrammar 0.2.9 and llguidance 1.11.0 under the same protocol, and the host-load disclosure (rs#1230).
+- [2027-01-01-mask-open-compile-published-1.8.42.0.md](../benchmarks/sota/results/2027-01-01-mask-open-compile-published-1.8.42.0.md) — the constrained-decoding `mask_open` compile latency confirmed on the published 1.8.42.0 wheel: 9.24 / 29.44 ms thread CPU (box ≤ 25 / ≤ 100 ms), official harness 9.1 / 77.2 ms min (rs#1206).
 
 ## Arena memory — the EXPRESS schema and the SRL corpus (2026-12-30)
 
