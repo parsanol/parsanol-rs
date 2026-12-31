@@ -1,7 +1,11 @@
 # The constrained-decoding official-cell margin under host load (rs#1207) — 2026-12-31
 
-Status: **engine merged, binding PR open** (parsanol-rs#1224, merge commit
-`c7f0e50e6af7f664f459e59d4dd29ab9ac084385`; parsanol-python#199 pins it).
+Status: **merged** — engine parsanol-rs#1224, merge commit
+`c7f0e50e6af7f664f459e59d4dd29ab9ac084385`; binding
+parsanol-python#199, merge commit
+`a0886e1b8b8802c68fd7ae87ff507b5703c4e113`; this receipt and the
+BENCHMARKS section in parsanol-rs#1234, merge commit
+`9ef2040baa2c6fc396fe7915a6c9e0868dda3eaa`.
 Targets: hold **32k median ≤ 0.85** and **128k median ≤ 1.20 µs/token**
 at load 33–67 on the published wheel, wire byte-identical every step, no
 RSS/compile regression.
@@ -116,9 +120,10 @@ Host load ~410 (inflated; relative comparison valid):
 - parsanol-python: 62 passed (`test_pyo3_binding.py` 27 incl. the new
   `test_unchanged_mask_steps_reuse_the_cached_wire_bytes` — same object
   on repeated/unchanged masks, fresh on changed, ctypes-path wire
-  equality, advance parity, and `sys.getrefcount(old) == 2` after
-  supersession; `test_mask_step_diet.py`, `test_vllm_processor.py`,
-  `test_load_gate.py`).
+  equality, advance parity, and the superseded reference released
+  (refcount compared against a fresh local `bytes`, version-agnostic
+  across 3.9–3.15 and free-threaded); `test_mask_step_diet.py`,
+  `test_vllm_processor.py`, `test_load_gate.py`).
 
 ## Reproduce
 

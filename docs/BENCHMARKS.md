@@ -960,7 +960,7 @@ wire (4 KiB at 32k, 16 KiB at 128k). Engine parsanol-rs#1224
 Untracked` and keep the mask's nonzero words in the session
 (`write_mask_wire` writes zeroes plus those words only; past 512 nonzero
 words the session untracks to the direct path), and cached subtree masks
-are kept sparse. Binding parsanol-python#199: an unchanged mask returns
+are kept sparse. Binding parsanol-python#199 (`a0886e1`): an unchanged mask returns
 the cached immutable `bytes` object (no allocation, zero-fill or free);
 a changed one is written by `write_mask_wire`. Targets: hold **32k
 median ≤ 0.85** and **128k median ≤ 1.20 µs/token** at load 33–67.
