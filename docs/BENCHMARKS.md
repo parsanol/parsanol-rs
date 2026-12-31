@@ -1402,7 +1402,7 @@ Llama-3.1 ids decode to invalid UTF-8 alone; 0 tokens of the MaskBench
 sample's 115,198 are affected, non-ASCII conformance tests are).
 
 **The same string-span defect breaks the benchmark JSON grammar.**
-`benchmarks/sota/json-artifact.json` declares `string = ( %x22 … %x22 )
+`benchmarks/published/json-artifact.json` declares `string = ( %x22 … %x22 )
 as string`; on the published 1.8.41.1 wheel the mask at prefix `{` masks
 out the key's opening `"` and at `{"k` allows no string-interior
 character, so **10 of the official 28-step constrained-decoding
@@ -1412,7 +1412,7 @@ it right — and `constrained_decode_bench.py`'s parsanol branch only
 asserts a non-empty mask, so earlier receipts did not catch it (the
 session-vs-stateless wire differential passes because both oracles share
 the kernel: `parse_named_string_span_resumed` bypasses the `max_end_pos`
-update). `benchmarks/sota/mask_allowance_check.py` is the regression
+update). `benchmarks/published/mask_allowance_check.py` is the regression
 pin. The rs#1227 lowering emits plain rules (no `as` spans) and the
 ruler harness checks the allowed bit, so the MaskBench JSON Schema lane
 is not exposed. The same-host constrained table above was measured on

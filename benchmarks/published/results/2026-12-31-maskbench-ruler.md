@@ -371,7 +371,7 @@ llguidance 51/58 (3), xgrammar 60/60; all three reject 39/39 invalid
 tests (0 invalidation errors).
 
 **The same defect breaks the benchmark JSON grammar — shipped in
-1.5.18.0 (2026-11-24, rs#574 option A).**  `benchmarks/sota/json-artifact.json`
+1.5.18.0 (2026-11-24, rs#574 option A).**  `benchmarks/published/json-artifact.json`
 itself declares `string = ( %x22 … %x22 ) as string` (a whole-string
 `Named` span), so the official `constrained_decode_bench.py` grammar
 hits the same kernel.  On the published 1.8.41.1 wheel with the
@@ -404,7 +404,7 @@ whole-string span on the wire") broken** (40 of 91), and broken in
 emits plain rules (no `as` captures), so the MaskBench JSON Schema lane is
 not exposed; the harness checks the allowed bit, so any such regression
 would surface as validity errors there.
-`benchmarks/sota/mask_allowance_check.py` reproduces the check (exit 1
+`benchmarks/published/mask_allowance_check.py` reproduces the check (exit 1
 on the published 1.8.41.1 wheel).
 
 **Three parsanol mask-oracle findings from the grammar lane:**
@@ -545,7 +545,7 @@ python3 benchmarks/published/maskbench_sample.py fetch \
   --engines parsanol,llguidance,xgrammar --legs 2 --out-json /tmp/mb/grammar.json
 
 # the trajectory-allowance regression pin (exits 1 on 1.8.41.1: 10 / 28)
-/tmp/maskbench-venv/bin/python benchmarks/sota/mask_allowance_check.py --steps 28
+/tmp/maskbench-venv/bin/python benchmarks/published/mask_allowance_check.py --steps 28
 
 # the constrained refresh
 /tmp/maskbench-venv/bin/python benchmarks/published/same_host_headtohead.py \
