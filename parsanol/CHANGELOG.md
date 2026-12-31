@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.41 ([#1201](https://github.com/parsanol/parsanol-rs/pull/1201))
+- LR loops keep trees and reject invalid input (rs#1198) ([#1200](https://github.com/parsanol/parsanol-rs/pull/1200))
 - LR loops keep trees and reject invalid input (rs#1198) ([#1200](https://github.com/parsanol/parsanol-rs/pull/1200))
 - Persistent session parser + frontier EOF diet (rs#1168) ([#1195](https://github.com/parsanol/parsanol-rs/pull/1195))
 - Wasm shape materialization — direct AST JSON/PSW1 wires and transform diet ([#1194](https://github.com/parsanol/parsanol-rs/pull/1194))
