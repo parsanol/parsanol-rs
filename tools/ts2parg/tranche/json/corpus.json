@@ -1,0 +1,653 @@
+{
+ "cases": [
+  {
+   "expected_valid": true,
+   "file": "main.txt",
+   "id": "json-main-001",
+   "name": "Arrays",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "document",
+     "array",
+     "number",
+     "number",
+     "number",
+     "number",
+     "null",
+     "true",
+     "false",
+     "object",
+     "pair",
+     "string",
+     "string_content",
+     "string",
+     "string_content"
+    ],
+    "root": "document",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "[\n  345,\n  10.1,\n  10,\n  -10,\n  null,\n  true,\n  false,\n  { \"stuff\": \"good\" }\n]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-001-m0",
+   "name": "Arrays (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "document",
+     "array",
+     "number",
+     "number",
+     "ERROR",
+     "number",
+     "number",
+     "number",
+     "null",
+     "true",
+     "false",
+     "object",
+     "pair",
+     "string",
+     "string_content",
+     "string",
+     "string_content"
+    ],
+    "root": "document",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "[\n  345,\n  10.{1,\n  10,\n  -10,\n  null,\n  true,\n  false,\n  { \"stuff\": \"good\" }\n]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-001-m1",
+   "name": "Arrays (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "document",
+     "array",
+     "number",
+     "number",
+     "number",
+     "number",
+     "null",
+     "true",
+     "false",
+     "object",
+     "pair",
+     "string",
+     "string_content",
+     "string",
+     "string_content"
+    ],
+    "root": "document",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "[\n  345,\n  10.1,\n  10,\n  -10,\n  null,\n  true,\n  false,\n  { \"stuff\": \"good\"}\n]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-001-m2",
+   "name": "Arrays (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "document",
+     "array",
+     "number",
+     "number",
+     "number",
+     "number",
+     "null",
+     "true",
+     "false",
+     "object",
+     "pair",
+     "string",
+     "string_content",
+     "string",
+     "string_content"
+    ],
+    "root": "document",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "[\n  345,\n 10.1,\n  10,\n  -10,\n  null,\n  true,\n  false,\n  { \"stuff\": \"good\" }\n]\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "main.txt",
+   "id": "json-main-002",
+   "name": "String content",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "document",
+     "array",
+     "string",
+     "string",
+     "string_content",
+     "string",
+     "string_content",
+     "escape_sequence",
+     "string",
+     "string_content",
+     "escape_sequence",
+     "string",
+     "string_content",
+     "escape_sequence",
+     "string",
+     "escape_sequence",
+     "string_content",
+     "string",
+     "string_content",
+     "string",
+     "string_content"
+    ],
+    "root": "document",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "[\n  \"\",\n  \"abc\",\n  \"def\\n\",\n  \"ghi\\t\",\n  \"jkl\\f\",\n  \"\\u0d9Ea\",\n  \"//\",\n  \"/**/\"\n]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-002-m0",
+   "name": "String content (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "document",
+     "array",
+     "string",
+     "string",
+     "string_content",
+     "string",
+     "string_content",
+     "escape_sequence",
+     "string",
+     "string_content",
+     "escape_sequence",
+     "string",
+     "string_content",
+     "string",
+     "escape_sequence",
+     "string_content",
+     "string",
+     "string_content",
+     "string",
+     "string_content"
+    ],
+    "root": "document",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "[\n  \"\",\n  \"abc\",\n  \"def\\n\",\n  \"ghi\\t\",\n  \"jklf\",\n  \"\\u0d9Ea\",\n  \"//\",\n  \"/**/\"\n]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-002-m1",
+   "name": "String content (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "document",
+     "array",
+     "string",
+     "string",
+     "string_content",
+     "string",
+     "string_content",
+     "escape_sequence",
+     "string",
+     "string_content",
+     "escape_sequence",
+     "string",
+     "string_content",
+     "escape_sequence",
+     "string",
+     "escape_sequence",
+     "string_content",
+     "string",
+     "string_content",
+     "string",
+     "string_content"
+    ],
+    "root": "document",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "[\n \"\",\n  \"abc\",\n  \"def\\n\",\n  \"ghi\\t\",\n  \"jkl\\f\",\n  \"\\u0d9Ea\",\n  \"//\",\n  \"/**/\"\n]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-002-m2",
+   "name": "String content (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "document",
+     "array",
+     "string",
+     "string",
+     "string_content",
+     "string",
+     "string_content",
+     "escape_sequence",
+     "string",
+     "string_content",
+     "escape_sequence",
+     "string",
+     "string_content",
+     "escape_sequence",
+     "string",
+     "escape_sequence",
+     "string_content",
+     "string",
+     "string_content",
+     "string",
+     "string_content"
+    ],
+    "root": "document",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "[\n \"\",\n  \"abc\",\n  \"def\\n\",\n  \"ghi\\t\",\n  \"jkl\\f\",\n  \"\\u0d9Ea\",\n  \"//\",\n  \"/**/\"\n]\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "main.txt",
+   "id": "json-main-003",
+   "name": "Top-level numbers",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "document",
+     "number"
+    ],
+    "root": "document",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "-1\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-003-m0",
+   "name": "Top-level numbers (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "document",
+     "number",
+     "ERROR",
+     "ERROR"
+    ],
+    "root": "document",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "-1a\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-003-m1",
+   "name": "Top-level numbers (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "document",
+     "number",
+     "ERROR",
+     "ERROR"
+    ],
+    "root": "document",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "-1'\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-003-m2",
+   "name": "Top-level numbers (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "document",
+     "number"
+    ],
+    "root": "document",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "1\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "main.txt",
+   "id": "json-main-004",
+   "name": "Exponents",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "document",
+     "array",
+     "number",
+     "number",
+     "number",
+     "number",
+     "number",
+     "number"
+    ],
+    "root": "document",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "[1e10, 1e+10, 1E+10, 1e-10, 1.5e+10, -1.5E+10]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-004-m0",
+   "name": "Exponents (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "document",
+     "array",
+     "number",
+     "number",
+     "number",
+     "number",
+     "number",
+     "number"
+    ],
+    "root": "document",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "[1e10, 1e+10, 1E+10, 1e-10, 1.5e+10, -1.5E+10\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-004-m1",
+   "name": "Exponents (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "document",
+     "number",
+     "ERROR",
+     "number",
+     "ERROR",
+     "number",
+     "ERROR",
+     "number",
+     "ERROR",
+     "number",
+     "ERROR",
+     "number",
+     "ERROR"
+    ],
+    "root": "document",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "1e10, 1e+10, 1E+10, 1e-10, 1.5e+10, -1.5E+10]\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-004-m2",
+   "name": "Exponents (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "document",
+     "array",
+     "number",
+     "number",
+     "number",
+     "number",
+     "number",
+     "ERROR",
+     "ERROR",
+     "number",
+     "number"
+    ],
+    "root": "document",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "[1e10, 1e+10, 1E+10, 1e-10, 1.5,+10, -1.5E+10]\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "main.txt",
+   "id": "json-main-005",
+   "name": "Top-level null",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "document",
+     "null"
+    ],
+    "root": "document",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "null\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-005-m0",
+   "name": "Top-level null (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "document",
+     "null"
+    ],
+    "root": "document",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "null"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-005-m1",
+   "name": "Top-level null (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "document",
+     "ERROR",
+     "ERROR",
+     "null"
+    ],
+    "root": "document",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "anull\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-005-m2",
+   "name": "Top-level null (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "document",
+     "ERROR",
+     "ERROR"
+    ],
+    "root": "document",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "\null\n"
+  },
+  {
+   "expected_valid": true,
+   "file": "main.txt",
+   "id": "json-main-006",
+   "name": "Comments",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "document",
+     "object",
+     "pair",
+     "string",
+     "string_content",
+     "number",
+     "comment",
+     "comment",
+     "comment",
+     "pair",
+     "string",
+     "string_content",
+     "string",
+     "string_content",
+     "comment",
+     "pair",
+     "string",
+     "string_content",
+     "number"
+    ],
+    "root": "document",
+    "valid": true
+   },
+   "origin": "corpus",
+   "text": "{\n  \"a\": 1,\n\n  // we allow comments, because several\n  // commonly used tools allow comments in\n  // files with the extension `.json`\n  \"b\": \"2\",\n\n  /*\n   * Block comments are also ok\n   */\n  \"c\": 3\n}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-006-m0",
+   "name": "Comments (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "document",
+     "object",
+     "pair",
+     "string",
+     "string_content",
+     "number",
+     "ERROR",
+     "ERROR",
+     "comment",
+     "comment",
+     "comment",
+     "pair",
+     "string",
+     "string_content",
+     "string",
+     "string_content",
+     "comment",
+     "pair",
+     "string",
+     "string_content",
+     "number"
+    ],
+    "root": "document",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "{\n  \"a\": 1,=\n  // we allow comments, because several\n  // commonly used tools allow comments in\n  // files with the extension `.json`\n  \"b\": \"2\",\n\n  /*\n   * Block comments are also ok\n   */\n  \"c\": 3\n}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-006-m1",
+   "name": "Comments (mutation)",
+   "oracle": {
+    "has_error": true,
+    "named": [
+     "document",
+     "object",
+     "pair",
+     "string",
+     "string_content",
+     "number",
+     "ERROR",
+     "ERROR",
+     "ERROR",
+     "comment",
+     "comment",
+     "pair",
+     "string",
+     "string_content",
+     "string",
+     "string_content",
+     "comment",
+     "pair",
+     "string",
+     "string_content",
+     "number"
+    ],
+    "root": "document",
+    "valid": false
+   },
+   "origin": "mutation",
+   "text": "{\n  \"a\": 1,\n\n  /Z we allow comments, because several\n  // commonly used tools allow comments in\n  // files with the extension `.json`\n  \"b\": \"2\",\n\n  /*\n   * Block comments are also ok\n   */\n  \"c\": 3\n}\n"
+  },
+  {
+   "expected_valid": null,
+   "file": "main.txt",
+   "id": "json-main-006-m2",
+   "name": "Comments (mutation)",
+   "oracle": {
+    "has_error": false,
+    "named": [
+     "document",
+     "object",
+     "pair",
+     "string",
+     "string_content",
+     "number",
+     "comment",
+     "comment",
+     "comment",
+     "pair",
+     "string",
+     "string_content",
+     "string",
+     "string_content",
+     "comment",
+     "pair",
+     "string",
+     "string_content",
+     "number"
+    ],
+    "root": "document",
+    "valid": true
+   },
+   "origin": "mutation",
+   "text": "{\n  \"a\": 1,\n\n  // we allow comments, because several\n  // commonly used tools allow comments in\n  // files with the extensi*on `.json`\n  \"b\": \"2\",\n\n  /*\n   * Block comments are also ok\n   */\n  \"c\": 3\n}\n"
+  }
+ ],
+ "language": "json"
+}

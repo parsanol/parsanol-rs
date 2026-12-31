@@ -1,0 +1,54 @@
+{
+ "agree": 24,
+ "agreement": 1.0,
+ "artifact_checksum": "sha256:6b1138a21e4a65f71f072a0293555299b8484b190e9f02f4f93fd55850eb40b8",
+ "by_origin": {
+  "corpus": [
+   6,
+   6
+  ],
+  "mutation": [
+   18,
+   18
+  ]
+ },
+ "cases": 24,
+ "compiled": true,
+ "corpus_agree": 6,
+ "corpus_agreement": 1.0,
+ "corpus_cases": 6,
+ "error": 0,
+ "false_accept": 0,
+ "false_reject": 0,
+ "language": "json",
+ "lowered": true,
+ "mismatches": [],
+ "stack": 0,
+ "statuses": {
+  "json-main-001": "accept",
+  "json-main-001-m0": "reject",
+  "json-main-001-m1": "accept",
+  "json-main-001-m2": "accept",
+  "json-main-002": "accept",
+  "json-main-002-m0": "accept",
+  "json-main-002-m1": "accept",
+  "json-main-002-m2": "accept",
+  "json-main-003": "accept",
+  "json-main-003-m0": "reject",
+  "json-main-003-m1": "reject",
+  "json-main-003-m2": "accept",
+  "json-main-004": "accept",
+  "json-main-004-m0": "reject",
+  "json-main-004-m1": "reject",
+  "json-main-004-m2": "reject",
+  "json-main-005": "accept",
+  "json-main-005-m0": "accept",
+  "json-main-005-m1": "reject",
+  "json-main-005-m2": "reject",
+  "json-main-006": "accept",
+  "json-main-006-m0": "reject",
+  "json-main-006-m1": "reject",
+  "json-main-006-m2": "accept"
+ },
+ "timeout": 0
+}
