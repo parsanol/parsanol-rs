@@ -100,6 +100,7 @@ impl TokenCert {
                 Atom::Lookahead { .. } => (SlotCert::Unsafe, Some("Lookahead")),
                 Atom::Lookbehind { .. } => (SlotCert::Unsafe, Some("Lookbehind")),
                 Atom::WordBoundary { .. } => (SlotCert::Unsafe, Some("WordBoundary")),
+                Atom::Viable {} => (SlotCert::Unsafe, Some("Viable")),
                 Atom::Trivia { .. } => (SlotCert::Unsafe, Some("Trivia")),
                 Atom::TriviaCapture { .. } => (SlotCert::Unsafe, Some("TriviaCapture")),
                 // rs#1105: a token-layer grammar is lexed as a whole; the

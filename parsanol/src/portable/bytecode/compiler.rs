@@ -437,6 +437,7 @@ impl Compiler {
             | Atom::StateMapEq { .. }
             | Atom::StateSwitchCond { .. }
             | Atom::StateSeed { .. } => Err("a stateful atom"),
+            Atom::Viable {} => Err("a continuation viability predicate"),
             // rs#1105: the token layer needs the walker's lex pass; this
             // tier declines and the caller runs the interpreter.
             Atom::Token { .. } | Atom::Tokens { .. } => Err("a lexer token-layer atom"),
@@ -971,6 +972,13 @@ impl Compiler {
                 feature: "trivia capture needs the interpreter's context channel                           (parsanol-ruby#152); this program tier declines and the                           caller runs the tree-walking interpreter"
                     .to_string(),
             }),
+            // rs#1210: the continuation-viability predicate reads the
+            // tree-walker's frame stack; the program tier declines.
+            Atom::Viable {} => Err(CompileError::UnsupportedFeature {
+                feature: "continuation viability predicate (rs#1210); this program tier \
+                          declines and the caller runs the tree-walking interpreter"
+                    .to_string(),
+            }),
         }
     }
 
@@ -1245,6 +1253,7 @@ impl Compiler {
             | Atom::StateSeed { .. }
             | Atom::Token { .. }
             | Atom::Tokens { .. }
+            | Atom::Viable {}
             | Atom::CustomRef { .. } => None,
         };
         visited.remove(&atom_idx);
@@ -3791,6 +3800,7 @@ mod tests {
                 Some(Atom::StateMapEq { .. }) => "state-map-eq",
                 Some(Atom::StateSwitchCond { .. }) => "state-switch-cond",
                 Some(Atom::StateSeed { .. }) => "state-seed",
+                Some(Atom::Viable {}) => "viable",
                 _ => "unknown",
             }
         }

@@ -225,6 +225,15 @@ pub enum Atom {
         positive: bool,
     },
 
+    /// Continuation-viability predicate (the ANTLR ALL(*) adaptive-
+    /// prediction class (b) construct, rs#1210): zero-width, consumes
+    /// nothing, yields nil. Succeeds iff the enclosing continuation —
+    /// the remainder of every enclosing sequence and repetition (another
+    /// iteration or the loop exit), up through the root — can complete
+    /// the parse from the current position. Engines predating it reject
+    /// the unknown variant loudly, which is the declared gate.
+    Viable {},
+
     /// Capture matched text with a name
     ///
     /// Stores the matched text in the capture state with the given name.
@@ -858,6 +867,7 @@ impl Grammar {
                 Atom::Constant { .. } => "constant",
                 Atom::Lookbehind { .. } => "lookbehind",
                 Atom::WordBoundary { .. } => "word_boundary",
+                Atom::Viable {} => "viable",
                 Atom::Tokens { .. } => "tokens",
                 Atom::Token { .. } => "token",
                 Atom::Capture { .. } => "capture",
@@ -1578,6 +1588,9 @@ pub trait AtomVisitor {
 
     /// Visit a parser-side token reference atom (rs#1105)
     fn visit_token(&mut self, _name: &str) {}
+
+    /// Visit a continuation-viability predicate atom (rs#1210)
+    fn visit_viable(&mut self) {}
 }
 
 impl Grammar {
@@ -1689,6 +1702,7 @@ impl Grammar {
                     visitor.visit_tokens_post(layer);
                 }
                 Atom::Token { name } => visitor.visit_token(name),
+                Atom::Viable {} => visitor.visit_viable(),
             }
         }
     }

@@ -244,6 +244,7 @@ impl<'a> GrammarVisualizer<'a> {
             }
             Atom::Token { name } => format!("token({name})"),
             Atom::CustomRef { name } => format!("custom_ref({name})"),
+            Atom::Viable {} => "viable".to_string(),
             Atom::Re { pattern } => format!("re({:?})", pattern),
             Atom::Sequence { atoms } => format!("seq({})", atoms.len()),
             Atom::Alternative { atoms } => format!("alt({})", atoms.len()),

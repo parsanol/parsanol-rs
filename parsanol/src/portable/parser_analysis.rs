@@ -78,6 +78,8 @@ fn dependence_closure_expand(
             | Atom::Entity { atom }
             | Atom::Lookahead { atom, .. }
             | Atom::Ignore { atom }
+            | Atom::Trivia { atom }
+            | Atom::TriviaCapture { atom, .. }
             | Atom::Capture { atom, .. }
             | Atom::Scope { atom }
             | Atom::StateSeed { atom, .. }
@@ -172,6 +174,23 @@ fn dependence_closure_expand(
 }
 
 impl ParserAnalysis {
+    /// Whether each atom's subtree reaches an `Atom::Viable` (rs#1210):
+    /// such atoms' outcomes read the continuation frames and are
+    /// memoized under the frames fingerprint, never the plain dense
+    /// cache. Empty when the grammar carries no `Viable` atom.
+    pub fn compute_viable_dependent(grammar: &Grammar) -> Vec<bool> {
+        if !grammar.atoms.iter().any(|a| matches!(a, Atom::Viable {})) {
+            return Vec::new();
+        }
+        let named_atoms = HashMap::new();
+        dependence_closure_until(
+            grammar,
+            &named_atoms,
+            |a| matches!(a, Atom::Viable {}),
+            |_| false,
+        )
+    }
+
     /// Compute all five analyses over a grammar. O(atoms); the result
     /// is deterministic and shareable.
     pub fn compute(grammar: &Grammar) -> Self {

@@ -2042,6 +2042,11 @@ impl Parser {
                 self.expect_punct("]")?;
                 Ok(Some(if lazy { lazy_opt(node) } else { opt(node) }))
             }
+            TokenKind::Punct if token.value == "~" => {
+                // rs#1210: the continuation-viability predicate.
+                self.pos += 1;
+                Ok(Some(Node::leaf("viable")))
+            }
             TokenKind::Str => {
                 self.pos += 1;
                 Ok(Some(plain_lit(unquote(&token.value)?)))
@@ -2303,6 +2308,11 @@ impl Parser {
                     message: "empty optional".to_string(),
                 })?;
                 Ok(Some(if lazy { lazy_opt(inner) } else { opt(inner) }))
+            }
+            TokenKind::Punct if token.value == "~" => {
+                // rs#1210: the continuation-viability predicate.
+                self.pos += 1;
+                Ok(Some(Node::leaf("viable")))
             }
             TokenKind::Str => {
                 self.pos += 1;
