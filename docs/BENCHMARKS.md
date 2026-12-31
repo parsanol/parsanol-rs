@@ -242,6 +242,47 @@ wasm 13% but cut cold CPU only 2.5% and regressed the warm load, so it
 was rejected. Receipt: [the small-document and cold-start
 receipt](../benchmarks/sota/results/2026-12-31-wasm-small-doc-cold-start.md).
 
+### Wasm tier — incremental parse session (2026-12-31, rs#1208)
+
+The wasm binding now exposes an edit-aware parse session (parsanol-rs#1218,
+released in 1.8.42): `PargArtifactJs.openSession(entry)` -> `PargSessionJs`
+(`edit(offset, deleteLen, insert)` in UTF-16 string coordinates,
+`parseShape()`, `parseShapeBinary()`, `stats()`), driven by the engine's
+retained walker keystroke lane; shape materialization adopts the retained
+raw tree into a scratch arena, so it never writes to the session's arena.
+`parsanol-ts#197` wires it on `PargRuntime` (`openSession()` ->
+`PargSession`, `sessionAvailable()`). The bytecode-VM `VmSession` was
+rejected for this lane: its per-edit memo translation (O(carried entries))
+measured edit p50 131.8 µs doc0 / 1,234.5 µs doc3 on the candidate wasm
+(3.4× / 6.9× over the box). The retained session's timers use a wasm-safe
+clock (`portable::clock::Clock`, mirroring `VmClock`) because
+`Instant::now()` traps on wasm32-unknown-unknown.
+
+Released-vendor capture (npm `parsanol` 1.8.420, engine 1.8.42, release
+commit `e8abb4a`, wasm 4,849,881 B; `bench/wasm-headtohead.mjs` full run,
+node v24.24.0, M1 Max, shared-host load 233–241; interleaved A/B against
+web-tree-sitter 0.27.3 wasm):
+
+| axis (200-edit trace) | parsanol session p50 | web-tree-sitter wasm p50 | ratio |
+|---|---:|---:|---:|
+| doc0 edit+parse (13 KB) | **25.1 µs wall / 26 µs CPU** | 73.2 µs wall / 75 µs CPU | **0.34×** |
+| doc3 edit+parse (152 KB) | **47.7 µs wall / 54 µs CPU** | 216.3 µs wall / 219 µs CPU | **0.22×** |
+
+Both under the box (doc0 ≤ 39 µs, doc3 ≤ 178 µs — the quiet-host
+tree-sitter numbers) and 30.8× / 155.3× over a fresh parse p50 CPU;
+identity 200/200 shaped trees on both documents, sampled PSW1 wires
+byte-identical (21/21, 9/9), fast-path splice 200/200; the session is
+within ~3.4× / 3.8× of the native keystroke lane (7.5 µs doc0 / 12.6 µs
+doc3 p50, same-host 2026-12-31 — the keystroke-scale table below).
+Disclosed end-to-end `edit + parseShape` p50 CPU is
+855 µs / 8.85 ms — shape materialization is O(n) per call (about a fresh
+parse's wire; tree-sitter's `Tree` is a lazy handle), not part of the
+edit+parse box. ascii-state-match entries stay on the artifact path
+(`mode: "fallback"`). Receipts: [the wasm incremental session
+receipt](../benchmarks/sota/results/2026-12-31-wasm-incremental-session.md)
+(engine) and the parsanol-ts released-vendor receipt,
+[benchmarks/2026-12-31-wasm-incremental-1-8-42.md](https://github.com/parsanol/parsanol-ts/blob/main/benchmarks/2026-12-31-wasm-incremental-1-8-42.md).
+
 ## Error recovery — corrupted JSON (61 rows, 2026-12-03 protocol)
 
 | metric | parsanol 1.5.39 / 1.8.9 | tree-sitter 0.25 |
