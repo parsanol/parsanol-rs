@@ -6,9 +6,9 @@
 
 use crate::parg::export::ExportTarget;
 use crate::parg::PargArtifact;
-use crate::portable::bytecode::VmSession;
-use crate::portable::incremental::Edit;
-use crate::portable::{compile_bytecode, AstArena, AstNode, Grammar, PortableParser};
+use crate::portable::incremental::{Edit, IncrementalParser};
+use crate::portable::parslet_transform::to_parslet_compatible_compact;
+use crate::portable::{AstArena, AstNode, Grammar, PortableParser};
 use js_sys::{Array, JsString, Object, Reflect};
 use wasm_bindgen::prelude::*;
 
@@ -434,17 +434,17 @@ impl PargArtifactJs {
     /// Open an edit-aware parse session over `entry` (parsanol-rs#1208).
     ///
     /// The session owns its current text (initially empty) and re-parses
-    /// edits incrementally through the engine's bytecode-VM session
-    /// (`VmSession`, rs#1155): `edit(offset, deleteLen, insert)` splices
-    /// the text and re-parses only the region the edit touched, and
-    /// `parseShape` / `parseShapeBinary` return the same shaped-tree wire
-    /// a fresh parse of that text returns (byte-identical). The first
-    /// edit — e.g. `edit(0, 0, document)` — is a cold parse.
+    /// edits incrementally through the engine's retained walker session
+    /// (`IncrementalParser`, the keystroke lane): `edit(offset,
+    /// deleteLen, insert)` splices the text and re-parses only the region
+    /// the edit touched, and `parseShape` / `parseShapeBinary` return the
+    /// same shaped-tree wire a fresh parse of that text returns
+    /// (byte-identical). The first edit — e.g. `edit(0, 0, document)` —
+    /// is a cold parse.
     ///
-    /// An entry grammar that does not compile to the bytecode VM (dynamic
-    /// or state atoms) or enables ascii-state-match atoms still opens a
-    /// session: every edit is a full parse through the artifact's own
-    /// path (correct, no reuse).
+    /// An entry with an ascii-state-match policy still opens a session:
+    /// every edit is a full parse through the artifact's own path (the
+    /// same tree and error surface, no reuse).
     #[wasm_bindgen(js_name = openSession)]
     pub fn open_session(&self, entry: &str) -> Result<PargSessionJs, JsValue> {
         PargSessionJs::open(&self.artifact, entry).map_err(SessionError::to_js)
@@ -657,24 +657,31 @@ impl PargArtifactJs {
 
 /// How a session derives its tree.
 enum SessionEngine {
-    /// The edit-aware bytecode-VM session (rs#1155): carries the VM's
-    /// rule-call memo and arena across edits, so an edit re-parses only
-    /// the changed region.
-    Vm(VmSession),
-    /// Fallback for an entry grammar that does not compile to the
-    /// bytecode VM (dynamic / state atoms) or enables ascii-state-match
-    /// atoms: every edit is a full parse through the artifact's own
-    /// parse path (same tree and error surface, no reuse).
+    /// The walker's retained incremental session — the keystroke lane
+    /// (`IncrementalParser`, rs#1008/rs#1099): `parse_with_edit_retained`
+    /// splices only the edited region (the token-width fast path on the
+    /// JSON corpus, the deep splice elsewhere) and keeps the untouched
+    /// subtrees and their memo entries.
+    Retained(RetainedSession),
+    /// Fallback for an entry grammar whose ascii-state-match policy the
+    /// retained session does not carry: every edit is a full parse
+    /// through the artifact's own parse path (same tree and error
+    /// surface, no reuse).
     Fallback(PargArtifact, String),
 }
 
-impl SessionEngine {
-    fn arena(&self) -> Option<&AstArena> {
-        match self {
-            SessionEngine::Vm(session) => Some(session.arena()),
-            SessionEngine::Fallback(..) => None,
-        }
-    }
+/// The retained-session state: the engine session plus the raw root of
+/// its most recent successful parse and whether it has been seeded.
+struct RetainedSession {
+    parser: IncrementalParser<'static>,
+    /// The raw root of the most recent retained parse (indexes the
+    /// parser's `retained_arena`); `None` after a failed parse.
+    root: Option<AstNode>,
+    /// A parse seeded the session (`parse_retained` ran at least once);
+    /// later edits go through `parse_with_edit_retained`.
+    seeded: bool,
+    /// The most recent parse was a cold/seed parse (no previous tree).
+    cold: bool,
 }
 
 /// A session error carried natively to the wasm boundary.
@@ -702,42 +709,47 @@ impl SessionError {
 /// Open with `artifact.openSession(entry)`. The session owns its current
 /// text (initially empty): `edit(offset, deleteLen, insert)` replaces
 /// the UTF-16 span `[offset, offset + deleteLen)` of that text with
-/// `insert` and re-parses through the engine's `VmSession` (rs#1155),
-/// re-parsing only the region the edit touched. The first edit — e.g.
-/// `edit(0, 0, document)` — is a cold parse.
+/// `insert` and re-parses through the engine's retained walker session
+/// (`IncrementalParser`, the keystroke lane), re-parsing only the region
+/// the edit touched. The first edit — e.g. `edit(0, 0, document)` — is a
+/// cold parse.
 ///
 /// `parseShape()` / `parseShapeBinary()` return the shaped tree of the
 /// session's current text in the same wires a fresh
 /// `PargArtifactJs.parseShape` / `parseShapeBinary` of that text returns
-/// (byte-identical); the normalized-subtree cache (rs#1169) answers the
-/// untouched subtrees in one lookup.
+/// (byte-identical). The retained tree is adopted into the session's
+/// scratch arena and normalized there, so materializing the shape never
+/// writes to the incremental session's arena.
 #[wasm_bindgen]
 pub struct PargSessionJs {
     engine: SessionEngine,
     /// The session's current text (the splice target of `edit`).
     text: String,
-    /// The last parse succeeded. A failed edit clears it; the next edit
-    /// (or shape call) re-seeds from a cold parse.
+    /// The last parse succeeded. A failed edit clears it; the next shape
+    /// call reports the stored failure error.
     has_tree: bool,
-    /// The normalized root for `text`, filled on the first shape call
-    /// after an edit (cleared by the edit).
-    normalized_root: Option<AstNode>,
+    /// The last parse's error message (cleared by a successful parse).
+    last_error: Option<String>,
+    /// Scratch arena and shaped root of the current tree: filled on the
+    /// first shape call after an edit, invalidated by the edit.
+    shape_arena: Option<AstArena>,
+    shaped_root: Option<AstNode>,
 }
 
 #[wasm_bindgen]
 impl PargSessionJs {
     /// Apply one edit and re-parse: replace the UTF-16 span
     /// `[offset, offset + delete_len)` of the session's current text with
-    /// `insert`, then re-parse incrementally through the engine's
-    /// `VmSession` (a cold parse for the first edit, or after a failed
+    /// `insert`, then re-parse incrementally through the engine's retained
+    /// session (a cold parse for the first edit, or after a failed
     /// parse). Offsets are JavaScript string indexes (UTF-16 code units,
     /// the coordinates `String.prototype.slice` and the edit traces use);
     /// ASCII text maps 1:1 to bytes.
     ///
     /// A syntax failure throws `Parse error: ...` and leaves the session
-    /// without a tree; the next edit re-seeds from a cold parse of the
-    /// spliced text. The text is updated before the parse, so after a
-    /// failed edit the session's text is the spliced one.
+    /// without a tree; the next edit re-seeds from the edited text. The
+    /// text is updated before the parse, so after a failed edit the
+    /// session's text is the spliced one.
     #[wasm_bindgen]
     pub fn edit(&mut self, offset: u32, delete_len: u32, insert: &str) -> Result<(), JsValue> {
         self.edit_native(offset as usize, delete_len as usize, insert)
@@ -762,11 +774,11 @@ impl PargSessionJs {
         self.parse_shape_binary_bytes().map_err(SessionError::to_js)
     }
 
-    /// Session counters of the most recent parse, as JSON text: the
-    /// `SessionStats` fields (`hits`, `misses`, `stores`, `entries`,
-    /// `kept_prefix`, `shifted_suffix`, `dropped`, `cold`, `compacted`)
-    /// plus `mode` ("vm" | "fallback"), `reusable`, `memo_len`,
-    /// `input_len` (bytes) and `compactions`.
+    /// Session counters of the most recent parse, as JSON text: `mode`
+    /// ("retained" | "fallback"), `reusable`, `input_len` (bytes), the
+    /// walker's memo counters (`hits`, `misses`, `entries`, `max_entries`,
+    /// `recycles`, `spliced_parses`, `spliced_deep`, `spliced_fastpath`)
+    /// and `cold` (the most recent parse ran without a previous tree).
     #[wasm_bindgen]
     pub fn stats(&self) -> JsString {
         JsString::from(self.stats_value().to_string())
@@ -774,35 +786,31 @@ impl PargSessionJs {
 }
 
 impl PargSessionJs {
-    /// Open a session over one artifact entry: the bytecode-VM session
-    /// when the entry grammar compiles to a static VM program (no host
-    /// callbacks, no ascii-state-match policy), the artifact fallback
-    /// otherwise.
+    /// Open a session over one artifact entry. The retained walker
+    /// session carries every portable grammar (state atoms included;
+    /// the session's dynamic filter keeps reuse sound); an entry with
+    /// an ascii-state-match policy keeps the artifact's own parse path.
     fn open(artifact: &PargArtifact, entry: &str) -> Result<PargSessionJs, SessionError> {
         let decoded = artifact
             .decoded_entry(entry)
             .map_err(|error| SessionError::Message(error.to_string()))?;
-        let program = if decoded.ascii_matches.is_empty() {
-            compile_bytecode(decoded.grammar.clone()).ok()
+        let engine = if decoded.ascii_matches.is_empty() {
+            SessionEngine::Retained(RetainedSession {
+                parser: IncrementalParser::owned(decoded.grammar.clone()),
+                root: None,
+                seeded: false,
+                cold: false,
+            })
         } else {
-            None
-        };
-        let engine = match program {
-            Some(program) => {
-                let session = VmSession::new(program);
-                if session.invokes_host() {
-                    SessionEngine::Fallback(artifact.clone(), entry.to_string())
-                } else {
-                    SessionEngine::Vm(session)
-                }
-            }
-            None => SessionEngine::Fallback(artifact.clone(), entry.to_string()),
+            SessionEngine::Fallback(artifact.clone(), entry.to_string())
         };
         Ok(PargSessionJs {
             engine,
             text: String::new(),
             has_tree: false,
-            normalized_root: None,
+            last_error: None,
+            shape_arena: None,
+            shaped_root: None,
         })
     }
 
@@ -819,23 +827,34 @@ impl PargSessionJs {
             )));
         };
         self.text.replace_range(start..end, insert);
-        self.normalized_root = None;
+        self.shaped_root = None;
         match &mut self.engine {
-            SessionEngine::Vm(session) => {
-                let outcome = if self.has_tree {
-                    let edit = Edit::replace(start, end - start, insert.len());
-                    session.parse_with_edit(&self.text, edit)
+            SessionEngine::Retained(session) => {
+                let had_tree = self.has_tree;
+                let edit = Edit::replace(start, end - start, insert.len());
+                let outcome = if session.seeded {
+                    session
+                        .parser
+                        .parse_with_edit_retained(&self.text, edit)
+                        .map(|result| result.ast)
                 } else {
-                    session.parse(&self.text)
+                    session.parser.parse_retained(&self.text)
                 };
+                session.seeded = true;
+                session.cold = !had_tree;
                 match outcome {
-                    Ok(_) => {
+                    Ok(root) => {
+                        session.root = Some(root);
                         self.has_tree = true;
+                        self.last_error = None;
                         Ok(())
                     }
                     Err(error) => {
+                        session.root = None;
                         self.has_tree = false;
-                        Err(SessionError::Message(format!("Parse error: {error}")))
+                        let message = format!("Parse error: {error}");
+                        self.last_error = Some(message.clone());
+                        Err(SessionError::Message(message))
                     }
                 }
             }
@@ -846,6 +865,7 @@ impl PargSessionJs {
                 match artifact.parse_shape_json(entry, &self.text) {
                     Ok(_) => {
                         self.has_tree = true;
+                        self.last_error = None;
                         Ok(())
                     }
                     Err(error) => {
@@ -857,59 +877,85 @@ impl PargSessionJs {
         }
     }
 
-    /// Parse `text` cold if the session holds no tree. Only the VM engine
-    /// reaches here (the fallback's shape doors parse through the
-    /// artifact directly).
-    fn ensure_vm_tree(&mut self) -> Result<(), SessionError> {
+    /// Seed the retained session with the current text when it has not
+    /// parsed yet (the virgin state). A recorded failure is reported
+    /// without re-parsing.
+    fn ensure_retained_tree(&mut self) -> Result<(), SessionError> {
         if self.has_tree {
             return Ok(());
         }
+        if let Some(error) = &self.last_error {
+            return Err(SessionError::Message(error.clone()));
+        }
         match &mut self.engine {
-            SessionEngine::Vm(session) => match session.parse(&self.text) {
-                Ok(_) => {
+            SessionEngine::Retained(session) => match session.parser.parse_retained(&self.text) {
+                Ok(root) => {
+                    session.root = Some(root);
+                    session.seeded = true;
+                    session.cold = true;
                     self.has_tree = true;
-                    self.normalized_root = None;
+                    self.shaped_root = None;
                     Ok(())
                 }
-                Err(error) => Err(SessionError::Message(format!("Parse error: {error}"))),
+                Err(error) => {
+                    let message = format!("Parse error: {error}");
+                    self.last_error = Some(message.clone());
+                    Err(SessionError::Message(message))
+                }
             },
             SessionEngine::Fallback(..) => Err(SessionError::Message(
-                "internal: fallback session has no normalized tree".to_string(),
+                "internal: fallback session has no retained tree".to_string(),
             )),
         }
     }
 
-    /// The session's current normalized tree (the VM engine's incremental
-    /// normalize cache answers untouched subtrees in one lookup).
-    fn normalized_vm_root(&mut self) -> Result<AstNode, SessionError> {
-        self.ensure_vm_tree()?;
-        if let Some(root) = &self.normalized_root {
+    /// The shaped tree of the session's current text: the retained raw
+    /// tree is adopted into the scratch arena (resolved leaf offsets) and
+    /// normalized there, so the incremental session's arena is untouched.
+    fn normalized_root(&mut self) -> Result<AstNode, SessionError> {
+        if let Some(root) = &self.shaped_root {
             return Ok(root.clone());
         }
-        match &mut self.engine {
-            SessionEngine::Vm(session) => {
-                let root = session.normalize(&self.text).ok_or_else(|| {
-                    SessionError::Message("Parse error: session holds no tree".to_string())
-                })?;
-                self.normalized_root = Some(root.clone());
-                Ok(root)
+        self.ensure_retained_tree()?;
+        let SessionEngine::Retained(session) = &self.engine else {
+            return Err(SessionError::Message(
+                "internal: fallback session has no retained tree".to_string(),
+            ));
+        };
+        let raw_root = session.root.clone().ok_or_else(|| {
+            SessionError::Message("Parse error: session holds no tree".to_string())
+        })?;
+        let raw_arena = session.parser.retained_arena();
+        let arena = match &mut self.shape_arena {
+            Some(arena) => {
+                arena.reset_with_options(true);
+                arena
             }
-            SessionEngine::Fallback(..) => Err(SessionError::Message(
-                "internal: fallback session has no normalized tree".to_string(),
-            )),
-        }
+            None => {
+                self.shape_arena = Some(AstArena::for_input(self.text.len().max(1 << 16)));
+                self.shape_arena.as_mut().expect("shape arena set")
+            }
+        };
+        arena.set_input(self.text.clone());
+        let copied = arena.adopt_node(raw_arena, &raw_root);
+        let shaped = to_parslet_compatible_compact(&copied, arena, &self.text);
+        self.shaped_root = Some(shaped.clone());
+        Ok(shaped)
     }
 
     fn parse_shape_json_string(&mut self) -> Result<String, SessionError> {
         if let SessionEngine::Fallback(artifact, entry) = &self.engine {
-            return artifact
+            let json = artifact
                 .parse_shape_json(entry, &self.text)
-                .map_err(SessionError::Parg);
+                .map_err(SessionError::Parg)?;
+            self.has_tree = true;
+            self.last_error = None;
+            return Ok(json);
         }
-        let root = self.normalized_vm_root()?;
-        let Some(arena) = self.engine.arena() else {
+        let root = self.normalized_root()?;
+        let Some(arena) = self.shape_arena.as_ref() else {
             return Err(SessionError::Message(
-                "internal: fallback session has no normalized tree".to_string(),
+                "internal: retained session has no shape arena".to_string(),
             ));
         };
         Ok(crate::parg::shape_json::shape_json(
@@ -919,14 +965,17 @@ impl PargSessionJs {
 
     fn parse_shape_binary_bytes(&mut self) -> Result<Vec<u8>, SessionError> {
         if let SessionEngine::Fallback(artifact, entry) = &self.engine {
-            return artifact
+            let bytes = artifact
                 .parse_shape_binary(entry, &self.text)
-                .map_err(SessionError::Parg);
+                .map_err(SessionError::Parg)?;
+            self.has_tree = true;
+            self.last_error = None;
+            return Ok(bytes);
         }
-        let root = self.normalized_vm_root()?;
-        let Some(arena) = self.engine.arena() else {
+        let root = self.normalized_root()?;
+        let Some(arena) = self.shape_arena.as_ref() else {
             return Err(SessionError::Message(
-                "internal: fallback session has no normalized tree".to_string(),
+                "internal: retained session has no shape arena".to_string(),
             ));
         };
         Ok(crate::parg::binary_wire::encode_ast(
@@ -936,23 +985,31 @@ impl PargSessionJs {
 
     fn stats_value(&self) -> serde_json::Value {
         match &self.engine {
-            SessionEngine::Vm(session) => {
-                let stats = session.last_stats();
+            SessionEngine::Retained(session) => {
+                let (hits, misses, hit_rate) = session.parser.cache_stats();
+                let (entries, max_entries, recycles) = session.parser.retained_cache_stats();
                 serde_json::json!({
-                    "mode": "vm",
-                    "hits": stats.hits,
-                    "misses": stats.misses,
-                    "stores": stats.stores,
-                    "entries": stats.entries,
-                    "kept_prefix": stats.kept_prefix,
-                    "shifted_suffix": stats.shifted_suffix,
-                    "dropped": stats.dropped,
-                    "cold": stats.cold,
-                    "compacted": stats.compacted,
-                    "reusable": session.is_reusable(),
-                    "memo_len": session.memo_len(),
-                    "input_len": session.input_len(),
-                    "compactions": session.compactions(),
+                    "mode": "retained",
+                    "hits": hits,
+                    "misses": misses,
+                    "hit_rate": hit_rate,
+                    "stores": 0,
+                    "entries": entries,
+                    "max_entries": max_entries,
+                    "recycles": recycles,
+                    "kept_prefix": 0,
+                    "shifted_suffix": 0,
+                    "dropped": 0,
+                    "cold": session.cold,
+                    "compacted": false,
+                    "reusable": true,
+                    "memo_len": entries,
+                    "input_len": self.text.len(),
+                    "compactions": 0,
+                    "spliced_parses": session.parser.spliced_parses(),
+                    "spliced_deep": session.parser.spliced_deep(),
+                    "spliced_fastpath": session.parser.spliced_fastpath(),
+                    "memory_bytes": session.parser.retained_arena().memory_usage(),
                 })
             }
             SessionEngine::Fallback(..) => serde_json::json!({
@@ -1362,7 +1419,6 @@ mod session_tests {
 
         let trace: serde_json::Value = serde_json::from_str(DOC0_TRACE).expect("trace parses");
         let mut text = DOC0.to_string();
-        let mut reused = 0usize;
         for (step, edit) in trace["edits"].as_array().unwrap().iter().enumerate() {
             let pos = edit["pos"].as_u64().unwrap() as usize;
             let del = edit["del"].as_u64().unwrap() as usize;
@@ -1372,9 +1428,9 @@ mod session_tests {
                 .edit_native(pos, del, insert)
                 .unwrap_or_else(|_| panic!("edit step {step}"));
             let stats = session.stats_value();
-            if !stats["cold"].as_bool().unwrap() && stats["hits"].as_u64().unwrap() > 0 {
-                reused += 1;
-            }
+            assert_eq!(stats["mode"], "retained");
+            assert_eq!(stats["reusable"], true);
+            assert_eq!(stats["cold"], false, "edit step {step} ran cold");
             assert_eq!(
                 session.parse_shape_json_string().unwrap(),
                 artifact.parse_shape_json_string("main", &text).unwrap(),
@@ -1386,14 +1442,15 @@ mod session_tests {
                 "PSW1 wire diverged at step {step}"
             );
         }
+        let final_stats = session.stats_value();
         assert_eq!(
             text.len(),
-            session.stats_value()["input_len"].as_u64().unwrap() as usize
+            final_stats["input_len"].as_u64().unwrap() as usize
         );
-        assert!(
-            reused > 100,
-            "the session reused its memo on {reused}/200 edits"
-        );
+        let spliced = final_stats["spliced_fastpath"].as_u64().unwrap()
+            + final_stats["spliced_parses"].as_u64().unwrap()
+            + final_stats["spliced_deep"].as_u64().unwrap();
+        assert!(spliced > 100, "the session spliced {spliced}/200 edits");
     }
 
     /// rs#1208: edit offsets are JavaScript string indexes (UTF-16 code
@@ -1448,7 +1505,7 @@ mod session_tests {
         assert!(matches!(&err, SessionError::Message(m) if m.contains("out of range")));
         session.edit_native(0, 0, r#"{"a":1}"#).expect("seed");
         let first = session.stats_value();
-        assert_eq!(first["mode"], "vm");
+        assert_eq!(first["mode"], "retained");
         assert_eq!(first["reusable"], true);
         assert_eq!(first["cold"], true);
         assert_eq!(first["input_len"], 7);
@@ -1457,7 +1514,7 @@ mod session_tests {
         let err = session.edit_native(6, 0, "x").unwrap_err();
         assert!(matches!(&err, SessionError::Message(m) if m.starts_with("Parse error:")));
         assert_eq!(session.stats_value()["input_len"], 8);
-        // Deleting the stray byte recovers through a cold parse.
+        // Deleting the stray byte recovers.
         session.edit_native(6, 1, "").expect("recover");
         assert_eq!(
             session.parse_shape_json_string().unwrap(),
@@ -1465,11 +1522,11 @@ mod session_tests {
                 .parse_shape_json_string("main", r#"{"a":1}"#)
                 .unwrap()
         );
-        // A second edit is incremental (not cold) and answers from the memo.
+        // A second edit after a tree is incremental (not cold).
         session.edit_native(5, 0, "2").expect("incremental edit");
         let stats = session.stats_value();
         assert_eq!(stats["cold"], false);
-        assert!(stats["hits"].as_u64().unwrap() > 0);
+        assert_eq!(stats["input_len"], 8);
         assert_eq!(
             session.parse_shape_json_string().unwrap(),
             artifact
@@ -1478,16 +1535,16 @@ mod session_tests {
         );
     }
 
-    /// rs#1208: an entry grammar outside the bytecode VM (state atoms)
-    /// still opens a session; every edit is a full parse through the
-    /// artifact's own path, and the shape doors match a fresh parse.
+    /// rs#1208: an entry grammar with state atoms opens a retained
+    /// session too (the walker carries state atoms; the dynamic filter
+    /// keeps reuse sound), and the shape doors match a fresh parse.
     #[test]
-    fn session_falls_back_for_non_vm_grammars() {
+    fn session_serves_state_atom_grammars() {
         let artifact = PargArtifactJs::new(STATE_FIXTURE).expect("state fixture loads");
         let mut session =
-            PargSessionJs::open(&artifact.artifact, "main").expect("fallback session opens");
-        assert_eq!(session.stats_value()["mode"], "fallback");
-        assert_eq!(session.stats_value()["reusable"], false);
+            PargSessionJs::open(&artifact.artifact, "main").expect("state session opens");
+        assert_eq!(session.stats_value()["mode"], "retained");
+        assert_eq!(session.stats_value()["reusable"], true);
         session.edit_native(0, 0, "a").expect("seed");
         assert_eq!(
             session.parse_shape_json_string().unwrap(),
@@ -1502,6 +1559,95 @@ mod session_tests {
         assert_eq!(
             session.parse_shape_json_string().unwrap(),
             artifact.parse_shape_json_string("main", "a").unwrap()
+        );
+    }
+
+    /// The ascii-state-match artifact (the same tag grammar
+    /// `tests/state_match_ascii.rs` builds): the retained walker does
+    /// not carry the ascii policy, so the session keeps the artifact's
+    /// own parse path with the same tree and error surface.
+    fn ascii_state_artifact() -> String {
+        use crate::portable::Atom;
+        let mut g = Grammar::new();
+        let root = g.add_atom(Atom::Str {
+            pattern: String::new(),
+        });
+        let open = g.add_atom(Atom::Str {
+            pattern: "<".into(),
+        });
+        let name = g.add_atom(Atom::Re {
+            pattern: "[A-Za-z][A-Za-z0-9:._-]*".into(),
+        });
+        let capture = g.add_atom(Atom::Capture {
+            name: "tag".into(),
+            atom: name,
+        });
+        let end = g.add_atom(Atom::Str {
+            pattern: ">".into(),
+        });
+        let text = g.add_atom(Atom::Str {
+            pattern: "x".into(),
+        });
+        let child = g.add_atom(Atom::Alternative {
+            atoms: vec![root, text],
+        });
+        let body = g.add_atom(Atom::Repetition {
+            atom: child,
+            min: 0,
+            max: None,
+            tag: Default::default(),
+        });
+        let close = g.add_atom(Atom::Str {
+            pattern: "</".into(),
+        });
+        let compare = g.add_atom(Atom::StateMatch { slot: "tag".into() });
+        let sequence = g.add_atom(Atom::Sequence {
+            atoms: vec![open, capture, end, body, close, compare, end],
+        });
+        g.atoms[root] = Atom::Scope { atom: sequence };
+        g.root = root;
+        let mut grammar = serde_json::to_value(g).unwrap();
+        let payload = grammar["atoms"][compare]["StateMatch"].take();
+        grammar["atoms"][compare] = serde_json::json!({ "StateMatchAscii": payload });
+        let mut value = serde_json::json!({
+            "shape": "parsanol-tree/v2",
+            "edition": 2,
+            "grammar": "StateAsciiSourceProbe",
+            "entries": { "main": { "root": "main", "grammar": grammar, "bindings": [] } },
+            "tests": [],
+        });
+        value["checksum"] = crate::parg::checksum_hex(&value).unwrap().into();
+        value.to_string()
+    }
+
+    #[test]
+    fn session_falls_back_for_ascii_state_match_entries() {
+        let text = ascii_state_artifact();
+        let artifact = PargArtifactJs::new(&text).expect("ascii artifact loads");
+        let mut session = PargSessionJs::open(&artifact.artifact, "main").expect("session opens");
+        assert_eq!(session.stats_value()["mode"], "fallback");
+        assert_eq!(session.stats_value()["reusable"], false);
+        session.edit_native(0, 0, "<Tag>x</tAG>").expect("seed");
+        assert_eq!(
+            session.parse_shape_binary_bytes().unwrap(),
+            artifact
+                .parse_shape_binary_bytes("main", "<Tag>x</tAG>")
+                .unwrap()
+        );
+        session.edit_native(6, 0, "x").expect("edit");
+        assert_eq!(
+            session.parse_shape_json_string().unwrap(),
+            artifact
+                .parse_shape_json_string("main", "<Tag>xx</tAG>")
+                .unwrap()
+        );
+        assert!(session.edit_native(6, 0, "q").is_err());
+        session.edit_native(6, 1, "").expect("recover");
+        assert_eq!(
+            session.parse_shape_json_string().unwrap(),
+            artifact
+                .parse_shape_json_string("main", "<Tag>xx</tAG>")
+                .unwrap()
         );
     }
 
