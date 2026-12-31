@@ -995,7 +995,11 @@ llguidance 26.75 / 33.38. Compile (wall under the loaded host): parsanol
 1.88 s (32k) / 6.56 s (128k) `mask_open`, xgrammar 0.36 / 0.65 s,
 llguidance 1.29 / 3.32 s; peak RSS: parsanol 51 / 142 MB, xgrammar
 257 / 291 MB, llguidance 42 / 94 MB. llguidance 1.11.0 at 128k reads
-30.06 µs against 21.54 µs cited for 1.9.1. Receipt:
+30.06 µs against 21.54 µs cited for 1.9.1. (Read with the string-span
+mask defect recorded in "The industry ruler" below: since 1.5.18.0 the
+`json-artifact.json` mask disallows 10 of the 28 trajectory bytes and
+`constrained_decode_bench.py`'s parsanol branch never checked them, so
+parsanol's per-step cost here is measured on a degenerate mask.) Receipt:
 [the constrained refresh](../benchmarks/published/results/2026-12-31-maskbench-constrained-refresh.md).
 
 The previous 2026-12-31 session (llguidance 1.9.1 column 7.50 / 21.54
@@ -1397,13 +1401,31 @@ spans (`string_span`), and the byte-level-BPE vocabulary limit (1,352
 Llama-3.1 ids decode to invalid UTF-8 alone; 0 tokens of the MaskBench
 sample's 115,198 are affected, non-ASCII conformance tests are).
 
+**The same string-span defect breaks the benchmark JSON grammar.**
+`benchmarks/sota/json-artifact.json` declares `string = ( %x22 … %x22 )
+as string`; on the published 1.8.41.1 wheel the mask at prefix `{` masks
+out the key's opening `"` and at `{"k` allows no string-interior
+character, so **10 of the official 28-step constrained-decoding
+trajectory bytes are disallowed** (40 of 91 overall). It shipped in
+1.5.18.0 (2026-11-24, commit `e9be231`, rs#574 option A) — 1.5.16.0 has
+it right — and `constrained_decode_bench.py`'s parsanol branch only
+asserts a non-empty mask, so earlier receipts did not catch it (the
+session-vs-stateless wire differential passes because both oracles share
+the kernel: `parse_named_string_span_resumed` bypasses the `max_end_pos`
+update). `benchmarks/sota/mask_allowance_check.py` is the regression
+pin. The rs#1227 lowering emits plain rules (no `as` spans) and the
+ruler harness checks the allowed bit, so the MaskBench JSON Schema lane
+is not exposed. The same-host constrained table above was measured on
+this mask and is published as measured.
+
 **Honesty clause.** The host was heavily loaded throughout (load
 210–659 shared with other jobs): thread CPU is the comparator, wall
 numbers and per-leg stability are published, and no quiet-host number
 is claimed. The ruler run is the pinned 200-schema sample, not the
 full 11,306 tasks. Losses publish with the profile: xgrammar's 5.38 s
 TTFM tail and its 10 % schema-invalid accepted texts, llguidance's 35
-compile errors, parsanol's mask-oracle and vocabulary losses and the
+compile errors, parsanol's string-span mask defect (which reaches the
+benchmark JSON grammar itself), vocabulary losses and the
 export dialect gaps above.
 
 ## Shaped-tree wire — the binary wire (rs#1172, 2026-12-30)

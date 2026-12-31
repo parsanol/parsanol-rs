@@ -370,7 +370,44 @@ Validity: parsanol 52/60 valid tests accepted (2 schemas fail),
 llguidance 51/58 (3), xgrammar 60/60; all three reject 39/39 invalid
 tests (0 invalidation errors).
 
-**Two parsanol mask-oracle findings from the grammar lane:**
+**The same defect breaks the benchmark JSON grammar — shipped in
+1.5.18.0 (2026-11-24, rs#574 option A).**  `benchmarks/sota/json-artifact.json`
+itself declares `string = ( %x22 … %x22 ) as string` (a whole-string
+`Named` span), so the official `constrained_decode_bench.py` grammar
+hits the same kernel.  On the published 1.8.41.1 wheel with the
+official bench vocabulary (256 single-char tokens + `zz` fillers):
+
+* mask at prefix `{` allows only `[\t, \n, \r, ' ', '}']` — the opening
+  `"` of an object key is masked out;
+* mask at prefix `{"k` allows only token 34 (`"`) — no string-interior
+  character;
+* on the official 28-step `DOC` trajectory **10 of 28 steps disallow the
+  trajectory's next byte** (40 of the 91 bytes overall: step 1 `"` after
+  `{`, steps 11–16 `"value"`, …).
+
+`constrained_decode_bench.py`'s parsanol branch only asserts the mask is
+non-empty (`sum(1 for b in out if b) == 0` raises) and never checks the
+trajectory token's bit — the xgrammar/llguidance branches refuse a
+disallowed token — so every parsanol constrained-decoding receipt so far
+measured this degenerate mask; the session-vs-stateless wire differential
+tests pass because both oracles share the kernel and
+`consumed_upto` is derived from the same `max_end_pos` (`{"k` →
+`consumed_upto` 1).
+
+Wheel bracket (pip, same artifact + vocabulary test): **1.5.16.0
+(2026-11-23) has the string-interior behavior correct** (`{` allows `"`
+id 34; `{"k` allows 32–299; 6 of the 91 DOC bytes were already
+disallowed at other steps); **1.5.18.0 (2026-11-24, the first release
+after commit `e9be231` "rs#574 option A: the string-scan shape — one
+whole-string span on the wire") broken** (40 of 91), and broken in
+1.5.20.0, 1.5.21.0, 1.7.1.0, 1.8.2.0 and 1.8.41.1.  The rs#1227 lowering
+emits plain rules (no `as` captures), so the MaskBench JSON Schema lane is
+not exposed; the harness checks the allowed bit, so any such regression
+would surface as validity errors there.
+`benchmarks/sota/mask_allowance_check.py` reproduces the check (exit 1
+on the published 1.8.41.1 wheel).
+
+**Three parsanol mask-oracle findings from the grammar lane:**
 
 * `string_span.json` (whole-string `Named` span,
   `string = ( %x22 *( … ) %x22 ) as string`): the mask at the empty
@@ -415,7 +452,11 @@ Per-leg mask µs/token: 32k parsanol 0.92 / 1.12, xgrammar 1.17 / 1.12,
 llguidance 7.54 / 7.46; 128k parsanol 1.33 / 1.83, xgrammar 1.83 / 1.42,
 llguidance 26.75 / 33.38.  llguidance 1.11.0 at 128k reads 30.06 µs
 against 21.54 µs cited for 1.9.1 in the full-matrix receipt (same
-compiled trajectory; the 1.11.0 legs are 26.75 / 33.38).  Receipt:
+compiled trajectory; the 1.11.0 legs are 26.75 / 33.38).  **Read this
+table with finding 3**: the json-artifact mask disallows 10 of the
+28 trajectory bytes since 1.5.18.0 (the bench's parsanol branch never
+checked them), so parsanol's per-step cost here is measured on a
+degenerate mask.  Receipt:
 [2026-12-31-maskbench-constrained-refresh.md](2026-12-31-maskbench-constrained-refresh.md).
 
 ## Findings
@@ -434,8 +475,13 @@ compiled trajectory; the 1.11.0 legs are 26.75 / 33.38).  Receipt:
    limit.  No test in the repo fed export output to the real engines
    before this round.
 3. **parsanol's mask oracle rejects multi-token whole-string `Named`
-   spans** (`string_span` artifact): a valid continuation inside a
-   `string_shape` span is masked out.
+   spans** — and the benchmark JSON grammar itself is one
+   (`json-artifact.json`'s `as string`): mask at `{` rejects the key's
+   opening `"`, at `{"k` rejects every interior character; 10 of the
+   official 28-step trajectory bytes are disallowed.  Introduced in
+   1.5.18.0 (2026-11-24, commit `e9be231`, rs#574 option A) and present
+   through 1.8.41.1 (1.5.16.0 is correct).  Root cause:
+   `parse_named_string_span_resumed` bypasses the `max_end_pos` update.
 4. **The decoded-vocab contract cannot represent byte-level BPE partial
    tokens** (1,352 of Llama-3.1's 128,256 ids): harmless on the
    MaskBench sample (0 trajectory tokens), harmful for non-ASCII
@@ -479,6 +525,9 @@ python3 benchmarks/published/maskbench_sample.py fetch \
   --lane grammar --artifacts-dir corpus/conformance \
   --tokenizer-dir /tmp/mb/tokenizer \
   --engines parsanol,llguidance,xgrammar --legs 2 --out-json /tmp/mb/grammar.json
+
+# the trajectory-allowance regression pin (exits 1 on 1.8.41.1: 10 / 28)
+/tmp/maskbench-venv/bin/python benchmarks/sota/mask_allowance_check.py --steps 28
 
 # the constrained refresh
 /tmp/maskbench-venv/bin/python benchmarks/published/same_host_headtohead.py \

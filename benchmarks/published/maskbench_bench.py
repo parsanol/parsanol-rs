@@ -503,8 +503,15 @@ class ParsanolAdapter(Adapter):
             if not module:
                 module, _, func = rest.partition(":")
             import importlib
+            import importlib.util
 
-            fn = getattr(importlib.import_module(module), func)
+            if module.endswith(".py") or os.sep in module:
+                spec_ = importlib.util.spec_from_file_location("_parsanol_lowering", module)
+                mod = importlib.util.module_from_spec(spec_)
+                spec_.loader.exec_module(mod)
+            else:
+                mod = importlib.import_module(module)
+            fn = getattr(mod, func)
 
             def lower(schema):
                 out = fn(schema)
