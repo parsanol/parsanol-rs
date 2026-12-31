@@ -281,7 +281,14 @@ impl<'a> PortableParser<'a> {
                 // is not cacheable (a longer probe input invalidates it),
                 // and the session's prefix retention drops anything
                 // ending at the input end (rs#1040).
-                if eof_now == eof_entry && end as usize != self.input.len() {
+                if eof_now == eof_entry
+                    && end as usize != self.input.len()
+                    // The read-reach gate (rs#1253): only an outcome whose
+                    // derivation read no byte past its end position stays
+                    // sound under the session retention's `end_pos < lcp`
+                    // prune.
+                    && self.memo_reachable(end as usize)
+                {
                     let mut entry =
                         CacheEntry::from_node(start, atom, end, node, self.arena.generation());
                     entry.set_consume_all(consume_all);
@@ -297,11 +304,18 @@ impl<'a> PortableParser<'a> {
                 let eof_now = self.probe_eof_events();
                 if eof_now == eof_entry {
                     // Definitive failure (rs#988): decided by the bytes
-                    // before the input end, retained across steps.
-                    let mut entry = CacheEntry::failure(start, atom);
-                    entry.set_consume_all(consume_all);
-                    entry.generation |= RETAINED_PERSISTENT_BIT;
-                    self.cache.insert(entry);
+                    // before the input end, retained across steps — when
+                    // the read-reach gate admits it (rs#1253: a failure
+                    // whose derivation read past the failing byte would
+                    // be shadowed across a rewind, so it is not
+                    // memoized; it is still a definitive failure for
+                    // this walk's tail-skip verdict).
+                    if self.memo_reachable(start as usize) {
+                        let mut entry = CacheEntry::failure(start, atom);
+                        entry.set_consume_all(consume_all);
+                        entry.generation |= RETAINED_PERSISTENT_BIT;
+                        self.cache.insert(entry);
+                    }
                     // The outcome is definitive for THIS atom too: its
                     // whole derivation recorded no EOF observation.
                     return Err(MErr::DeadFail);
@@ -397,6 +411,9 @@ impl<'a> PortableParser<'a> {
             .get_ca(pos, atom, gen, consume_all)
             .map(|e| (e.success, e.end_pos, e.is_retained_persistent()));
         let (success, end, definitive) = hit?;
+        // A replayed outcome carries the cached dependency bound
+        // (rs#1253): everything below `end + 1`.
+        self.note_read(end as usize + 1);
         Some(if success {
             if consume_all && end as usize != self.input.len() {
                 Err(MErr::Fail)
@@ -477,6 +494,9 @@ impl<'a> PortableParser<'a> {
             }
             i += 1;
         }
+        // Read-reach (rs#1253): the scan ran to `i` (the break byte
+        // included when one exists).
+        self.note_read((i + 1).min(n));
         let run = i - pos;
         let count = max.map_or(run, |m| run.min(m));
         let end = pos + count;
@@ -526,6 +546,11 @@ impl<'a> PortableParser<'a> {
         );
         debug_assert_eq!(self.compatibility, ParserCompatibility::Strict);
         debug_assert!(!self.reference);
+
+        // The read-reach frontier is per step's parse (rs#1253); the
+        // machine lets it accumulate monotonically over the step (a
+        // sound over-approximation of each completed atom's reads).
+        self.read_reach = 0;
 
         let grammar: &'a Grammar = self.grammar;
 
@@ -633,6 +658,8 @@ impl<'a> PortableParser<'a> {
                             frontier.class_leaves += 1;
                             let out: MOut = if (pos as usize) < self.input.len() {
                                 let b = self.input_bytes[pos as usize];
+                                // Read-reach (rs#1253): the leaf read one byte.
+                                self.note_read(pos as usize + 1);
                                 if leaf.matches(b) {
                                     let end = pos + 1;
                                     if consume_all && end as usize != self.input.len() {

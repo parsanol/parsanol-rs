@@ -7895,4 +7895,107 @@ mod tests {
             median(prefix_step),
         );
     }
+
+    /// Regression (rs#1253): `SessionOracle` keeps no memo entry whose
+    /// derivation read past its own end position (the read-reach gate),
+    /// so a zero-width `Maybe`/`Repetition` success whose failed body
+    /// read past the next call's LCP no longer shadows the re-derived
+    /// parse after a rewind. Before the fix `mask_for("{\"k\u{1}")`
+    /// followed by `mask_for("{\"k\"")` returned an empty mask (the
+    /// stale zero-width `Maybe` at pos 1, end 1 < lcp 3), while a fresh
+    /// session at `{"k"` allowed the continuation; the wire must stay
+    /// byte-identical to a fresh session and to the stateless oracle at
+    /// every prefix, whatever prefixes were stepped before it.
+    #[test]
+    fn a_rewound_prefix_matches_a_fresh_session_rs1253() {
+        let raw = include_str!("../../benchmarks/published/json-artifact.json");
+        let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
+        let entry = artifact.default_entry().unwrap_or("main").to_string();
+        let vocab = bench_vocab(300);
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+
+        // The exact repro: `{"k\x01` then `{"k"`.
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("opens");
+        let bad = session.mask_for("{\"k\u{1}");
+        assert!(
+            bad.words.iter().all(|&w| w == 0),
+            "the bad control byte at `{{\"k\\x01` drains the mask"
+        );
+        let rewound = session.mask_for("{\"k\"");
+        assert!(
+            rewound.words.iter().any(|&w| w != 0),
+            "the mask at `{{\"k\"` after `{{\"k\\x01` must not be empty"
+        );
+        let fresh_wire = {
+            let mut fresh =
+                SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("opens");
+            fresh.mask_for("{\"k\"").to_wire()
+        };
+        assert_eq!(
+            rewound.to_wire(),
+            fresh_wire,
+            "session vs fresh at `{{\"k\"` after `{{\"k\\x01`"
+        );
+        assert_eq!(
+            rewound.to_wire(),
+            stateless.mask_for("{\"k\"").to_wire(),
+            "session vs stateless at `{{\"k\"` after `{{\"k\\x01`"
+        );
+
+        // Differential parity across histories and targets: a session
+        // stepped at `history` then at `target` yields a fresh
+        // session's wire and the stateless oracle's wire. `{"k\q` pins
+        // the non-zero-width case too (the content repetition whose
+        // failed escape body read `\q` past its end).
+        let histories = ["{\"k\u{1}", "{\"k\\q", "{\"key\": 1", ""];
+        let targets = ["{\"k\"", "{\"k\\n", "{\"key\": 1}", ""];
+        // The expected wire per target: a fresh session stepped there,
+        // and the stateless oracle for the two targets that pin the
+        // wire encoding itself.
+        let mut expected: Vec<(&str, Vec<u8>)> = Vec::new();
+        for target in targets {
+            let mut fresh =
+                SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("opens");
+            let fresh_wire = fresh.mask_for(target).to_wire();
+            if target == "{\"k\"" || target == "{\"key\": 1}" {
+                assert_eq!(
+                    fresh_wire,
+                    stateless.mask_for(target).to_wire(),
+                    "fresh vs stateless at {target:?}"
+                );
+            }
+            expected.push((target, fresh_wire));
+        }
+        for history in histories {
+            for (target, want) in &expected {
+                let mut session =
+                    SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("opens");
+                let _ = session.mask_for(history);
+                let got = session.mask_for(target).to_wire();
+                assert_eq!(
+                    got, *want,
+                    "session vs fresh: history {history:?} -> target {target:?}"
+                );
+            }
+        }
+
+        // The `extends` candidate path shares the cache: after a failed
+        // candidate whose body read past the shared prefix, the next
+        // candidate and the following mask step must agree with a fresh
+        // session.
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("opens");
+        assert!(!session.extends("{\"k", "\u{1}"));
+        assert!(
+            session.extends("{\"k", "e"),
+            "`{{\"ke` extends the open member string after the failed candidate"
+        );
+        let mut fresh = SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("opens");
+        assert_eq!(
+            session.mask_for("{\"k").to_wire(),
+            fresh.mask_for("{\"k").to_wire(),
+            "the extends candidate side must not shadow the next step"
+        );
+    }
 }
