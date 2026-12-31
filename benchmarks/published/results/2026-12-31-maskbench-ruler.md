@@ -379,9 +379,22 @@ tests (0 invalidation errors).
   only tokens ending in `"` are allowed — so a multi-token string like
   `"plain"` cannot be generated even though `parse` accepts it.  After
   `"plain` (unterminated) the mask allows nothing.  Five of nine tests
-  fail.  The pattern points at the probe viability of the whole-string
-  fast path (`string_shape::detect` / `parse_named_string_span_resumed`
-  clean-interior EOF) — an engine defect to triage, not a dialect gap.
+  fail.  **Diagnosis**: the whole-string scan kernel
+  (`parse_named_string_span_resumed`) bypasses the dispatch tail that
+  records `max_end_pos` on a successful atom, so a probe whose input
+  ends inside the string interior attributes zero progress past the
+  boundary to a scan that consumed the opening quote.  `probe_current_scratch`
+  then computes `exact_live = max_end > boundary` = false; the
+  `Continue` branch prunes every child not containing the EOF quote
+  and marks nothing — the token is masked out.  (`early_live` never
+  fires either because the kernel returns the failure directly.)
+  A normal grammar's partial token is live because its inner `Re`/`Str`
+  atoms succeed and advance `max_end_pos`; the kernel hides them.
+  This is an engine defect for triage (the fix direction: record the
+  scan's progress `break_pos` into `max_end_pos` — or treat the
+  `complete_quote` certificate as exact-live — when the kernel fails
+  with `break_pos >= boundary`).  The rs#1227 lowering emits plain
+  rules (no `Named` spans), so the JSON Schema lane is not affected.
 * `unicode_hard.json` (non-ASCII tests): the Llama tokenizer's
   byte-fallback tokens decode to U+FFFD, so parsanol's `(id, text)`
   vocabulary cannot represent them; 3 valid non-ASCII tests fail the
