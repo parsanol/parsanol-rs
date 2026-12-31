@@ -1132,6 +1132,24 @@ engine branch's release cdylib over the ctypes binding; the published-wheel
 confirmation follows the release train. Receipt:
 [the runtime-grammar-updates receipt](../benchmarks/sota/results/2027-01-01-runtime-grammar-updates.md).
 
+## Constrained decoding — forced-token / jump-forward detection (rs#1229, 2027-01-01)
+
+The mask session now reports forced runs: `SessionOracle::mask_advance_forced_into(token, max_forced, out) -> Result<ForcedRun, usize>` (engine parsanol-rs#1245, additive) appends the token, then the tokens the grammar forces until the next branching state or the cap, writing the plain mask at the final state; `ForcedRun` carries the forced token ids, the forced byte/char prefix, the count and `truncated`. Forced detection rides on the mask builds it replaces — one ordinary build per forced state with the trie marks logged, the longest common prefix of the allowed tokens read off the marks (no extra parse; `forced_fills()` reports the builds) — and the accumulated forced bytes are tokenized greedily (canonical longest-match). The plain mask wire is byte-identical; C ABI `parsanol_mask_advance_forced_into`; binding parsanol-python#TBD.
+
+MaskBench-class sample (bench-local schema→PARG emitter subset, 120 schemas / 128 instances, Llama-3.1 tokenizer, deterministic greedy model driving both engines; llguidance 1.9.1 same sample):
+
+| metric (common 128 instances) | parsanol | llguidance 1.9.1 |
+|---|---:|---:|
+| emitted tokens | 5436 | 4842 |
+| forced tokens | 1776 | 1180 |
+| forced-token share | **32.7%** | 24.4% |
+| forced bytes / bytes | 43.5% | 39.7% |
+| model calls | 3660 | 3662 |
+| model calls skipped vs greedy baseline (4846) | **1186 (24.5%)** | 1184 (24.4%) |
+
+Cost, thread CPU at load 442–524: forced steps 3788 calls / 10583 mask builds (3788 call-ending + 6795 forced-state builds) / 2.454 s = 232 µs per build and 451 µs per emitted token; plain advance chain 4846 calls / 4846 builds / 2.265 s = 467 µs per call. +8.4% mask CPU for the same instances while emitting 12.2% more tokens (finer forced runs); each skipped model step costs 160 µs of extra mask CPU against a full model forward pass. The target (≥ llguidance's 12.1–12.7% MaskBench figure) is met on the sample by both engines (llguidance reads 24.4% here: the emitter subset is literal-heavy, so the same-sample llguidance run is the comparator). Receipt:
+[the forced-token receipt](../benchmarks/sota/results/2027-01-01-forced-tokens.md).
+
 ## Shaped-tree wire — the binary wire (rs#1172, 2026-12-30)
 
 The shaped-tree parse door now also returns a binary `PSW1` wire
@@ -1349,6 +1367,7 @@ These rounds landed on the 1.8.19/1.8.20 line without a section above; the files
 - [2026-12-31-mask-engine-core-1.8.41.md](../benchmarks/sota/results/2026-12-31-mask-engine-core-1.8.41.md) — the constrained-decoding mask engine core on the 1.8.41 engine: 0.583 / 0.708 µs/token in-crate (rs#1213).
 - [2026-12-31-same-host-headtohead-1.8.41.md](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md) — the same-host head-to-head refreshed on engine 1.8.41: every competitor and both parsanol engines in one session on one host, with explicit per-axis verdicts (rs#1213).
 - [2026-12-31-mask-open-compile.md](../benchmarks/sota/results/2026-12-31-mask-open-compile.md) — the constrained-decoding `mask_open` compile latency: direct vocabulary-list open, streaming wire decode, single-pass hash-indexed trie build and lazy subtree masks (rs#1206, engine rs#1217).
+- [2027-01-01-forced-tokens.md](../benchmarks/sota/results/2027-01-01-forced-tokens.md) — the forced-token / jump-forward step on the mask session: forced share 32.7% vs llguidance 24.4% on the same MaskBench-class sample, model calls skipped 24.5%, one mask build per forced state (rs#1229, engine rs#1245).
 - [2026-12-31-mask-cell-margin.md](../benchmarks/sota/results/2026-12-31-mask-cell-margin.md) — the constrained-decoding official-cell margin: the tracked sparse mask wire (unchanged masks return the cached bytes, no wire materialisation) and sparse cached subtree masks (rs#1207, engine rs#1224).
 - [2026-12-31-artifact-load-1.8.41.1.md](../benchmarks/sota/results/2026-12-31-artifact-load-1.8.41.1.md) — the artifact-load lane on the published 1.8.41.1 wheel: the import/load split, parsanol-py#195's lazy `_native` and no `re`, and the same-host harness win vs tree-sitter (rs#1216).
 - [2026-12-31-mask-concurrency.md](../benchmarks/sota/results/2026-12-31-mask-concurrency.md) — the constrained-decoding multi-session concurrency receipt: N = 32 sessions on W = 1–8 threads over 32k/128k vocabularies, the engine audit (no shared lock on the step path), the parity pin, xgrammar 0.2.9 and llguidance 1.11.0 under the same protocol, and the host-load disclosure (rs#1230).
