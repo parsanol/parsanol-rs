@@ -92,7 +92,7 @@ Llama-3.1 tokens across all test instances):
 | tokenizers (pip) | 0.23.3 |
 | numpy | 2.4.6 |
 | torch / transformers (xgrammar's dependencies) | 2.16.0 / 5.27.1 |
-| engine commit of this worktree | `8dc2a80c1c6ec11294c0ba27b6d06455f068f2e0` (origin/main before the harness commits) |
+| repository commit during the runs | `8dc2a80c1c6ec11294c0ba27b6d06455f068f2e0` (origin/main before the harness PR; the parsanol wheel is the published 1.8.41.1) |
 
 The host is shared (load 210–659 from other jobs); every table's
 headline is the **minimum over legs** (2 legs, engine order rotated per
