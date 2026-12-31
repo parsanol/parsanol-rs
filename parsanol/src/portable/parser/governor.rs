@@ -210,6 +210,14 @@ impl ResourceGovernor {
         self.current_depth = self.current_depth.saturating_sub(1);
     }
 
+    /// Replace the recursion depth counter (used by the continuation
+    /// probe to charge its speculative continuation parse to its own
+    /// budget instead of the enclosing derivation's, rs#1210).
+    #[inline]
+    pub(crate) fn set_current_depth(&mut self, depth: usize) {
+        self.current_depth = depth;
+    }
+
     /// Start the timeout timer
     #[inline]
     pub fn start_timeout_timer(&mut self) {

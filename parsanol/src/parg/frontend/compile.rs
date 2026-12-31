@@ -373,6 +373,10 @@ enum INode {
     WordBoundary {
         positive: bool,
     },
+    /// PARG continuation-viability predicate (`~`, rs#1210): zero-width,
+    /// yields nil; succeeds iff the enclosing continuation can complete
+    /// the parse from the current position.
+    Viable,
     Named {
         name: String,
         child: Box<INode>,
@@ -474,6 +478,7 @@ impl INode {
             INode::Str(text) => text.is_empty(),
             INode::Re(_) | INode::Lookbehind { .. } => false,
             INode::WordBoundary { .. } => true,
+            INode::Viable => true,
             INode::Seq(items) => items.iter().all(INode::nullable),
             INode::Alt(branches) => branches.iter().any(INode::nullable),
             INode::Rep { min, .. } => *min == 0,
@@ -1396,6 +1401,7 @@ impl<'a> Compiler<'a> {
             | INode::Lookahead { .. }
             | INode::Lookbehind { .. }
             | INode::WordBoundary { .. }
+            | INode::Viable
             | INode::Entity { .. } => node,
             INode::Seq(items) => {
                 // parsanol-ruby#134: an optional skip before every
@@ -1417,6 +1423,7 @@ impl<'a> Compiler<'a> {
                             | INode::Lookahead { .. }
                             | INode::Lookbehind { .. }
                             | INode::WordBoundary { .. }
+                            | INode::Viable
                     ) {
                         out.push(self.skip_maybe()?);
                     }
@@ -1536,6 +1543,7 @@ impl<'a> Compiler<'a> {
             "boundary" => Ok(INode::WordBoundary {
                 positive: node.positive.unwrap_or(false),
             }),
+            "viable" => Ok(INode::Viable),
             "seq" => {
                 let items = node
                     .items
@@ -2083,6 +2091,7 @@ impl<'a> Compiler<'a> {
         match node.kind.as_str() {
             "lit" => node.text.as_deref().unwrap_or_default().is_empty(),
             "class" | "category" | "table" => false,
+            "viable" => true,
             "seq" => node
                 .items
                 .as_deref()
@@ -2356,6 +2365,7 @@ impl<'a> Compiler<'a> {
             INode::WordBoundary { positive } => Ok(self.push(Atom::WordBoundary {
                 positive: *positive,
             })),
+            INode::Viable => Ok(self.push(Atom::Viable {})),
             INode::Named { name, child } => self.walk_named(name, child, owner, path),
             INode::Entity { rule } => self.walk_entity(rule, key),
             INode::TokenRef { name } => Ok(self.push(Atom::Token { name: name.clone() })),
@@ -2804,6 +2814,11 @@ impl<'a> Compiler<'a> {
                 bytes: BTreeSet::new(),
                 any: true,
                 eps: false,
+            },
+            "viable" => FirstSet {
+                bytes: BTreeSet::new(),
+                any: false,
+                eps: true,
             },
             "seq" => {
                 let mut set = FirstSet::default();

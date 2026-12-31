@@ -2295,6 +2295,94 @@
       "target": "llguidance",
       "recovery": true,
       "error": "llguidance export: recursive grammar: atom 0 re-enters while being lowered (inline EBNF cannot carry recursive rules)"
+    },
+    {
+      "artifact": "synthetic:viable",
+      "envelope": {
+        "shape": "parsanol-tree/v2",
+        "default_entry": "main",
+        "entries": {
+          "main": {
+            "grammar": {
+              "atoms": [
+                {
+                  "Viable": {}
+                }
+              ],
+              "root": 0
+            }
+          }
+        }
+      },
+      "target": "xgrammar",
+      "recovery": false,
+      "error": "xgrammar export: continuation viability guard (~) has no XGrammar equivalent"
+    },
+    {
+      "artifact": "synthetic:viable",
+      "envelope": {
+        "shape": "parsanol-tree/v2",
+        "default_entry": "main",
+        "entries": {
+          "main": {
+            "grammar": {
+              "atoms": [
+                {
+                  "Viable": {}
+                }
+              ],
+              "root": 0
+            }
+          }
+        }
+      },
+      "target": "xgrammar",
+      "recovery": true,
+      "error": "xgrammar export: continuation viability guard (~) has no XGrammar equivalent"
+    },
+    {
+      "artifact": "synthetic:viable",
+      "envelope": {
+        "shape": "parsanol-tree/v2",
+        "default_entry": "main",
+        "entries": {
+          "main": {
+            "grammar": {
+              "atoms": [
+                {
+                  "Viable": {}
+                }
+              ],
+              "root": 0
+            }
+          }
+        }
+      },
+      "target": "llguidance",
+      "recovery": false,
+      "error": "llguidance export: continuation viability guard (~) has no llguidance equivalent"
+    },
+    {
+      "artifact": "synthetic:viable",
+      "envelope": {
+        "shape": "parsanol-tree/v2",
+        "default_entry": "main",
+        "entries": {
+          "main": {
+            "grammar": {
+              "atoms": [
+                {
+                  "Viable": {}
+                }
+              ],
+              "root": 0
+            }
+          }
+        }
+      },
+      "target": "llguidance",
+      "recovery": true,
+      "error": "llguidance export: continuation viability guard (~) has no llguidance equivalent"
     }
   ]
 }

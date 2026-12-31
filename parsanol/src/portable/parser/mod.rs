@@ -526,6 +526,103 @@ pub(crate) const PROBE_CAPTURE_WRITE_DEPENDENT: u8 = 1 << 4;
 /// (rs#1079): the mask machine evaluates it as one bitmap test.
 pub(crate) const PROBE_MERGED_CLASS: u8 = 1 << 5;
 
+/// One pending continuation of the parse (rs#1210): the remainder of an
+/// enclosing sequence, or an enclosing repetition's loop state, as seen
+/// from inside the body. The stack of frames, outermost first, is the
+/// exact continuation an `Atom::Viable` predicate probes.
+#[derive(Clone, Copy, Debug)]
+enum ContFrame {
+    /// The rest of an enclosing sequence: parse `atoms[next..]` of the
+    /// `Atom::Sequence` atom `atom_id`. `consume_all` is the sequence's
+    /// own consume-all flag (its last element receives it).
+    Seq {
+        atom_id: u32,
+        next: u32,
+        consume_all: bool,
+    },
+    /// An enclosing repetition. `done` is the number of iterations
+    /// completed BEFORE the body currently being derived: by the time
+    /// the continuation reaches this frame the current body has
+    /// completed, so `done + 1` iterations are done.
+    Rep {
+        body: u32,
+        min: u32,
+        max: Option<u32>,
+        consume_all: bool,
+        done: u32,
+    },
+}
+
+/// Normalize a repetition iteration count for a continuation frame
+/// (rs#1210): the probe only asks whether the loop may exit (this
+/// iteration completes `min`) or take another iteration (fewer than
+/// `max` have completed), so every count with the same exit/iterate
+/// answer is the same continuation. Normalizing collapses the memo keys
+/// of a loop's later iterations onto one frame.
+/// The nesting cap of continuation probes (rs#1210): each probe's
+/// continuation parse may itself reach a nested viability guard, so the
+/// probe chain depth tracks the input length (one link per pending
+/// guarded decision). The cap bounds the stack a pathological input can
+/// demand; past it the probe accepts (the unguarded fallback reading),
+/// and its truncated outcomes are never memoized (the outermost probe
+/// drops the context-keyed caches when the cap was hit).
+// wasm runs the derivation on the host's native stack (V8's default
+// stack allows ~100 probe levels; the Node replay gate raises it with
+// --stack-size). The cap matches the native release budget.
+#[cfg(target_arch = "wasm32")]
+const MAX_VIABLE_PROBE_DEPTH: u32 = 2048;
+#[cfg(all(not(target_arch = "wasm32"), debug_assertions))]
+const MAX_VIABLE_PROBE_DEPTH: u32 = 256;
+#[cfg(all(not(target_arch = "wasm32"), not(debug_assertions)))]
+const MAX_VIABLE_PROBE_DEPTH: u32 = 2048;
+
+#[inline]
+fn clamp_done(done: u32, min: u32, max: Option<u32>) -> u32 {
+    let lo = min.saturating_sub(1);
+    match max {
+        None => done.min(lo),
+        Some(m) => done.clamp(lo, m.saturating_sub(1).max(lo)),
+    }
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^ (x >> 33)
+}
+
+#[inline]
+fn cont_frame_hash(prev: u64, frame: &ContFrame) -> u64 {
+    let (tag, a, b, c): (u64, u64, u64, u64) = match *frame {
+        ContFrame::Seq {
+            atom_id,
+            next,
+            consume_all,
+        } => (1, atom_id as u64, next as u64, consume_all as u64),
+        ContFrame::Rep {
+            body,
+            min,
+            max,
+            consume_all,
+            done,
+        } => (
+            2,
+            body as u64,
+            ((min as u64) << 32) | max.unwrap_or(u32::MAX) as u64,
+            ((done as u64) << 1) | consume_all as u64,
+        ),
+    };
+    let mut h = prev ^ 0x9e37_79b9_7f4a_7c15;
+    for v in [tag, a, b, c] {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 /// The recursive-descent packrat engine: one grammar + one input,
 /// memoized per (position, atom), producing arena-backed trees.
 pub struct PortableParser<'a> {
@@ -855,6 +952,62 @@ pub struct PortableParser<'a> {
     /// gates the per-sequence lazy-spine scan on the hot path.
     has_lazy_rep: bool,
 
+    /// The grammar contains an `Atom::Viable` (rs#1210): gates the
+    /// continuation-frame bookkeeping and the context-keyed memo table.
+    has_viable: bool,
+
+    /// Atoms whose subtree reaches an `Atom::Viable` (rs#1210): their
+    /// outcome depends on the continuation frames, so they are memoized
+    /// under the frames fingerprint (never the plain dense cache).
+    viable_dependent: std::sync::Arc<Vec<bool>>,
+
+    /// The active continuation frames (rs#1210), outermost first: the
+    /// pending tail of every enclosing sequence and repetition while a
+    /// grammar carries `Atom::Viable`. Empty on every other grammar.
+    cont_frames: Vec<ContFrame>,
+
+    /// The rolling fingerprint of `cont_frames` (parallel LIFO stack) —
+    /// the context key of the viable memo table.
+    cont_hashes: Vec<u64>,
+
+    /// Whether the current root application demands full input
+    /// consumption (the `parse()` contract) — the end of the continuation
+    /// chain (rs#1210).
+    root_consume_all: bool,
+
+    /// Memo for viable-dependent atoms (rs#1210): keyed by
+    /// (position, atom, continuation-frames fingerprint, consume_all).
+    viable_cache: std::collections::HashMap<(u32, u16, u64, bool), CacheEntry>,
+
+    /// Memo for the continuation probes themselves (rs#1210): keyed by
+    /// (position, continuation-frames fingerprint, capture signature).
+    /// A probe is a pure function of the continuation it asks about, so
+    /// the nested probes a probe's own continuation parse triggers replay
+    /// from here instead of re-deriving the same suffix.
+    probe_memo: std::collections::HashMap<(u32, u64, u64), bool>,
+
+    /// The probe keys currently being derived (rs#1210): a probe that
+    /// re-enters its own key is a zero-width continuation cycle and
+    /// accepts (the coinductive reading).
+    probe_active: std::collections::HashSet<(u32, u64, u64)>,
+
+    /// Nonzero while a continuation probe's speculative continuation
+    /// parse runs (rs#1210): for a capture-inert grammar the nested
+    /// sequences and repetitions elide their capture scopes inside a
+    /// probe, so a probe chain that walks the rest of the input cannot
+    /// exhaust `MAX_SCOPE_DEPTH`.
+    probe_depth: u32,
+
+    /// The grammar observes the capture store during matching (a
+    /// `Dynamic`/state reader or comment-attaching trivia, rs#1210):
+    /// capture scopes stay exact inside a continuation probe.
+    capture_sensitive: bool,
+
+    /// A probe hit `MAX_VIABLE_PROBE_DEPTH` during the current outermost
+    /// probe (rs#1210): the probe's memoized side results are discarded
+    /// when the outermost probe returns.
+    probe_capped: bool,
+
     /// The compiled front door (rs#1081, rs#1176): armed on every plain
     /// constructor (`new`/`with_limits` are served, and so is the
     /// artifact lane's `with_analysis` — its shared analysis only
@@ -1106,6 +1259,7 @@ fn atom_recursion_facts(grammar: &Grammar) -> (bool, bool) {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GrammarFacts {
     pub has_lazy_rep: bool,
+    pub has_viable: bool,
     pub defer_safe: bool,
     pub host_callback_free: bool,
     /// The VM front door's cache key: the grammar's content fingerprint
@@ -1124,8 +1278,13 @@ impl GrammarFacts {
             .any(|a| matches!(a, Atom::LazyRepetition { .. }));
         let vm_static = vm_front_door::is_static_grammar(grammar);
         let vm_fingerprint = vm_front_door::grammar_fingerprint(grammar);
+        let has_viable = grammar
+            .atoms
+            .iter()
+            .any(|a| matches!(a, Atom::Viable { .. }));
         Self {
             has_lazy_rep,
+            has_viable,
             defer_safe,
             host_callback_free,
             vm_fingerprint,
@@ -1674,11 +1833,12 @@ impl<'a> PortableParser<'a> {
         // would have to re-explore (the constrained-decoding oracle's
         // pruned-cache parses), and the session's splice attempts never
         // materialize a root error anyway.
-        let (defer_safe, host_callback_free, has_lazy_rep) = match facts {
+        let (defer_safe, host_callback_free, has_lazy_rep, has_viable) = match facts {
             Some(facts) => (
                 facts.defer_safe,
                 facts.host_callback_free,
                 facts.has_lazy_rep,
+                facts.has_viable,
             ),
             None => {
                 let (defer_safe, host_callback_free) = atom_recursion_facts(grammar);
@@ -1686,8 +1846,17 @@ impl<'a> PortableParser<'a> {
                     .atoms
                     .iter()
                     .any(|a| matches!(a, Atom::LazyRepetition { .. }));
-                (defer_safe, host_callback_free, has_lazy_rep)
+                let has_viable = grammar
+                    .atoms
+                    .iter()
+                    .any(|a| matches!(a, Atom::Viable { .. }));
+                (defer_safe, host_callback_free, has_lazy_rep, has_viable)
             }
+        };
+        let viable_dependent = if has_viable {
+            std::sync::Arc::new(ParserAnalysis::compute_viable_dependent(grammar))
+        } else {
+            std::sync::Arc::new(Vec::new())
         };
         let deferrable = !snapshots_in_live && defer_safe;
 
@@ -1756,6 +1925,12 @@ impl<'a> PortableParser<'a> {
                 )
             }
         };
+        let capture_sensitive = dynamic_dependent.iter().any(|&d| d)
+            || state_write_dependent.iter().any(|&d| d)
+            || grammar
+                .atoms
+                .iter()
+                .any(|a| matches!(a, Atom::TriviaCapture { .. }));
 
         Self {
             grammar,
@@ -1842,6 +2017,17 @@ impl<'a> PortableParser<'a> {
             prof_on: false,
             reference: false,
             has_lazy_rep,
+            has_viable,
+            viable_dependent,
+            cont_frames: Vec::new(),
+            cont_hashes: Vec::new(),
+            root_consume_all: false,
+            viable_cache: std::collections::HashMap::new(),
+            probe_memo: std::collections::HashMap::new(),
+            probe_active: std::collections::HashSet::new(),
+            probe_depth: 0,
+            capture_sensitive,
+            probe_capped: false,
             vm_front_door: false,
             vm_front_door_placeholder: false,
             vm_front_door_key: None,
@@ -1932,7 +2118,19 @@ impl<'a> PortableParser<'a> {
             facts.host_callback_free,
             facts.has_lazy_rep,
         );
+        let has_viable = facts.has_viable;
+        let viable_dependent = if has_viable {
+            std::sync::Arc::new(ParserAnalysis::compute_viable_dependent(grammar))
+        } else {
+            std::sync::Arc::new(Vec::new())
+        };
 
+        let capture_sensitive = analysis.dynamic_dependent.iter().any(|&d| d)
+            || analysis.state_write_dependent.iter().any(|&d| d)
+            || grammar
+                .atoms
+                .iter()
+                .any(|a| matches!(a, Atom::TriviaCapture { .. }));
         Self {
             grammar,
             input,
@@ -2018,6 +2216,17 @@ impl<'a> PortableParser<'a> {
             prof_on: false,
             reference: false,
             has_lazy_rep,
+            has_viable,
+            viable_dependent,
+            cont_frames: Vec::new(),
+            cont_hashes: Vec::new(),
+            root_consume_all: false,
+            viable_cache: std::collections::HashMap::new(),
+            probe_memo: std::collections::HashMap::new(),
+            probe_active: std::collections::HashSet::new(),
+            probe_depth: 0,
+            capture_sensitive,
+            probe_capped: false,
             vm_front_door: true,
             vm_front_door_placeholder: placeholder,
             vm_front_door_key: Some((facts.vm_fingerprint, facts.vm_static)),
@@ -2361,7 +2570,11 @@ impl<'a> PortableParser<'a> {
     /// with a host callback.
     #[inline]
     pub fn stack_dispatch_uses_worker(&self) -> bool {
-        self.host_callback_free && self.stack_dispatch.uses_worker_stack()
+        // A grammar carrying the continuation-viability predicate nests
+        // one probe per pending continuation unit (rs#1210), so its
+        // recursion depth tracks the input length, not the grammar: the
+        // engine's explicit worker stack holds it on every platform.
+        self.host_callback_free && (self.stack_dispatch.uses_worker_stack() || self.has_viable)
     }
 
     /// Run one public derivation on the parser stack (#905): the
@@ -2743,6 +2956,17 @@ impl<'a> PortableParser<'a> {
     /// same modes), so only failing parses pay for the diagnostic
     /// bookkeeping that the single-pass engine charged every parse.
     fn root_outcome(&mut self, pos: usize, consume_all: bool) -> Result<AtomResult, ParseError> {
+        self.root_consume_all = consume_all;
+        if self.has_viable {
+            // The continuation stack and its memos belong to one root
+            // derivation (rs#1210): a parser reused for a second parse
+            // starts from an empty stack.
+            self.cont_frames.clear();
+            self.cont_hashes.clear();
+            self.viable_cache.clear();
+            self.probe_memo.clear();
+            self.probe_active.clear();
+        }
         let outcome = self.try_atom_impl(self.grammar.root, pos, consume_all);
         if outcome.is_err() && self.defer_labels && self.probe.is_none() {
             // The label pass is for ORDINARY failures: a runtime abort
@@ -3055,6 +3279,69 @@ impl<'a> PortableParser<'a> {
                 }
                 break 'atom_body result;
             }
+            let viable = self.viable_dependent.get(atom_id).is_some_and(|&v| v);
+            if viable {
+                // rs#1210: the atom's outcome reads the continuation frames
+                // (Atom::Viable), so the dense cache key (pos, atom) is not
+                // enough — memoize under the frames fingerprint instead (the
+                // capture signature too when the atom is also context-
+                // dependent). Two derivations with identical frames share a
+                // continuation and therefore a result.
+                let mut ctx = self.frames_hash();
+                if dynamic_dependent {
+                    ctx = mix64(ctx ^ super::dynamic::capture_signature(&self.capture_state));
+                }
+                let key = (pos as u32, atom_id as u16, ctx, consume_all);
+                if self.viable_cache.len() > 2_000_000 {
+                    self.viable_cache.clear();
+                }
+                if let Some(entry) = self.viable_cache.get(&key) {
+                    let (success, end_pos, node) = (entry.success, entry.end_pos, entry.to_node());
+                    break 'atom_body if success {
+                        if consume_all && end_pos as usize != self.input.len() {
+                            break 'atom_body Err(ParseError::Failed { position: pos });
+                        }
+                        Ok(AtomResult {
+                            value: node,
+                            end_pos: end_pos as usize,
+                            capture_state: None,
+                        })
+                    } else {
+                        break 'atom_body Err(ParseError::Failed { position: pos });
+                    };
+                }
+                let result = self.parse_scoped_trivia_drain(atom_id, pos, consume_all);
+                match &result {
+                    Ok(r) if !self.trivia_drained => {
+                        let mut entry = CacheEntry::from_node(
+                            pos as u32,
+                            atom_id as u16,
+                            r.end_pos as u32,
+                            &r.value,
+                            self.arena.generation(),
+                        );
+                        entry.set_consume_all(consume_all);
+                        self.viable_cache.insert(key, entry);
+                    }
+                    Ok(_) => {}
+                    Err(ref e)
+                        if matches!(
+                            e,
+                            ParseError::InvalidGrammar { .. }
+                                | ParseError::RecursionLimitExceeded { .. }
+                        ) => {}
+                    Err(_) => {
+                        let mut entry = CacheEntry::failure(pos as u32, atom_id as u16);
+                        entry.set_consume_all(consume_all);
+                        self.viable_cache.insert(key, entry);
+                    }
+                }
+                if consume_all && result.as_ref().is_ok_and(|r| r.end_pos != self.input.len()) {
+                    break 'atom_body Err(ParseError::Failed { position: pos });
+                }
+                break 'atom_body result;
+            }
+
             if self.compatibility == ParserCompatibility::Parslet {
                 // Capture/dynamic effects must execute rather than replay a
                 // value-only entry. Pure children still share the eager legacy
@@ -3729,7 +4016,7 @@ impl<'a> PortableParser<'a> {
             Some(atom) => match atom {
                 Atom::Str { pattern } => self.parse_str(pattern, pos),
                 Atom::Re { pattern } => self.parse_re(atom_id, pattern, pos),
-                Atom::Sequence { atoms } => self.parse_sequence(atoms, pos, consume_all),
+                Atom::Sequence { atoms } => self.parse_sequence(atom_id, atoms, pos, consume_all),
                 Atom::Alternative { atoms } => self.parse_alternative(atoms, pos, consume_all),
                 Atom::Repetition {
                     atom,
@@ -3806,6 +4093,7 @@ impl<'a> PortableParser<'a> {
                 Atom::Lookahead { atom, positive } => {
                     self.parse_lookahead(*atom, *positive, pos, consume_all)
                 }
+                Atom::Viable {} => self.parse_viable(pos),
                 Atom::Cut => Ok(AtomResult {
                     value: AstNode::Nil,
                     end_pos: pos,
@@ -4111,11 +4399,19 @@ impl<'a> PortableParser<'a> {
         self.value_free = on;
     }
 
-    /// Capture-scope push, skipped in value-free mode (the pure
-    /// combinators that enable it carry no capture/state atom).
+    /// Whether a capture scope is needed for the work being done: never
+    /// in value-free mode, and inside a continuation probe only when the
+    /// grammar can observe the capture store (rs#1210).
     #[inline]
+    fn capture_scopes_needed(&self) -> bool {
+        !self.value_free && !(self.probe_depth > 0 && !self.capture_sensitive)
+    }
+
+    /// Capture-scope push, skipped in value-free mode (the pure
+    /// combinators that enable it carry no capture/state atom) and
+    /// inside a capture-inert continuation probe (rs#1210).
     fn push_value_scope(&mut self) -> Result<(), ParseError> {
-        if self.value_free {
+        if !self.capture_scopes_needed() {
             Ok(())
         } else {
             self.capture_state.try_push_scope()
@@ -4593,6 +4889,7 @@ impl<'a> PortableParser<'a> {
     #[inline]
     fn parse_sequence(
         &mut self,
+        seq_atom: usize,
         atoms: &[usize],
         pos: usize,
         consume_all: bool,
@@ -4608,16 +4905,28 @@ impl<'a> PortableParser<'a> {
         // A failed element discards the captures of every earlier
         // element: the sequence never matched (GH-76 follow-up —
         // capture writes must not leak across failed branches).
-        if !self.value_free {
+        let scoped = self.capture_scopes_needed();
+        if scoped {
             self.capture_state.try_push_scope()?;
         }
         let last = atoms.len().saturating_sub(1);
+        let track_cont = self.has_viable;
         for (idx, &atom_id) in atoms.iter().enumerate() {
-            let result = match self.try_atom_impl(atom_id, current_pos, consume_all && idx == last)
-            {
+            if track_cont {
+                self.push_cont(ContFrame::Seq {
+                    atom_id: seq_atom as u32,
+                    next: (idx + 1) as u32,
+                    consume_all,
+                });
+            }
+            let outcome = self.try_atom_impl(atom_id, current_pos, consume_all && idx == last);
+            if track_cont {
+                self.pop_cont();
+            }
+            let result = match outcome {
                 Ok(r) => r,
                 Err(e) => {
-                    if !self.value_free {
+                    if scoped {
                         self.capture_state.pop_scope();
                     }
                     return Err(e);
@@ -4635,7 +4944,9 @@ impl<'a> PortableParser<'a> {
                 capture_state: None,
             });
         }
-        self.capture_state.commit_scope();
+        if scoped {
+            self.capture_state.commit_scope();
+        }
 
         // Tag the array with :sequence for proper transformation
         let (pool_idx, len) = self.store_tagged_cached(TagKind::Sequence, &items);
@@ -4899,6 +5210,7 @@ impl<'a> PortableParser<'a> {
         pos: usize,
         consume_all: bool,
     ) -> Result<AtomResult, ParseError> {
+        let scoped = self.capture_scopes_needed();
         // When rollback_on_failure is true (parse_fresh scenario), we checkpoint
         // before each atom and rollback on failure. This keeps arena clean since
         // there's no cache to corrupt.
@@ -4909,12 +5221,12 @@ impl<'a> PortableParser<'a> {
         if self.rollback_on_failure {
             for &atom_id in atoms {
                 let cp = self.arena.checkpoint();
-                if !self.value_free {
+                if scoped {
                     self.capture_state.try_push_scope()?;
                 }
                 match self.try_atom_impl(atom_id, pos, consume_all) {
                     Ok(result) => {
-                        if !self.value_free {
+                        if scoped {
                             self.capture_state.commit_scope();
                         }
                         return Ok(result);
@@ -4931,14 +5243,14 @@ impl<'a> PortableParser<'a> {
                         // outcome. Propagating keeps the native pass
                         // from silently skipping a custom atom the Ruby
                         // interpreter would evaluate.
-                        if !self.value_free {
+                        if scoped {
                             self.capture_state.pop_scope();
                         }
                         self.arena.rollback(cp);
                         return Err(e);
                     }
                     Err(_) => {
-                        if !self.value_free {
+                        if scoped {
                             self.capture_state.pop_scope();
                         }
                         self.arena.rollback(cp);
@@ -4952,12 +5264,12 @@ impl<'a> PortableParser<'a> {
         // corruption), but captures made in a failed branch are still
         // discarded — they belong to a branch that never matched.
         for &atom_id in atoms {
-            if !self.value_free {
+            if scoped {
                 self.capture_state.try_push_scope()?;
             }
             match self.try_atom_impl(atom_id, pos, consume_all) {
                 Ok(result) => {
-                    if !self.value_free {
+                    if scoped {
                         self.capture_state.commit_scope();
                     }
                     return Ok(result);
@@ -4970,13 +5282,13 @@ impl<'a> PortableParser<'a> {
                     ) || (self.compatibility == ParserCompatibility::Parslet
                         && e.is_abort()) =>
                 {
-                    if !self.value_free {
+                    if scoped {
                         self.capture_state.pop_scope();
                     }
                     return Err(e);
                 }
                 Err(_) => {
-                    if !self.value_free {
+                    if scoped {
                         self.capture_state.pop_scope();
                     }
                 }
@@ -5100,6 +5412,7 @@ impl<'a> PortableParser<'a> {
             }
         }
 
+        let scoped = self.capture_scopes_needed();
         let mut current_pos = pos;
         let mut count = 0;
         // Lazy: zero-iteration runs (optional elements) never touch the heap.
@@ -5114,20 +5427,33 @@ impl<'a> PortableParser<'a> {
         // discards them, and each optional iteration that fails to
         // match discards only its own (the successful prefix keeps
         // its captures — a partial run is a successful repetition).
-        if !self.value_free {
+        if scoped {
             self.capture_state.try_push_scope()?;
         }
         if let Some(max_count) = max {
             while count < max_count {
                 if let Err(error) = self.push_value_scope() {
-                    if !self.value_free {
+                    if scoped {
                         self.capture_state.pop_scope();
                     }
                     return Err(error);
                 }
-                match self.try_repetition_body(atom_id, current_pos) {
+                if self.has_viable {
+                    self.push_cont(ContFrame::Rep {
+                        body: atom_id as u32,
+                        min: min as u32,
+                        max: max.map(|m| m as u32),
+                        consume_all,
+                        done: clamp_done(count as u32, min as u32, max.map(|m| m as u32)),
+                    });
+                }
+                let body_outcome = self.try_repetition_body(atom_id, current_pos);
+                if self.has_viable {
+                    self.pop_cont();
+                }
+                match body_outcome {
                     Ok(result) => {
-                        if !self.value_free {
+                        if scoped {
                             self.capture_state.commit_scope();
                         }
                         let progressed = result.end_pos != current_pos;
@@ -5163,14 +5489,14 @@ impl<'a> PortableParser<'a> {
                             || (self.compatibility == ParserCompatibility::Parslet
                                 && error.is_abort()) =>
                     {
-                        if !self.value_free {
+                        if scoped {
                             self.capture_state.pop_scope();
                             self.capture_state.pop_scope();
                         }
                         return Err(error);
                     }
                     Err(_) => {
-                        if !self.value_free {
+                        if scoped {
                             self.capture_state.pop_scope();
                         }
                         self.stash_partial(pos, current_pos, &items, tag);
@@ -5181,14 +5507,27 @@ impl<'a> PortableParser<'a> {
         } else {
             loop {
                 if let Err(error) = self.push_value_scope() {
-                    if !self.value_free {
+                    if scoped {
                         self.capture_state.pop_scope();
                     }
                     return Err(error);
                 }
-                match self.try_repetition_body(atom_id, current_pos) {
+                if self.has_viable {
+                    self.push_cont(ContFrame::Rep {
+                        body: atom_id as u32,
+                        min: min as u32,
+                        max: max.map(|m| m as u32),
+                        consume_all,
+                        done: clamp_done(count as u32, min as u32, max.map(|m| m as u32)),
+                    });
+                }
+                let body_outcome = self.try_repetition_body(atom_id, current_pos);
+                if self.has_viable {
+                    self.pop_cont();
+                }
+                match body_outcome {
                     Ok(result) => {
-                        if !self.value_free {
+                        if scoped {
                             self.capture_state.commit_scope();
                         }
                         // A body match that consumes nothing can never
@@ -5229,14 +5568,14 @@ impl<'a> PortableParser<'a> {
                             || (self.compatibility == ParserCompatibility::Parslet
                                 && error.is_abort()) =>
                     {
-                        if !self.value_free {
+                        if scoped {
                             self.capture_state.pop_scope();
                             self.capture_state.pop_scope();
                         }
                         return Err(error);
                     }
                     Err(_) => {
-                        if !self.value_free {
+                        if scoped {
                             self.capture_state.pop_scope();
                         }
                         self.stash_partial(pos, current_pos, &items, tag);
@@ -5247,13 +5586,13 @@ impl<'a> PortableParser<'a> {
         }
 
         if count < min {
-            if !self.value_free {
+            if scoped {
                 self.capture_state.pop_scope();
             }
             self.stash_partial(pos, current_pos, &items, tag);
             return Err(ParseError::Failed { position: pos });
         }
-        if !self.value_free {
+        if scoped {
             self.capture_state.commit_scope();
         }
 
@@ -6052,6 +6391,219 @@ impl<'a> PortableParser<'a> {
     }
 
     #[inline]
+    fn frames_hash(&self) -> u64 {
+        self.cont_hashes.last().copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn push_cont(&mut self, frame: ContFrame) {
+        let h = cont_frame_hash(self.frames_hash(), &frame);
+        self.cont_frames.push(frame);
+        self.cont_hashes.push(h);
+    }
+
+    #[inline]
+    fn pop_cont(&mut self) -> Option<ContFrame> {
+        self.cont_hashes.pop();
+        self.cont_frames.pop()
+    }
+
+    /// `Atom::Viable` (rs#1210): the continuation-viability predicate.
+    /// Succeeds (zero-width) iff the active continuation — the frames of
+    /// every enclosing sequence and repetition up to the root — can
+    /// complete the parse from `pos`. Mirrors the lookahead discipline
+    /// for side effects: the probe runs inside a capture scope popped
+    /// before either exit, so captures and state-slot writes never
+    /// survive it. The probe is a pure function of the continuation
+    /// (position, enclosing frames, visible captures), so its outcome is
+    /// memoized under that key and shared by the nested probes the
+    /// continuation parse itself triggers.
+    fn parse_viable(&mut self, pos: usize) -> Result<AtomResult, ParseError> {
+        if self.probe_depth >= MAX_VIABLE_PROBE_DEPTH {
+            // Past the chain cap: accept provisionally; the outermost
+            // probe drops the context-keyed memos when it returns.
+            self.probe_capped = true;
+            return Ok(AtomResult {
+                value: AstNode::Nil,
+                end_pos: pos,
+                capture_state: None,
+            });
+        }
+        let ctx = self.frames_hash();
+        let sig = super::dynamic::capture_signature(&self.capture_state);
+        let key = (pos as u32, ctx, sig);
+        let ok = if let Some(&cached) = self.probe_memo.get(&key) {
+            cached
+        } else if !self.probe_active.insert(key) {
+            // A probe that re-enters its own continuation is a zero-width
+            // cycle: the coinductive reading accepts.
+            true
+        } else {
+            let scoped = self.probe_depth == 0 || self.capture_sensitive;
+            self.probe_depth += 1;
+            if scoped {
+                if let Err(error) = self.capture_state.try_push_scope() {
+                    self.probe_depth -= 1;
+                    self.probe_active.remove(&key);
+                    return Err(error);
+                }
+            }
+            let depth = self.cont_frames.len();
+            // The continuation parse is a speculative derivation nested
+            // inside the one being checked (rs#1210): it is charged to its
+            // own recursion budget, not the enclosing derivation's, so a
+            // probe whose continuation runs through the rest of the input
+            // cannot exhaust the user's recursion limit. The probe's own
+            // budget still bounds its rule recursion.
+            let saved_dbg_depth = self.dbg_depth;
+            let saved_recursion_depth = self.governor.current_depth();
+            let saved_limit_hit = self.call_depth_limit_hit;
+            self.dbg_depth = 0;
+            self.governor.set_current_depth(0);
+            let ok = self.probe_from(depth, pos);
+            self.dbg_depth = saved_dbg_depth;
+            self.governor.set_current_depth(saved_recursion_depth);
+            self.call_depth_limit_hit = saved_limit_hit;
+            if scoped {
+                self.capture_state.pop_scope();
+            }
+            self.probe_depth -= 1;
+            self.probe_active.remove(&key);
+            if self.probe_capped {
+                // Some nested probe along this continuation was truncated
+                // by the chain cap: its results must not replay, and this
+                // probe's own verdict rests on the truncated values.
+                if self.probe_depth == 0 {
+                    self.viable_cache.clear();
+                    self.probe_memo.clear();
+                    self.probe_capped = false;
+                }
+            } else {
+                if self.probe_memo.len() > 2_000_000 {
+                    self.probe_memo.clear();
+                }
+                self.probe_memo.insert(key, ok);
+            }
+            ok
+        };
+        if ok {
+            Ok(AtomResult {
+                value: AstNode::Nil,
+                end_pos: pos,
+                capture_state: None,
+            })
+        } else {
+            Err(ParseError::Failed { position: pos })
+        }
+    }
+
+    /// Probe the continuation `cont_frames[..idx]` from `pos` (rs#1210):
+    /// invariantly `self.cont_frames.len() == idx`. `Seq` frames run the
+    /// pending tail of the sequence (with the same `consume_all`
+    /// threading `parse_sequence` applies) and continue into the outer
+    /// frames; `Rep` frames try the loop exit (minimum met; a
+    /// consume-all shape requires the end of input) and another body
+    /// iteration; the chain ends at the root's consume-all contract.
+    fn probe_from(&mut self, idx: usize, pos: usize) -> bool {
+        if idx == 0 {
+            return !self.root_consume_all || pos == self.input.len();
+        }
+        let frame = match self.cont_frames.get(idx - 1) {
+            Some(frame) => *frame,
+            None => return false,
+        };
+        match frame {
+            ContFrame::Seq {
+                atom_id,
+                next,
+                consume_all,
+            } => {
+                let atoms: Vec<usize> = match self.grammar.get_atom(atom_id as usize) {
+                    Some(Atom::Sequence { atoms }) => atoms.clone(),
+                    _ => return false,
+                };
+                // The remainder runs with the outer frames only; each
+                // remainder element is itself guarded by a frame for the
+                // rest after it, so a nested viability guard sees the
+                // full continuation.
+                self.pop_cont();
+                let mut cur = pos;
+                let last = atoms.len().saturating_sub(1);
+                let mut ok = true;
+                for (i, atom) in atoms.iter().enumerate().skip(next as usize) {
+                    self.push_cont(ContFrame::Seq {
+                        atom_id,
+                        next: (i + 1) as u32,
+                        consume_all,
+                    });
+                    let outcome = self.try_atom_impl(*atom, cur, consume_all && i == last);
+                    self.pop_cont();
+                    match outcome {
+                        Ok(r) => cur = r.end_pos,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                self.push_cont(frame);
+                if !ok {
+                    return false;
+                }
+                self.pop_cont();
+                let r = self.probe_from(idx - 1, cur);
+                self.push_cont(frame);
+                r
+            }
+            ContFrame::Rep {
+                body,
+                min,
+                max,
+                consume_all,
+                done,
+            } => {
+                let mut p = pos;
+                let mut done_so_far = done;
+                loop {
+                    let completed = done_so_far + 1;
+                    if completed >= min && (!consume_all || p == self.input.len()) {
+                        self.pop_cont();
+                        let r = self.probe_from(idx - 1, p);
+                        self.push_cont(frame);
+                        if r {
+                            return true;
+                        }
+                    }
+                    let can_iter = max.is_none_or(|m| completed < m);
+                    if !can_iter {
+                        return false;
+                    }
+                    // Another body iteration: the active continuation for
+                    // a nested guard inside the body is the loop frame
+                    // with the incremented iteration count.
+                    self.pop_cont();
+                    self.push_cont(ContFrame::Rep {
+                        body,
+                        min,
+                        max,
+                        consume_all,
+                        done: clamp_done(completed, min, max),
+                    });
+                    let outcome = self.try_atom_impl(body as usize, p, false);
+                    self.pop_cont();
+                    self.push_cont(frame);
+                    match outcome {
+                        Ok(r) if r.end_pos > p => {
+                            done_so_far = completed;
+                            p = r.end_pos;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+    }
+
     fn parse_lookahead(
         &mut self,
         atom_id: usize,

@@ -461,6 +461,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
                 | '>'
                 | '-'
                 | '?'
+                | '~'
         ) {
             i += 1;
             offset += 1;

@@ -94,7 +94,8 @@ impl FixedLenAnalysis {
             | Atom::StateSeed { .. }
             | Atom::CustomRef { .. }
             | Atom::Token { .. }
-            | Atom::Tokens { .. } => PatternLength::Variable,
+            | Atom::Tokens { .. }
+            | Atom::Viable {} => PatternLength::Variable,
         }
     }
 }
@@ -173,6 +174,7 @@ impl NullableAnalysis {
             | Atom::StateMapEq { .. }
             | Atom::StateSwitchCond { .. }
             | Atom::StateSeed { .. }
+            | Atom::Viable {}
             | Atom::CustomRef { .. } => PatternNullability::NotNullable,
             // rs#1105: conservative — the `EOF` token is zero-width and
             // the wrapper delegates to its root.
@@ -308,6 +310,7 @@ impl FirstSetAnalysis {
             | Atom::StateMapEq { .. }
             | Atom::StateSwitchCond { .. }
             | Atom::StateSeed { .. }
+            | Atom::Viable {}
             | Atom::CustomRef { .. } => FirstSetAnalysis {
                 charset: vec![],
                 nullable: false,

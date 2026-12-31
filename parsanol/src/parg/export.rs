@@ -481,6 +481,7 @@ impl<'a> Lowering<'a> {
             "Tokens" => self.lower_tokens(atoms, index, fields),
             "Token" => self.lower_token(atoms, fields),
             "Lookahead" => Err(self.unsupported("lookahead (!x / &x)")),
+            "Viable" => Err(self.unsupported("continuation viability guard (~)")),
             "LazyRepetition" => Err(self.unsupported("lazy repetition (*? / +? / ?? / [? x ])")),
             "BehindGuard" => Err(self.unsupported("behind-guard (!<x / &<x)")),
             // The remaining wire atoms no dialect spells, named for what

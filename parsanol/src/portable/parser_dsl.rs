@@ -514,6 +514,7 @@ fn remap_atom(atom: &Atom, offset: usize) -> Atom {
         Atom::Token { name } => Atom::Token { name: name.clone() },
         Atom::CustomRef { name } => Atom::CustomRef { name: name.clone() },
         Atom::Custom { id } => Atom::Custom { id: *id },
+        Atom::Viable {} => Atom::Viable {},
     }
 }
 

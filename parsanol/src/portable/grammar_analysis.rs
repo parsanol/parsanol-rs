@@ -340,6 +340,7 @@ impl<'a> GrammarAnalyzer<'a> {
             Atom::Constant { .. }
             | Atom::Lookbehind { .. }
             | Atom::WordBoundary { .. }
+            | Atom::Viable {}
             | Atom::Token { .. }
             | Atom::Tokens { .. } => None,
             Atom::Named { atom, .. }
@@ -478,6 +479,7 @@ impl<'a> GrammarAnalyzer<'a> {
             Atom::Alternative { atoms } => atoms.iter().any(|&a| self.is_nullable(a)),
             Atom::Repetition { min, .. } | Atom::LazyRepetition { min, .. } => *min == 0,
             Atom::Constant { .. } | Atom::Lookbehind { .. } | Atom::WordBoundary { .. } => true,
+            Atom::Viable {} => true,
             Atom::Named { atom, .. }
             | Atom::Entity { atom }
             | Atom::Ignore { atom }
@@ -626,7 +628,10 @@ impl<'a> GrammarAnalyzer<'a> {
                     self.collect_reachable(child, reachable);
                 }
             }
-            Atom::Constant { .. } | Atom::Lookbehind { .. } | Atom::WordBoundary { .. } => {}
+            Atom::Constant { .. }
+            | Atom::Lookbehind { .. }
+            | Atom::WordBoundary { .. }
+            | Atom::Viable {} => {}
             Atom::Repetition { atom, .. }
             | Atom::LazyRepetition { atom, .. }
             | Atom::Named { atom, .. }
