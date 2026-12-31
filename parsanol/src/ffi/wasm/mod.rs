@@ -450,6 +450,40 @@ impl PargArtifactJs {
         PargSessionJs::open(&self.artifact, entry).map_err(SessionError::into_js)
     }
 
+    /// Parse an entry and return the `PSW1` binary shaped-tree wire,
+    /// taking the input as UTF-8 bytes (rs#1209). The JS runtime encodes
+    /// its string with `TextEncoder.encodeInto` into a reusable buffer
+    /// and passes the bytes: wasm-bindgen's `&str` ABI copies an ASCII
+    /// string byte-by-byte in a JS loop (~3 ns/char), the `&[u8]` ABI a
+    /// native `memcpy`. The bytes must be valid UTF-8; the result is
+    /// byte-identical to `parseShapeBinary`. Returns the same
+    /// `Uint8Array`.
+    #[wasm_bindgen(js_name = parseShapeBinaryUtf8)]
+    pub fn parse_shape_binary_utf8(&self, entry: &str, input: &[u8]) -> Result<Vec<u8>, JsValue> {
+        self.artifact
+            .parse_shape_binary_utf8(entry, input)
+            .map_err(parg_error_to_js)
+    }
+
+    /// The runtime envelope as JSON text (rs#1209): the members a runtime
+    /// needs at construction, WITHOUT the entry grammar bodies and
+    /// WITHOUT the compile-time metadata (`lint`, `source`, `docs`,
+    /// `tests`), which stay in their lazy blocks. Unlike
+    /// `smallEnvelopeJson`, this never materializes metadata, so a packed
+    /// load neither decodes those blocks nor serializes them.
+    #[wasm_bindgen(js_name = runtimeEnvelopeJson)]
+    pub fn runtime_envelope_json(&self) -> String {
+        self.artifact.runtime_envelope().to_string()
+    }
+
+    /// The embedded PARG source text (compile-time metadata): decoded
+    /// from its lazy block on this call. `undefined` when the artifact
+    /// carries no source.
+    #[wasm_bindgen(js_name = sourceText)]
+    pub fn source_text(&self) -> Option<String> {
+        self.artifact.source().map(str::to_owned)
+    }
+
     /// Structured parse diagnostic (rs#1010): `{"ok": true, "shape": ...}`
     /// on acceptance, `{"ok": false, "diagnostic": {code, offset, line,
     /// column, expected, rule_path, message, severity}}` on a syntax
@@ -1287,6 +1321,51 @@ mod bindings_tests {
             checked > 0,
             "the fixture pinned at least one accepted input"
         );
+    }
+
+    /// rs#1209: the runtime envelope carries the construction members
+    /// without the compile-time metadata the small envelope materializes,
+    /// and the UTF-8 byte door emits the same PSW1 wire as the string
+    /// door (success paths only — the JS stubs panic off-wasm).
+    #[test]
+    fn runtime_envelope_and_utf8_door_match_the_packed_load() {
+        let cases = fixture();
+        let envelope = serde_json::to_string(&cases["cases"][0]["envelope"]).unwrap();
+        let packed = pack_artifact(&envelope).expect("packs");
+        let artifact = packed_artifact_from_bytes(&packed).expect("the packed artifact loads");
+        let runtime: serde_json::Value =
+            serde_json::from_str(&artifact.runtime_envelope_json()).expect("JSON");
+        let small: serde_json::Value =
+            serde_json::from_str(&artifact.small_envelope_json()).expect("JSON");
+        for field in ["lint", "source", "docs", "tests"] {
+            assert!(
+                small.get(field).is_some(),
+                "the small envelope materializes {field}"
+            );
+            assert!(
+                runtime.get(field).is_none(),
+                "the runtime envelope keeps {field} in its lazy block"
+            );
+        }
+        assert_eq!(runtime["entries"], small["entries"]);
+        assert_eq!(runtime["checksum"], small["checksum"]);
+        assert_eq!(artifact.source_text().as_deref(), small["source"].as_str());
+        for case in cases["cases"].as_array().unwrap() {
+            if case["envelope"] != cases["cases"][0]["envelope"] {
+                continue;
+            }
+            let Some(input) = case["input"].as_str() else {
+                continue;
+            };
+            let entry = case["entry"].as_str().unwrap();
+            let Ok(by_str) = artifact.parse_shape_binary_bytes(entry, input) else {
+                continue;
+            };
+            let by_bytes = artifact
+                .parse_shape_binary_utf8(entry, input.as_bytes())
+                .expect("the byte door succeeds whenever the string door does");
+            assert_eq!(by_bytes, by_str, "the byte door emits the same PSW1 wire");
+        }
     }
 }
 

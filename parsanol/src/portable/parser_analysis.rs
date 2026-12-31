@@ -47,11 +47,26 @@ fn dependence_closure_until(
     if !has_dynamic {
         return Vec::new();
     }
+    // rs#1209: the expansion (a large non-generic body) lives in its own
+    // `#[inline(never)]` function, so a static grammar — every dependency
+    // closure empty — pays only the two seed scans, not the Liftoff
+    // compile of the expansion at cold start.
+    let seeds: Vec<bool> = grammar.atoms.iter().map(&is_seed).collect();
+    let barriers: Vec<bool> = grammar.atoms.iter().map(&is_barrier).collect();
+    dependence_closure_expand(grammar, named_atoms, &seeds, &barriers)
+}
 
+#[inline(never)]
+fn dependence_closure_expand(
+    grammar: &Grammar,
+    named_atoms: &HashMap<String, usize>,
+    seeds: &[bool],
+    barriers: &[bool],
+) -> Vec<bool> {
     let n = grammar.atoms.len();
     let mut parents: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, atom) in grammar.atoms.iter().enumerate() {
-        if is_barrier(atom) {
+        if barriers[i] {
             continue;
         }
         let mut children = Vec::new();
@@ -141,11 +156,10 @@ fn dependence_closure_until(
     }
 
     let mut dep = vec![false; n];
-    let mut stack: Vec<usize> = grammar
-        .atoms
+    let mut stack: Vec<usize> = seeds
         .iter()
         .enumerate()
-        .filter_map(|(i, a)| is_seed(a).then_some(i))
+        .filter_map(|(i, &seed)| seed.then_some(i))
         .collect();
     while let Some(a) = stack.pop() {
         if dep[a] {
