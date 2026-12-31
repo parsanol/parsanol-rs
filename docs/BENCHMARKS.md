@@ -27,13 +27,29 @@ the 1.8.41.0 wheel read 7.9 vs 5.5 ms — a 1.44× loss — its `import
 parsanol` loading the PyO3 extension and `re`, fixed in parsanol-py#195)
 — with a typed AST, not a flat CST, in five runtimes. The
 constrained-decoding disclosure, with
-the same prominence: on the same-host table the published 1.8.41.0
-wheel reads **32k 2.00 vs xgrammar 1.12 µs/token (1.78× loss) and 128k
-2.46 vs 2.69 µs/token (parity, inside the ±10% band)** under the loaded
-host, and **3.75× faster than llguidance at 32k (2.00 vs 7.50 µs) and
-8.76× at 128k (2.46 vs 21.54 µs)**; the quiet-leg published 1.8.40.0
-receipt reads 0.92 vs 1.08 µs (32k) and 1.35 vs 1.42 µs (128k), and
-the 1.8.41 engine core is **0.583 / 0.708 µs/token**
+the same prominence: **the constrained-decoding numbers published
+before the rs#1241 string-scan fix measured a degenerate mask** — at a
+JSON string interior the oracle allowed only the closing quote, so the
+28-step benchmark trajectory was disallowed at 10 of 28 steps; every
+constrained-decoding receipt dated 2026-11-28 through 2026-12-31 is
+affected. On the corrected mask (engine 1.8.42 + rs#1241 under the
+parsanol-python main binding, scratch build — the published-wheel
+re-measure follows the next all-runtimes train, 1.8.43) the controlled
+per-step A/B reads **32k 1.50 µs/token** (string-interior steps 3.08,
+other steps 1.17) and **128k 1.58 µs/token** (3.54 / 1.29) — 1.56× /
+1.41× the degenerate 0.96 / 1.13 µs, the string-interior steps 4.6× /
+4.0× the degenerate 0.67 / 0.88 µs and the other steps unchanged (+8% /
++3%); the official-cell single-pass legs read 32k 2.46 min / 3.25
+median µs and 128k 3.63 / 7.25 µs at host load 230–330 against
+xgrammar 1.04 / 1.42 µs and llguidance 7.46 / 21.63 µs (minima), so the
+corrected mask **loses to xgrammar at both vocabularies (2.4× / 2.6× on
+leg minima) and beats llguidance (3.0× at 32k, 6.0× at 128k)**
+([the string-span fix receipt](../benchmarks/sota/results/2026-12-31-mask-string-span-fix-1241.md)).
+The pre-fix same-host table read 32k 2.00 vs xgrammar 1.12 (1.78× loss)
+and 128k 2.46 vs 2.69 (parity, inside the ±10% band), the quiet-leg
+published 1.8.40.0 receipt 0.92 vs 1.08 µs (32k) and 1.35 vs 1.42 µs
+(128k), and the 1.8.41 engine core 0.583 / 0.708 µs/token — all on the
+degenerate mask
 ([the 2026-12-31 published 1.8.40.0 receipt](https://github.com/parsanol/parsanol-python/blob/main/benchmarks/receipts/2026-12-31-mask-step-1.8.40.md),
 [the 2026-12-31 engine-core receipt](../benchmarks/sota/results/2026-12-31-mask-engine-core-1.8.41.md)).
 Every competitor row below cites its receipt; the dated history of each
@@ -629,6 +645,36 @@ Receipts: [the incremental wire splice (2026-12-31)](../benchmarks/sota/results/
 
 ## Constrained decoding (llguidance-compatible masks)
 
+> **Honesty clause (rs#1241, 2026-12-31).** Every constrained-decoding
+> receipt dated after the rs#574 whole-string regression (1.5.18,
+> 2026-11-24) and up to 2026-12-31 — the 2026-11-28 head-to-head,
+> 2026-12-14 trie, 2026-12-15 probe-frontier, 2026-12-16
+> partial-resume, 2026-12-17 mask-gap / mask-32k, 2026-12-27 mask-engine
+> / frontier-resume / residual-diet, 2026-12-29 class-leaf, 2026-12-30
+> PyO3 official-cell / mask-advance, and the 2026-12-31
+> mask-step-floor / persistent-parser / engine-core / same-host /
+> mask-open-compile / cell-margin / multi-session concurrency receipts
+> — measured a **degenerate
+> mask**: the string-scan kernel did not record progress past the
+> boundary, so a JSON string-interior prefix allowed only the closing
+> quote (the 28-step benchmark trajectory was disallowed at 10 of its 28
+> steps; the masked `string_span.json` conformance walk passed 3/9).
+> Those receipts remain the record of the rounds they describe, but
+> their absolute µs/token numbers exclude the string-interior work and
+> are not a valid baseline for the corrected mask; rounds that targeted
+> the string-interior shortcut itself (the in-string quote restriction,
+> the completion certificate's string-interior quote rescan) measured
+> work the corrected mask does not do. On the corrected mask (engine
+> 1.8.42 + rs#1241, scratch build under the parsanol-python main
+> binding — the published-wheel re-measure follows the next
+> all-runtimes train, **1.8.43**): controlled per-step A/B **32k
+> 1.50 µs/token** (string steps 3.08, other steps 1.17) and **128k
+> 1.58 µs/token** (3.54 / 1.29), against the degenerate 0.96 / 1.13;
+> official-cell legs (host load 230–330) 32k 2.46 min / 3.25 median µs
+> and 128k 3.63 / 7.25 µs — a loss to xgrammar (2.4× / 2.6× on leg
+> minima) and a win over llguidance (3.0× / 6.0×). Receipt:
+> [the string-span fix receipt](../benchmarks/sota/results/2026-12-31-mask-string-span-fix-1241.md).
+
 Grammar-valid token masks from the checksummed artifact: validity
 **200/200 (100%)** on both grammars (isbn + json); the end-to-end
 constrained loop costs 5.8% of a 10 ms/token model forward pass on
@@ -1168,6 +1214,45 @@ MaskBench-class sample (bench-local schema→PARG emitter subset, 120 schemas / 
 
 Cost, thread CPU at load 442–524: forced steps 3788 calls / 10583 mask builds (3788 call-ending + 6795 forced-state builds) / 2.454 s = 232 µs per build and 451 µs per emitted token; plain advance chain 4846 calls / 4846 builds / 2.265 s = 467 µs per call. +8.4% mask CPU for the same instances while emitting 12.2% more tokens (finer forced runs); each skipped model step costs 160 µs of extra mask CPU against a full model forward pass. The target (≥ llguidance's 12.1–12.7% MaskBench figure) is met on the sample by both engines (llguidance reads 24.4% here: the emitter subset is literal-heavy, so the same-sample llguidance run is the comparator). Receipt:
 [the forced-token receipt](../benchmarks/sota/results/2027-01-01-forced-tokens.md).
+
+Note (rs#1241, see the honesty clause above): the 1.8.41.1 wheel
+measured here carries the degenerate string-interior mask, so its
+per-step costs are a same-both-sides concurrency measure, not the
+corrected-mask cell.
+
+## Constrained decoding — the string-scan kernel fix (rs#1241, 2026-12-31)
+
+The whole-string scan kernel (`as <name>`, rs#574 option A) stopped
+recording progress past the boundary when it failed on the input end:
+`parse_named_string_span_resumed` returned early without updating
+`max_end_pos` or the probe's `early_live`, so the mask oracle treated
+JSON string interiors as dead. On the bench vocabulary `{` allowed only
+`[9, 10, 13, 32, 125]` (the opening quote masked out) and `{"k` only
+token 34; the 28-step trajectory was disallowed at 10 steps. The fix
+records `break_pos` into `max_end_pos` and sets `early_live` when a
+scan crosses the boundary, extends the completion certificate to the
+kernel's exact single-byte continuation set (quote, escape byte,
+interior codepoints plus a non-ASCII-all flag), and removes the unsound
+quote-only root filter and child prune. `constrained_decode_bench.py`
+now asserts the trajectory token's allowed bit for parsanol too.
+
+Corrected mask (tests in `parsanol/src/constrain.rs`): `{` →
+`[9, 10, 13, 32, 34, 125]`; `{"k` → every id ≥ 32; the 28-step DOC
+trajectory allowed at all 28 steps; the masked `string_span.json`
+conformance walk 9/9. Measured on the fixed engine build (1.8.42 +
+rs#1241, scratch build under parsanol-python main, host load 230–330;
+the pre-fix arm is the published 1.8.41.0 wheel): controlled per-step
+A/B 32k **1.50 µs/token** overall (string-interior steps 3.08 vs 0.67
+degenerate; other steps 1.17 vs 1.08) and 128k **1.58 µs/token** (3.54
+vs 0.88; 1.29 vs 1.25); official-cell legs 32k 2.46 min / 3.25 median
+µs and 128k 3.63 / 7.25 µs (xgrammar 1.04 / 1.42 minima, llguidance
+7.46 / 21.63 minima). The corrected mask loses to xgrammar (2.4× / 2.6×
+on minima) and beats llguidance (3.0× / 6.0×); compile and RSS include
+the rs#1206/#1207 binding wins (28–29 / 54–55 MB RSS). Wire format
+unchanged; the string-interior wire bytes change (corrected), the
+session and stateless oracles stay byte-identical. The published-wheel
+re-measure follows the next all-runtimes train (1.8.43). Receipt:
+[the mask string-span fix receipt](../benchmarks/sota/results/2026-12-31-mask-string-span-fix-1241.md).
 
 ## Shaped-tree wire — the binary wire (rs#1172, 2026-12-30)
 

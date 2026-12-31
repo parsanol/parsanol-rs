@@ -655,6 +655,9 @@ impl CharEquiv {
 struct TrieNode {
     rep: char,
     edge_ascii: [u64; 2],
+    /// Whether the edge admits any non-ASCII codepoint.
+    /// (The trie build tests' key-path lookup reads it.)
+    #[allow(dead_code)]
     edge_non_ascii: bool,
     /// Whether the edge from the parent to this node is a SINGLE
     /// character (not a collapsed multi-character class): the forced
@@ -681,28 +684,6 @@ struct TrieNode {
 enum PrecompMask {
     Sparse(Vec<(u32, u32)>),
     Dense(Vec<u32>),
-}
-
-impl TrieNode {
-    #[inline]
-    fn subtree_contains_cp(&self, cp: u32) -> bool {
-        if cp < 128 {
-            (self.sub_ascii[(cp >> 6) as usize] & (1u64 << (cp & 63))) != 0
-        } else {
-            self.sub_has_non_ascii
-        }
-    }
-
-    #[inline]
-    fn edge_or_subtree_contains_cp(&self, cp: u32) -> bool {
-        if cp < 128 {
-            let word = (cp >> 6) as usize;
-            let bit = 1u64 << (cp & 63);
-            ((self.edge_ascii[word] | self.sub_ascii[word]) & bit) != 0
-        } else {
-            self.edge_non_ascii || self.sub_has_non_ascii
-        }
-    }
 }
 
 /// The number of nonzero mask words past which a session stops tracking
@@ -1158,16 +1139,12 @@ impl QuotientTrie {
 enum ProbeOutcome {
     AllLive,
     AllDead,
-    Continue {
-        exact_live: bool,
-        string_eof_quote: Option<u32>,
-    },
+    Continue { exact_live: bool },
 }
 
 enum RootFilter {
     All,
     Ascii([u64; 2]),
-    MustContain(u32),
 }
 
 /// The root's child index by byte (rs#1079): the per-step walk filters
@@ -1181,10 +1158,6 @@ enum RootFilter {
 ///   function; `u32::MAX` when no child's edge admits `b`). The ASCII
 ///   frontier filter therefore visits exactly the children the mask can
 ///   reach, in byte order.
-/// - `contains` / `contains_at` list, per byte, every root child whose
-///   edge OR subtree admits that byte (the string-interior
-///   `MustContain` filter's exact predicate), and `non_ascii` the
-///   children admitting any non-ASCII codepoint (`cp >= 128`).
 ///
 /// The index changes WHICH children are visited never WHAT is decided:
 /// a child the old loop skipped fails the same predicate here, and a
@@ -1195,9 +1168,6 @@ struct RootIndex {
     /// The root-child position (0-based within the root's child range)
     /// of `ascii_child[b]` — the per-step seen guard's bit index.
     ascii_child_pos: Vec<u16>,
-    contains_at: Vec<u32>,
-    contains: Vec<u32>,
-    non_ascii: Vec<u32>,
 }
 
 impl RootIndex {
@@ -1206,25 +1176,9 @@ impl RootIndex {
         let ce = trie.nodes[0].child_end as usize;
         let mut ascii_child = vec![u32::MAX; 128];
         let mut ascii_child_pos = vec![0u16; 128];
-        let mut contains_at = vec![0u32; 129];
-        let mut contains: Vec<u32> = Vec::new();
-        let mut non_ascii: Vec<u32> = Vec::new();
-        for b in 0..128u32 {
-            for idx in cs..ce {
-                let child = trie.children[idx];
-                let node = &trie.nodes[child as usize];
-                if node.edge_or_subtree_contains_cp(b) {
-                    contains.push(child);
-                }
-            }
-            contains_at[b as usize + 1] = contains.len() as u32;
-        }
         for (pos, idx) in (cs..ce).enumerate() {
             let child = trie.children[idx];
             let node = &trie.nodes[child as usize];
-            if node.edge_non_ascii || node.sub_has_non_ascii {
-                non_ascii.push(child);
-            }
             for b in 0..128usize {
                 if (node.edge_ascii[b >> 6] & (1u64 << (b & 63))) != 0 {
                     ascii_child[b] = child;
@@ -1235,9 +1189,6 @@ impl RootIndex {
         Self {
             ascii_child,
             ascii_child_pos,
-            contains_at,
-            contains,
-            non_ascii,
         }
     }
 }
@@ -2420,13 +2371,9 @@ impl SessionOracle {
                 .with_step_input(scratch, |parser| parser.parse())
         };
         let max_end = self.parser.max_end_pos();
-        let (probe_early_live, probe_touched_eof, probe_eof_quote) = {
+        let (probe_early_live, probe_touched_eof) = {
             let probe = self.parser.session_probe();
-            (
-                probe.early_live,
-                probe.touched_eof,
-                probe.string_only_eof_quote(),
-            )
+            (probe.early_live, probe.touched_eof)
         };
         self.rollback_probe_tail(base_mark, boundary, root_atom);
         if self.resume_structural {
@@ -2444,10 +2391,7 @@ impl SessionOracle {
             if !exact_live && !probe_touched_eof {
                 ProbeOutcome::AllDead
             } else {
-                ProbeOutcome::Continue {
-                    exact_live,
-                    string_eof_quote: probe_eof_quote,
-                }
+                ProbeOutcome::Continue { exact_live }
             }
         }
     }
@@ -2467,26 +2411,34 @@ impl SessionOracle {
         base_mark: (usize, u64, usize),
         arena_cp: crate::portable::arena::ArenaCheckpoint,
         words: &mut MaskWords<'_>,
-        cert: Option<[u64; 2]>,
+        cert: Option<([u64; 2], bool)>,
     ) {
         let rep = self.trie.nodes[node_idx].rep;
-        // The completion certificate (rs#982): at the root's children the
-        // probe input is `prefix + rep` (one byte appended at the end).
-        // For a leaf node with an ASCII representative the only mask bit
-        // the probe decides is exact_live; the prefix parse's observed
-        // single-byte completion set decides it exactly, so the probe
+        // The completion certificate (rs#982, rs#1241): at the root's
+        // children the probe input is `prefix + rep` (one representative
+        // appended at the end). For a leaf node the only mask bit the
+        // probe decides is exact_live; the prefix parse's observed
+        // single-byte continuation set decides it exactly, so the probe
         // parse (a full re-derivation of the boundary-spanning spine) is
-        // skipped. A non-certified grammar, a non-ASCII representative
-        // and a deeper node fall through to the probe.
+        // skipped. An ASCII representative is decided by the bitmap; a
+        // non-ASCII one is marked only when every non-ASCII codepoint is
+        // certified live and is probed otherwise. A non-certified
+        // grammar, or a deeper node, falls through to the probe.
         if root_level {
-            if let Some(ascii) = cert {
+            if let Some((ascii, non_ascii_all)) = cert {
                 let node = &self.trie.nodes[node_idx];
-                if rep.is_ascii() && node.child_start == node.child_end {
-                    let b = rep as u8;
-                    if ascii[(b >> 6) as usize] & (1u64 << (b & 63)) != 0 {
-                        self.trie.mark_exact(node_idx, words);
+                if node.child_start == node.child_end {
+                    if rep.is_ascii() {
+                        let b = rep as u8;
+                        if ascii[(b >> 6) as usize] & (1u64 << (b & 63)) != 0 {
+                            self.trie.mark_exact(node_idx, words);
+                        }
+                        return;
                     }
-                    return;
+                    if non_ascii_all {
+                        self.trie.mark_exact(node_idx, words);
+                        return;
+                    }
                 }
             }
         }
@@ -2502,32 +2454,17 @@ impl SessionOracle {
                 self.trie.mark_subtree(node_idx, words);
             }
             ProbeOutcome::AllDead => {}
-            ProbeOutcome::Continue {
-                exact_live,
-                string_eof_quote,
-            } => {
+            ProbeOutcome::Continue { exact_live } => {
                 if exact_live {
                     self.trie.mark_exact(node_idx, words);
                 }
                 let cs = self.trie.nodes[node_idx].child_start as usize;
                 let ce = self.trie.nodes[node_idx].child_end as usize;
-                if cs < ce {
-                    let prune_quote = string_eof_quote
-                        .is_some_and(|q| !self.trie.nodes[node_idx].subtree_contains_cp(q));
-                    if !prune_quote {
-                        for idx in cs..ce {
-                            let child = self.trie.children[idx] as usize;
-                            if let Some(q) = string_eof_quote {
-                                if !self.trie.nodes[child].edge_or_subtree_contains_cp(q) {
-                                    continue;
-                                }
-                            }
-                            self.walk_trie_node(
-                                prefix, false, seeded, child, boundary, base_mark, arena_cp, words,
-                                cert,
-                            );
-                        }
-                    }
+                for idx in cs..ce {
+                    let child = self.trie.children[idx] as usize;
+                    self.walk_trie_node(
+                        prefix, false, seeded, child, boundary, base_mark, arena_cp, words, cert,
+                    );
                 }
             }
         }
@@ -3447,28 +3384,28 @@ impl SessionOracle {
         };
         // Copy out the prefix parse's probe observations (the probe box
         // stays in the parser for the walk's probes).
-        let (prefix_eof_quote, prefix_frontier_all, prefix_frontier_ascii) = {
+        let (prefix_frontier_all, prefix_frontier_ascii) = {
+            let probe = self.parser.session_probe();
+            (probe.frontier_all, probe.frontier_ascii)
+        };
+        let (prefix_complete_unknown, prefix_complete_ascii, prefix_complete_non_ascii_all) = {
             let probe = self.parser.session_probe();
             (
-                probe.string_only_eof_quote(),
-                probe.frontier_all,
-                probe.frontier_ascii,
+                probe.complete_unknown,
+                probe.complete_ascii,
+                probe.complete_non_ascii_all,
             )
-        };
-        let (prefix_complete_unknown, prefix_complete_ascii) = {
-            let probe = self.parser.session_probe();
-            (probe.complete_unknown, probe.complete_ascii)
         };
         // The prefix-parse verdict the update re-validation reads
         // (rs#1231): whether the parse accepted the prefix, aborted, and
         // whether its EOF observations admit any continuation.
         self.last_prefix_ok = prefix_ok;
         self.last_prefix_aborted = prefix_aborted;
-        self.last_prefix_continuable = prefix_eof_quote.is_some()
-            || prefix_frontier_all
+        self.last_prefix_continuable = prefix_frontier_all
             || prefix_frontier_ascii != [0, 0]
             || prefix_complete_unknown
-            || prefix_complete_ascii != [0, 0];
+            || prefix_complete_ascii != [0, 0]
+            || prefix_complete_non_ascii_all;
         if append_prev.is_none() {
             self.last_text.clear();
             self.last_text.push_str(prefix);
@@ -3526,22 +3463,20 @@ impl SessionOracle {
             self.trie.mark_exact(0, words);
         }
 
-        let filter = if prefix_ok || prefix_aborted {
+        let filter = if prefix_ok || prefix_aborted || prefix_frontier_all {
             RootFilter::All
-        } else if let Some(q) = prefix_eof_quote {
-            RootFilter::MustContain(q)
-        } else if !prefix_frontier_all {
-            RootFilter::Ascii(prefix_frontier_ascii)
         } else {
-            RootFilter::All
+            RootFilter::Ascii(prefix_frontier_ascii)
         };
 
-        // The completion certificate (rs#982): the prefix parse's
-        // observed single-byte completion set decides every leaf probe
-        // at the root's children without a probe parse.
+        // The completion certificate (rs#982, rs#1241): the prefix
+        // parse's observed single-byte continuation set — the ASCII
+        // bitmap (a terminal completes, or the string-scan kernel
+        // consumes the byte) and the all-non-ASCII flag — decides every
+        // leaf probe at the root's children without a probe parse.
         let cert =
             if self.leaf_certificate && !prefix_ok && !prefix_aborted && !prefix_complete_unknown {
-                Some(prefix_complete_ascii)
+                Some((prefix_complete_ascii, prefix_complete_non_ascii_all))
             } else {
                 None
             };
@@ -3553,8 +3488,11 @@ impl SessionOracle {
         // The root's children by the frontier filter (rs#1079): the
         // byte-indexed lookup visits exactly the children the old
         // every-child loop kept, in the filter's own terms — the ASCII
-        // set's reachable children, the quote's containing children, or
-        // every child under `All`.
+        // set's reachable children, or every child under `All`. A
+        // string-interior EOF keeps the frontier `All` (rs#1241: the
+        // open string admits interior characters, the closing quote and
+        // the escape byte — the kernel's `early_live` certifies the
+        // live candidates on the walk itself).
         match filter {
             RootFilter::Ascii(mask) => {
                 for (word, &word_bits) in mask.iter().enumerate() {
@@ -3584,36 +3522,6 @@ impl SessionOracle {
                     }
                 }
                 self.root_seen.fill(0);
-            }
-            RootFilter::MustContain(q) => {
-                let (in_contains, start, end) = if q < 128 {
-                    let b = q as usize;
-                    (
-                        true,
-                        self.root_index.contains_at[b] as usize,
-                        self.root_index.contains_at[b + 1] as usize,
-                    )
-                } else {
-                    (false, 0, self.root_index.non_ascii.len())
-                };
-                for i in start..end {
-                    let child = if in_contains {
-                        self.root_index.contains[i]
-                    } else {
-                        self.root_index.non_ascii[i]
-                    };
-                    self.walk_trie_node(
-                        prefix,
-                        true,
-                        &mut seeded,
-                        child as usize,
-                        boundary,
-                        base_mark,
-                        arena_cp,
-                        words,
-                        cert,
-                    );
-                }
             }
             RootFilter::All => {
                 let cs = self.trie.nodes[0].child_start as usize;
@@ -4449,7 +4357,9 @@ mod tests {
     /// oracle read the candidate as a rejection. On the benchmark
     /// vocabulary shape the walk must be panic-free and every envelope
     /// must come back; the oracle's answers (valid string content
-    /// mid-string, no value at the root) are pinned as they were.
+    /// mid-string, no value at the root) are pinned — the mid-string
+    /// set is the corrected one of rs#1241 (the whole interior, not
+    /// the closing quote alone).
     #[test]
     fn a_non_ascii_leading_token_does_not_panic_the_recovery_walk() {
         let raw = include_str!("../../benchmarks/sota/json-artifact.json");
@@ -4498,19 +4408,268 @@ mod tests {
                 "{text:?} (token {id}) must not start a value at the root"
             );
         }
-        // The same answers through the per-step mask: at `{"` the closing
-        // quote and the three non-ASCII content tokens are the valid set
-        // (the benchmark shape's own non-ASCII single-character tokens
-        // all walk the same scan and are refused without a panic).
+        // The same answers through the per-step mask: at `{"` (inside an
+        // open key string) every single-character token except the 32
+        // control characters is valid string content, and the fillers
+        // and the three non-ASCII content tokens extend the same scan
+        // (rs#1241: the string-scan kernel used to mask the whole
+        // interior out and leave only the closing quote 34).
         let mid = oracle.valid_tokens("{\"");
-        assert_eq!(
-            mid,
-            vec![34, 100_000, 100_007, 100_014],
-            "the mid-string valid set"
-        );
+        let mut want: Vec<u64> = (32..=279).collect();
+        want.extend([100_000, 100_007, 100_014]);
+        assert_eq!(mid, want, "the mid-string valid set");
         assert!(
             !oracle.valid_tokens("").contains(&0xE9),
             "the root must not allow standalone non-ASCII content"
+        );
+    }
+
+    /// Regression (rs#1241): the string-scan kernel records its reach
+    /// into the recovery bound and the probe's live certificate, so the
+    /// mask at the exact prefixes the issue names allows the JSON string
+    /// interiors again — the stateless oracle, the session oracle and
+    /// the session's own `extends`/`step` agree.
+    ///
+    /// Before the fix the scan returned early on the interior-EOF
+    /// failure without recording progress past the boundary: `{` allowed
+    /// only `[\t, \n, \r, space, }]` (the opening `"` of an object key
+    /// masked out) and `{"k` allowed only the closing quote.
+    #[test]
+    fn the_string_span_mask_allows_the_json_string_interiors() {
+        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
+        let entry = artifact.default_entry().unwrap_or("main").to_string();
+        // The bench vocabulary: 256 single-character tokens (ids 0..=255)
+        // plus 44 `zzNNNNNN` fillers (ids 256..=299).
+        let vocab = bench_vocab(300);
+        let stateless_oracle = TokenOracle::new(&artifact, &entry, vocab.clone());
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+
+        // `{`: the opening quote of an object key is allowed, next to the
+        // whitespace set and the empty-object `}`.
+        let at_brace = session.mask_for("{");
+        let stateless_brace = stateless.mask_for("{");
+        assert_eq!(
+            at_brace.to_wire(),
+            stateless_brace.to_wire(),
+            "the session and stateless wires diverged at `{{`"
+        );
+        let allowed_brace: Vec<u64> = vocab
+            .iter()
+            .filter(|t| at_brace.is_allowed(t.id))
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(
+            allowed_brace,
+            vec![9, 10, 13, 32, 34, 125],
+            "at `{{` the mask allows the whitespace, the opening quote and `}}`"
+        );
+        assert!(
+            stateless_brace.is_allowed(34),
+            "the stateless mask at `{{` must allow the opening quote (token 34)"
+        );
+
+        // `{"k`: inside a string value/key — every printable ASCII and
+        // non-ASCII single-character token plus every filler is valid
+        // string content; the 32 control characters are the only
+        // refusals, and the closing quote and the escape byte pass.
+        for prefix in ["{\"k", "{\"key", "\"", "{\"key\": \"val", "{\"k\\"] {
+            assert!(
+                session.mask_for(prefix).words.iter().any(|&w| w != 0),
+                "the mask at prefix {prefix:?} must not be empty"
+            );
+        }
+        let at_interior = session.mask_for("{\"k");
+        let stateless_interior = stateless.mask_for("{\"k");
+        assert_eq!(
+            at_interior.to_wire(),
+            stateless_interior.to_wire(),
+            "the session and stateless wires diverged at `{{\"k`"
+        );
+        for tok in &vocab {
+            // The control characters are not valid string content; every
+            // other single-character token (32..=255) and the fillers
+            // (256..=299) are interior content (or the closing quote /
+            // the escape byte).
+            let expected = tok.id >= 32;
+            assert_eq!(
+                at_interior.is_allowed(tok.id),
+                expected,
+                "at `{{\"k` token {} ({:?}) allowed mismatch",
+                tok.id,
+                tok.text
+            );
+            assert_eq!(
+                stateless_interior.is_allowed(tok.id),
+                expected,
+                "at `{{\"k` the stateless oracle's token {} ({:?}) allowed mismatch",
+                tok.id,
+                tok.text
+            );
+        }
+
+        // The session's per-candidate API agrees at the same prefixes.
+        // A fresh session per case: `SessionOracle::extends` keeps its
+        // session cache across calls, and a zero-width repetition
+        // success whose failed body read a bad byte past the next
+        // call's LCP is a pre-existing cache-staleness quirk (the
+        // published 1.8.41.0 wheel shows it on `{"k\x01` -> `{"k"`),
+        // independent of the string-scan kernel fixed here.
+        for (prefix, candidate, expected) in [
+            ("{", "\"", true),
+            ("{\"k", "e", true),
+            ("{\"k", "z", true),
+            ("{\"k", "\"", true),
+            ("{\"k", "\\", true),
+            ("{\"k", "\u{1}", false),
+            ("{\"k", "zz000000", true),
+            ("{\"k\\", "n", true),
+            ("{\"k\\", "q", false),
+        ] {
+            let mut fresh =
+                SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("opens");
+            assert_eq!(
+                fresh.extends(prefix, candidate),
+                expected,
+                "session.extends({prefix:?}, {candidate:?})"
+            );
+            let want_state = if expected {
+                StepState::Alive
+            } else {
+                StepState::Dead
+            };
+            assert_eq!(
+                stateless_oracle.step(prefix, candidate),
+                want_state,
+                "stateless.step({prefix:?}, {candidate:?})"
+            );
+        }
+    }
+
+    /// Regression (rs#1241): the official `constrained_decode_bench.py`
+    /// DOC trajectory (its first 28 steps) is allowed at every step by
+    /// the session oracle. Before the fix 10 of the 28 steps disallowed
+    /// the trajectory's next byte (step 1 `"` after `{`, steps 11–16
+    /// `"value"`).
+    #[test]
+    fn the_bench_trajectory_is_allowed_at_every_step() {
+        let raw = include_str!("../../benchmarks/sota/json-artifact.json");
+        let artifact = PargArtifact::from_json(raw).expect("the bench artifact loads");
+        let entry = artifact.default_entry().unwrap_or("main").to_string();
+        let vocab = bench_vocab(300);
+        let mut session = SessionOracle::new(artifact, &entry, vocab).expect("session opens");
+        // The bench's DOC trajectory (identical to BENCH_DOC).
+        let doc = "{\"key\": 1, \"value\": [10, 20, 30], \"alpha\": {\"id\": 7, \"deep\": [true, null]}, \"beta\": \"text\"}";
+        assert_eq!(
+            doc, BENCH_DOC,
+            "the trajectory matches the in-crate BENCH_DOC"
+        );
+        let mut prefix = String::new();
+        for (step, ch) in doc.chars().take(28).enumerate() {
+            let mask = session.mask_for(&prefix);
+            let id = ch as u64;
+            assert!(
+                mask.is_allowed(id),
+                "step {step}: the mask at {prefix:?} must allow the trajectory byte {ch:?} (token {id})"
+            );
+            prefix.push(ch);
+        }
+    }
+
+    /// Regression (rs#1241): the masked conformance walk over
+    /// `corpus/conformance/string_span.json`. Each `accept`/`capture`
+    /// input must be walkable byte by byte through the mask (the next
+    /// character's token allowed at every prefix) and parse fully; each
+    /// `reject` input must never be accepted. Before the fix the mask at
+    /// a string interior allowed only the closing quote, so the five
+    /// non-empty accept/capture cases could not be walked (the issue
+    /// reported 5/9 failing; on this walk the rejects only passed
+    /// because the very first quote was masked out too: 3/9).
+    #[test]
+    fn the_conformance_string_span_cases_pass_the_mask_walk() {
+        let raw = include_str!("../../corpus/conformance/string_span.json");
+        let artifact = PargArtifact::from_json(raw).expect("the string_span artifact loads");
+        let entry = artifact.default_entry().unwrap_or("main").to_string();
+        let tests: Vec<serde_json::Value> = artifact.tests().to_vec();
+        assert_eq!(tests.len(), 9, "string_span carries 9 cases");
+
+        // The vocabulary: every distinct character of every case input
+        // (one token each) plus a filler.
+        let mut chars: Vec<char> = Vec::new();
+        for test in &tests {
+            for ch in test["input"].as_str().unwrap_or_default().chars() {
+                if !chars.contains(&ch) {
+                    chars.push(ch);
+                }
+            }
+        }
+        let ids: std::collections::HashMap<char, u64> = chars
+            .iter()
+            .enumerate()
+            .map(|(i, ch)| (*ch, 1 + i as u64))
+            .collect();
+        let mut vocab: Vec<Token> = chars
+            .iter()
+            .map(|ch| Token {
+                id: ids[ch],
+                text: ch.to_string(),
+            })
+            .collect();
+        vocab.push(Token {
+            id: 1 + vocab.len() as u64,
+            text: "zz000000".to_string(),
+        });
+
+        let mut session =
+            SessionOracle::new(artifact.clone(), &entry, vocab.clone()).expect("session opens");
+        let stateless = MaskEmitter::new(TokenOracle::new(&artifact, &entry, vocab.clone()));
+
+        // The two oracles agree on the walk's frontiers (sampled: the
+        // stateless oracle is per-candidate recovery, the full differential
+        // is pinned by the other tests).
+        for prefix in ["", "\"", "\"plain\""] {
+            assert_eq!(
+                session.mask_for(prefix).to_wire(),
+                stateless.mask_for(prefix).to_wire(),
+                "the session and stateless wires diverged at {prefix:?}"
+            );
+        }
+
+        let mut passed = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+        for test in &tests {
+            let kind = test["kind"].as_str().unwrap_or("accept");
+            let input = test["input"].as_str().unwrap_or_default();
+            // Walk the input through the mask: every character's token
+            // must be allowed at its prefix.
+            let mut walkable = true;
+            let mut prefix = String::new();
+            for ch in input.chars() {
+                let id = ids[&ch];
+                if !session.mask_for(&prefix).is_allowed(id) {
+                    walkable = false;
+                    break;
+                }
+                prefix.push(ch);
+            }
+            let accepted = walkable && artifact.parse_shape(&entry, input).is_ok();
+            let ok = if kind == "reject" {
+                !accepted
+            } else {
+                accepted
+            };
+            if ok {
+                passed += 1;
+            } else {
+                failures.push(format!("{kind} {input:?} walkable={walkable}"));
+            }
+        }
+        assert_eq!(
+            passed,
+            tests.len(),
+            "the masked conformance walk must pass every string_span case: {failures:?}"
         );
     }
 

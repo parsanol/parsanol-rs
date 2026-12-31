@@ -84,6 +84,15 @@ def bench_parsanol(artifact_path, entry, vocab_size, steps):
             raise SystemExit(f"parsanol: step {i} returned an empty mask wire")
         if sum(1 for b in out if b) == 0:
             raise SystemExit(f"parsanol: step {i} mask allows nothing")
+        # rs#1241: the trajectory's next token must be allowed at every
+        # step (the other engines assert the same bit; before the fix
+        # the parsanol branch only checked the mask was non-empty and
+        # the degenerate string-interior masks slipped through).
+        token = traj[i]
+        if not (out[token // 8] >> (token % 8)) & 1:
+            raise SystemExit(
+                f"parsanol: step {i} disallows the trajectory byte {token}"
+            )
         prefix += chr(traj[i])
     mask_free(handle, context=ctx)
     return {
