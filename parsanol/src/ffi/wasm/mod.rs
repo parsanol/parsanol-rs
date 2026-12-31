@@ -6,7 +6,9 @@
 
 use crate::parg::export::ExportTarget;
 use crate::parg::PargArtifact;
-use crate::portable::{AstArena, AstNode, Grammar, PortableParser};
+use crate::portable::bytecode::VmSession;
+use crate::portable::incremental::Edit;
+use crate::portable::{compile_bytecode, AstArena, AstNode, Grammar, PortableParser};
 use js_sys::{Array, JsString, Object, Reflect};
 use wasm_bindgen::prelude::*;
 
@@ -429,6 +431,25 @@ impl PargArtifactJs {
         self.parse_shape_binary_bytes(entry, input)
     }
 
+    /// Open an edit-aware parse session over `entry` (parsanol-rs#1208).
+    ///
+    /// The session owns its current text (initially empty) and re-parses
+    /// edits incrementally through the engine's bytecode-VM session
+    /// (`VmSession`, rs#1155): `edit(offset, deleteLen, insert)` splices
+    /// the text and re-parses only the region the edit touched, and
+    /// `parseShape` / `parseShapeBinary` return the same shaped-tree wire
+    /// a fresh parse of that text returns (byte-identical). The first
+    /// edit — e.g. `edit(0, 0, document)` — is a cold parse.
+    ///
+    /// An entry grammar that does not compile to the bytecode VM (dynamic
+    /// or state atoms) or enables ascii-state-match atoms still opens a
+    /// session: every edit is a full parse through the artifact's own
+    /// path (correct, no reuse).
+    #[wasm_bindgen(js_name = openSession)]
+    pub fn open_session(&self, entry: &str) -> Result<PargSessionJs, JsValue> {
+        PargSessionJs::open(&self.artifact, entry).map_err(SessionError::to_js)
+    }
+
     /// Structured parse diagnostic (rs#1010): `{"ok": true, "shape": ...}`
     /// on acceptance, `{"ok": false, "diagnostic": {code, offset, line,
     /// column, expected, rule_path, message, severity}}` on a syntax
@@ -631,6 +652,363 @@ impl PargArtifactJs {
             .generate(variant, &model)
             .map(JsString::from)
             .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+}
+
+/// How a session derives its tree.
+enum SessionEngine {
+    /// The edit-aware bytecode-VM session (rs#1155): carries the VM's
+    /// rule-call memo and arena across edits, so an edit re-parses only
+    /// the changed region.
+    Vm(VmSession),
+    /// Fallback for an entry grammar that does not compile to the
+    /// bytecode VM (dynamic / state atoms) or enables ascii-state-match
+    /// atoms: every edit is a full parse through the artifact's own
+    /// parse path (same tree and error surface, no reuse).
+    Fallback(PargArtifact, String),
+}
+
+impl SessionEngine {
+    fn arena(&self) -> Option<&AstArena> {
+        match self {
+            SessionEngine::Vm(session) => Some(session.arena()),
+            SessionEngine::Fallback(..) => None,
+        }
+    }
+}
+
+/// A session error carried natively to the wasm boundary.
+#[derive(Debug)]
+enum SessionError {
+    /// A plain message (syntax error, edit span out of range).
+    Message(String),
+    /// A fallback parse's `PargError`, mapped like the artifact's own
+    /// parse doors (resource limits carry their category fields).
+    Parg(crate::parg::PargError),
+}
+
+impl SessionError {
+    fn to_js(self) -> JsValue {
+        match self {
+            SessionError::Message(message) => JsValue::from_str(&message),
+            SessionError::Parg(error) => parg_error_to_js(error),
+        }
+    }
+}
+
+/// An edit-aware parse session over one entry of a PARG artifact
+/// (parsanol-rs#1208).
+///
+/// Open with `artifact.openSession(entry)`. The session owns its current
+/// text (initially empty): `edit(offset, deleteLen, insert)` replaces
+/// the UTF-16 span `[offset, offset + deleteLen)` of that text with
+/// `insert` and re-parses through the engine's `VmSession` (rs#1155),
+/// re-parsing only the region the edit touched. The first edit — e.g.
+/// `edit(0, 0, document)` — is a cold parse.
+///
+/// `parseShape()` / `parseShapeBinary()` return the shaped tree of the
+/// session's current text in the same wires a fresh
+/// `PargArtifactJs.parseShape` / `parseShapeBinary` of that text returns
+/// (byte-identical); the normalized-subtree cache (rs#1169) answers the
+/// untouched subtrees in one lookup.
+#[wasm_bindgen]
+pub struct PargSessionJs {
+    engine: SessionEngine,
+    /// The session's current text (the splice target of `edit`).
+    text: String,
+    /// The last parse succeeded. A failed edit clears it; the next edit
+    /// (or shape call) re-seeds from a cold parse.
+    has_tree: bool,
+    /// The normalized root for `text`, filled on the first shape call
+    /// after an edit (cleared by the edit).
+    normalized_root: Option<AstNode>,
+}
+
+#[wasm_bindgen]
+impl PargSessionJs {
+    /// Apply one edit and re-parse: replace the UTF-16 span
+    /// `[offset, offset + delete_len)` of the session's current text with
+    /// `insert`, then re-parse incrementally through the engine's
+    /// `VmSession` (a cold parse for the first edit, or after a failed
+    /// parse). Offsets are JavaScript string indexes (UTF-16 code units,
+    /// the coordinates `String.prototype.slice` and the edit traces use);
+    /// ASCII text maps 1:1 to bytes.
+    ///
+    /// A syntax failure throws `Parse error: ...` and leaves the session
+    /// without a tree; the next edit re-seeds from a cold parse of the
+    /// spliced text. The text is updated before the parse, so after a
+    /// failed edit the session's text is the spliced one.
+    #[wasm_bindgen]
+    pub fn edit(&mut self, offset: u32, delete_len: u32, insert: &str) -> Result<(), JsValue> {
+        self.edit_native(offset as usize, delete_len as usize, insert)
+            .map_err(SessionError::to_js)
+    }
+
+    /// The shaped tree of the session's current text as shape JSON text
+    /// (byte-identical to `PargArtifactJs.parseShape(entry, text)` of
+    /// that text).
+    #[wasm_bindgen(js_name = parseShape)]
+    pub fn parse_shape(&mut self) -> Result<JsString, JsValue> {
+        self.parse_shape_json_string()
+            .map(JsString::from)
+            .map_err(SessionError::to_js)
+    }
+
+    /// The shaped tree of the session's current text as the `PSW1`
+    /// binary wire (byte-identical to
+    /// `PargArtifactJs.parseShapeBinary(entry, text)` of that text).
+    #[wasm_bindgen(js_name = parseShapeBinary)]
+    pub fn parse_shape_binary(&mut self) -> Result<Vec<u8>, JsValue> {
+        self.parse_shape_binary_bytes().map_err(SessionError::to_js)
+    }
+
+    /// Session counters of the most recent parse, as JSON text: the
+    /// `SessionStats` fields (`hits`, `misses`, `stores`, `entries`,
+    /// `kept_prefix`, `shifted_suffix`, `dropped`, `cold`, `compacted`)
+    /// plus `mode` ("vm" | "fallback"), `reusable`, `memo_len`,
+    /// `input_len` (bytes) and `compactions`.
+    #[wasm_bindgen]
+    pub fn stats(&self) -> JsString {
+        JsString::from(self.stats_value().to_string())
+    }
+}
+
+impl PargSessionJs {
+    /// Open a session over one artifact entry: the bytecode-VM session
+    /// when the entry grammar compiles to a static VM program (no host
+    /// callbacks, no ascii-state-match policy), the artifact fallback
+    /// otherwise.
+    fn open(artifact: &PargArtifact, entry: &str) -> Result<PargSessionJs, SessionError> {
+        let decoded = artifact
+            .decoded_entry(entry)
+            .map_err(|error| SessionError::Message(error.to_string()))?;
+        let program = if decoded.ascii_matches.is_empty() {
+            compile_bytecode(decoded.grammar.clone()).ok()
+        } else {
+            None
+        };
+        let engine = match program {
+            Some(program) => {
+                let session = VmSession::new(program);
+                if session.invokes_host() {
+                    SessionEngine::Fallback(artifact.clone(), entry.to_string())
+                } else {
+                    SessionEngine::Vm(session)
+                }
+            }
+            None => SessionEngine::Fallback(artifact.clone(), entry.to_string()),
+        };
+        Ok(PargSessionJs {
+            engine,
+            text: String::new(),
+            has_tree: false,
+            normalized_root: None,
+        })
+    }
+
+    fn edit_native(
+        &mut self,
+        offset: usize,
+        delete_len: usize,
+        insert: &str,
+    ) -> Result<(), SessionError> {
+        let Some((start, end)) = utf16_span_to_bytes(&self.text, offset, delete_len) else {
+            return Err(SessionError::Message(format!(
+                "edit span out of range: offset {offset} + deleteLen {delete_len} exceeds the session text ({} UTF-16 units)",
+                self.text.encode_utf16().count()
+            )));
+        };
+        self.text.replace_range(start..end, insert);
+        self.normalized_root = None;
+        match &mut self.engine {
+            SessionEngine::Vm(session) => {
+                let outcome = if self.has_tree {
+                    let edit = Edit::replace(start, end - start, insert.len());
+                    session.parse_with_edit(&self.text, edit)
+                } else {
+                    session.parse(&self.text)
+                };
+                match outcome {
+                    Ok(_) => {
+                        self.has_tree = true;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        self.has_tree = false;
+                        Err(SessionError::Message(format!("Parse error: {error}")))
+                    }
+                }
+            }
+            SessionEngine::Fallback(artifact, entry) => {
+                // No incremental lane: validate through the artifact's own
+                // parse path so the tree and error surface match a fresh
+                // parse; the shape doors re-render from the session text.
+                match artifact.parse_shape_json(entry, &self.text) {
+                    Ok(_) => {
+                        self.has_tree = true;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        self.has_tree = false;
+                        Err(SessionError::Parg(error))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Parse `text` cold if the session holds no tree. Only the VM engine
+    /// reaches here (the fallback's shape doors parse through the
+    /// artifact directly).
+    fn ensure_vm_tree(&mut self) -> Result<(), SessionError> {
+        if self.has_tree {
+            return Ok(());
+        }
+        match &mut self.engine {
+            SessionEngine::Vm(session) => match session.parse(&self.text) {
+                Ok(_) => {
+                    self.has_tree = true;
+                    self.normalized_root = None;
+                    Ok(())
+                }
+                Err(error) => Err(SessionError::Message(format!("Parse error: {error}"))),
+            },
+            SessionEngine::Fallback(..) => Err(SessionError::Message(
+                "internal: fallback session has no normalized tree".to_string(),
+            )),
+        }
+    }
+
+    /// The session's current normalized tree (the VM engine's incremental
+    /// normalize cache answers untouched subtrees in one lookup).
+    fn normalized_vm_root(&mut self) -> Result<AstNode, SessionError> {
+        self.ensure_vm_tree()?;
+        if let Some(root) = &self.normalized_root {
+            return Ok(root.clone());
+        }
+        match &mut self.engine {
+            SessionEngine::Vm(session) => {
+                let root = session.normalize(&self.text).ok_or_else(|| {
+                    SessionError::Message("Parse error: session holds no tree".to_string())
+                })?;
+                self.normalized_root = Some(root.clone());
+                Ok(root)
+            }
+            SessionEngine::Fallback(..) => Err(SessionError::Message(
+                "internal: fallback session has no normalized tree".to_string(),
+            )),
+        }
+    }
+
+    fn parse_shape_json_string(&mut self) -> Result<String, SessionError> {
+        if let SessionEngine::Fallback(artifact, entry) = &self.engine {
+            return artifact
+                .parse_shape_json(entry, &self.text)
+                .map_err(SessionError::Parg);
+        }
+        let root = self.normalized_vm_root()?;
+        let Some(arena) = self.engine.arena() else {
+            return Err(SessionError::Message(
+                "internal: fallback session has no normalized tree".to_string(),
+            ));
+        };
+        Ok(crate::parg::shape_json::shape_json(
+            &root, arena, &self.text,
+        ))
+    }
+
+    fn parse_shape_binary_bytes(&mut self) -> Result<Vec<u8>, SessionError> {
+        if let SessionEngine::Fallback(artifact, entry) = &self.engine {
+            return artifact
+                .parse_shape_binary(entry, &self.text)
+                .map_err(SessionError::Parg);
+        }
+        let root = self.normalized_vm_root()?;
+        let Some(arena) = self.engine.arena() else {
+            return Err(SessionError::Message(
+                "internal: fallback session has no normalized tree".to_string(),
+            ));
+        };
+        Ok(crate::parg::binary_wire::encode_ast(
+            &root, arena, &self.text,
+        ))
+    }
+
+    fn stats_value(&self) -> serde_json::Value {
+        match &self.engine {
+            SessionEngine::Vm(session) => {
+                let stats = session.last_stats();
+                serde_json::json!({
+                    "mode": "vm",
+                    "hits": stats.hits,
+                    "misses": stats.misses,
+                    "stores": stats.stores,
+                    "entries": stats.entries,
+                    "kept_prefix": stats.kept_prefix,
+                    "shifted_suffix": stats.shifted_suffix,
+                    "dropped": stats.dropped,
+                    "cold": stats.cold,
+                    "compacted": stats.compacted,
+                    "reusable": session.is_reusable(),
+                    "memo_len": session.memo_len(),
+                    "input_len": session.input_len(),
+                    "compactions": session.compactions(),
+                })
+            }
+            SessionEngine::Fallback(..) => serde_json::json!({
+                "mode": "fallback",
+                "hits": 0,
+                "misses": 0,
+                "stores": 0,
+                "entries": 0,
+                "kept_prefix": 0,
+                "shifted_suffix": 0,
+                "dropped": 0,
+                "cold": true,
+                "compacted": false,
+                "reusable": false,
+                "memo_len": 0,
+                "input_len": self.text.len(),
+                "compactions": 0,
+            }),
+        }
+    }
+}
+
+/// The UTF-8 byte span `[start, end)` a JavaScript string edit addresses:
+/// `offset` and `offset + len` are UTF-16 code unit indexes into `text`
+/// (the coordinates `String.prototype.slice` and the edit traces use).
+/// Returns `None` when the span runs past the text or lands inside a
+/// surrogate pair. ASCII text maps 1:1 without a scan.
+fn utf16_span_to_bytes(text: &str, offset: usize, len: usize) -> Option<(usize, usize)> {
+    let end = offset.checked_add(len)?;
+    if text.is_ascii() {
+        return (end <= text.len()).then_some((offset, end));
+    }
+    let mut start_byte = (offset == 0).then_some(0);
+    let mut end_byte = (end == 0).then_some(0);
+    let mut units = 0usize;
+    for (byte, ch) in text.char_indices() {
+        if units == offset && start_byte.is_none() {
+            start_byte = Some(byte);
+        }
+        if units == end && end_byte.is_none() {
+            end_byte = Some(byte);
+        }
+        units += ch.len_utf16();
+        if units > end {
+            break;
+        }
+    }
+    if units == offset && start_byte.is_none() {
+        start_byte = Some(text.len());
+    }
+    if units == end && end_byte.is_none() {
+        end_byte = Some(text.len());
+    }
+    match (start_byte, end_byte) {
+        (Some(start), Some(end)) if start <= end => Some((start, end)),
+        _ => None,
     }
 }
 
@@ -936,5 +1314,208 @@ grammar GoldenExport version "2.3.1" edition "v2" {
         assert!(
             ebnf.contains("mode ::= ( \"O\" / \"o\" ) ( \"N\" / \"n\" ) | ( \"O\" / \"o\" ) ( \"F\" / \"f\" ) ( \"F\" / \"f\" )\n")
         );
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    const JSON_ARTIFACT: &str = include_str!("../../../../benchmarks/sota/json-artifact.json");
+    const DOC0: &str = include_str!("../../../../benchmarks/sota/corpora/json/doc0.json");
+    const DOC0_TRACE: &str =
+        include_str!("../../../../benchmarks/sota/corpora/traces/doc0-trace.json");
+    const STATE_FIXTURE: &str =
+        include_str!("../../../tests/fixtures/pg/state_copy_eq_switch.json");
+
+    fn open_json() -> (PargArtifactJs, PargSessionJs) {
+        let artifact = PargArtifactJs::new(JSON_ARTIFACT).expect("artifact loads");
+        let session = PargSessionJs::open(&artifact.artifact, "main").expect("session opens");
+        (artifact, session)
+    }
+
+    fn splice(text: &str, pos: usize, del: usize, insert: &str) -> String {
+        let mut next = String::with_capacity(text.len() + insert.len());
+        next.push_str(&text[..pos]);
+        next.push_str(insert);
+        next.push_str(&text[pos + del..]);
+        next
+    }
+
+    /// rs#1208: the session's edit path returns byte-identical JSON and
+    /// PSW1 shape wires to a fresh parse after every edit of the doc0
+    /// trace (200 edits), and the memo is reused across them.
+    #[test]
+    fn session_edits_match_fresh_shape_wires_across_the_doc0_trace() {
+        let (artifact, mut session) = open_json();
+        session.edit_native(0, 0, DOC0).expect("cold parse");
+        assert_eq!(
+            session.parse_shape_json_string().unwrap(),
+            artifact.parse_shape_json_string("main", DOC0).unwrap(),
+            "cold session JSON wire"
+        );
+        assert_eq!(
+            session.parse_shape_binary_bytes().unwrap(),
+            artifact.parse_shape_binary_bytes("main", DOC0).unwrap(),
+            "cold session PSW1 wire"
+        );
+
+        let trace: serde_json::Value = serde_json::from_str(DOC0_TRACE).expect("trace parses");
+        let mut text = DOC0.to_string();
+        let mut reused = 0usize;
+        for (step, edit) in trace["edits"].as_array().unwrap().iter().enumerate() {
+            let pos = edit["pos"].as_u64().unwrap() as usize;
+            let del = edit["del"].as_u64().unwrap() as usize;
+            let insert = edit["text"].as_str().unwrap();
+            text = splice(&text, pos, del, insert);
+            session
+                .edit_native(pos, del, insert)
+                .unwrap_or_else(|_| panic!("edit step {step}"));
+            let stats = session.stats_value();
+            if !stats["cold"].as_bool().unwrap() && stats["hits"].as_u64().unwrap() > 0 {
+                reused += 1;
+            }
+            assert_eq!(
+                session.parse_shape_json_string().unwrap(),
+                artifact.parse_shape_json_string("main", &text).unwrap(),
+                "JSON wire diverged at step {step}"
+            );
+            assert_eq!(
+                session.parse_shape_binary_bytes().unwrap(),
+                artifact.parse_shape_binary_bytes("main", &text).unwrap(),
+                "PSW1 wire diverged at step {step}"
+            );
+        }
+        assert_eq!(
+            text.len(),
+            session.stats_value()["input_len"].as_u64().unwrap() as usize
+        );
+        assert!(
+            reused > 100,
+            "the session reused its memo on {reused}/200 edits"
+        );
+    }
+
+    /// rs#1208: edit offsets are JavaScript string indexes (UTF-16 code
+    /// units): non-ASCII text maps through char boundaries, a span inside
+    /// a surrogate pair is refused, and post-edit trees match a fresh
+    /// parse.
+    #[test]
+    fn session_utf16_edit_coordinates_on_non_ascii_text() {
+        let (artifact, mut session) = open_json();
+        let mut emoji_session =
+            PargSessionJs::open(&artifact.artifact, "main").expect("session opens");
+        let doc = r#"{"é": "😀x", "b": [1, 2]}"#;
+        session.edit_native(0, 0, doc).expect("seed");
+        // "😀" is at UTF-16 index 7, occupying two units: replace it.
+        session.edit_native(7, 2, "z").expect("replace emoji");
+        let after = r#"{"é": "zx", "b": [1, 2]}"#;
+        assert_eq!(
+            session.parse_shape_json_string().unwrap(),
+            artifact.parse_shape_json_string("main", after).unwrap()
+        );
+        // "é" is one UTF-16 unit at index 2 (two UTF-8 bytes): replace it.
+        session.edit_native(2, 1, "e").expect("replace e-acute");
+        let after = r#"{"e": "zx", "b": [1, 2]}"#;
+        assert_eq!(
+            session.parse_shape_binary_bytes().unwrap(),
+            artifact.parse_shape_binary_bytes("main", after).unwrap()
+        );
+        // A span inside the surrogate pair is refused and changes nothing.
+        emoji_session
+            .edit_native(0, 0, r#""😀""#)
+            .expect("seed emoji");
+        let err = emoji_session.edit_native(2, 1, "x").unwrap_err();
+        assert!(matches!(&err, SessionError::Message(m) if m.contains("out of range")));
+        assert_eq!(
+            emoji_session.parse_shape_json_string().unwrap(),
+            artifact.parse_shape_json_string("main", r#""😀""#).unwrap()
+        );
+        emoji_session.edit_native(1, 2, "z").expect("replace emoji");
+        assert_eq!(
+            emoji_session.parse_shape_json_string().unwrap(),
+            artifact.parse_shape_json_string("main", r#""z""#).unwrap()
+        );
+    }
+
+    /// rs#1208: an edit span past the text is refused without changing the
+    /// session; a syntax failure throws and the next edit re-seeds from a
+    /// cold parse.
+    #[test]
+    fn session_validation_and_recovery_after_invalid_text() {
+        let (artifact, mut session) = open_json();
+        let err = session.edit_native(5, 0, "x").unwrap_err();
+        assert!(matches!(&err, SessionError::Message(m) if m.contains("out of range")));
+        session.edit_native(0, 0, r#"{"a":1}"#).expect("seed");
+        let first = session.stats_value();
+        assert_eq!(first["mode"], "vm");
+        assert_eq!(first["reusable"], true);
+        assert_eq!(first["cold"], true);
+        assert_eq!(first["input_len"], 7);
+
+        // Insert before the closing brace: invalid JSON {"a":1x}.
+        let err = session.edit_native(6, 0, "x").unwrap_err();
+        assert!(matches!(&err, SessionError::Message(m) if m.starts_with("Parse error:")));
+        assert_eq!(session.stats_value()["input_len"], 8);
+        // Deleting the stray byte recovers through a cold parse.
+        session.edit_native(6, 1, "").expect("recover");
+        assert_eq!(
+            session.parse_shape_json_string().unwrap(),
+            artifact
+                .parse_shape_json_string("main", r#"{"a":1}"#)
+                .unwrap()
+        );
+        // A second edit is incremental (not cold) and answers from the memo.
+        session.edit_native(5, 0, "2").expect("incremental edit");
+        let stats = session.stats_value();
+        assert_eq!(stats["cold"], false);
+        assert!(stats["hits"].as_u64().unwrap() > 0);
+        assert_eq!(
+            session.parse_shape_json_string().unwrap(),
+            artifact
+                .parse_shape_json_string("main", r#"{"a":21}"#)
+                .unwrap()
+        );
+    }
+
+    /// rs#1208: an entry grammar outside the bytecode VM (state atoms)
+    /// still opens a session; every edit is a full parse through the
+    /// artifact's own path, and the shape doors match a fresh parse.
+    #[test]
+    fn session_falls_back_for_non_vm_grammars() {
+        let artifact = PargArtifactJs::new(STATE_FIXTURE).expect("state fixture loads");
+        let mut session =
+            PargSessionJs::open(&artifact.artifact, "main").expect("fallback session opens");
+        assert_eq!(session.stats_value()["mode"], "fallback");
+        assert_eq!(session.stats_value()["reusable"], false);
+        session.edit_native(0, 0, "a").expect("seed");
+        assert_eq!(
+            session.parse_shape_json_string().unwrap(),
+            artifact.parse_shape_json_string("main", "a").unwrap()
+        );
+        assert_eq!(
+            session.parse_shape_binary_bytes().unwrap(),
+            artifact.parse_shape_binary_bytes("main", "a").unwrap()
+        );
+        assert!(session.edit_native(0, 1, "b").is_err());
+        session.edit_native(0, 1, "a").expect("recover");
+        assert_eq!(
+            session.parse_shape_json_string().unwrap(),
+            artifact.parse_shape_json_string("main", "a").unwrap()
+        );
+    }
+
+    #[test]
+    fn utf16_span_maps_ascii_and_non_ascii() {
+        assert_eq!(utf16_span_to_bytes("abc", 1, 1), Some((1, 2)));
+        assert_eq!(utf16_span_to_bytes("abc", 3, 0), Some((3, 3)));
+        assert_eq!(utf16_span_to_bytes("abc", 4, 0), None);
+        assert_eq!(utf16_span_to_bytes("aé", 1, 1), Some((1, 3)));
+        assert_eq!(utf16_span_to_bytes("a😀b", 1, 2), Some((1, 5)));
+        assert_eq!(utf16_span_to_bytes("a😀b", 2, 1), None);
+        assert_eq!(utf16_span_to_bytes("a😀b", 3, 1), Some((5, 6)));
+        assert_eq!(utf16_span_to_bytes("", 0, 0), Some((0, 0)));
+        assert_eq!(utf16_span_to_bytes("é", 0, 1), Some((0, 2)));
+        assert_eq!(utf16_span_to_bytes("é", 1, 0), Some((2, 2)));
     }
 }
