@@ -918,6 +918,43 @@ byte-identical to 1.8.40.0 across 41 prefixes at both vocabularies; the
 published-wheel confirmation follows the release train. Receipt:
 [the mask-open compile receipt](../benchmarks/sota/results/2026-12-31-mask-open-compile.md).
 
+## Constrained decoding — the official-cell margin under host load (rs#1207, 2026-12-31)
+
+The official JSON trajectory repeats the previous step's mask on 14 of
+its 28 steps, yet every step zero-filled and allocated a vocabulary-wide
+wire (4 KiB at 32k, 16 KiB at 128k). Engine parsanol-rs#1224
+(`c7f0e50e`): `SessionOracle::mask_for_wire_update` /
+`mask_advance_wire_update` report `MaskWireUpdate::Unchanged | Changed |
+Untracked` and keep the mask's nonzero words in the session
+(`write_mask_wire` writes zeroes plus those words only; past 512 nonzero
+words the session untracks to the direct path), and cached subtree masks
+are kept sparse. Binding parsanol-python#199: an unchanged mask returns
+the cached immutable `bytes` object (no allocation, zero-fill or free);
+a changed one is written by `write_mask_wire`. Targets: hold **32k
+median ≤ 0.85** and **128k median ≤ 1.20 µs/token** at load 33–67.
+
+Measured with the shared host at load 170–410 (the load 33–67
+acceptance run and the published-wheel re-measure were not obtainable
+this session; they follow the release train):
+
+- Engine-only: unchanged steps 208–708 ns vs 375–834 ns direct at 128k;
+  changed steps within noise of direct.
+- Warm A/B (`floor_ab.py`, load ~410): 32k pass medians 625–709 vs
+  708–771 ns; 128k 708–750 vs 792–958 ns; pooled wall min 291 vs 375 /
+  291 vs 541 ns.
+- Official-shape single-pass legs: 32k (10 legs/side, load 173–178)
+  leg-median median **0.96** vs **1.06 µs** (pooled step median 1.00 vs
+  1.17); 128k unchanged per-step medians **0.38–1.04** vs 0.62–1.10 µs
+  with changed steps equal, leg medians noisy with preemption (1.52 vs
+  1.73 at load 328–339; 1.48 vs 1.62 at load 169–172).
+- Wire byte-identical to 1.8.40.0 across 41 prefixes at 32k and 128k;
+  compile and peak RSS unchanged (rs#1206 win intact), session state
+  +32 KiB at 128k. The first tracked build leaked one wire per changed
+  step through PyO3's deferred reference pool on the fastcall path; the
+  cached reference is now a raw owned pointer with direct refcounting
+  (RSS flat over 40 000 alternating steps). Receipt:
+  [the mask-cell margin receipt](../benchmarks/sota/results/2026-12-31-mask-cell-margin.md).
+
 ## Shaped-tree wire — the binary wire (rs#1172, 2026-12-30)
 
 The shaped-tree parse door now also returns a binary `PSW1` wire
@@ -1093,6 +1130,7 @@ These rounds landed on the 1.8.19/1.8.20 line without a section above; the files
 - [2026-12-31-mask-engine-core-1.8.41.md](../benchmarks/sota/results/2026-12-31-mask-engine-core-1.8.41.md) — the constrained-decoding mask engine core on the 1.8.41 engine: 0.583 / 0.708 µs/token in-crate (rs#1213).
 - [2026-12-31-same-host-headtohead-1.8.41.md](../benchmarks/sota/results/2026-12-31-same-host-headtohead-1.8.41.md) — the same-host head-to-head refreshed on engine 1.8.41: every competitor and both parsanol engines in one session on one host, with explicit per-axis verdicts (rs#1213).
 - [2026-12-31-mask-open-compile.md](../benchmarks/sota/results/2026-12-31-mask-open-compile.md) — the constrained-decoding `mask_open` compile latency: direct vocabulary-list open, streaming wire decode, single-pass hash-indexed trie build and lazy subtree masks (rs#1206, engine rs#1217).
+- [2026-12-31-mask-cell-margin.md](../benchmarks/sota/results/2026-12-31-mask-cell-margin.md) — the constrained-decoding official-cell margin: the tracked sparse mask wire (unchanged masks return the cached bytes, no wire materialisation) and sparse cached subtree masks (rs#1207, engine rs#1224).
 
 ## Arena memory — the EXPRESS schema and the SRL corpus (2026-12-30)
 
