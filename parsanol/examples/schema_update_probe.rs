@@ -75,8 +75,10 @@ fn main() {
     const VERSIONS: usize = 16;
     let jsons: Vec<String> = (0..VERSIONS)
         .map(|v| {
-            std::fs::read_to_string(format!("benchmarks/published/schema-update/tool_v{v:02}.json"))
-                .expect("run from the repository root")
+            std::fs::read_to_string(format!(
+                "benchmarks/published/schema-update/tool_v{v:02}.json"
+            ))
+            .expect("run from the repository root")
         })
         .collect();
     let artifacts: Vec<PargArtifact> = jsons
