@@ -109,6 +109,14 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.42 ([#1219](https://github.com/parsanol/parsanol-rs/pull/1219))
+- The continuation-viability predicate (Viable, ~) (rs#1210) ([#1222](https://github.com/parsanol/parsanol-rs/pull/1222))
+- LR loop-tail rewind restores structured loop bodies (rs#1211) ([#1220](https://github.com/parsanol/parsanol-rs/pull/1220))
+- Small-document fixed overhead and cold start (rs#1209) ([#1221](https://github.com/parsanol/parsanol-rs/pull/1221))
+- Tracked sparse mask wire and sparse subtree masks (rs#1207) ([#1224](https://github.com/parsanol/parsanol-rs/pull/1224))
+- Deferred span shifts, ranked-compaction remap, cold-open cuts (rs#1212) ([#1225](https://github.com/parsanol/parsanol-rs/pull/1225))
+- Direct-vocab session open, single-pass trie build, lazy subtree masks (rs#1206) ([#1217](https://github.com/parsanol/parsanol-rs/pull/1217))
+- Expose an edit-aware parse session through the wasm binding (rs#1208) ([#1218](https://github.com/parsanol/parsanol-rs/pull/1218))
 - The continuation-viability predicate (Viable, ~) (rs#1210) ([#1222](https://github.com/parsanol/parsanol-rs/pull/1222))
 - LR loop-tail rewind restores structured loop bodies (rs#1211) ([#1220](https://github.com/parsanol/parsanol-rs/pull/1220))
 - Small-document fixed overhead and cold start (rs#1209) ([#1221](https://github.com/parsanol/parsanol-rs/pull/1221))
