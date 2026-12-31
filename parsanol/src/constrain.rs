@@ -3139,8 +3139,6 @@ mod tests {
                     let artifact = artifact.clone();
                     let vocab = vocab.clone();
                     let tokens: &[String] = token_slice;
-                    let sessions_n = sessions_n;
-                    let threads = threads;
                     scope.spawn(move || {
                         // Each worker opens its own round-robin slice of
                         // the sessions (in parallel across the workers:
