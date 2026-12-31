@@ -1363,12 +1363,27 @@ the grammars-v4 suite (plus the semalume-profile units) against the ANTLR
 reference, kept in the `parsanol/grammars` ledger (`coverage/ledger.md`,
 `coverage/ledger.json`). The rs#1171 round closed the last engine-fidelity
 gaps with the engine change parsanol-rs#1182 (1.8.38) and two grammar-side
-rounds:
+rounds; round 17 added the continuation-viability predicate `~`
+(parsanol-rs#1222, 1.8.42; PARG frontend parsanol-ruby#816):
 
 | round | change | ledger effect |
 |---|---|---|
 | parsanol/grammars#69 (round 16) | token captures inside `tokens { ... }` rule bodies bind like classic captures (engine rs#1182); the 32 semalume-profile token-layer-bound units swept | 18 improved and re-baked (bibtex 0→1/1, gherkin 2/20→20/20, moo 0/7→7/7, sql_tsql 4/20→13/20, plus asm_nasm, capnproto, clean, codeql, idl, json5, kotlin_kotlin, kql, modelica, properties, r, teal, terraform, thrift), 12 flat, 2 regressed (dylan −2, rexx −1; committed guard-lowered artifacts kept); ledger agree 3105 → 3170, mismatches 405 → 340, oracle-only 399 → 334, PARG-only 6 → 5, gap units 111 → 98 (13 cleared) |
 | parsanol/grammars#70 (round 16 companion) | the 25 remaining units (18 tracked-gap possessive loop/optional or unbounded follow + 7 precedence-rewrite) | each carries a named `fidelity_gap_explicit` reason with per-unit accepted/checked counts, oracle-only counts and first examples; no new engine construct this round |
+| parsanol/grammars#77 (round 17) | the engine's continuation-viability predicate `~` (`Atom::Viable`, rs#1222; PARG compiler parsanol-ruby#816): zero-width, succeeds iff the active continuation can complete the parse; the converter attaches it at the greedy loop/optional and ordered-choice decisions ALL(*) predicts over (mutually recursive rule alternatives excluded) | 12 tracked-gap units cleared and re-baked (alm 3→5/5, cowsel 8→10/10, cpl 10→11/11, creole 6→7/7, esolang_whenever 3→5/5, gtin 3→10/20 with agreement 13→20, jam 4→6/6, lcc 8→9/9, mumps 7→9/11 with agreement 9→11, pdn 1→3/3, scotty 0→1/1, vmf 0→1/1), mizar 8→9/10 (partial, re-baked); the other 12 units flat (committed artifacts kept; the no-guard baseline reproduces round 16 on all 25); ledger agree 3170 → 3195, mismatches 340 → 315, oracle-only 334 → 309, PARG-only 5 → 5, PARG accepted 2928 → 2953, gap units 98 → 86 (12 cleared). Digests re-baked for 19 non-target units whose parse tree changed under 1.8.42 (rs#1211 LR loop-tail rewind: 45 tree digests, 0 bound/outcome changes) |
+
+Round 17 replay on the released 1.8.42 packages (rust crates.io `parsanol
+1.8.42`, typescript npm `parsanol 1.8.420`, python PyPI `parsanol 1.8.42.0`,
+ruby gem `parsanol 1.8.42.0`): 564 artifacts, 2,489 corpus cases, 1,862 tree
+digests and 1,862 bound digests replay byte-identically across rust, python
+and wasm (`node --stack-size=4000`: V8 runs wasm frames on its host stack,
+~10 KB per nested probe, and pdn's example3 reaches probe depth 202); the
+re-baked `~` grammars carry no embedded `test { ... }` block (the pure-Ruby
+interpreter declines `~`), so `parg test` compiles and lints them and the
+corpus replays exercise them. Caveat: the probe chain depth tracks the input
+length (vmf's 44 KB example1 needs 1,434 nested probes — exact on the
+native 64 MiB worker stack at the 2,048 cap; wasm hosts with a default
+~1 MiB V8 stack reach ~100 levels).
 
 4-runtime replay on the released 1.8.38 packages (rust crates.io `parsanol
 1.8.38`, typescript npm `parsanol 1.8.380`, python PyPI `parsanol 1.8.38.0`):
@@ -1376,8 +1391,9 @@ rounds:
 replay byte-identically; `lite` and the grammar `parg test` over all 560
 grammars are green in CI on both PRs.
 
-Receipts (owning repo): [2026-12-30-round-16-token-captures.md](https://github.com/parsanol/grammars/blob/main/benchmarks/antlr-port/results/2026-12-30-round-16-token-captures.md)
-and [2026-12-30-round-16-adaptive-named-reasons.md](https://github.com/parsanol/grammars/blob/main/benchmarks/antlr-port/results/2026-12-30-round-16-adaptive-named-reasons.md).
+Receipts (owning repo): [2026-12-30-round-16-token-captures.md](https://github.com/parsanol/grammars/blob/main/benchmarks/antlr-port/results/2026-12-30-round-16-token-captures.md),
+[2026-12-30-round-16-adaptive-named-reasons.md](https://github.com/parsanol/grammars/blob/main/benchmarks/antlr-port/results/2026-12-30-round-16-adaptive-named-reasons.md)
+and [2026-12-31-round-17-continuation-viability.md](https://github.com/parsanol/grammars/blob/main/benchmarks/antlr-port/results/2026-12-31-round-17-continuation-viability.md).
 
 ## Deterministic routing — the LR-lane loop rewind (rs#1211, 2026-12-31)
 
