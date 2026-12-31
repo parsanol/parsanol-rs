@@ -3,7 +3,7 @@
 
 # Files to check
 [files]
-extend-exclude = ["target/", ".git/", "parsanol/tests/fixtures/", "benchmarks/sota/corpora/"]
+extend-exclude = ["target/", ".git/", "parsanol/tests/fixtures/", "benchmarks/sota/corpora/", "tools/ts2parg/coverage/", "tools/ts2parg/tranche/"]
 
 # Custom words that typos should ignore
 [default.extend-words]
