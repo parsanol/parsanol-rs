@@ -24,7 +24,7 @@
   },
   "fixtures": {
     "json_artifact": {
-      "path": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/json-artifact.json",
+      "path": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/published/json-artifact.json",
       "bytes": 9228,
       "sha256": "0e2de279ef9fea178a99636255313bb864ebd81280a1e6d10641d9621c5bff66"
     },
@@ -99,22 +99,22 @@
     },
     "targets": {
       "doc0": {
-        "path": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/corpora/json/doc0.json",
+        "path": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/published/corpora/json/doc0.json",
         "bytes": 13290,
         "sha256": "69c6abb5402f4cd5724a1ba4f244a6af98bd754d45f6ffc890832fa6325ea1e0"
       },
       "doc0_trace": {
-        "path": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/corpora/traces/doc0-trace.json",
+        "path": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/published/corpora/traces/doc0-trace.json",
         "bytes": 10766,
         "sha256": "62a577f78e46f94eace7196b70f935fe722dbcfb11237ef51480bc857bd04df3"
       },
       "doc3": {
-        "path": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/corpora/json/doc3.json",
+        "path": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/published/corpora/json/doc3.json",
         "bytes": 151823,
         "sha256": "10c811836ae6d30d7b4ef6ff0d6483caa55f00a885216d3740bea83d7da62beb"
       },
       "doc3_trace": {
-        "path": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/corpora/traces/doc3-trace.json",
+        "path": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/published/corpora/traces/doc3-trace.json",
         "bytes": 11027,
         "sha256": "09042d40d5e0b2e0635029360149976baf33dba05e34e9ec4f7396f2dcb0f53f"
       }
@@ -122,7 +122,7 @@
   },
   "packed": {
     "json_artifact": {
-      "input": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/json-artifact.json",
+      "input": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/published/json-artifact.json",
       "output": "/var/folders/2t/xmdrn2sd2lv2w49dv0zw9_q00000gp/T/parsanol-receipts-6_ckzuke/json-artifact.pargc",
       "bytes": 7442,
       "sha256": "26c1534cd85f7f54a1fb16547b24676ccf4f1e9c81714f77a6d2b18809fe94eb",
@@ -140,7 +140,7 @@
     "json_artifact.json": {
       "fixture": "json_artifact",
       "format": "json",
-      "path": "benchmarks/sota/json-artifact.json",
+      "path": "benchmarks/published/json-artifact.json",
       "bytes": 9228,
       "sha256": "0e2de279ef9fea178a99636255313bb864ebd81280a1e6d10641d9621c5bff66",
       "samples": 5,
@@ -159,7 +159,7 @@
     "json_artifact.pargc": {
       "fixture": "json_artifact",
       "format": "pargc",
-      "path": "generated .pargc of benchmarks/sota/json-artifact.json",
+      "path": "generated .pargc of benchmarks/published/json-artifact.json",
       "bytes": 7442,
       "sha256": "26c1534cd85f7f54a1fb16547b24676ccf4f1e9c81714f77a6d2b18809fe94eb",
       "samples": 5,
@@ -361,8 +361,8 @@
   },
   "incremental": {
     "doc0": {
-      "trace": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/corpora/traces/doc0-trace.json",
-      "source": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/corpora/json/doc0.json",
+      "trace": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/published/corpora/traces/doc0-trace.json",
+      "source": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/published/corpora/json/doc0.json",
       "source_bytes": 13290,
       "steps": 200,
       "p50_ns": 16083,
@@ -1792,8 +1792,8 @@
       "fastpath_pct": 100.0
     },
     "doc3": {
-      "trace": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/corpora/traces/doc3-trace.json",
-      "source": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/sota/corpora/json/doc3.json",
+      "trace": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/published/corpora/traces/doc3-trace.json",
+      "source": "/Users/mulgogi/src/parsanol/worktrees/rs-1011/benchmarks/published/corpora/json/doc3.json",
       "source_bytes": 151823,
       "steps": 200,
       "p50_ns": 102625,

@@ -1458,10 +1458,10 @@ grammar GoldenExport version "2.3.1" edition "v2" {
 mod session_tests {
     use super::*;
 
-    const JSON_ARTIFACT: &str = include_str!("../../../../benchmarks/sota/json-artifact.json");
-    const DOC0: &str = include_str!("../../../../benchmarks/sota/corpora/json/doc0.json");
+    const JSON_ARTIFACT: &str = include_str!("../../../../benchmarks/published/json-artifact.json");
+    const DOC0: &str = include_str!("../../../../benchmarks/published/corpora/json/doc0.json");
     const DOC0_TRACE: &str =
-        include_str!("../../../../benchmarks/sota/corpora/traces/doc0-trace.json");
+        include_str!("../../../../benchmarks/published/corpora/traces/doc0-trace.json");
     const STATE_FIXTURE: &str =
         include_str!("../../../tests/fixtures/pg/state_copy_eq_switch.json");
 

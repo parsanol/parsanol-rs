@@ -396,7 +396,7 @@ mod tests {
     #[test]
     fn the_json_benchmark_grammar_certifies() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../benchmarks/sota/json-artifact.json");
+            .join("../benchmarks/published/json-artifact.json");
         let Ok(text) = std::fs::read_to_string(&path) else {
             eprintln!("skipping: the benchmark artifact is not beside the crate");
             return;

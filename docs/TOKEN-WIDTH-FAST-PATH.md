@@ -290,7 +290,7 @@ constructible — a new field breaks downstream struct literals) and not on
 decoded-entry cache may share it later like the analysis. Per-leaf state
 (cert index, contested) is per-parse, in the leaf table.
 
-**Real corpus, measured.** The JSON artifact (`benchmarks/sota/json-artifact.json`,
+**Real corpus, measured.** The JSON artifact (`benchmarks/published/json-artifact.json`,
 114 atoms) carries only `Entity/Re/Str/Alternative/Repetition/Sequence/Named`:
 no Dynamic, Lookahead, Lookbehind, Capture, Trivia, or State atoms -> the
 `grammar_ok` flag passes. The doc0 trace (seed 20261115): 184/200 edits strictly inside ONE
@@ -331,7 +331,7 @@ lookup) removes `begin_edit` from the step and slows the compaction clock.
 
 ## 5. Validation plan
 
-**Identity gate (must be 0):** the runner `benchmarks/sota/runners/parsanol/src/main.rs:376-472`
+**Identity gate (must be 0):** the runner `benchmarks/published/runners/parsanol/src/main.rs:376-472`
 (`incremental` mode) deep-compares every step's tree against a cold parse
 (`deep_eq_dbg` `:195`, offsets AND slices) — `identity_failures 0` on
 doc0/doc1/doc2/doc3 traces (`corpora/traces/*-trace.json`, gen_trace.py) is
