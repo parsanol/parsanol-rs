@@ -50,3 +50,6 @@ ffi = "ffi"
 tru = "tru"
 fals = "fals"
 alse = "alse"
+
+# JSON Schema pattern-literal test values (rs#1227)
+fo = "fo"

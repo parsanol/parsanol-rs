@@ -1289,6 +1289,39 @@ session and stateless oracles stay byte-identical. The published-wheel
 re-measure follows the next all-runtimes train (1.8.43). Receipt:
 [the mask string-span fix receipt](../benchmarks/published/results/2026-12-31-mask-string-span-fix-1241.md).
 
+## Constrained decoding — JSON Schema and regex lowering to PARG (rs#1227, 2027-01-01)
+
+The MaskBench front door: JSON Schema (the 2020-12 subset JSONSchemaBench
+/ MaskBench uses, plus the draft-04/06/07 spellings the corpus carries)
+and bare regexes lower to a checksummed PARG artifact usable by
+`SessionOracle` / `mask_open` and `parse` in every runtime
+(`parsanol::jsonschema`: `lower_source`, `lower`, `lower_to_json`,
+`regex_to_parg`; C ABI `parsanol_jsonschema_to_parg` /
+`parsanol_regex_to_parg`; wasm `jsonschemaToParg` / `regexToParg`).
+Constructs outside the exact subset fail loudly with their schema
+pointer; the grammar budgets are explicit (schema ≤ 128 KiB, ≤ 8,192
+rules, source ≤ 2 MB).
+
+Differential conformance against the dataset's oracle (Python
+`jsonschema` 4.23.0 `validator_for` + `FORMAT_CHECKER`): the committed
+158-task MaskBench sample pins 135 lowered / 23 unsupported, **482 test
+instances, 0 mismatches**; the full 11306-task census
+(9712 lowered, 1594 unsupported, 32603
+instances) is **0 mismatches**, with the unsupported-construct table and
+lowering-latency distribution in the receipt.
+
+JSON Schema lane bench (`json_schema_lane_bench`, thread CPU, shared
+host load 24.3; the census lowering pass runs 16 worker
+threads): lowering the representative lane schema
+154060.3 µs; `mask_open` (min of 3) **14653.7 µs at 32k**
+and **40407.6 µs at 128k**; per-token mask step
+`mask_for_wire_into` **1111.61 µs/token at 32k** (mean,
+190 steps) and incremental `mask_advance_into`
+**1102.28 µs/token**; peak RSS 201392 KiB. Corpus
+lowering (census, thread CPU): mean 32.5 ms, p95 116.3 ms,
+max 17774.0 ms per lowered schema. Receipt:
+[the JSON Schema lowering receipt](../benchmarks/published/results/2027-01-01-jsonschema-lowering.md).
+
 ## Shaped-tree wire — the binary wire (rs#1172, 2026-12-30)
 
 The shaped-tree parse door now also returns a binary `PSW1` wire
