@@ -115,23 +115,37 @@ fn check_task(task: &Value, report: &mut TaskReport) {
 
 #[test]
 fn committed_maskbench_sample_is_differentially_exact() {
-    let mut report = TaskReport {
-        lowered: 0,
-        unsupported: 0,
-        tests: 0,
-        mismatches: Vec::new(),
-        labels: BTreeMap::new(),
-        lowering_ns: Vec::new(),
-    };
-    let mut tasks = 0usize;
-    for line in SAMPLE.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let task: Value = serde_json::from_str(line).expect("sample line is JSON");
-        tasks += 1;
-        check_task(&task, &mut report);
-    }
+    // The lowering and the compiled artifact parse recurse over rule trees:
+    // run the sample on a worker with the generous stack (the libtest
+    // thread's 2 MiB stack overflows on the deep sample schemas in debug
+    // builds, the same reason the census/bench loops use WORKER_STACK_BYTES).
+    let (tasks, report) = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(WORKER_STACK_BYTES)
+            .spawn_scoped(scope, || {
+                let mut report = TaskReport {
+                    lowered: 0,
+                    unsupported: 0,
+                    tests: 0,
+                    mismatches: Vec::new(),
+                    labels: BTreeMap::new(),
+                    lowering_ns: Vec::new(),
+                };
+                let mut tasks = 0usize;
+                for line in SAMPLE.lines() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let task: Value = serde_json::from_str(line).expect("sample line is JSON");
+                    tasks += 1;
+                    check_task(&task, &mut report);
+                }
+                (tasks, report)
+            })
+            .expect("spawn sample worker")
+            .join()
+            .expect("sample worker")
+    });
     eprintln!(
         "sample: {tasks} tasks, {} lowered, {} unsupported, {} test instances, {} mismatches",
         report.lowered,
