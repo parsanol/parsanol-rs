@@ -335,6 +335,7 @@ fn print_lowering_stats(tag: &str, samples: &[(u64, String)]) {
     }
 }
 
+#[cfg(unix)]
 fn thread_cpu_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -344,6 +345,14 @@ fn thread_cpu_ns() -> u64 {
     (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
 }
 
+#[cfg(not(unix))]
+fn thread_cpu_ns() -> u64 {
+    // No per-thread CPU clock in the portable surface: the latency samples
+    // are informational, so a zero reading keeps the test buildable.
+    0
+}
+
+#[cfg(unix)]
 fn process_rss_kb() -> u64 {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
@@ -354,6 +363,11 @@ fn process_rss_kb() -> u64 {
     } else {
         max_rss
     }
+}
+
+#[cfg(not(unix))]
+fn process_rss_kb() -> u64 {
+    0
 }
 
 /// The JSON Schema lane: a representative schema exercising the core
