@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The constrained-decoding mask benchmark (rs#733, SOTA-2028/2).
+"""The constrained-decoding mask benchmark (rs#733).
 
 One command, all competitors, per the rs#526 pattern:
 

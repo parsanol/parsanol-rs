@@ -295,7 +295,7 @@ identity-clean. The quiet-machine receipt bake + the tree-sitter
 comparator re-run remain the pending formality; the tree-sitter gap
 closes from 18.5x toward the comparator's own per-edit cost.
 
-## The registry swap validated (2026-11-27): the sota json artifact is now parsanol/grammars' seal
+## The registry swap validated (2026-11-27): the benchmark JSON artifact is now parsanol/grammars' seal
 
 `benchmarks/published/json-artifact.json` now pins the registry's
 `artifacts/json.json` (parsanol/grammars, sealed at the 1.5.26

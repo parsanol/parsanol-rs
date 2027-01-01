@@ -1,5 +1,5 @@
 [package]
-name = "sota-bench-ts"
+name = "parsanol-ts-bench-runner"
 version = "0.1.0"
 edition = "2021"
 

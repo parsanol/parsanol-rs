@@ -704,7 +704,7 @@ impl PargArtifact {
         self.apply_bindings(entry, &shape)
     }
 
-    /// Best-effort recovery (parsanol-ruby TODO.sota/1, R1): on success
+    /// Best-effort recovery (R1): on success
     /// returns `{"ok": true, "shape": ...}` exactly like `parse_shape`;
     /// on failure returns `{"ok": false, "captures": ..., "error": ...}`
     /// where `captures` carries every capture committed before the
@@ -825,7 +825,7 @@ impl PargArtifact {
                         .collect();
                     *items = moved;
                 }
-                // R2 (TODO.sota/1), inferred resync — no grammar
+                // R2 inferred resync — no grammar
                 // addition: from the failure, scan forward for the next
                 // byte offset where a spine iteration matches; the
                 // skipped span becomes an error annotation and parsing
@@ -1542,7 +1542,7 @@ mod tests {
         // tree-level in the portable engine and do not survive the
         // failed sequence: the recovery envelope is failure forensics
         // (R1), with partial-tree recovery specced as the engine
-        // capability in TODO.sota/1.
+        // capability in the error-recovery design.
         let recovered = artifact
             .parse_shape_recovering("identifier", "AB20")
             .unwrap();

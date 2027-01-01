@@ -1,4 +1,4 @@
-# The constrained-decoding multi-session concurrency receipt (rs#1230, SOTA-2028/6-4) — 2026-12-31
+# The constrained-decoding multi-session concurrency receipt (rs#1230) — 2026-12-31
 
 Status: **measurement + engine audit; no engine change required** (the
 step path holds no shared lock; the parity pin is in

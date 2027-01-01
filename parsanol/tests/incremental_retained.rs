@@ -240,7 +240,7 @@ fn retained_matches_full_reparse_across_edit_session() {
 
 #[test]
 fn retained_matches_full_reparse_across_multi_region_edits() {
-    // TODO.sota/7 acceptance: multi-region edits with the differential
+    // Incremental acceptance: multi-region edits with the differential
     // gate running after every one of them. Kept at 500 edits so the
     // debug-build gate stays CI-sized; the nightly fuzz job can raise
     // the count by parameter.

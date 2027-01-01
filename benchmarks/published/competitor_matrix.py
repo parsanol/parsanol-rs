@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The competitor-matrix completion (rs#735, SOTA-2028/4).
+"""The competitor-matrix completion (rs#735).
 
 Fills the matrix cells the throughput receipt left open:
 

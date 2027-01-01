@@ -653,7 +653,7 @@ pub struct PortableParser<'a> {
     /// byte-identical to the linear-only path. Rebuilt lazily after any
     /// wholesale replacement (take/restore/clear/merge).
     expected_label_hashes: Option<Box<LabelHashes>>,
-    /// Recovery (TODO.sota/1): the furthest position any successful
+    /// Recovery: the furthest position any successful
     /// atom match ended, tracked ONLY while `track_max_end` is on —
     /// the recovery pass sets it; normal parses pay nothing.
     track_max_end: bool,
@@ -690,7 +690,7 @@ pub struct PortableParser<'a> {
     /// `Token`/`Tokens` atom inside a token rule body is an invalid
     /// grammar, not a recursive lex.
     token_lexing: bool,
-    /// Partial-tree recovery (TODO.sota/1 R1.5): the deepest repetition
+    /// Partial-tree recovery (R1.5): the deepest repetition
     /// prefix matched before a failure, stashed ONLY while
     /// `collect_partial` is on (recovery passes). `(end_pos, items,
     /// tag)` — the root-shape wrapping happens at the artifact layer.
@@ -959,7 +959,7 @@ pub struct PortableParser<'a> {
     prof_calls: u64,
     prof_on: bool,
 
-    /// Reference mode (TODO.sota/8 B1): the plain recursive relation —
+    /// Reference mode (B1): the plain recursive relation —
     /// no memo traffic, no fused scans, no terminal fast paths. A
     /// reference parse MUST agree with the default walker (E1:
     /// memoization and compilation are unobservable), which is what
@@ -1393,7 +1393,7 @@ impl<'a> PortableParser<'a> {
         )
     }
 
-    /// Create a parser in reference mode (TODO.sota/8 B1): the plain
+    /// Create a parser in reference mode (B1): the plain
     /// recursive relation with every unobservable optimization removed —
     /// no memo tables, no fused repetition scans, no terminal fast
     /// paths. Deliberately slower than `new`; the corpus replay and the
@@ -3230,7 +3230,7 @@ impl<'a> PortableParser<'a> {
                 break 'atom_body Err(error);
             }
 
-            // Reference mode (TODO.sota/8 B1): the plain relation. Every
+            // Reference mode (B1): the plain relation. Every
             // memo table is bypassed — the dense cache, the capture-keyed
             // dyn cache, and the dispatch-outcome cache below (which
             // returns before reaching here for `Atom::Dynamic`). Only
@@ -4404,8 +4404,8 @@ impl<'a> PortableParser<'a> {
         }
     }
 
-    /// Enable partial-tree collection for a recovery pass (TODO.sota/1
-    /// R1.5). Failure paths only — success paths never touch the stash.
+    /// Enable partial-tree collection for a recovery pass (R1.5).
+    /// Failure paths only — success paths never touch the stash.
     #[inline]
     pub fn set_collect_partial(&mut self, on: bool) {
         self.collect_partial = on;

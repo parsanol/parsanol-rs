@@ -17,7 +17,7 @@ and exits non-zero on any budget regression. Set `CARGO` to use a wrapper
 
 ## Lanes
 
-- **Artifact load** — the small SOTA JSON artifact
+- **Artifact load** — the small benchmark JSON artifact
   (`benchmarks/published/json-artifact.json`, 9,228 B) and the large synthetic
   EXPRESS-sized artifact, each in JSON and packed `.pargc` form. Every
   sample is a fresh subprocess: process CPU (`getrusage`) is the comparator,
@@ -69,7 +69,7 @@ either throughput can be audited.
 ## Fixtures
 
 The small artifact, JSON corpus, keystroke traces and corrupted corpus are
-the existing SOTA fixtures (`benchmarks/published/`). The two large/state fixtures
+the existing published fixtures (`benchmarks/published/`). The two large/state fixtures
 are deterministic build outputs committed under
 `benchmarks/receipts/fixtures/`, with sizes and sha256 in `fixtures/manifest.json`
 (verified by `run.py` before measuring — fixture drift fails the run):
@@ -93,7 +93,7 @@ are deterministic build outputs committed under
 | `state_atoms.counter.input` | 88,890 | `7fe09fbdc0bfc1c8cb576a92b225243597af4d60b9bdb4051b00038c8ffa6fc7` |
 | `state_atoms.stack.input` | 12,800 | `ca0c4ca92e09eb323d942f1091e30b6ad2ec6e484cf59f3a45cc80a47a0ba4ad` |
 
-The existing SOTA fixtures are hashed into the receipt: `json-artifact.json`
+The existing published fixtures are hashed into the receipt: `json-artifact.json`
 (9,228 B, `0e2de279ef9fea17…`), the four JSON corpus documents (447,801 B
 total), the doc0/doc3 traces and the corrupted corpus manifest
 (`f0422e733018ae47…`, 60 cases, aggregate sha `ecf134a11359c1c7…`).

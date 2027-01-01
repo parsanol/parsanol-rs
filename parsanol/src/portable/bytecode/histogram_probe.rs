@@ -1,6 +1,6 @@
 #![cfg(test)]
 //! The instruction-histogram probe (Phase 2, rs#574): the opcode
-//! counts over the SOTA json corpus's largest doc, the design
+//! counts over the benchmark JSON corpus's largest doc, the design
 //! measurement behind the tranche-9/LR-fusion slice plan. Skip-guarded
 //! like the corpus gates.
 

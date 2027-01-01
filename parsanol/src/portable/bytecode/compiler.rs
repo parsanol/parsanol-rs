@@ -3745,7 +3745,7 @@ mod tests {
     }
 
     /// Program 1's rule-site census (PLAN-2027): every Named rule over the
-    /// in-repo grammars (the conformance corpus, the SOTA json artifact)
+    /// in-repo grammars (the conformance corpus, the benchmark JSON artifact)
     /// and the fleet artifacts, by the strictest construction that lowers
     /// it. A refused site's class is the lowering's OWN refusal reason and
     /// its first refusing atom — the residue table the routing tail reads.

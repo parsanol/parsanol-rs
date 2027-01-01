@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-shot validator for the PARG match relation (TODO.sota/8 B2).
+"""One-shot validator for the PARG match relation (B2).
 
 This program is written FROM THE DOCUMENT — docs/parg-semantics.md
 (sections 2-6: values and flattening V0-V4, terminals T*, combinators

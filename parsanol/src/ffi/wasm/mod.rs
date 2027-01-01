@@ -557,7 +557,7 @@ impl PargArtifactJs {
             Some(max_call_depth as usize),
         )
     }
-    /// Best-effort recovery (TODO.sota/1): success returns
+    /// Best-effort recovery: success returns
     /// `{"ok": true, "shape": ...}`; failure returns
     /// `{"ok": false, "captures": ..., "error": ..., "consumed_upto"}`.
     #[wasm_bindgen(js_name = parseShapeRecovering)]

@@ -17,7 +17,7 @@ interleaved runs). Corpus: the 136 `<schema>/<schema>.exp` files
 (8,913,141 B) under `iso-10303/schemas/resources`. Harness:
 `examples/vm_profile.rs` + `examples/vm_bench.rs` (expressir-rs
 `15ff7e4` + its embedded EXPRESS grammar, `[patch.crates-io]` pinned
-to the engine under test) and the SOTA runner's `measure` /
+to the engine under test) and the benchmark runner's `measure` /
 `memo_probe` on the JSON corpus. Binaries: base = origin/main
 `f833626` (1.8.32), after = `perf/express-vm-memo-1134`.
 
@@ -150,7 +150,7 @@ are 844 → 273 MB and the remaining 133 files are unchanged (887 MB,
 1.36x walker — intra-rule re-execution the walker's atom-level cache
 avoids).
 
-### 4.3 The JSON corpus (SOTA runner `measure file`, min-of-3, 2 rounds)
+### 4.3 The JSON corpus (benchmark runner `measure file`, min-of-3, 2 rounds)
 
 | doc | B | base VM ns (µs/B) | after VM ns (µs/B) |
 |---|---|---|---|
