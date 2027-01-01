@@ -77,6 +77,9 @@ pub mod ffi;
 // Portable core - available for both Ruby and future WASM
 pub mod portable;
 
+// Compact batch/slice parsing for downstream Rust bindings (rs#1263)
+pub mod batch;
+
 // PARG artifact envelopes (compiled by the Ruby-side Parsanol::PARG compiler)
 pub mod constrain;
 // JSON Schema and regex lowering to PARG (rs#1227)
