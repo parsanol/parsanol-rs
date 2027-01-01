@@ -89,7 +89,7 @@ impl std::error::Error for BatchError {
 /// Construction decodes the grammar and precomputes the parser analyses
 /// once; a parse never re-reads the grammar source. The handle is
 /// `Send + Sync + Clone` (cheap: the grammar and analyses are shared
-/// through [`Arc`]s), so one value can serve a whole pool of workers.
+/// through `Arc`s), so one value can serve a whole pool of workers.
 ///
 /// ```
 /// use parsanol::batch::BatchGrammar;
