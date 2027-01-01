@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The constrained-decoding multi-session concurrency benchmark (rs#1230, SOTA-2028/6-4).
+"""The constrained-decoding multi-session concurrency benchmark (rs#1230).
 
 The constrained-decoding receipts before this one measure ONE session,
 one token at a time. Serving constrained decoding is a batch: many

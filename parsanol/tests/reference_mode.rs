@@ -1,4 +1,4 @@
-//! B1 reference-mode gate (TODO.sota/8): the plain recursive relation —
+//! B1 reference-mode gate: the plain recursive relation —
 //! no memo tables, no fused repetition scans, no terminal fast paths —
 //! must agree with the default walker on every conformance case.
 //!

@@ -455,7 +455,7 @@ pub fn parse_handle_with_compatibility(
 }
 
 /// Parse with a registered grammar handle through the REFERENCE walker
-/// (TODO.sota/8 B1): no VM, no memo tables, no fused scans, no terminal
+/// (B1): no VM, no memo tables, no fused scans, no terminal
 /// fast paths — the plain recursive relation. Deliberately slow; the
 /// cross-engine differential fuzz runs it as an independent fifth path.
 ///

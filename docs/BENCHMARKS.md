@@ -1333,7 +1333,7 @@ The load lane re-baked on the published 1.8.8.0 wheel with the packed
 `.pargc` carrier: one subprocess per engine, 3 rotated legs, process
 CPU the comparator (host load 530–700), peak RSS (`ru_maxrss`).
 
-| engine (on the 9 KB SOTA json artifact) | load CPU (min over legs) | peak RSS |
+| engine (on the 9 KB JSON benchmark artifact) | load CPU (min over legs) | peak RSS |
 |---|---|---|
 | tree-sitter 0.25 (`require`, no artifact, no checksum) | **4.6 ms** | 42.8 MB |
 | ANTLR 4.13.2 (runtime + lexer + parser) | 11.0 ms | 15.8 MB |
@@ -1370,7 +1370,7 @@ but parsanol-packed is now **below tree-sitter's verification-free
 invocations, a fresh process per engine per leg; process CPU the
 comparator, peak RSS `ru_maxrss`; host load 149–160).
 
-| engine (on the 9 KB SOTA json artifact) | load CPU (min over legs) | peak RSS |
+| engine (on the 9 KB JSON benchmark artifact) | load CPU (min over legs) | peak RSS |
 |---|---|---|
 | **parsanol 1.8.26 packed (`.pargc`)** | **3.2 ms** | 17.9 MB |
 | parsanol 1.8.26 JSON | 4.4 ms | 18.2 MB |
@@ -1389,7 +1389,7 @@ CPU while still verifying the artifact checksum. Receipt:
 invocations, a fresh process per engine per leg; process CPU the
 comparator, peak RSS `ru_maxrss`; host load 180–183).
 
-| engine (on the 9 KB SOTA json artifact) | load CPU (min over legs) | peak RSS |
+| engine (on the 9 KB JSON benchmark artifact) | load CPU (min over legs) | peak RSS |
 |---|---:|---:|
 | tree-sitter 0.21.1 (npm `require`, no artifact, no checksum) | **5.5 ms** | 45.7 MB |
 | **parsanol 1.8.41.0 packed (`.pargc`)** | **7.9 ms** | 17.2 MB |
@@ -1428,7 +1428,7 @@ alternating the 1.8.41.1 and 1.8.41.0 venvs in one window; 2 rotated
 legs per invocation; process CPU min over legs, peak RSS `ru_maxrss`;
 host load 287–312).
 
-| engine (on the 9 KB SOTA json artifact) | 1.8.41.1 load CPU (min [range]) | peak RSS | 1.8.41.0, same window |
+| engine (on the 9 KB JSON benchmark artifact) | 1.8.41.1 load CPU (min [range]) | peak RSS | 1.8.41.0, same window |
 |---|---:|---:|---:|
 | **parsanol 1.8.41.1 packed (`.pargc`)** | **3.8 ms [3.8–4.3]** | 15.0 MB | 9.2 ms [9.2–18.5] |
 | parsanol 1.8.41.1 JSON | 4.5 ms [4.5–5.6] | 15.7 MB | 8.6 ms [8.6–17.5] |

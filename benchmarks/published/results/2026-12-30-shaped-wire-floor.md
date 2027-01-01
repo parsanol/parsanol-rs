@@ -1,7 +1,7 @@
 # The shaped-tree wire floor: the binary shaped-tree wire (rs#1172)
 
-Issue `parsanol/parsanol-rs#1172` ("SOTA 2028 (fourth edition)/5: the
-shaped-tree wire floor for the Python parse call"). The engine half:
+Issue `parsanol/parsanol-rs#1172`: the
+shaped-tree wire floor for the Python parse call. The engine half:
 `parsanol::parg::binary_wire` (the `PSW1` wire, encode + validating
 decode), the additive C ABI doors `parsanol_parg_parse_binary`,
 `parsanol_parg_parse_prepared_binary`, `parsanol_parg_binary_free` (the

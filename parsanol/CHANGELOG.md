@@ -110,7 +110,7 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 ## [Unreleased]
 
 - Rustfmt benchmark path rewrites
-- Rename benchmarks/sota to benchmarks/published
+- Move the benchmark harness and receipts to benchmarks/published
 - The string-scan kernel records progress past the boundary (rs#1241) ([#1248](https://github.com/parsanol/parsanol-rs/pull/1248))
 - Forced-token / jump-forward detection on the mask session (rs#1229) ([#1245](https://github.com/parsanol/parsanol-rs/pull/1245))
 - Runtime grammar evolution — the live session update (rs#1231) ([#1246](https://github.com/parsanol/parsanol-rs/pull/1246))
@@ -126,7 +126,7 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 - Persistent session parser + frontier EOF diet (rs#1168) ([#1195](https://github.com/parsanol/parsanol-rs/pull/1195))
 - Wasm shape materialization — direct AST JSON/PSW1 wires and transform diet ([#1194](https://github.com/parsanol/parsanol-rs/pull/1194))
 - Precompute session tables and slim the per-step mask parse (rs#1168 floor) ([#1190](https://github.com/parsanol/parsanol-rs/pull/1190))
-- SOTA 2028 (4th ed): arena memory — array-only compaction, packed hashes, canonical empties (rs#1170) ([#1186](https://github.com/parsanol/parsanol-rs/pull/1186))
+- Arena memory — array-only compaction, packed hashes, canonical empties (rs#1170) ([#1186](https://github.com/parsanol/parsanol-rs/pull/1186))
 - Wasm raw parse — arm the front door, index slice lines, fix duplicate-label merge (rs#1176) ([#1188](https://github.com/parsanol/parsanol-rs/pull/1188))
 - The binary shaped-tree wire (PSW1) and its C ABI doors (rs#1172) ([#1183](https://github.com/parsanol/parsanol-rs/pull/1183))
 - Incremental normalize cache keyed by raw arena node identity (rs#1169) ([#1178](https://github.com/parsanol/parsanol-rs/pull/1178))
@@ -281,7 +281,7 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 - The recovery-suffix axis beats tree-sitter: 97.3% vs 95.6% ([#751](https://github.com/parsanol/parsanol-rs/pull/751))
 - The stateful mask emitter: the session owns the oracle (rs#743 -- 22-25x at 32k, the 128k timeout broken) ([#746](https://github.com/parsanol/parsanol-rs/pull/746))
 - The spine is derived once per session, not per keystroke ([#740](https://github.com/parsanol/parsanol-rs/pull/740))
-- The retention-band diet: per-keystroke cache maintenance becomes O(fresh inserts) (SOTA-2028/1) ([#736](https://github.com/parsanol/parsanol-rs/pull/736))
+- The retention-band diet: per-keystroke cache maintenance becomes O(fresh inserts) ([#736](https://github.com/parsanol/parsanol-rs/pull/736))
 - P3(a)'s final step, owner-authorized: the shift-preference construction IS the default. The PARG_LR_SHIFT gate is gone — lr_table_for builds shift-preference unconditionally (a per-rule refusal still falls back to the classic lowering; the strict builder remains for the survey). The ab_shift harness is deleted (its off/on premise is dead); examples/bake_flavor.rs carries the flavor A/B forward.
 - Move the v1-suffix probe out of the match scrutinee (clippy: complex block in scrutinee)
 - The memo-warm interior: keep the above-edit container entries in the shift retention — doc0 p95 56ms -> 619us, reused 3.4x
@@ -690,12 +690,12 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ### Other
 
-- Declared resync — the baked pattern owns the spans (TODO.sota/1 R2) ([#283](https://github.com/parsanol/parsanol-rs/pull/283))
+- Declared resync — the baked pattern owns the spans (R2) ([#283](https://github.com/parsanol/parsanol-rs/pull/283))
 
 ### Other
 
 - Cold parse: kill the capture-state quadratic (rs#270) ([#279](https://github.com/parsanol/parsanol-rs/pull/279))
-- Inferred resync (TODO.sota/1 R2, no grammar addition) ([#280](https://github.com/parsanol/parsanol-rs/pull/280))
+- Inferred resync (R2, no grammar addition) ([#280](https://github.com/parsanol/parsanol-rs/pull/280))
 
 ### Other
 
@@ -703,7 +703,7 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ### Other
 
-- Partial trees in the envelope (TODO.sota/1 R1.5) ([#274](https://github.com/parsanol/parsanol-rs/pull/274))
+- Partial trees in the envelope (R1.5) ([#274](https://github.com/parsanol/parsanol-rs/pull/274))
 
 ### Other
 
@@ -726,7 +726,7 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 ### Other
 
 - Packrat cache: document the memory bound, stop slot-table doubling
-- Expose parseShapeRecovering (TODO.sota/1)
+- Expose parseShapeRecovering
 
 ### Other
 
@@ -737,7 +737,7 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 - Program cache: key on the engine and host versions
 - Decode character classes through CharRanges
 - Recovery R1: restore failure_wire's doc comment
-- Recovery R1: parse_shape_recovering — failure forensics envelope (TODO.sota/1)
+- Recovery R1: parse_shape_recovering — failure forensics envelope
 
 ### Other
 

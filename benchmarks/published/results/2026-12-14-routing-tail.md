@@ -8,7 +8,7 @@ opinion. The tranche moves the census INTO the lowering: `Lowering`
 records the first refusing atom (the root cause — errors propagate
 unchanged), `lowering_refusal_site` reads it, and
 `lr_routing_tail_census` (compiler tests) walks every Named rule over
-the in-repo conformance corpus, the SOTA json artifact, and the whole
+the in-repo conformance corpus, the benchmark JSON artifact, and the whole
 pubid fleet (61 artifacts), classifying each refused site by the
 lowering's OWN reason + the refusing atom's shape. `PARG_SURVEY_DIAG=1`
 prints every refused site.

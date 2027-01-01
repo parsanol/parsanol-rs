@@ -3957,7 +3957,7 @@ mod tests {
         );
     }
 
-    /// Concurrent mask-session scaling (rs#1230, SOTA-2028/6-4): N
+    /// Concurrent mask-session scaling (rs#1230): N
     /// independent `SessionOracle` sessions stepped by W worker threads.
     /// Each worker owns a disjoint round-robin slice of the sessions and
     /// steps each one through the official trajectory: a whole-prefix
@@ -4148,7 +4148,7 @@ mod tests {
         );
     }
 
-    /// Concurrent session-open scaling (rs#1230, SOTA-2028/6-4): W worker
+    /// Concurrent session-open scaling (rs#1230): W worker
     /// threads each open `PARG1230_OPENS` (default 4) sessions.
     /// `PARG1230_MODE` selects the path: `binding` (default) parses the
     /// artifact JSON per open — `open_with_vocab`, the compiled

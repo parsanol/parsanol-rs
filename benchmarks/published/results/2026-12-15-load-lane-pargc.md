@@ -65,7 +65,7 @@ the wall column is descheduling noise under this load**.
 
 ## Verdict
 
-The load lane's position on the SOTA json artifact: **parsanol at
+The load lane's position on the benchmark JSON artifact: **parsanol at
 ANTLR's parity on CPU and RSS, 3.4× ahead of Lark, behind tree-sitter's
 verification-free require**; packed-vs-JSON is a wash at this size by
 measurement; the packed load win is receipted on the 364 KB artifact,

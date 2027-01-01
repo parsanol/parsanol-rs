@@ -1,4 +1,4 @@
-# SOTA 2027 STATUS — 2026-11-19
+# PARSANOL 2027 STATUS — 2026-11-19
 
 ## Shipped (merged + measured, all receipts in benchmarks/published/results/)
 
@@ -115,8 +115,8 @@ whichever version the owner picks.
 - **expressir-rs v2.4.69 crate publish**: the version bump is on
   main; the publish fails on the release workflow's token scoping
   (expressir-rs#120) — an owner-side credential fix, then a rerun.
-- **The registry move (TODO.sota/10) + #532 adoption kit**: gated on
+- **The registry move + #532 adoption kit**: gated on
   the owner's CI-pin call and the tables, per the ledger.
-- **TODO.sota/1 recovery >70% suffix**: met at 90.4% (honest
+- **Recovery >70% suffix**: met at 90.4% (honest
   accounting; was 92.6% inflated), diagnostic distance won — CLOSED
   by #580's receipts.

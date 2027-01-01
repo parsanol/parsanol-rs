@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The same-host head-to-head (rs#1101, SOTA-2028/6).
+"""The same-host head-to-head (rs#1101).
 
 Every competitor row in `docs/BENCHMARKS.md` was measured on a different
 host — often a different session — than parsanol's current row, so a

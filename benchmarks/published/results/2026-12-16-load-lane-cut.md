@@ -1,7 +1,7 @@
 # The load lane: cutting the 12.3 ms artifact load (rs#974; parsanol-python#134, wheel 1.8.9.1)
 
-The SOTA load receipt (`2026-12-15-load-lane-pargc.md`, rs#957) read
-parsanol 1.8.8.0 packed at 12.3 ms process CPU on the 9 KB SOTA json
+The load-lane receipt (`2026-12-15-load-lane-pargc.md`, rs#957) read
+parsanol 1.8.8.0 packed at 12.3 ms process CPU on the 9 KB JSON benchmark
 artifact, behind tree-sitter's verification-free `require` (4.6 ms) and
 at ANTLR parity (11.0 ms). This receipt decomposes that load on the
 1.8.9.0 wheel, records the cuts, and measures the floor with the same

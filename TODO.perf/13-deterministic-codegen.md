@@ -764,7 +764,7 @@ the mission-critical throughput lever (the 0.03 µs/B gate).
 
 ## Phase 2 OPENED (2026-11-22): the measured state on the work machine
 
-The SOTA json corpus (447,801 B, the runners' own verification-gated
+The benchmark JSON corpus (447,801 B, the runners' own verification-gated
 lane, min-of-N), same machine, same run:
 
 - **parsanol VM: 0.0444 µs/B** (17.1–21.7 ms per pass) — the tranche
@@ -822,7 +822,7 @@ INSTRUCTIONS, not bookkeeping.
 
 ## Phase 2's instruction histogram (2026-11-23): where the dispatch spends json
 
-`histogram_probe_json` (the opcode counts over the SOTA json corpus's
+`histogram_probe_json` (the opcode counts over the benchmark JSON corpus's
 largest doc, 151,823 B, the compiled-VM lane): **628,324 dispatched
 instructions = 4.14 per byte**.
 
@@ -863,7 +863,7 @@ assembly picks the arm by which slot carries a cut. That moves
 
 ## Tranche 9's ground truth (2026-11-23): the json string interior's exact shape
 
-The SOTA artifact's string body: `[36] = *( [35] )` where
+The benchmark artifact's string body: `[36] = *( [35] )` where
 
 - `[35] = ( [x20-21]? / [x23-5b] / [x5d-10ffff] / [34] )` — FOUR arms,
 - `[34] = Sequence[17, 33]` — the escaped arm: the backslash class then

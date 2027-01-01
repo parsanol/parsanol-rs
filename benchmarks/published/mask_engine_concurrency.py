@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drive the in-crate concurrency probes (rs#1230, SOTA-2028/6-4).
+"""Drive the in-crate concurrency probes (rs#1230).
 
 Runs the ignored `perf_mask_concurrency` / `perf_mask_open_concurrency`
 probes of `parsanol/src/constrain.rs` against a built release test
