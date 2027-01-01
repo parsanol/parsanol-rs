@@ -292,3 +292,8 @@ harness = false
 name = "artifact-load"
 path = "../benches/artifact-load.rs"
 harness = false
+
+[[bench]]
+name = "batch-api"
+path = "../benches/batch-api.rs"
+harness = false
