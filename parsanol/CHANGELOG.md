@@ -109,6 +109,11 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.44 ([#1256](https://github.com/parsanol/parsanol-rs/pull/1256))
+- JSON Schema and regex lowering to PARG (rs#1227) ([#1259](https://github.com/parsanol/parsanol-rs/pull/1259))
+- Remove remaining SOTA wording across tracked files
+- Reject invalid regex at mask_open and add the prefix accepting bit (rs#1237) ([#1258](https://github.com/parsanol/parsanol-rs/pull/1258))
+- Drop the stale zero-width memo entry across extends (rs#1253) ([#1255](https://github.com/parsanol/parsanol-rs/pull/1255))
 - JSON Schema and regex lowering to PARG (rs#1227) ([#1259](https://github.com/parsanol/parsanol-rs/pull/1259))
 - Remove remaining SOTA wording across tracked files
 - Reject invalid regex at mask_open and add the prefix accepting bit (rs#1237) ([#1258](https://github.com/parsanol/parsanol-rs/pull/1258))

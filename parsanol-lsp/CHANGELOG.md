@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Release v1.8.44 ([#1256](https://github.com/parsanol/parsanol-rs/pull/1256))
+- Remove remaining SOTA wording across tracked files
 - Remove remaining SOTA wording across tracked files
 - Release v1.8.34 ([#1151](https://github.com/parsanol/parsanol-rs/pull/1151))
 - Release v1.8.34 ([#1148](https://github.com/parsanol/parsanol-rs/pull/1148))
