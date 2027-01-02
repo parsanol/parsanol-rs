@@ -399,7 +399,7 @@ fn plan_tree_envelope_count(plans: &[super::dfa_table::ElementPlanTree]) -> usiz
 
 /// The FULL tree's LEAF count (the tranche-7 path; an envelope
 /// occupies no slot — its boundary lives in the inner lane).
-fn plan_tree_leaf_count(plan: &super::dfa_table::ElementPlanTree) -> usize {
+pub(super) fn plan_tree_leaf_count(plan: &super::dfa_table::ElementPlanTree) -> usize {
     match plan {
         super::dfa_table::ElementPlanTree::Bare
         | super::dfa_table::ElementPlanTree::RefBare

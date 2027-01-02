@@ -7,8 +7,9 @@
 
 use crate::ffi::shared::collapse_ast;
 use crate::portable::arena::AstArena;
+use crate::portable::bytecode::lr_table::build_lr_table_shift_preference;
 use crate::portable::bytecode::{compile_bytecode, parse_with_vm};
-use crate::portable::grammar::{Atom, Grammar};
+use crate::portable::grammar::{Atom, Grammar, RepetitionTag};
 use crate::portable::parser::PortableParser;
 use crate::portable::parser_dsl;
 use crate::portable::parser_dsl::{
@@ -2687,6 +2688,405 @@ fn vm_memo_does_not_store_failures() {
     assert_eq!(stats.stores_success, 0, "a failed rule body is not stored");
     assert_eq!(stats.hits_success, 0, "a failure is never replayed");
     assert_eq!(stats.lookups, 2, "the failing rule is re-executed in arm 2");
+}
+
+fn text(literal: &'static str) -> parser_dsl::ErasedParslet {
+    dynamic(parser_dsl::str(literal))
+}
+
+fn sequence(elements: Vec<parser_dsl::ErasedParslet>) -> parser_dsl::ErasedParslet {
+    dynamic(seq(elements))
+}
+
+fn captured_then_rest(captured: parser_dsl::ErasedParslet) -> String {
+    GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![
+                dynamic(captured.label("captured")),
+                dynamic(re("[-0-9a-z.;]").repeat(0, None).label("rest")),
+            ]),
+        )
+        .build()
+        .to_json()
+        .unwrap()
+}
+
+fn captured_whole(captured: parser_dsl::ErasedParslet) -> String {
+    GrammarBuilder::new()
+        .rule("root", captured.label("captured"))
+        .build()
+        .to_json()
+        .unwrap()
+}
+
+fn assert_all_agree(grammar_json: &str, inputs: &[&str]) {
+    for input in inputs {
+        assert_agree_collapsed(grammar_json, input);
+    }
+}
+
+#[test]
+fn differential_choices_commit_to_the_first_matching_arm() {
+    let shortest_first = || dynamic(choice(vec![text("a"), text("ab")]));
+    let longest_first = || dynamic(choice(vec![text("abc"), text("ab"), text("a")]));
+    let optional_against_literal = dynamic(choice(vec![
+        sequence(vec![text("a"), dynamic(parser_dsl::str("b").optional())]),
+        sequence(vec![text("a"), text("c")]),
+    ]));
+    let inputs = ["a", "ab", "abc", "abx", "ac", "acx", "b"];
+    for captured in [shortest_first(), longest_first(), optional_against_literal] {
+        assert_all_agree(&captured_then_rest(captured), &inputs);
+    }
+    for captured in [shortest_first(), longest_first()] {
+        let closed = captured_whole(sequence(vec![captured, text("c")]));
+        assert_all_agree(&closed, &["ac", "abc", "abcc", "abx"]);
+    }
+}
+
+fn grammar_with_rules(rules: Vec<(&str, parser_dsl::ErasedParslet)>) -> Grammar {
+    rules
+        .into_iter()
+        .fold(GrammarBuilder::new(), |grammar, (name, body)| {
+            grammar.rule(name, body)
+        })
+        .build()
+}
+
+#[test]
+fn differential_a_choice_keeps_its_first_arm_when_a_later_arm_also_ends() {
+    let assignment = sequence(vec![
+        dynamic(choice(vec![
+            dynamic(re("[a-z]").label("variable")),
+            sequence(vec![dynamic(re("[a-z]").label("function")), text("()")]),
+        ])),
+        text("="),
+        dynamic(re("[0-9]")),
+    ]);
+    let grammar = grammar_with_rules(vec![("root", dynamic(assignment.label("captured")))]);
+    let inputs = ["f=1;", "f()=1;", "f;"].map(String::from);
+    assert_eq!(first_difference_from_the_walker(&grammar, &inputs), None);
+}
+
+#[test]
+fn differential_recursive_rules_keep_each_level_apart() {
+    let rest = || dynamic(re("[abc,;]").repeat(0, None).label("rest"));
+    let inputs = short_inputs();
+    let nested_rules: [fn() -> Vec<parser_dsl::ErasedParslet>; 4] = [
+        || {
+            vec![
+                sequence(vec![text("a"), dynamic(ref_("nested"))]),
+                text("ab"),
+                text(""),
+            ]
+        },
+        || {
+            vec![
+                sequence(vec![text("a"), dynamic(ref_("nested"))]),
+                text("aab"),
+                text("a"),
+            ]
+        },
+        || {
+            vec![
+                sequence(vec![text("c"), dynamic(ref_("nested")), text("c")]),
+                text("c"),
+            ]
+        },
+        || {
+            vec![
+                sequence(vec![text("ab"), dynamic(ref_("nested"))]),
+                text("a"),
+            ]
+        },
+    ];
+    for arms in nested_rules {
+        for after in [rest(), sequence(vec![text("b"), rest()])] {
+            let grammar = grammar_with_rules(vec![
+                (
+                    "root",
+                    sequence(vec![dynamic(ref_("nested").label("captured")), after]),
+                ),
+                ("nested", dynamic(choice(arms()))),
+            ]);
+            assert_eq!(first_difference_from_the_walker(&grammar, &inputs), None);
+        }
+    }
+}
+
+#[test]
+fn differential_a_shorter_arm_matches_after_a_longer_arm_fails() {
+    let month = || {
+        dynamic(choice(vec![
+            text("january"),
+            text("janu"),
+            text("jan"),
+            text("j"),
+        ]))
+    };
+    let inputs = [
+        "january;",
+        "januarx;",
+        "janu;",
+        "jan;",
+        "jant;",
+        "ja;",
+        "j;",
+        "janjanuarx;",
+        "janujat;",
+    ];
+    assert_all_agree(&captured_then_rest(month()), &inputs);
+    assert_all_agree(
+        &captured_then_rest(dynamic(month().repeat(1, None))),
+        &inputs,
+    );
+}
+
+#[test]
+fn differential_a_completed_iteration_does_not_rewind() {
+    let optional_then_literal = sequence(vec![
+        dynamic(parser_dsl::str("ab").optional()),
+        dynamic(parser_dsl::str("a").label("letter")),
+    ]);
+    let pairs_at_least_twice = sequence(vec![
+        text("c"),
+        dynamic(parser_dsl::str("ab").repeat(1, None).repeat(2, Some(3))),
+    ]);
+    for captured in [optional_then_literal, pairs_at_least_twice] {
+        let grammar = Grammar::from_json(&captured_then_rest(captured)).unwrap();
+        let inputs = ["ab;", "aba;", "a;", "cab;", "cabab;"].map(String::from);
+        assert_eq!(first_difference_from_the_walker(&grammar, &inputs), None);
+    }
+}
+
+#[test]
+fn differential_a_loop_over_an_optional_ends() {
+    let looped = sequence(vec![
+        dynamic(parser_dsl::str("ab").optional().repeat(1, None)),
+        text("a"),
+    ]);
+    assert_all_agree(&captured_then_rest(looped), &["a;", "aba;", "ababa;", ";"]);
+}
+
+#[test]
+fn differential_a_loop_over_a_nested_choice_has_a_slot_for_each_arm() {
+    let body = || {
+        let either = dynamic(choice(vec![text("b"), text("c")]));
+        sequence(vec![text("b"), sequence(vec![text("b"), either])])
+    };
+    for looped in [
+        body().repeat(1, None),
+        sequence(vec![text("b"), body()]).repeat(1, None),
+    ] {
+        let outside_the_lr_lane = grammar_with_rules(vec![("root", dynamic(looped))]);
+        assert_eq!(
+            first_difference_from_the_walker(&outside_the_lr_lane, &short_inputs()),
+            None
+        );
+    }
+}
+
+struct RandomGrammars {
+    state: u64,
+}
+
+impl RandomGrammars {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        (self.state >> 11) % bound
+    }
+
+    fn atoms(&mut self, grammar: &mut Grammar, depth: u32) -> Vec<usize> {
+        let count = 2 + self.below(2);
+        (0..count).map(|_| self.atom(grammar, depth)).collect()
+    }
+
+    fn atom(&mut self, grammar: &mut Grammar, depth: u32) -> usize {
+        let kind = if depth == 0 { 0 } else { self.below(9) };
+        let atom = match kind {
+            0 => match self.below(6) {
+                4 => Atom::Re {
+                    pattern: "[ab]".into(),
+                },
+                5 => Atom::Str { pattern: "".into() },
+                literal => Atom::Str {
+                    pattern: ["a", "b", "c", "ab"][literal as usize].into(),
+                },
+            },
+            1 | 2 => Atom::Sequence {
+                atoms: self.atoms(grammar, depth - 1),
+            },
+            3 => Atom::Alternative {
+                atoms: self.atoms(grammar, depth - 1),
+            },
+            4 => Atom::Named {
+                name: ["p", "q"][self.below(2) as usize].into(),
+                atom: self.atom(grammar, depth - 1),
+            },
+            5 => Atom::Entity {
+                atom: self.atom(grammar, depth - 1),
+            },
+            6 => Atom::Repetition {
+                min: self.below(4) as usize,
+                max: None,
+                tag: RepetitionTag::Repetition,
+                atom: self.atom_that_consumes_input(grammar, depth - 1),
+            },
+            7 => {
+                let min = self.below(3) as usize;
+                Atom::Repetition {
+                    min,
+                    max: Some((min + self.below(3) as usize).max(1)),
+                    tag: RepetitionTag::Repetition,
+                    atom: self.atom_that_consumes_input(grammar, depth - 1),
+                }
+            }
+            _ => Atom::Repetition {
+                min: 0,
+                max: Some(1),
+                tag: RepetitionTag::Maybe,
+                atom: self.atom(grammar, depth - 1),
+            },
+        };
+        grammar.add_atom(atom)
+    }
+
+    fn atom_that_consumes_input(&mut self, grammar: &mut Grammar, depth: u32) -> usize {
+        let atom = self.atom(grammar, depth);
+        if !can_match_nothing(grammar, atom) {
+            return atom;
+        }
+        let first = grammar.add_atom(Atom::Str {
+            pattern: "a".into(),
+        });
+        grammar.add_atom(Atom::Sequence {
+            atoms: vec![first, atom],
+        })
+    }
+
+    fn grammar_with_open_or_closed_end(&mut self) -> Grammar {
+        let mut grammar = Grammar::new();
+        let body = self.atom(&mut grammar, 3);
+        let captured = grammar.add_atom(Atom::Named {
+            name: "captured".into(),
+            atom: body,
+        });
+        let end = if self.below(2) == 0 {
+            grammar.add_atom(Atom::Str {
+                pattern: ";".into(),
+            })
+        } else {
+            let any = grammar.add_atom(Atom::Re {
+                pattern: "[abc;]".into(),
+            });
+            let run = grammar.add_atom(Atom::Repetition {
+                atom: any,
+                min: 0,
+                max: None,
+                tag: RepetitionTag::Repetition,
+            });
+            grammar.add_atom(Atom::Named {
+                name: "rest".into(),
+                atom: run,
+            })
+        };
+        grammar.root = grammar.add_atom(Atom::Sequence {
+            atoms: vec![captured, end],
+        });
+        grammar
+    }
+}
+
+fn can_match_nothing(grammar: &Grammar, atom: usize) -> bool {
+    match grammar.get_atom(atom) {
+        Some(Atom::Str { pattern }) => pattern.is_empty(),
+        Some(Atom::Sequence { atoms }) => {
+            atoms.iter().all(|&child| can_match_nothing(grammar, child))
+        }
+        Some(Atom::Alternative { atoms }) => {
+            atoms.iter().any(|&child| can_match_nothing(grammar, child))
+        }
+        Some(Atom::Named { atom, .. } | Atom::Entity { atom }) => can_match_nothing(grammar, *atom),
+        Some(Atom::Repetition { atom, min, .. }) => *min == 0 || can_match_nothing(grammar, *atom),
+        _ => false,
+    }
+}
+
+fn short_inputs() -> Vec<String> {
+    let mut inputs = vec![String::new()];
+    let mut longest = inputs.clone();
+    for _ in 0..5 {
+        longest = longest
+            .iter()
+            .flat_map(|prefix| ["a", "b", "c"].map(|letter| format!("{prefix}{letter}")))
+            .collect();
+        inputs.extend(longest.iter().cloned());
+    }
+    inputs.iter().map(|input| format!("{input};")).collect()
+}
+
+fn collapsed_outcome(
+    parsed: Result<crate::portable::ast::ParseResult, crate::portable::ast::ParseError>,
+    arena: &mut AstArena,
+    input: &str,
+) -> String {
+    match parsed {
+        Ok(parsed) => {
+            let tree = collapse_ast(&parsed.value, arena);
+            format!("{}@{}", materialize(&tree, arena, input), parsed.end_pos)
+        }
+        Err(_) => "refused".into(),
+    }
+}
+
+fn first_difference_from_the_walker(grammar: &Grammar, inputs: &[String]) -> Option<String> {
+    let program = compile_bytecode(grammar.clone()).expect("the grammar compiles");
+    let valueless_optional_as_nil = |tree: String| tree.replace("[1(s:\":maybe\";)];", "nil;");
+    inputs.iter().find_map(|input| {
+        let mut arena = AstArena::new();
+        let parsed = PortableParser::new_reference(grammar, input, &mut arena).parse_with_end_pos();
+        let walker = valueless_optional_as_nil(collapsed_outcome(parsed, &mut arena, input));
+        let mut arena = AstArena::new();
+        let parsed = parse_with_vm(&program, input, &mut arena);
+        let vm = valueless_optional_as_nil(collapsed_outcome(parsed, &mut arena, input));
+        (walker != vm).then(|| {
+            let grammar = grammar.to_json().expect("the grammar serializes");
+            format!("{input:?}\n  walker {walker}\n  vm     {vm}\n  {grammar}")
+        })
+    })
+}
+
+#[test]
+fn differential_random_grammars_in_the_lr_lane_match_the_walker() {
+    let inputs = short_inputs();
+    let mut random = RandomGrammars {
+        state: 0x9E37_79B9_7F4A_7C15,
+    };
+    let mut compared = 0;
+    let mut differences = Vec::new();
+    for _ in 0..600 {
+        let grammar = random.grammar_with_open_or_closed_end();
+        let Some(Atom::Sequence { atoms }) = grammar.get_atom(grammar.root) else {
+            unreachable!("the root is a sequence");
+        };
+        let Some(Atom::Named { atom: body, .. }) = grammar.get_atom(atoms[0]) else {
+            unreachable!("the first element is captured");
+        };
+        if build_lr_table_shift_preference(&grammar, *body).is_err() {
+            continue;
+        }
+        compared += 1;
+        differences.extend(first_difference_from_the_walker(&grammar, &inputs));
+    }
+    assert!(compared > 50, "only {compared} grammars use the LR lane");
+    assert!(
+        differences.is_empty(),
+        "{} of {compared} grammars differ, for example on {}",
+        differences.len(),
+        differences.iter().min_by_key(|text| text.len()).unwrap()
+    );
 }
 
 #[test]

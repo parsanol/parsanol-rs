@@ -1946,7 +1946,12 @@ impl Compiler {
                     }
                     cur
                 };
-                let flat8 = element_plan(&self.grammar, unwrapped_body, 0).is_some();
+                let flat_plan = element_plan(&self.grammar, unwrapped_body, 0);
+                let flat8 = flat_plan.is_some();
+                let is_sequence_root = matches!(
+                    self.grammar.get_atom(unwrapped_body),
+                    Some(Atom::Sequence { .. })
+                );
                 let is_choice_root = matches!(
                     self.grammar.get_atom(unwrapped_body),
                     Some(Atom::Alternative { .. })
@@ -1967,11 +1972,16 @@ impl Compiler {
                 };
                 let loop_dfa = super::dfa_build::build_loop_dfa_envelopes(&self.grammar, atom_idx)
                     .filter(|loop_dfa| {
-                        elements9.as_ref().is_none_or(|trees9| {
-                            let planned_slots: usize =
-                                trees9.iter().map(|tree| tree.leaf_count() as usize).sum();
-                            planned_slots == loop_dfa.leaf_slot_count()
-                        })
+                        let planned_slots: usize = match (&elements9, &flat_plan) {
+                            (Some(trees9), _) => {
+                                trees9.iter().map(|tree| tree.leaf_count() as usize).sum()
+                            }
+                            (None, Some(plan)) if is_sequence_root => {
+                                super::vm::plan_tree_leaf_count(plan)
+                            }
+                            _ => return true,
+                        };
+                        planned_slots == loop_dfa.leaf_slot_count()
                     });
                 if std::env::var("PARG_ROUTE_DIAG").as_deref() == Ok("1") && loop_dfa.is_none() {
                     eprintln!("ROUTE-DIAG build REFUSED (the envelope builder)");
@@ -4075,6 +4085,9 @@ mod tests {
                         with_kinds("structured loop body (no LR rewind, rs#1198)".to_string())
                     }
                     "bounds" => with_kinds("invalid repetition bounds".to_string()),
+                    "ordered-choice" => {
+                        with_kinds("a later choice arm extends an earlier arm".to_string())
+                    }
                     "resolved conflict" => {
                         with_kinds("reduce/reduce conflict (the P3(c) class)".to_string())
                     }

@@ -22,8 +22,12 @@
 //! stack to the conflict state and applies the tail reduce — the PEG
 //! loop's "rewind the failed iteration and end the loop" rule. A
 //! completed iteration commits (its attempt frame is dropped), so a
-//! later follower failure never rewinds a greedy loop; ordered-choice
-//! conflict arms keep the plain shift-preference law.
+//! later follower failure never rewinds a greedy loop.
+//!
+//! Ordered choice: the shift-preference construction refuses a table
+//! in which the parser can continue past an arm that the PEG commits
+//! to. An earlier, longer arm is an attempt too: when it fails, the
+//! executor rewinds and reduces the shorter arm.
 //!
 //! Slice 1: the table type + the LR(1) item-set builder. The
 //! `LrRun` executor = slice 2.
@@ -311,8 +315,7 @@ struct Lowering {
     _pending: std::collections::HashSet<usize>,
     /// The loop-tail productions (rs#1211): production index → the body
     /// its conflicting shift attempts. A production absent from this map
-    /// is an ordinary reduce (ordered-choice arms keep the plain
-    /// shift-preference law).
+    /// is an ordinary reduce.
     loop_tails: std::collections::HashMap<usize, LoopTail>,
     /// The first refusal (the refusing atom, the reason) — the census
     /// reads the site off the lowering itself, never a mirror walk.
@@ -1458,6 +1461,11 @@ fn lr1_construct(
                 }
             }
         }
+        if strict != Strictness::Resolved
+            && breaks_ordered_choice(&prods, accept_prod, &set, loop_tails)
+        {
+            return Err(LrBuildError("ordered-choice".into()));
+        }
         // The reductions: the completed items (the dot at the end).
         for item in &set {
             let p = &prods[item.p as usize];
@@ -1467,8 +1475,9 @@ fn lr1_construct(
                 } else {
                     LrAction::Reduce(item.p)
                 };
+                let reduces_on_every_byte = strict == Strictness::ShiftPreferenceOnly;
                 for b in 0..256 {
-                    if !item.look[b] {
+                    if !item.look[b] && !reduces_on_every_byte {
                         continue;
                     }
                     let col = (worklist - 1) * 256 + b;
@@ -1503,20 +1512,21 @@ fn lr1_construct(
                         // becomes an attempt: the executor rewinds a
                         // failed iteration back to this state and
                         // applies the tail reduce — the PEG loop's
-                        // rewind. Other shift/reduce conflicts
-                        // (ordered-choice arms) keep the plain
-                        // shift-preference resolution.
+                        // rewind.
                         if let LrAction::Reduce(prod) = &act {
                             let prod_idx = *prod as usize;
-                            let starts_body = loop_tails
-                                .get(&prod_idx)
-                                .is_some_and(|tail| !tail.plain_shift)
-                                && tail_first
+                            let attempted_body = match loop_tails.get(&prod_idx) {
+                                Some(tail) => tail_first
                                     .get(&prod_idx)
                                     .and_then(|bits| *bits)
-                                    .is_some_and(|bits| bits[b]);
-                            if starts_body {
-                                let body = loop_tails[&prod_idx].body;
+                                    .filter(|bits| bits[b] && !tail.plain_shift)
+                                    .map(|_| tail.body),
+                                None if strict == Strictness::ShiftPreferenceOnly => {
+                                    Some(Some(prods[prod_idx].lhs))
+                                }
+                                None => None,
+                            };
+                            if let Some(body) = attempted_body {
                                 let attempt_sym = symbols.len() as u32;
                                 symbols.push(encode_attempt_symbol(symbol, body, *prod));
                                 actions[slot_idx] = LrAction::Shift {
@@ -1525,6 +1535,9 @@ fn lr1_construct(
                                 };
                             }
                         }
+                        continue;
+                    }
+                    if !item.look[b] {
                         continue;
                     }
                     if actions[slot_idx] != act {
@@ -1571,6 +1584,74 @@ fn lr1_construct(
         start: 0,
         state_count: states.len() as u32,
     })
+}
+
+fn completed_productions(prods: &[LrProduction], state: &[Item]) -> Vec<usize> {
+    let mut completed: Vec<usize> = state
+        .iter()
+        .filter(|item| item.dot >= prods[item.p as usize].rhs.len())
+        .map(|item| item.p as usize)
+        .collect();
+    completed.sort_unstable();
+    completed.dedup();
+    completed
+}
+
+fn is_tried_before(
+    prods: &[LrProduction],
+    production: usize,
+    dot: usize,
+    committed: usize,
+) -> bool {
+    let started_at_the_same_position = dot == prods[committed].rhs.len();
+    started_at_the_same_position
+        && production < committed
+        && prods[production].lhs == prods[committed].lhs
+}
+
+fn breaks_ordered_choice(
+    prods: &[LrProduction],
+    accept_prod: usize,
+    state: &[Item],
+    loop_tails: &std::collections::HashMap<usize, LoopTail>,
+) -> bool {
+    let end_the_same_run = |first: usize, second: usize| {
+        prods[first].lhs == prods[second].lhs
+            && loop_tails.contains_key(&first)
+            && loop_tails.contains_key(&second)
+    };
+    let committed = match completed_productions(prods, state)[..] {
+        [] => return false,
+        [only] => only,
+        [last_item, empty_rest] if end_the_same_run(last_item, empty_rest) => last_item,
+        _ => return true,
+    };
+    let is_kernel = |item: &&Item| item.dot > 0 || item.p as usize == accept_prod;
+    let mut expanded = std::collections::HashSet::new();
+    let mut next_symbols: Vec<&Symbol> = state
+        .iter()
+        .filter(is_kernel)
+        .filter(|item| !is_tried_before(prods, item.p as usize, item.dot, committed))
+        .filter_map(|item| prods[item.p as usize].rhs.get(item.dot))
+        .collect();
+    while let Some(symbol) = next_symbols.pop() {
+        let Symbol::NonTerminal(nonterminal) = symbol else {
+            return true;
+        };
+        if expanded.insert(*nonterminal) {
+            next_symbols.extend(
+                prods
+                    .iter()
+                    .enumerate()
+                    .filter(|(production, candidate)| {
+                        candidate.lhs == *nonterminal
+                            && !is_tried_before(prods, *production, 0, committed)
+                    })
+                    .filter_map(|(_, candidate)| candidate.rhs.first()),
+            );
+        }
+    }
+    false
 }
 
 /// The value an LR reduce produces (slice 2's structural model — the
@@ -1654,6 +1735,7 @@ pub struct LrRunError {
 struct AttemptFrame {
     /// `states.len()` at the conflict state (the attempt's base).
     saved_states: usize,
+    body_base: usize,
     /// The input offset at the conflict state.
     saved_pos: usize,
     /// The body nonterminal whose reduction commits the iteration.
@@ -1811,6 +1893,25 @@ fn lr_reduce(
     Ok(())
 }
 
+fn commit_completed_attempt(
+    table: &LrTable,
+    production: u32,
+    states: &[u32],
+    frames: &mut Vec<AttemptFrame>,
+) {
+    let completes_the_body = |frame: &AttemptFrame| {
+        table
+            .productions
+            .get(production as usize)
+            .is_some_and(|completed| {
+                frame.body == completed.lhs && states.len() == frame.body_base + completed.rhs.len()
+            })
+    };
+    while frames.last().is_some_and(completes_the_body) {
+        frames.pop();
+    }
+}
+
 /// Run the LR(1) table over `input` (the ENTRY rule).
 /// Returns the value tree and the consumed end offset.
 ///
@@ -1872,6 +1973,7 @@ pub fn lr_run(table: &LrTable, input: &[u8]) -> Result<(LrValue, usize), LrRunEr
                 values.truncate(frame.saved_states - 1);
                 starts.truncate(frame.saved_states - 1);
                 pos = frame.saved_pos;
+                commit_completed_attempt(table, frame.reduce, &states, &mut frames);
                 lr_reduce(
                     table,
                     frame.reduce,
@@ -1932,8 +2034,15 @@ pub fn lr_run(table: &LrTable, input: &[u8]) -> Result<(LrValue, usize), LrRunEr
                         body: Some(body_nt),
                         reduce,
                     }) => {
+                        let shorter_arm = &table.productions[reduce as usize];
+                        let body_base = if shorter_arm.lhs == body_nt {
+                            states.len() - shorter_arm.rhs.len()
+                        } else {
+                            states.len()
+                        };
                         frames.push(AttemptFrame {
                             saved_states: states.len(),
+                            body_base,
                             saved_pos: pos,
                             body: body_nt,
                             reduce,
@@ -1956,6 +2065,7 @@ pub fn lr_run(table: &LrTable, input: &[u8]) -> Result<(LrValue, usize), LrRunEr
                                 values.truncate(frame.saved_states - 1);
                                 starts.truncate(frame.saved_states - 1);
                                 pos = frame.saved_pos;
+                                commit_completed_attempt(table, frame.reduce, &states, &mut frames);
                                 lr_reduce(
                                     table,
                                     frame.reduce,
@@ -1991,6 +2101,7 @@ pub fn lr_run(table: &LrTable, input: &[u8]) -> Result<(LrValue, usize), LrRunEr
                                 values.truncate(frame.saved_states - 1);
                                 starts.truncate(frame.saved_states - 1);
                                 pos = frame.saved_pos;
+                                commit_completed_attempt(table, frame.reduce, &states, &mut frames);
                                 lr_reduce(
                                     table,
                                     frame.reduce,
@@ -2007,19 +2118,7 @@ pub fn lr_run(table: &LrTable, input: &[u8]) -> Result<(LrValue, usize), LrRunEr
                 }
             }
             LrAction::Reduce(p) => {
-                // Commit the innermost attempt whose body this reduce
-                // completes (the rhs sits exactly on the attempt's base
-                // state): a completed iteration is greedy and never
-                // rewound by a later follower failure.
-                if let Some(frame) = frames.last() {
-                    if let Some(prod) = table.productions.get(*p as usize) {
-                        if frame.body == prod.lhs
-                            && states.len() == frame.saved_states + prod.rhs.len()
-                        {
-                            frames.pop();
-                        }
-                    }
-                }
+                commit_completed_attempt(table, *p, &states, &mut frames);
                 lr_reduce(table, *p, pos, &mut states, &mut values, &mut starts)?;
             }
             LrAction::Accept => {
@@ -2723,9 +2822,7 @@ mod tests {
         assert!(lr_run(&table, "aΩ".as_bytes()).is_err());
     }
 
-    /// rs#1211: only LOOP-TAIL conflicts become attempts. A shift/reduce
-    /// conflict between ordered-choice arms keeps the plain
-    /// shift-preference commitment — `("ab" / "a") "b"` on `"ab"` picks
+    /// A completed arm commits — `("ab" / "a") "b"` on `"ab"` picks
     /// arm 1 (`"ab"`), so the follower `"b"` fails; a rewind to the arm
     /// `"a"` would wrongly accept.
     #[test]
