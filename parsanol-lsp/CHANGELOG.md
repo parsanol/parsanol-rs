@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Release v1.8.47 ([#1274](https://github.com/parsanol/parsanol-rs/pull/1274))
 - Release v1.8.47 ([#1271](https://github.com/parsanol/parsanol-rs/pull/1271))
 - Release v1.8.46 ([#1269](https://github.com/parsanol/parsanol-rs/pull/1269))
 - Release v1.8.46 ([#1269](https://github.com/parsanol/parsanol-rs/pull/1269))
