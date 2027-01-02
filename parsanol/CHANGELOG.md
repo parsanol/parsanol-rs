@@ -109,6 +109,7 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Public compact batch/slice parse API for downstream bindings (rs#1263) ([#1265](https://github.com/parsanol/parsanol-rs/pull/1265))
 - JSON Schema and regex lowering to PARG (rs#1227) ([#1259](https://github.com/parsanol/parsanol-rs/pull/1259))
 - Remove remaining SOTA wording across tracked files
 - Reject invalid regex at mask_open and add the prefix accepting bit (rs#1237) ([#1258](https://github.com/parsanol/parsanol-rs/pull/1258))
