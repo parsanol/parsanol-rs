@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: "3.4"
+          ruby-version: "4.1"
       - name: Write the grammar
         run: |
           mkdir -p /tmp/qs && cd /tmp/qs
@@ -58,7 +58,7 @@ jobs:
           path: /tmp/qs
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: "3.4"
+          ruby-version: "4.1"
       - name: gem install + parse
         run: |
           gem install parsanol
