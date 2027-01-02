@@ -1,0 +1,20 @@
+[package]
+name = "parsanol-bench-runner"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+parsanol = { path = "../../../../parsanol" }
+serde_json = "1"
+libc = "0.2"
+
+[[bin]]
+name = "run_parsanol"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+debug = true
+
+[workspace]

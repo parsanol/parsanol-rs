@@ -35,19 +35,44 @@ pub(crate) struct LineIndex {
 
 impl LineIndex {
     pub(crate) fn new(input: &str) -> Self {
+        // rs#1209: two word-at-a-time passes replace the byte-at-a-time
+        // branch loop (which cost ~2 cycles per byte — a third of a
+        // millisecond on the 281 KB document, and a fixed per-call cost
+        // on every small document): `is_ascii` checks a machine word at a
+        // time, and the newline scan tests eight bytes per iteration with
+        // the classic `(x - 0x01..) & !x & 0x80..` zero-byte mask.
+        let bytes = input.as_bytes();
+        let ascii = bytes.is_ascii();
         let mut newlines = Vec::new();
-        let mut continuations = Vec::new();
-        let mut ascii = true;
-        for (index, &byte) in input.as_bytes().iter().enumerate() {
-            if byte == b'\n' {
-                newlines.push(index);
-            } else if byte >= 0x80 {
-                ascii = false;
-                if byte & 0xC0 == 0x80 {
-                    continuations.push(index);
-                }
+        let mut index = 0usize;
+        while index + 8 <= bytes.len() {
+            let mut chunk = [0u8; 8];
+            chunk.copy_from_slice(&bytes[index..index + 8]);
+            let word = u64::from_le_bytes(chunk);
+            let x = word ^ 0x0A0A_0A0A_0A0A_0A0A;
+            let mut mask = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+            while mask != 0 {
+                newlines.push(index + (mask.trailing_zeros() as usize >> 3));
+                mask &= mask - 1;
             }
+            index += 8;
         }
+        while index < bytes.len() {
+            if bytes[index] == b'\n' {
+                newlines.push(index);
+            }
+            index += 1;
+        }
+        let continuations = if ascii {
+            Vec::new()
+        } else {
+            bytes
+                .iter()
+                .enumerate()
+                .filter(|(_, &byte)| byte & 0xC0 == 0x80)
+                .map(|(index, _)| index)
+                .collect()
+        };
         Self {
             newlines,
             continuations,
@@ -350,6 +375,74 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(direct, via_value);
+    }
+
+    #[test]
+    fn line_index_matches_the_byte_loop_across_lengths_and_bytes() {
+        // rs#1209: the SWAR newline scan + is_ascii decide exactly what
+        // the byte-at-a-time loop did, at every alignment (0..=17 bytes
+        // around the eight-byte word) and with non-ASCII continuations.
+        let mut inputs: Vec<String> = vec![
+            String::new(),
+            "x".to_string(),
+            "abc\ndef\n\nghi".to_string(),
+            "é\n中\n😀 x\ny".to_string(),
+            "\n\n\n\n\n\n\n\n\n\n\n".to_string(),
+            "\u{00e9}".repeat(9),
+        ];
+        for length in 0..=17 {
+            let mut text = String::new();
+            for index in 0..length {
+                text.push(if index == length / 2 { '\n' } else { 'a' });
+            }
+            inputs.push(text);
+        }
+        for input in inputs {
+            let index = LineIndex::new(&input);
+            // Reference: the byte loop the SWAR scan replaced.
+            let mut newlines = Vec::new();
+            let mut continuations = Vec::new();
+            let mut ascii = true;
+            for (offset, &byte) in input.as_bytes().iter().enumerate() {
+                if byte == b'\n' {
+                    newlines.push(offset);
+                } else if byte >= 0x80 {
+                    ascii = false;
+                    if byte & 0xC0 == 0x80 {
+                        continuations.push(offset);
+                    }
+                }
+            }
+            assert_eq!(index.newlines, newlines, "newlines for {input:?}");
+            assert_eq!(
+                index.continuations, continuations,
+                "continuations for {input:?}"
+            );
+            assert_eq!(index.ascii, ascii, "ascii for {input:?}");
+            for offset in 0..=input.len() {
+                let (line, column) = index.line_column(&input, offset);
+                let line_count = newlines.partition_point(|&newline| newline < offset);
+                let expected_line = line_count + 1;
+                let line_start = if line_count == 0 {
+                    0
+                } else {
+                    newlines[line_count - 1] + 1
+                };
+                let expected_column = if ascii {
+                    offset - line_start + 1
+                } else {
+                    // bytes minus the UTF-8 continuation bytes in between
+                    let skipped = continuations.partition_point(|&position| position < offset)
+                        - continuations.partition_point(|&position| position < line_start);
+                    (offset - line_start) - skipped + 1
+                };
+                assert_eq!(
+                    (line, column),
+                    (expected_line, expected_column),
+                    "line/column at {offset} for {input:?}"
+                );
+            }
+        }
     }
 
     #[test]

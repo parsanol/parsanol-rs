@@ -154,16 +154,8 @@ impl NormalizeKey {
         })
     }
 
-    fn remap(self, remap: &PoolRemap) -> Option<Self> {
-        let map = if self.flags & 1 != 0 {
-            &remap.hash
-        } else {
-            &remap.array
-        };
-        let new = *map.get(self.pool_index as usize)?;
-        if new == u32::MAX {
-            return None;
-        }
+    fn remap_with<F: Fn(bool, u32) -> Option<u32>>(self, lookup: &F) -> Option<Self> {
+        let new = lookup(self.flags & 1 != 0, self.pool_index)?;
         Some(Self {
             pool_index: new,
             ..self
@@ -203,6 +195,12 @@ pub struct NormalizeCache {
     /// `None` after a remap, whose new lengths the cache does not see.
     pool_lens: Option<(usize, usize)>,
     entries: AHashMap<NormalizeKey, AstNode>,
+    /// Cold-populate mode (parsanol-rs#1212): the first normalize of an
+    /// arena walks the whole tree once, so nearly every container is a
+    /// guaranteed lookup miss. The walk skips the probe and inserts the
+    /// entries directly into the pre-reserved table; the flag clears
+    /// when the walk ends.
+    populate: bool,
     stats: NormalizeStats,
 }
 
@@ -230,6 +228,7 @@ impl NormalizeCache {
     /// Drop every cached subtree.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.populate = true;
         self.stats = NormalizeStats::default();
     }
 
@@ -251,6 +250,7 @@ impl NormalizeCache {
             self.entries.clear();
             self.arena_id = Some(arena_id);
             self.generation = generation;
+            self.reserve_for_pools(lens);
         }
         // Offsets and slices in a cached normalized node were resolved
         // against the stored input; a caller passing an input that
@@ -261,26 +261,69 @@ impl NormalizeCache {
             let stored = arena.get_input();
             if !stored.is_empty() && stored != input {
                 self.entries.clear();
+                self.reserve_for_pools(lens);
             }
         }
         self.stats = NormalizeStats::default();
         let mut scratch = TransformScratch::default();
         let out = to_parslet_compatible_in(node, arena, input, false, Some(self), &mut scratch);
+        self.populate = false;
         self.stats.entries = self.entries.len();
         self.pool_lens = Some(arena.pool_lens());
         out
+    }
+
+    /// Pre-size the entry table for a cold populate from the arena's
+    /// pool sizes: raw containers run at roughly one per 18 array slots
+    /// and one per 2 hash slots on the EXPRESS/JSON shapes, so the
+    /// estimate lands within ~15% of the real count. Skipping this
+    /// leaves the table to grow through ~17 rehash cycles during the
+    /// cold normalize (parsanol-rs#1212).
+    fn reserve_for_pools(&mut self, lens: (usize, usize)) {
+        let estimate = lens
+            .0
+            .checked_div(18)
+            .unwrap_or(0)
+            .saturating_add(lens.1 / 2)
+            .max(16);
+        if self.entries.capacity() < estimate {
+            self.entries.reserve(estimate);
+        }
+        self.populate = true;
     }
 
     /// Remap the cache across an [`AstArena::compact`]: keys and
     /// normalized outputs move with the pools; entries whose raw node
     /// or normalized output was dropped are removed.
     pub fn remap(&mut self, remap: &PoolRemap) {
+        self.remap_with(|is_hash, old| {
+            let map = if is_hash { &remap.hash } else { &remap.array };
+            match map.get(old as usize) {
+                Some(&new) if new != u32::MAX => Some(new),
+                _ => None,
+            }
+        });
+    }
+
+    /// Remap the cache across [`AstArena::compact_ranked`] (the
+    /// session's rank-based mapping): same contract as [`Self::remap`].
+    pub(crate) fn remap_slots(&mut self, map: &crate::portable::arena::CompactMap) {
+        self.remap_with(|is_hash, old| {
+            if is_hash {
+                map.hash(old)
+            } else {
+                map.array(old)
+            }
+        });
+    }
+
+    fn remap_with<F: Fn(bool, u32) -> Option<u32>>(&mut self, lookup: F) {
         let mut entries = AHashMap::with_capacity(self.entries.len());
         for (key, value) in self.entries.drain() {
-            let Some(key) = key.remap(remap) else {
+            let Some(key) = key.remap_with(&lookup) else {
                 continue;
             };
-            let Some(value) = remap_normalized_value(value, remap) else {
+            let Some(value) = remap_normalized_value(value, &lookup) else {
                 continue;
             };
             entries.insert(key, value);
@@ -292,6 +335,12 @@ impl NormalizeCache {
 
     fn lookup(&mut self, node: &AstNode, named: bool) -> Option<AstNode> {
         let key = NormalizeKey::for_node(node, named)?;
+        if self.populate {
+            // Cold populate: the table is still empty, so the probe
+            // would always miss; the walk records the entry instead.
+            self.stats.misses += 1;
+            return None;
+        }
         match self.entries.get(&key) {
             Some(hit) => {
                 self.stats.hits += 1;
@@ -322,7 +371,10 @@ impl NormalizeCache {
 /// Zero-length containers reference no slots and keep a canonical
 /// empty handle; a non-empty handle whose first slot did not survive
 /// drops the entry.
-fn remap_normalized_value(value: AstNode, remap: &PoolRemap) -> Option<AstNode> {
+fn remap_normalized_value<F: Fn(bool, u32) -> Option<u32>>(
+    value: AstNode,
+    lookup: &F,
+) -> Option<AstNode> {
     match value {
         AstNode::Array { pool_index, length } => {
             if length == 0 {
@@ -331,10 +383,7 @@ fn remap_normalized_value(value: AstNode, remap: &PoolRemap) -> Option<AstNode> 
                     length: 0,
                 });
             }
-            let new = *remap.array.get(pool_index as usize)?;
-            if new == u32::MAX {
-                return None;
-            }
+            let new = lookup(false, pool_index)?;
             Some(AstNode::Array {
                 pool_index: new,
                 length,
@@ -347,10 +396,7 @@ fn remap_normalized_value(value: AstNode, remap: &PoolRemap) -> Option<AstNode> 
                     length: 0,
                 });
             }
-            let new = *remap.hash.get(pool_index as usize)?;
-            if new == u32::MAX {
-                return None;
-            }
+            let new = lookup(true, pool_index)?;
             Some(AstNode::Hash {
                 pool_index: new,
                 length,

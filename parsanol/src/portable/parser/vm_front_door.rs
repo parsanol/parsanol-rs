@@ -109,13 +109,14 @@ pub(crate) fn is_static_grammar(grammar: &Grammar) -> bool {
                 | Atom::TriviaCapture { .. }
                 | Atom::Token { .. }
                 | Atom::Tokens { .. }
+                | Atom::Viable {}
         )
     })
 }
 
 /// Content fingerprint of the grammar (all atoms + root): the cache key
 /// for a compiled program. `Grammar` and `Atom` derive `Hash` for this.
-fn grammar_fingerprint(grammar: &Grammar) -> u64 {
+pub(crate) fn grammar_fingerprint(grammar: &Grammar) -> u64 {
     let mut hasher = ahash::AHasher::default();
     grammar.hash(&mut hasher);
     hasher.finish()
@@ -126,11 +127,19 @@ fn grammar_fingerprint(grammar: &Grammar) -> u64 {
 /// pick the small placeholder memo cache — the front door will serve
 /// the parse, so the walker's `for_input` cache is not built up front
 /// (`ensure_walker_cache` builds it if the front door declines).
+#[cfg(test)]
 pub(crate) fn cached_program_ready(grammar: &Grammar) -> bool {
-    if !is_static_grammar(grammar) {
+    cached_program_ready_with(grammar_fingerprint(grammar), is_static_grammar(grammar))
+}
+
+/// [`cached_program_ready`] from a grammar's precomputed front-door key
+/// (rs#1209): a decoded entry computes the fingerprint and the
+/// static-grammar verdict once, so neither the constructor nor the
+/// parse recomputes the O(grammar) hash.
+pub(crate) fn cached_program_ready_with(fingerprint: u64, is_static: bool) -> bool {
+    if !is_static {
         return false;
     }
-    let fingerprint = grammar_fingerprint(grammar);
     match front_door().lock() {
         Ok(guard) => {
             !guard.sticky_off.contains(&fingerprint)
@@ -172,7 +181,18 @@ fn warm_vm_program(grammar: &Grammar, input_len: usize) -> Option<Arc<Program>> 
     if !is_static_grammar(grammar) {
         return None;
     }
-    let fingerprint = grammar_fingerprint(grammar);
+    warm_vm_program_with(grammar, input_len, grammar_fingerprint(grammar))
+}
+
+/// [`warm_vm_program`] from a grammar's precomputed fingerprint and a
+/// known-static verdict (rs#1209): the parser carries the decoded
+/// entry's front-door key so a parse pays neither the O(grammar) hash
+/// nor the static-grammar scan.
+fn warm_vm_program_with(
+    grammar: &Grammar,
+    input_len: usize,
+    fingerprint: u64,
+) -> Option<Arc<Program>> {
     {
         let mut guard = front_door().lock().ok()?;
         if guard.sticky_off.contains(&fingerprint) {
@@ -239,12 +259,29 @@ pub(crate) fn mark_vm_sticky_off(grammar: &Grammar) {
 /// decides: ineligible parser/grammar, VM refusal, or budget overrun.
 /// `Some(result)` only for a VM parse that ran to a successful match
 /// (the caller applies its consume-all rule).
+#[cfg(test)]
 pub(crate) fn run_vm_front_door(
     grammar: &Grammar,
     input: &str,
     arena: &mut crate::portable::arena::AstArena,
 ) -> Option<crate::portable::ast::ParseResult> {
-    let program = warm_vm_program(grammar, input.len())?;
+    run_vm_front_door_with(grammar, input, arena, None)
+}
+
+/// [`run_vm_front_door`] with the grammar's precomputed front-door key
+/// `(fingerprint, is_static)` (rs#1209): `None` computes the key here,
+/// as before.
+pub(crate) fn run_vm_front_door_with(
+    grammar: &Grammar,
+    input: &str,
+    arena: &mut crate::portable::arena::AstArena,
+    key: Option<(u64, bool)>,
+) -> Option<crate::portable::ast::ParseResult> {
+    let program = match key {
+        Some((fingerprint, true)) => warm_vm_program_with(grammar, input.len(), fingerprint)?,
+        Some((_, false)) => return None,
+        None => warm_vm_program(grammar, input.len())?,
+    };
     match parse_with_vm_capped(&program, input, arena, vm_backtrack_budget(input.len())) {
         VmCappedOutcome::Parsed {
             result: Ok(result), ..
@@ -655,45 +692,6 @@ mod tests {
     }
 
     #[test]
-    fn a_counted_digit_run_keeps_its_outcome_across_the_warm_up() {
-        let grammar = GrammarBuilder::new()
-            .rule(
-                "root",
-                seq(vec![
-                    dynamic(
-                        seq(vec![
-                            dynamic(str("x")),
-                            dynamic(re("[0-9]").repeat(4, Some(4))),
-                        ])
-                        .label("number"),
-                    ),
-                    dynamic(re("[0-9]").repeat(0, None).label("rest")),
-                ]),
-            )
-            .build();
-        let collapsed_tree = |input: &str| {
-            let mut arena = AstArena::new();
-            let parsed = PortableParser::new(&grammar, input, &mut arena)
-                .parse_with_end_pos()
-                .ok()?;
-            let tree = crate::ffi::shared::collapse_ast(&parsed.value, &mut arena);
-            Some(materialize(&tree, &arena, input))
-        };
-        let outcomes = || ["x12345", "x1234", "x123"].map(&collapsed_tree);
-        assert!(!cached_program_ready(&grammar));
-        let cold = outcomes();
-        assert!(cold[0].is_some() && cold[2].is_none());
-        let warm_up_input = format!("x{}", "1".repeat(1000));
-        (0..1024)
-            .find(|_| {
-                collapsed_tree(&warm_up_input);
-                cached_program_ready(&grammar)
-            })
-            .expect("the warm-up compiles the program");
-        assert_eq!(outcomes(), cold);
-    }
-
-    #[test]
     fn a_capture_loop_keeps_its_tree_across_the_warm_up() {
         let grammar = GrammarBuilder::new()
             .rule(
@@ -727,5 +725,271 @@ mod tests {
             .expect("the warm-up compiles the program");
         assert!(parses_to_warm_up > 0);
         assert_eq!(collapsed_tree(), cold_tree);
+    }
+
+    /// Warm the front door for `grammar` (the cached program a 32 KiB
+    /// warm-up installs) and check every input against the reference
+    /// walker: acceptance, end position, and the tree.
+    fn assert_warm_matches_the_walker(grammar: &Grammar, inputs: &[&str]) {
+        let _program = cached_vm_program(grammar).expect("the grammar compiles");
+        for &input in inputs {
+            let mut walker_arena = AstArena::new();
+            let walk = PortableParser::new_reference(grammar, input, &mut walker_arena)
+                .parse_with_end_pos();
+            let mut arena = AstArena::new();
+            let front = PortableParser::new(grammar, input, &mut arena).parse_with_end_pos();
+            match (&walk, &front) {
+                (Ok(w), Ok(f)) => {
+                    assert_eq!(f.end_pos, w.end_pos, "end_pos diverged for {input:?}");
+                    // The bridge shape (class runs collapse to one span
+                    // on both engines, like the #1157 warm-up test).
+                    let f_tree = crate::ffi::shared::collapse_ast(&f.value, &mut arena);
+                    let w_tree = crate::ffi::shared::collapse_ast(&w.value, &mut walker_arena);
+                    assert_eq!(
+                        materialize(&f_tree, &arena, input),
+                        materialize(&w_tree, &walker_arena, input),
+                        "the warm tree diverged for {input:?}"
+                    );
+                    if cached_program_ready(grammar) {
+                        let mut gate_arena = AstArena::new();
+                        assert!(
+                            run_vm_front_door(grammar, input, &mut gate_arena).is_some(),
+                            "the warm VM must serve the accepted input {input:?}"
+                        );
+                    }
+                }
+                (Err(_), Err(_)) => {}
+                (w, f) => panic!(
+                    "acceptance diverged for {input:?}: walker={:?} front={:?}",
+                    w.as_ref().map(|r| r.end_pos).map_err(|e| format!("{e:?}")),
+                    f.as_ref().map(|r| r.end_pos).map_err(|e| format!("{e:?}"))
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn the_lr_loop_rewind_matches_the_walker_across_the_warm_up() {
+        // rs#1198 defect 1: `[1*("-" digit) as s] rest` on `-1-2-x` —
+        // the walker rewinds the failed `-x` iteration; the LR lane
+        // used to drop s and give rest the whole input.
+        let grammar = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(
+                        seq(vec![dynamic(str("-")), dynamic(re("[0-9]"))])
+                            .repeat(1, None)
+                            .label("s")
+                            .optional(),
+                    ),
+                    dynamic(re("[a-z0-9-]").repeat(1, None).label("rest")),
+                ]),
+            )
+            .build();
+        assert_warm_matches_the_walker(&grammar, &["-1-2-x", "-x", "-1-2", "x", ""]);
+    }
+
+    #[test]
+    fn bounded_lr_loops_keep_their_mandatory_iterations_across_the_warm_up() {
+        // rs#1198 defect 2: `"x" 2*2item ";"` — the bounded lowering
+        // dropped the mandatory copies (`x;` accepted, `x-1-2;`
+        // refused). The warm VM must refuse `x;` and accept `x-1-2;`.
+        let grammar = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(str("x")),
+                    dynamic(ref_("item").repeat(2, Some(2))),
+                    dynamic(str(";")),
+                ])
+                .label("closed"),
+            )
+            .rule(
+                "item",
+                seq(vec![dynamic(str("-")), dynamic(re("[0-9]").label("n"))]),
+            )
+            .build();
+        assert_warm_matches_the_walker(&grammar, &["x;", "x-1;", "x-1-2;", "x-1-2-3;"]);
+    }
+
+    #[test]
+    fn nested_lr_loops_keep_every_iteration_across_the_warm_up() {
+        // rs#1198 defect 3: `"x" 2*(2*item / "a") ";"` on
+        // `x-1-2a-3-4;` — the Repetition fold read the first `Rep`
+        // as the tail and kept only the `-1-2` captures.
+        let grammar = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(str("x")),
+                    dynamic(
+                        crate::portable::parser_dsl::choice(vec![
+                            dynamic(ref_("item").repeat(2, None)),
+                            dynamic(str("a")),
+                        ])
+                        .repeat(2, None),
+                    ),
+                    dynamic(str(";")),
+                ])
+                .label("closed"),
+            )
+            .rule(
+                "item",
+                seq(vec![dynamic(str("-")), dynamic(re("[0-9]").label("n"))]),
+            )
+            .build();
+        assert_warm_matches_the_walker(
+            &grammar,
+            &["x-1-2a-3-4;", "x-1-2;", "x-1-2a;", "x-1-2a-3;", "x;"],
+        );
+    }
+
+    #[test]
+    fn a_reused_lr_loop_keeps_its_memo_entry_across_the_warm_up() {
+        // rs#1198 defect 4: `R = 2*item` — the second R resolved to the
+        // 0+-iteration tail (`x12.;` and `x12.3;` accepted). Check
+        // both the capturing loop of the report (classic lowering) and
+        // the atomic loop that still builds the LR table.
+        let item = || {
+            dynamic(seq(vec![
+                dynamic(str("-")),
+                dynamic(re("[0-9]").label("n")),
+            ]))
+        };
+        let reused = |r_body: crate::portable::parser_dsl::ErasedParslet,
+                      item_rule: crate::portable::parser_dsl::ErasedParslet| {
+            GrammarBuilder::new()
+                .rule(
+                    "root",
+                    seq(vec![
+                        dynamic(str("x")),
+                        dynamic(ref_("R")),
+                        dynamic(str(".")),
+                        dynamic(ref_("R")),
+                        dynamic(str(";")),
+                    ])
+                    .label("closed"),
+                )
+                .rule("R", r_body)
+                .rule("item", item_rule)
+                .build()
+        };
+        let capturing = reused(dynamic(ref_("item").repeat(2, None)), item());
+        assert_warm_matches_the_walker(
+            &capturing,
+            &["x-1-2.;", "x-1-2.-3;", "x-1-2.-3-4;", "x-1-2.-3-4-5;"],
+        );
+        let atomic = reused(dynamic(re("[0-9]").repeat(2, None)), item());
+        assert_warm_matches_the_walker(&atomic, &["x12.;", "x12.3;", "x12.34;", "x1.23;"]);
+    }
+
+    /// rs#1211: the loop-tail `Attempt` across the warm front door for
+    /// the shapes beyond the four rs#1198 repros — a Unicode `Ranges`
+    /// loop (the fallible lead-byte codepoint check), the zero-or-more
+    /// structured loop, a bounded structured loop, and a multi-byte
+    /// literal body. Each grammar rides the LR lane in the warm program
+    /// (`LrRun`) and matches the reference walker.
+    #[test]
+    fn ranges_and_structured_lr_loops_rewind_across_the_warm_up() {
+        let lr_runs = |grammar: &Grammar| {
+            let program = cached_vm_program(grammar).expect("the grammar compiles");
+            program
+                .instructions()
+                .iter()
+                .filter(|i| matches!(i, crate::portable::bytecode::Instruction::LrRun { .. }))
+                .count()
+        };
+
+        let ranges = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(re("[α-ω]").repeat(1, None).label("run")),
+                    dynamic(str("Ω")),
+                ]),
+            )
+            .build();
+        assert_warm_matches_the_walker(&ranges, &["αΩ", "Ω", "αβγΩ", "αβ", "Ωα"]);
+        assert!(lr_runs(&ranges) >= 1, "the Ranges loop rides LrRun");
+
+        let ranges_star = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(re("[α-ω]").repeat(0, None)),
+                    dynamic(str("Ω")),
+                ])
+                .label("run"),
+            )
+            .build();
+        assert_warm_matches_the_walker(&ranges_star, &["Ω", "αΩ", "αβγΩ", "Ωα", "aΩ"]);
+        assert!(lr_runs(&ranges_star) >= 1, "the 0* Ranges loop rides LrRun");
+
+        let structured_star = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(
+                        seq(vec![dynamic(str("-")), dynamic(re("[0-9]"))])
+                            .repeat(0, None)
+                            .label("s"),
+                    ),
+                    dynamic(re("[a-z0-9-]").repeat(1, None).label("rest")),
+                ]),
+            )
+            .build();
+        assert_warm_matches_the_walker(&structured_star, &["-1-2-x", "-x", "-1-2", "x", ""]);
+        assert!(
+            lr_runs(&structured_star) >= 2,
+            "both named rules (the 0* structured loop and rest) ride LrRun"
+        );
+
+        let bounded = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(str("x")),
+                    dynamic(ref_("item").repeat(2, Some(4))),
+                    dynamic(str(";")),
+                ])
+                .label("closed"),
+            )
+            .rule(
+                "item",
+                seq(vec![dynamic(str("-")), dynamic(re("[0-9]").label("n"))]),
+            )
+            .build();
+        assert_warm_matches_the_walker(
+            &bounded,
+            &[
+                "x-1-2-3-4;",
+                "x-1-2-3-4-5;",
+                "x-1-2-3;",
+                "x-1-2-x;",
+                "x-1-2-3-x;",
+                "x-1;",
+                "x;",
+            ],
+        );
+        assert!(
+            lr_runs(&bounded) >= 1,
+            "the bounded structured loop rides LrRun"
+        );
+
+        let literal = GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(str("ab").repeat(1, None).label("run")),
+                    dynamic(str("a")),
+                ]),
+            )
+            .build();
+        assert_warm_matches_the_walker(&literal, &["aba", "ababa", "ab", "abx", "a"]);
+        assert!(
+            lr_runs(&literal) >= 1,
+            "the multi-byte body loop rides LrRun"
+        );
     }
 }

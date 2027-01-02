@@ -519,6 +519,189 @@ pub(crate) fn normalize_ranges(mut v: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     out
 }
 
+/// The canonical (sorted, disjoint, adjacent-merged) inclusive code-point
+/// ranges of a simple bracketed character class, or `None` when the
+/// pattern is anything regex-syntax might read as more than literals,
+/// ranges and escapes (rs#1209).
+///
+/// Accepted: `[...]` with an optional leading `^`, literal code points,
+/// `a-b` ranges, escapes `\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\x{...}` (`\u{...}`,
+/// `\U{...}`), `\a \f \t \n \r \v` and regex-syntax's escapable ASCII
+/// punctuation, plus a leading or trailing literal `-`. Everything else
+/// (Perl and Unicode classes, `\p{...}`, nested `[...]`/`[:...:]`
+/// classes, `&&`/`--`/`~~` set operations, invalid escapes, `]` inside
+/// the body) returns `None` so the caller takes the HIR path.
+fn parse_simple_class(pattern: &str) -> Option<Vec<(u32, u32)>> {
+    let chars: Vec<char> = pattern.chars().collect();
+    if chars.len() < 3 || chars[0] != '[' || chars[chars.len() - 1] != ']' {
+        return None;
+    }
+    let body = &chars[1..chars.len() - 1];
+    let (negated, body) = match body.split_first() {
+        Some(('^', rest)) => (true, rest),
+        _ => (false, body),
+    };
+    if body.is_empty() {
+        return None;
+    }
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    let mut index = 0usize;
+    let mut after_range = false;
+    while index < body.len() {
+        if body[index] == '-' {
+            // `--` is the set-difference operator; anything else here is
+            // the leading literal `-`.
+            if body.get(index + 1) == Some(&'-') {
+                return None;
+            }
+        }
+        let start = parse_class_atom(body, &mut index)?;
+        let has_range = index < body.len() && body[index] == '-';
+        if !has_range {
+            ranges.push((start as u32, start as u32));
+            after_range = false;
+            continue;
+        }
+        if after_range {
+            // `a-b-c`: leave ambiguous chain syntax to regex-syntax.
+            return None;
+        }
+        if index + 1 == body.len() {
+            // A trailing `-` is a literal member (`[a-]`).
+            ranges.push((start as u32, start as u32));
+            ranges.push(('-' as u32, '-' as u32));
+            index += 1;
+            continue;
+        }
+        if body.get(index + 1) == Some(&'-') {
+            return None; // `--` set difference
+        }
+        index += 1; // the `-`
+        let end = parse_class_atom(body, &mut index)?;
+        if start > end {
+            return None; // invalid range: regex-syntax rejects the pattern
+        }
+        ranges.push((start as u32, end as u32));
+        after_range = true;
+    }
+    let normalized = normalize_ranges(ranges);
+    if !negated {
+        return Some(normalized);
+    }
+    // Complement exactly as regex-syntax's `IntervalSet::negate` does:
+    // increments and decrements step over the surrogate gap
+    // (U+D7FF <-> U+E000), which no range endpoint can occupy.
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut next = 0u32;
+    for (lo, hi) in normalized {
+        if lo > next {
+            let upper = if lo == 0xE000 { 0xD7FF } else { lo - 1 };
+            out.push((next, upper));
+        }
+        next = if hi == 0xD7FF { 0xE000 } else { hi + 1 };
+    }
+    if next <= 0x10FFFF {
+        out.push((next, 0x10FFFF));
+    }
+    Some(out)
+}
+
+/// One code point of a simple character class: a literal or an escaped
+/// literal. `None` for anything the full parser must decide.
+fn parse_class_atom(body: &[char], index: &mut usize) -> Option<char> {
+    let c = *body.get(*index)?;
+    *index += 1;
+    if c != '\\' {
+        // `[`/`]` (nested, POSIX and literal-`]` forms) and the
+        // `&`/`~` set-operation characters fall through to regex-syntax.
+        if matches!(c, '[' | ']' | '&' | '~') {
+            return None;
+        }
+        // `^` is special only as the first character; elsewhere it is a
+        // literal, as in regex-syntax.
+        return Some(c);
+    }
+    let escape = *body.get(*index)?;
+    *index += 1;
+    match escape {
+        'x' | 'u' | 'U' => parse_class_hex(body, index, escape),
+        'a' => Some('\x07'),
+        'f' => Some('\x0C'),
+        't' => Some('\t'),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        'v' => Some('\x0B'),
+        // regex-syntax's escapable-character rule: an ASCII non-alnum
+        // that is not `<` or `>`. Labels, digits and the class escapes
+        // (`\d`, `\s`, `\w`, `\p{...}`, `\b`, ...) fall through.
+        other
+            if other.is_ascii()
+                && !other.is_ascii_alphanumeric()
+                && other != '<'
+                && other != '>' =>
+        {
+            Some(other)
+        }
+        _ => None,
+    }
+}
+
+/// The hex escape forms regex-syntax accepts: `\xHH` (exactly two
+/// digits), `\uHHHH`, `\UHHHHHHHH`, or any of them braced with 1+ hex
+/// digits. The value must be a Unicode scalar value.
+fn parse_class_hex(body: &[char], index: &mut usize, kind: char) -> Option<char> {
+    let value = if body.get(*index) == Some(&'{') {
+        *index += 1;
+        let mut value = 0u32;
+        let mut digits = 0usize;
+        loop {
+            let c = *body.get(*index)?;
+            *index += 1;
+            if c == '}' {
+                break;
+            }
+            digits += 1;
+            if digits > 8 {
+                return None;
+            }
+            value = value.checked_mul(16)?.checked_add(c.to_digit(16)?)?;
+        }
+        if digits == 0 {
+            return None;
+        }
+        value
+    } else {
+        let count = match kind {
+            'x' => 2,
+            'u' => 4,
+            _ => 8,
+        };
+        let mut value = 0u32;
+        for _ in 0..count {
+            let c = *body.get(*index)?;
+            *index += 1;
+            value = value.checked_mul(16)?.checked_add(c.to_digit(16)?)?;
+        }
+        value
+    };
+    char::from_u32(value)
+}
+
+/// Whether `pattern` is a `(?i:...)` flag group around two or more
+/// plain alphanumeric characters — the PARG compiler's spelling of a
+/// case-insensitive keyword (`(?i:true)`, `(?i:false)`, `(?i:null)`).
+/// Its HIR is a sequence of per-character classes, so it is never a
+/// single class.
+fn is_flag_literal_sequence(pattern: &str) -> bool {
+    let Some(body) = pattern
+        .strip_prefix("(?i:")
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return false;
+    };
+    body.chars().count() >= 2 && body.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
 /// A regex character class decoded once into exact ranges: the
 /// regex engine's lazy-DFA determinization dominates the profile on
 /// repetition-heavy grammars. Decoding the class once into ranges and
@@ -549,6 +732,24 @@ impl CharRanges {
     /// builds, so acceptance here is semantics-preserving by construction
     /// (case-insensitive and negated classes arrive already resolved).
     pub fn from_pattern(pattern: &str) -> Option<Self> {
+        // rs#1209: the simple bracketed classes the PARG frontends emit
+        // (`[ ]`, `[\x09]`, `[\x23-\x5b]`, `[\x5d-\u{10ffff}]`, `[^...]`,
+        // `[a-z]`) decode directly into ranges — no regex-syntax AST/HIR
+        // walk. The first class decode otherwise compiles ~90 KiB of
+        // regex-syntax wasm into the cold start (the JSON grammar carries
+        // 31 class patterns). Anything the direct reader cannot prove
+        // identical falls through to the HIR path below.
+        if let Some(ranges) = parse_simple_class(pattern) {
+            return Some(Self::from_code_ranges(ranges));
+        }
+        // A case-insensitive literal sequence (`(?i:true)`) is a
+        // concatenation of per-character classes, never one class: answer
+        // `None` without a regex-syntax parse, so the first parse does
+        // not compile regex-syntax for the JSON grammar's three
+        // case-insensitive keywords (rs#1209).
+        if is_flag_literal_sequence(pattern) {
+            return None;
+        }
         let hir = regex_syntax::parse(pattern).ok()?;
         match hir.kind() {
             regex_syntax::hir::HirKind::Class(regex_syntax::hir::Class::Unicode(class)) => {
@@ -591,6 +792,30 @@ impl CharRanges {
             ascii,
             ranges,
             full: false,
+        }
+    }
+
+    /// The class a canonical inclusive codepoint-range set denotes — the
+    /// exact shape [`Self::from_unicode_class`] builds from the same
+    /// ranges (the direct class reader's output, rs#1209).
+    fn from_code_ranges(ranges: Vec<(u32, u32)>) -> Self {
+        let mut ascii = [false; 128];
+        let mut non_ascii = Vec::new();
+        for (lo, hi) in normalize_ranges(ranges) {
+            if lo <= 0x7F {
+                for code in lo..=hi.min(0x7F) {
+                    ascii[code as usize] = true;
+                }
+            }
+            if hi > 0x7F {
+                non_ascii.push((lo.max(0x80), hi));
+            }
+        }
+        let full = non_ascii.len() == 1 && non_ascii[0] == (0x80, char::MAX as u32);
+        Self {
+            ascii,
+            ranges: non_ascii,
+            full,
         }
     }
 
@@ -753,6 +978,128 @@ mod tests {
         assert!(!parg_word_boundary(s, 2)); // inside 中
         assert!(!parg_word_boundary(s, 3)); // inside 中
         assert!(parg_word_boundary(s, 4)); // 中 | space
+    }
+
+    /// rs#1209: the direct simple-class reader and the flag-literal-sequence
+    /// shortcut agree with the regex-syntax HIR path on every class form the
+    /// compiler emits and on the tricky forms that must stay on the HIR path.
+    #[test]
+    fn simple_class_reader_agrees_with_the_hir_path() {
+        fn via_hir(pattern: &str) -> Option<CharRanges> {
+            let hir = regex_syntax::parse(pattern).ok()?;
+            match hir.kind() {
+                regex_syntax::hir::HirKind::Class(regex_syntax::hir::Class::Unicode(class)) => {
+                    Some(CharRanges::from_unicode_class(class))
+                }
+                regex_syntax::hir::HirKind::Literal(lit) => {
+                    let single = std::str::from_utf8(&lit.0).ok().and_then(|s| {
+                        let mut chars = s.chars();
+                        match (chars.next(), chars.next()) {
+                            (Some(c), None) => Some(c),
+                            _ => None,
+                        }
+                    });
+                    single.map(CharRanges::from_single_char)
+                }
+                _ => None,
+            }
+        }
+        let patterns = [
+            // the JSON artifact's class patterns
+            "[ ]",
+            r"[\x09]",
+            r"[\x0a]",
+            r"[\x0d]",
+            r#"[\"]"#,
+            "[ !]",
+            r"[\x23-\x5b]",
+            r"[\x5d-\u{10ffff}]",
+            r"[\\]",
+            r"[\/]",
+            "[b]",
+            "[f]",
+            "[n]",
+            "[r]",
+            "[t]",
+            "[u]",
+            r"[\x30-\x39]",
+            r"[\x41-\x46]",
+            r"[\x61-\x66]",
+            r"[\-]",
+            "[0]",
+            r"[\x31-\x39]",
+            "[.]",
+            "[e]",
+            "[E]",
+            "[+]",
+            // negation and the surrogate-gap arithmetic
+            "[^a]",
+            "[^a-z]",
+            r"[^\x00]",
+            r"[^\u{10ffff}]",
+            r"[^\u{d7ff}]",
+            r"[^\u{e000}]",
+            r"[\u{d7ff}\u{e000}]",
+            // dashes, hex forms, unicode literals and other literal text
+            "[a-b-c]",
+            "[-a]",
+            "[a-]",
+            "[--a]",
+            r"[\x{41}-\x{5a}]",
+            r"[\u0041-\u005a]",
+            r"[\U00000041-\U0000005a]",
+            "[é]",
+            "[a^b]",
+            "[a-z0-9_]",
+            // forms that fall back to the HIR path (or answer through the
+            // flag-literal shortcut)
+            "[[:alpha:]]",
+            r"[\d]",
+            r"[\p{Greek}]",
+            "[a&&b]",
+            "[a--b]",
+            "[a~~b]",
+            "[]",
+            "[^]",
+            "[a][b]",
+            "(?i:true)",
+            "(?i:a)",
+            "(?i:)",
+            "a",
+            r"\.",
+            ".",
+            "abc",
+        ];
+        for pattern in patterns {
+            let direct = CharRanges::from_pattern(pattern);
+            let hir = via_hir(pattern);
+            match (direct, hir) {
+                (Some(direct), Some(hir)) => {
+                    assert_eq!(
+                        direct.ascii, hir.ascii,
+                        "ascii bitmap diverged for {pattern:?}"
+                    );
+                    assert_eq!(direct.ranges, hir.ranges, "ranges diverged for {pattern:?}");
+                    assert_eq!(direct.full, hir.full, "full flag diverged for {pattern:?}");
+                    assert_eq!(
+                        direct.codepoint_ranges(),
+                        hir.codepoint_ranges(),
+                        "codepoint ranges diverged for {pattern:?}"
+                    );
+                    assert_eq!(
+                        direct.first_bytes(),
+                        hir.first_bytes(),
+                        "first bytes diverged for {pattern:?}"
+                    );
+                }
+                (None, None) => {}
+                (direct, hir) => panic!(
+                    "acceptance diverged for {pattern:?}: direct={}, hir={}",
+                    direct.is_some(),
+                    hir.is_some()
+                ),
+            }
+        }
     }
 
     #[test]

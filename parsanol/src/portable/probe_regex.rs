@@ -65,30 +65,49 @@ impl FixedRegex {
     }
 
     /// Decide the match at `pos` given the input and its remaining length.
-    /// `remaining` must be > 0.
+    /// `remaining` must be > 0. The parser reads the verdict and the read
+    /// extent through [`Self::classify_read`]; this wrapper is the plain
+    /// verdict form the unit tests pin.
+    #[cfg(test)]
     pub(crate) fn classify(&self, input: &[u8], pos: usize, remaining: usize) -> FixedMatch {
+        self.classify_read(input, pos, remaining).0
+    }
+
+    /// [`Self::classify`] plus the exclusive end offset of the bytes the
+    /// classification observed (`pos + read_len`): the caller's read-reach
+    /// accounting (rs#1253) needs how far the attempt actually looked, not
+    /// just its verdict.
+    pub(crate) fn classify_read(
+        &self,
+        input: &[u8],
+        pos: usize,
+        remaining: usize,
+    ) -> (FixedMatch, usize) {
         let plen = self.positions.len();
         let check = remaining.min(plen);
         for i in 0..check {
             let b = input[pos + i];
             if b >= 128 {
-                return FixedMatch::Unknown;
+                return (FixedMatch::Unknown, pos + i + 1);
             }
             if self.positions[i].ascii[(b >> 6) as usize] & (1u64 << (b & 63)) == 0 {
-                return FixedMatch::Mismatch;
+                return (FixedMatch::Mismatch, pos + i + 1);
             }
         }
         if remaining >= plen {
-            FixedMatch::Match
+            (FixedMatch::Match, pos + plen)
         } else {
             let p = self.positions[remaining];
             if p.ascii == [0, 0] && !p.non_ascii {
-                FixedMatch::Mismatch
+                (FixedMatch::Mismatch, pos + remaining)
             } else {
-                FixedMatch::Partial {
-                    ascii: p.ascii,
-                    non_ascii: p.non_ascii,
-                }
+                (
+                    FixedMatch::Partial {
+                        ascii: p.ascii,
+                        non_ascii: p.non_ascii,
+                    },
+                    pos + remaining,
+                )
             }
         }
     }

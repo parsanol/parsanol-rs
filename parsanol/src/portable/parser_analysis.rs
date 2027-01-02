@@ -47,11 +47,26 @@ fn dependence_closure_until(
     if !has_dynamic {
         return Vec::new();
     }
+    // rs#1209: the expansion (a large non-generic body) lives in its own
+    // `#[inline(never)]` function, so a static grammar — every dependency
+    // closure empty — pays only the two seed scans, not the Liftoff
+    // compile of the expansion at cold start.
+    let seeds: Vec<bool> = grammar.atoms.iter().map(&is_seed).collect();
+    let barriers: Vec<bool> = grammar.atoms.iter().map(&is_barrier).collect();
+    dependence_closure_expand(grammar, named_atoms, &seeds, &barriers)
+}
 
+#[inline(never)]
+fn dependence_closure_expand(
+    grammar: &Grammar,
+    named_atoms: &HashMap<String, usize>,
+    seeds: &[bool],
+    barriers: &[bool],
+) -> Vec<bool> {
     let n = grammar.atoms.len();
     let mut parents: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, atom) in grammar.atoms.iter().enumerate() {
-        if is_barrier(atom) {
+        if barriers[i] {
             continue;
         }
         let mut children = Vec::new();
@@ -63,6 +78,8 @@ fn dependence_closure_until(
             | Atom::Entity { atom }
             | Atom::Lookahead { atom, .. }
             | Atom::Ignore { atom }
+            | Atom::Trivia { atom }
+            | Atom::TriviaCapture { atom, .. }
             | Atom::Capture { atom, .. }
             | Atom::Scope { atom }
             | Atom::StateSeed { atom, .. }
@@ -141,11 +158,10 @@ fn dependence_closure_until(
     }
 
     let mut dep = vec![false; n];
-    let mut stack: Vec<usize> = grammar
-        .atoms
+    let mut stack: Vec<usize> = seeds
         .iter()
         .enumerate()
-        .filter_map(|(i, a)| is_seed(a).then_some(i))
+        .filter_map(|(i, &seed)| seed.then_some(i))
         .collect();
     while let Some(a) = stack.pop() {
         if dep[a] {
@@ -158,6 +174,23 @@ fn dependence_closure_until(
 }
 
 impl ParserAnalysis {
+    /// Whether each atom's subtree reaches an `Atom::Viable` (rs#1210):
+    /// such atoms' outcomes read the continuation frames and are
+    /// memoized under the frames fingerprint, never the plain dense
+    /// cache. Empty when the grammar carries no `Viable` atom.
+    pub fn compute_viable_dependent(grammar: &Grammar) -> Vec<bool> {
+        if !grammar.atoms.iter().any(|a| matches!(a, Atom::Viable {})) {
+            return Vec::new();
+        }
+        let named_atoms = HashMap::new();
+        dependence_closure_until(
+            grammar,
+            &named_atoms,
+            |a| matches!(a, Atom::Viable {}),
+            |_| false,
+        )
+    }
+
     /// Compute all five analyses over a grammar. O(atoms); the result
     /// is deterministic and shareable.
     pub fn compute(grammar: &Grammar) -> Self {

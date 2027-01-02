@@ -3,7 +3,7 @@
 
 # Files to check
 [files]
-extend-exclude = ["target/", ".git/", "parsanol/tests/fixtures/", "benchmarks/sota/corpora/"]
+extend-exclude = ["target/", ".git/", "parsanol/tests/fixtures/", "benchmarks/published/corpora/", "tools/ts2parg/coverage/", "tools/ts2parg/tranche/"]
 
 # Custom words that typos should ignore
 [default.extend-words]
@@ -50,3 +50,6 @@ ffi = "ffi"
 tru = "tru"
 fals = "fals"
 alse = "alse"
+
+# JSON Schema pattern-literal test values (rs#1227)
+fo = "fo"

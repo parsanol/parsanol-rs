@@ -36,7 +36,7 @@ perf-counters = []
 
 [dependencies]
 # Derive macros (required)
-parsanol-derive = { path = "../parsanol-derive", version = "1.8.40" }
+parsanol-derive = { path = "../parsanol-derive", version = "1.8.45" }
 
 # Core dependencies
 serde = { workspace = true }
@@ -291,4 +291,9 @@ harness = false
 [[bench]]
 name = "artifact-load"
 path = "../benches/artifact-load.rs"
+harness = false
+
+[[bench]]
+name = "batch-api"
+path = "../benches/batch-api.rs"
 harness = false

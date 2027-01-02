@@ -2,7 +2,7 @@
 
 One-command, machine-readable benchmark receipts and documented regression
 budgets for the engine's operational lanes. The dated markdown receipt lives
-under `benchmarks/sota/results/`; the JSON receipt is committed alongside this
+under `benchmarks/published/results/`; the JSON receipt is committed alongside this
 directory and uploaded as a CI artifact.
 
 ```
@@ -10,15 +10,15 @@ python3 benchmarks/receipts/run.py --build
 ```
 
 The harness builds `benchmarks/receipts/runner` (a standalone crate, the same
-convention as `benchmarks/sota/runners/*`), runs every lane, evaluates
+convention as `benchmarks/published/runners/*`), runs every lane, evaluates
 `benchmarks/budgets.json`, writes `<date>.json` + a dated markdown summary,
 and exits non-zero on any budget regression. Set `CARGO` to use a wrapper
 (for example the memory-limited cargo script used on the development host).
 
 ## Lanes
 
-- **Artifact load** — the small SOTA JSON artifact
-  (`benchmarks/sota/json-artifact.json`, 9,228 B) and the large synthetic
+- **Artifact load** — the small benchmark JSON artifact
+  (`benchmarks/published/json-artifact.json`, 9,228 B) and the large synthetic
   EXPRESS-sized artifact, each in JSON and packed `.pargc` form. Every
   sample is a fresh subprocess: process CPU (`getrusage`) is the comparator,
   peak RSS is read from `ru_maxrss`, and a counting global allocator records
@@ -26,7 +26,7 @@ and exits non-zero on any budget regression. Set `CARGO` to use a wrapper
   `PargArtifact::from_path` + `entry_names()`. The `.pargc` is produced from
   the verified JSON at run time (`PargArtifact::pack`, deterministic bytes) —
   packed artifacts are build output and are never committed.
-- **Full parse** — the shared JSON corpus (`benchmarks/sota/corpora/json`,
+- **Full parse** — the shared JSON corpus (`benchmarks/published/corpora/json`,
   447,801 B) through the VM, and the EXPRESS-sized grammar's full input
   through the VM. Process CPU (`getrusage`) is the comparator, min-of-N per
   document; the total is the sum of per-document minima; the wall-clock
@@ -38,13 +38,13 @@ and exits non-zero on any budget regression. Set `CARGO` to use a wrapper
   `StateShift` (FIFO heredoc queue). Parsed with the walker (the VM rejects
   the state-atom family); process CPU min-of-N, peak RSS recorded.
 - **Incremental edits** — the doc0 (13 KB) and doc3 (152 KB) keystroke
-  traces from `benchmarks/sota/corpora/traces/` replayed on the
+  traces from `benchmarks/published/corpora/traces/` replayed on the
   retained-tree incremental parser, with the fresh-parse tree identity
   asserted at every step (`identity_failures` must stay 0). Per-step wall
   time and process CPU are both recorded (CPU is the budget comparator);
   the fresh-parse p50 is the floor.
 - **Error recovery** — the corrupted JSON corpus
-  (`benchmarks/sota/corpora/json-corrupted/`, manifest-pinned) parsed with
+  (`benchmarks/published/corpora/json-corrupted/`, manifest-pinned) parsed with
   `parse_shape_recovering`; the receipt records per-case timing (CPU and
   wall), clean-parse count, suffix coverage (excluding truncation),
   diagnostic distance on reported-error cases, and recovery throughput.
@@ -69,7 +69,7 @@ either throughput can be audited.
 ## Fixtures
 
 The small artifact, JSON corpus, keystroke traces and corrupted corpus are
-the existing SOTA fixtures (`benchmarks/sota/`). The two large/state fixtures
+the existing published fixtures (`benchmarks/published/`). The two large/state fixtures
 are deterministic build outputs committed under
 `benchmarks/receipts/fixtures/`, with sizes and sha256 in `fixtures/manifest.json`
 (verified by `run.py` before measuring — fixture drift fails the run):
@@ -93,7 +93,7 @@ are deterministic build outputs committed under
 | `state_atoms.counter.input` | 88,890 | `7fe09fbdc0bfc1c8cb576a92b225243597af4d60b9bdb4051b00038c8ffa6fc7` |
 | `state_atoms.stack.input` | 12,800 | `ca0c4ca92e09eb323d942f1091e30b6ad2ec6e484cf59f3a45cc80a47a0ba4ad` |
 
-The existing SOTA fixtures are hashed into the receipt: `json-artifact.json`
+The existing published fixtures are hashed into the receipt: `json-artifact.json`
 (9,228 B, `0e2de279ef9fea17…`), the four JSON corpus documents (447,801 B
 total), the doc0/doc3 traces and the corrupted corpus manifest
 (`f0422e733018ae47…`, 60 cases, aggregate sha `ecf134a11359c1c7…`).
@@ -144,5 +144,5 @@ summary, and uploads the JSON + markdown receipts as the
 - `fixtures/` — committed EXPRESS-sized + state-atom fixtures + manifest.
 - `2026-12-18.json` — the dated JSON receipt.
 - `benchmarks/budgets.json` — regression budgets.
-- `benchmarks/sota/results/2026-12-18-benchmark-receipts.md` — dated
+- `benchmarks/published/results/2026-12-18-benchmark-receipts.md` — dated
   markdown summary.

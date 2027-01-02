@@ -14,7 +14,9 @@ use parsanol::ffi::c::{
     parsanol_c_last_error, parsanol_c_parse, parsanol_c_parse_len, parsanol_c_register,
     parsanol_c_release, parsanol_c_shutdown_parser_worker, parsanol_c_vm_session_new,
     parsanol_c_vm_session_parse, parsanol_c_vm_session_release, parsanol_c_vm_session_stats,
-    parsanol_mask_free, parsanol_mask_open, parsanol_mask_step, parsanol_parg_apply_bindings,
+    parsanol_jsonschema_to_parg, parsanol_mask_accepting, parsanol_mask_advance_forced_into,
+    parsanol_mask_advance_into, parsanol_mask_free, parsanol_mask_open, parsanol_mask_step,
+    parsanol_mask_step_into, parsanol_mask_update, parsanol_parg_apply_bindings,
     parsanol_parg_artifact_parse_and_bind, parsanol_parg_artifact_parse_recovering,
     parsanol_parg_artifact_parse_with_compatibility, parsanol_parg_binary_free,
     parsanol_parg_canonical_json, parsanol_parg_canonical_sha256, parsanol_parg_error,
@@ -22,7 +24,7 @@ use parsanol::ffi::c::{
     parsanol_parg_grammar_free, parsanol_parg_grammar_prepare, parsanol_parg_parse,
     parsanol_parg_parse_and_bind, parsanol_parg_parse_binary, parsanol_parg_parse_prepared,
     parsanol_parg_parse_prepared_binary, parsanol_parg_parse_recovering,
-    parsanol_parg_render_templates,
+    parsanol_parg_render_templates, parsanol_regex_to_parg,
 };
 
 #[cfg(test)]
@@ -108,6 +110,11 @@ mod tests {
             )
         };
         assert_eq!(rc, -1, "null handle is a NULL_POINTER rejection");
+        assert_eq!(
+            unsafe { parsanol_mask_accepting(std::ptr::null()) },
+            -1,
+            "a null handle is a named rejection"
+        );
         unsafe { parsanol_mask_free(std::ptr::null_mut()) };
     }
 

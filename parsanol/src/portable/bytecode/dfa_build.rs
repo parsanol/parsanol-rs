@@ -252,7 +252,8 @@ fn thompson(
         | Atom::StateSwitchCond { .. }
         | Atom::StateSeed { .. }
         | Atom::Token { .. }
-        | Atom::Tokens { .. } => None,
+        | Atom::Tokens { .. }
+        | Atom::Viable {} => None,
     };
     in_progress.pop();
     fragment

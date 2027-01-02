@@ -74,8 +74,6 @@ impl VmClock {
 /// Maximum capture stack depth
 const MAX_CAPTURE_DEPTH: usize = 100_000;
 
-const LR_SECOND_ATTEMPT: i32 = 1;
-
 /// An open repetition: its iteration count, where the last counted
 /// iteration ended, and whether that iteration consumed nothing.
 #[derive(Debug, Clone, Copy)]
@@ -716,8 +714,6 @@ pub struct BytecodeVM<'a> {
     /// Budget for parse_with_vm_capped; None = unlimited.
     backtrack_budget: Option<u64>,
 
-    lr_inconclusive_until: Vec<usize>,
-
     /// Set when the budget tripped.
     budget_exceeded: bool,
 
@@ -736,6 +732,15 @@ pub struct BytecodeVM<'a> {
     /// suppress a memo store (the session reuses the success across
     /// edits). Off for ordinary parses, which pay no extent cost.
     memo_session: bool,
+
+    /// Whether the rs#1134 adaptive gate governs memo LOOKUPS. True for
+    /// ordinary parses and for a session's cold parse (empty carried
+    /// memo): the gate retires rules that never re-enter at the same
+    /// position, matching a fresh parse's cost. False on an edit parse,
+    /// where the carried memo makes even the gated rules hit. A session
+    /// edit parse still stores every success (session mode never gates
+    /// stores), so the carried table stays complete.
+    memo_gate_lookups: bool,
 
     /// Session mode only: indices into `backtrack_stack` of the active
     /// `FrameKind::Return` frames, innermost last. Reads extend the
@@ -820,7 +825,6 @@ impl<'a> BytecodeVM<'a> {
             recorded_captures: Vec::new(),
             backtracks: 0,
             backtrack_budget: None,
-            lr_inconclusive_until: Vec::new(),
             budget_exceeded: false,
             memo: MemoMap::with_capacity_and_hasher(
                 // Pre-size against the store cap: the raw table otherwise
@@ -838,6 +842,7 @@ impl<'a> BytecodeVM<'a> {
             memo_enabled: !program.has_invoke_dynamic(),
             memo_pos_fits: input.len() <= u32::MAX as usize,
             memo_session: false,
+            memo_gate_lookups: true,
             call_frames: Vec::new(),
             session_hits: 0,
             session_misses: 0,
@@ -877,6 +882,11 @@ impl<'a> BytecodeVM<'a> {
         memo: MemoMap,
     ) -> Self {
         let mut vm = Self::new(program, input, arena, config);
+        // A cold session parse (empty carried memo) runs the adaptive
+        // gate on lookups exactly like a fresh parse; an edit parse
+        // (non-empty memo) keeps every lookup open so the carried
+        // entries hit. Session mode never gates stores either way.
+        vm.memo_gate_lookups = memo.is_empty();
         vm.memo = memo;
         vm.memo_session = true;
         vm.call_frames.clear();
@@ -1130,18 +1140,12 @@ impl<'a> BytecodeVM<'a> {
                 Instruction::LrRun { table_idx } => {
                     // Like DfaRun, a rule-graph run legitimately
                     // fails — the same backtrack handling.
-                    match self.exec_lr_run(*table_idx)? {
-                        ExecutionResult::Continue => self.ip += 1,
-                        ExecutionResult::Jump(offset) => {
-                            self.ip = (self.ip as isize + 1 + offset as isize) as usize;
-                        }
-                        _ => {
-                            if !self.backtrack()? {
-                                return Err(ParseError::Failed {
-                                    position: self.furthest_failure,
-                                });
-                            }
-                        }
+                    if matches!(self.exec_lr_run(*table_idx)?, ExecutionResult::Continue) {
+                        self.ip += 1;
+                    } else if !self.backtrack()? {
+                        return Err(ParseError::Failed {
+                            position: self.furthest_failure,
+                        });
                     }
                     continue;
                 }
@@ -2038,40 +2042,24 @@ impl<'a> BytecodeVM<'a> {
     /// them to the wire).
     #[inline(never)]
     fn exec_lr_run(&mut self, table_idx: u32) -> Result<ExecutionResult, ParseError> {
-        let table =
-            self.program
-                .rewindable_lr_table(table_idx)
-                .ok_or_else(|| ParseError::Internal {
-                    message: format!("Invalid LR-table index: {table_idx}"),
-                })?;
+        let table = self
+            .program
+            .get_lr_table(table_idx)
+            .ok_or_else(|| ParseError::Internal {
+                message: format!("Invalid LR-table index: {table_idx}"),
+            })?;
         let start = self.position;
         let input = self.input;
         let slice = &input[start..];
         if self.memo_session {
             self.note_read(input.len().saturating_add(1));
         }
-        let table_idx = table_idx as usize;
-        if self
-            .lr_inconclusive_until
-            .get(table_idx)
-            .is_some_and(|&end| start < end)
-        {
-            return Ok(ExecutionResult::Jump(LR_SECOND_ATTEMPT));
-        }
-        let run = crate::portable::bytecode::lr_table::run_rewindable(table, slice);
-        match run.outcome {
+        match crate::portable::bytecode::lr_table::lr_run(table, slice) {
             Ok((value, end)) => {
                 let node = self.lr_value_to_node(value, start)?;
                 self.value_stack.push(node);
                 self.position = start + end;
                 Ok(ExecutionResult::Continue)
-            }
-            Err(e) if run.took_rewindable_shift => {
-                if self.lr_inconclusive_until.len() <= table_idx {
-                    self.lr_inconclusive_until.resize(table_idx + 1, 0);
-                }
-                self.lr_inconclusive_until[table_idx] = start + e.pos;
-                Ok(ExecutionResult::Jump(LR_SECOND_ATTEMPT))
             }
             Err(e) => {
                 let saved = self.position;
@@ -2398,9 +2386,10 @@ impl<'a> BytecodeVM<'a> {
                 // after MEMO_GATE_MISSES consecutive no-hit lookups —
                 // the rule is not being re-entered at the same
                 // position, so the probes and stores are pure cost.
-                let can_memo = self.memo_pos_fits
-                    && (self.memo_enabled || self.program.is_rule_memoizable(target))
-                    && (self.memo_session || self.memo_gate[target] != MEMO_GATE_OFF);
+                let memoable = self.memo_pos_fits
+                    && (self.memo_enabled || self.program.is_rule_memoizable(target));
+                let can_memo = memoable
+                    && (!self.memo_gate_lookups || self.memo_gate[target] != MEMO_GATE_OFF);
                 if can_memo {
                     if self.memo_per_rule.is_some() {
                         if let Some(r) = self
@@ -2439,7 +2428,7 @@ impl<'a> BytecodeVM<'a> {
                         self.value_stack.push(entry_value);
                         Ok(ExecutionResult::Continue)
                     } else {
-                        if !self.memo_session {
+                        if self.memo_gate_lookups {
                             let miss = self.memo_gate[target].saturating_add(1);
                             self.memo_gate[target] = if miss >= MEMO_GATE_MISSES {
                                 MEMO_GATE_OFF
@@ -2462,6 +2451,13 @@ impl<'a> BytecodeVM<'a> {
                 } else {
                     let mut frame = self.frame_snapshot(self.ip + 1, FrameKind::Return);
                     frame.rule_pc = Some(target);
+                    if self.memo_session && memoable {
+                        // The adaptive gate closed this rule's lookups for
+                        // the parse; the session still stores every
+                        // success so the carried table stays complete
+                        // for later edits (parsanol-rs#1212).
+                        frame.memo_rule = Some(target);
+                    }
                     self.backtrack_stack.push(frame);
                     self.note_call_pushed();
                     Ok(ExecutionResult::Jump(*offset))

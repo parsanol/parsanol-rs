@@ -221,11 +221,36 @@ fn fold_node(inner: Node, fold: bool) -> Result<Node, ParseError> {
 }
 
 fn hex_node(spec: &str) -> Result<Node, ParseError> {
-    // `%x` was stripped by the lexer: `30-39` | `30` | `30.31.32`.
+    // `%x` was stripped by the lexer: `30-39` | `30` | `30.31.32` |
+    // `{30-39,41-5A}` (a multi-range class in one node).
     let parse = |text: &str| u32::from_str_radix(text, 16).ok();
     let bad = || ParseError {
         message: format!("bad %x spec {spec:?}"),
     };
+    if let Some(inner) = spec.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        if inner.is_empty() {
+            return Err(bad());
+        }
+        let mut ranges = Vec::new();
+        for part in inner.split(',') {
+            if let Some((lo, hi)) = part.split_once('-') {
+                let lo = parse(lo).ok_or_else(bad)?;
+                let hi = parse(hi).ok_or_else(bad)?;
+                if lo > hi {
+                    return Err(ParseError {
+                        message: format!(
+                            "bad %x spec {spec:?}: the range descends ({lo:#x} > {hi:#x})"
+                        ),
+                    });
+                }
+                ranges.push((lo, hi));
+            } else {
+                let value = parse(part).ok_or_else(bad)?;
+                ranges.push((value, value));
+            }
+        }
+        return Ok(class_node(ranges));
+    }
     if let Some((lo, hi)) = spec.split_once('-') {
         let lo = parse(lo).ok_or_else(bad)?;
         let hi = parse(hi).ok_or_else(bad)?;
@@ -2042,6 +2067,11 @@ impl Parser {
                 self.expect_punct("]")?;
                 Ok(Some(if lazy { lazy_opt(node) } else { opt(node) }))
             }
+            TokenKind::Punct if token.value == "~" => {
+                // rs#1210: the continuation-viability predicate.
+                self.pos += 1;
+                Ok(Some(Node::leaf("viable")))
+            }
             TokenKind::Str => {
                 self.pos += 1;
                 Ok(Some(plain_lit(unquote(&token.value)?)))
@@ -2303,6 +2333,11 @@ impl Parser {
                     message: "empty optional".to_string(),
                 })?;
                 Ok(Some(if lazy { lazy_opt(inner) } else { opt(inner) }))
+            }
+            TokenKind::Punct if token.value == "~" => {
+                // rs#1210: the continuation-viability predicate.
+                self.pos += 1;
+                Ok(Some(Node::leaf("viable")))
             }
             TokenKind::Str => {
                 self.pos += 1;

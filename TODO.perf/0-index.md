@@ -14,11 +14,11 @@ decomposition of everything left on parsanol performance:
 | 6 | Wide scan kernels (32-byte blocks) | follow-up of 2 | SHIPPED (verified 2026-11-27: the asm inspection + the 13.8x A/B) |
 | 7 | Dense rule-call memo for the VM | follow-up of the phase-2 wiring | measured negative; reverted (see item) |
 | 8 | Incremental latency benchmark | follow-up of 4 | SHIPPED (this round) |
-| 9 | Prefix-tree reuse | the measured ceiling of 4/8 | LANDED — the lazy edit frame (rs#811 + rs#812, #798 slice 11): doc0 57-59 -> 27-31 us p50, doc3 760 -> 185 us interleaved at load 5.5; tree-sitter on the host 12.0 / 78.6 (gap 4.9x / 9.8x -> 2.3x / 2.3x); the per-edit prune 37 -> 2-5 us, the re-key every 32 edits; exactness pinned by the cache-level differential (9 defects, each a spec); receipt benchmarks/sota/results/2026-12-03-lazy-frame.md; remaining levers are micro (per-edit rebuild ~5, compaction translation, cand 2, patch 5) — the quiet bake at the merged state is the open formality |
+| 9 | Prefix-tree reuse | the measured ceiling of 4/8 | LANDED — the lazy edit frame (rs#811 + rs#812, #798 slice 11): doc0 57-59 -> 27-31 us p50, doc3 760 -> 185 us interleaved at load 5.5; tree-sitter on the host 12.0 / 78.6 (gap 4.9x / 9.8x -> 2.3x / 2.3x); the per-edit prune 37 -> 2-5 us, the re-key every 32 edits; exactness pinned by the cache-level differential (9 defects, each a spec); receipt benchmarks/published/results/2026-12-03-lazy-frame.md; remaining levers are micro (per-edit rebuild ~5, compaction translation, cand 2, patch 5) — the quiet bake at the merged state is the open formality |
 | 10 | Success-path diagnostics overhead | rs#533 receipt (VM tracks every failed alternative) | SHIPPED (VM 6.2x) |
 | 11 | Determinism dispatch: Switch tables + Scan runs | rs#533 receipt (Lark 3.1x ahead = strategy tax) | LANDED (8.7x cum. + the charset merge + the Entity-extraction leg, 2026-11-27) |
 | 12 | Recognition/construction split + pooled tree writes | rs#533 receipt | CLOSED (2026-11-27: the post-Scan re-run keeps construction second-order; the ≥30% gate unmet) |
-| 13 | Deterministic-subset codegen (LR tables / native SM) | item 3's codegen line; the tree-sitter endgame | LANDED (the DFA loop lane + the LR rule lane LIVE; the census both-lane complete 2026-11-27); the residue (P3(b)/(c) + the zero-width architecture) CLOSED-WITH-REASON 2026-12-03 (rs#800): lead-extending on a won axis (1.80x), not required for the SOTA claim; the design space stays recorded in 13's tail and the lane reopens on demand |
+| 13 | Deterministic-subset codegen (LR tables / native SM) | item 3's codegen line; the tree-sitter endgame | LANDED (the DFA loop lane + the LR rule lane LIVE; the census both-lane complete 2026-11-27); the residue (P3(b)/(c) + the zero-width architecture) CLOSED-WITH-REASON 2026-12-03 (rs#800): lead-extending on a won axis (1.80x), not required for the performance claim; the design space stays recorded in 13's tail and the lane reopens on demand |
 
 Done items stay done: lead-byte dispatch, parser hot path, the
 bytecode VM phases 1-4, the handle API, pure-Ruby posture, and
@@ -58,7 +58,7 @@ expressir-core (TODO.max-perf/1-4, 6, 9) all shipped.
   parsers and fragment sub-parsers. Measured (expressir parse_loop, four
   rotated rounds, process CPU): 3MB 1.5.41 14.15s -> 10.10s (-29%, 24%
   below the 1.5.22 ceiling); 377B x2000 6.17 -> 4.46s (-28%). Receipt
-  benchmarks/sota/results/2026-12-04-deferred-labels.md. Remaining from
+  benchmarks/published/results/2026-12-04-deferred-labels.md. Remaining from
   the issue: direction 3 (label-hash interning) is subsumed on the
   success path and only touches failing parses now; direction 4
   (`DenseCache::get_cache` at 10.4% self) is a lookup-path diet, not

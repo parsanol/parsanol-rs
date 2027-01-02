@@ -348,7 +348,7 @@ pub struct CaptureState {
     content_hash: u64,
     /// The per-capture fingerprints backing `content_hash`.
     capture_fps: AHashMap<String, u64>,
-    /// Recovery journal (TODO.sota/1): when enabled, every `store`
+    /// Recovery journal: when enabled, every `store`
     /// observation is appended here and NEVER rolled back — the
     /// generational undo log empties the visible store on the failing
     /// branch, so recovery's best-effort partial reads the journal

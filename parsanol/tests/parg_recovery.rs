@@ -1,4 +1,4 @@
-//! R1.5 partial-tree recovery (TODO.sota/1): `parse_shape_recovering`
+//! R1.5 partial-tree recovery: `parse_shape_recovering`
 //! returns the deepest repetition prefix the failed parse matched,
 //! shaped exactly like the root. Zero effect on success paths.
 

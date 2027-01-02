@@ -292,7 +292,7 @@ composes with the existing spine splice. Identity held 400/400
 throughout the instrumented session; the engine is correct, the
 retention policy is the gap.
 
-## Round 2026-11-27: the P2 arc — three levers shipped, one falsified (receipts in benchmarks/sota/results/2026-11-27-splice-construction-lever.md)
+## Round 2026-11-27: the P2 arc — three levers shipped, one falsified (receipts in benchmarks/published/results/2026-11-27-splice-construction-lever.md)
 
 1. **The construction lever** — the per-edit `PortableParser`
    construction computed the O(atoms) analysis every keystroke; the
@@ -404,7 +404,7 @@ Identity 0 both traces; fingerprints byte-identical (1,741,736 /
 14,015,662). Spec stranded_chain_repairs_via_bounded_probe_
 instead_of_panicking pins the crash class (the pre-change
 equivalent hit unreachable). Receipt
-benchmarks/sota/results/2026-12-01-bounded-probe-gate.md; the
+benchmarks/published/results/2026-12-01-bounded-probe-gate.md; the
 quiet bake is the formality. The 1.5.36 train rides it.
 
 ## Round 2026-12-01 (2): the per-step decomposition closes the tranche candidates — the floor is architectural
@@ -491,7 +491,7 @@ on the probe path) is built and exact: the table's keys stay in the
 frame's coordinates, an edit registers its span, its overflow arena
 and its kills, lookups translate (the full parse never enters frame
 mode: one predicted branch), and the eager re-key runs every 32 edits.
-Receipt: benchmarks/sota/results/2026-12-03-lazy-frame.md.
+Receipt: benchmarks/published/results/2026-12-03-lazy-frame.md.
 
 **doc0 (interleaved, load 5.5-5.9): 57-59 -> 27-31 us p50; doc3
 756-777 -> 170-192 us; tree-sitter on the host 12.0 / 78.6 — the gap
@@ -565,7 +565,7 @@ allocator's fast path); the per-edit cost the step budget attributes
 to `begin_edit` is the O(n^2) `rebuild_stabs`, not the tables. rs#820
 closes unmerged. Cut 2 (the hull-then-scan kill predicate, deleting
 `rebuild_stabs`) is the next measured re-try; receipt
-benchmarks/sota/results/2026-12-03-quiet-bake-frame-build.md (which
+benchmarks/published/results/2026-12-03-quiet-bake-frame-build.md (which
 also carries the comparator at the window: doc0 31.6 us vs
 tree-sitter 12.1-12.8, doc3 187 vs 84.6 — the gap 2.5x / 2.2x).
 
@@ -577,7 +577,7 @@ The quiet-window A/B (eight interleaved legs per arm, load 4.3-6.9):
 doc0 hull ahead in 6 of 8 (medians 30.8 -> 29.9 us), doc3 a wash;
 identity 0, reused/spliced identical in all 32 runs. Merged as a
 simplification with a small, consistent doc0 win; receipt
-benchmarks/sota/results/2026-12-04-hull-then-scan.md. The budget after:
+benchmarks/published/results/2026-12-04-hull-then-scan.md. The budget after:
 begin_edit (the clamp/shift loop + the two relayouts) + arena shift 4 +
 probe 7-8 + patch 5 + compaction ~4 amortized. Next: the compaction
 budget A/B (FRAME_EDITS 32 -> 64/128), the arena shift, the patch.
@@ -588,7 +588,7 @@ interleaved legs per arm at load 4.7-8.1: FRAME_EDITS 64 is a LOSS
 16 is a wash within the noise (doc0 29.2 vs 29.4; doc3 183 vs 189).
 The per-step cost of a longer frame outweighs the compaction it
 defers, and a shorter frame buys nothing. Receipt
-benchmarks/sota/results/2026-12-04-frame-budget.md. Next measured
+benchmarks/published/results/2026-12-04-frame-budget.md. Next measured
 re-tries: the arena shift (4 us) and the patch (5 us).
 
 **The arena shift (4 us), read against its floor (2026-12-04).**
@@ -623,7 +623,7 @@ read load 63-224 all day): doc0 **-12%, ahead 6/6** (the step timeline:
 total 41.5 -> 34.0 us, the patch phase 9 -> 5); doc3 +2% within noise —
 its step is 62% BRIDGE (138 of 224 us) and its patch was 4 us already
 (the run-items clone, not list copies). Receipt
-benchmarks/sota/results/2026-12-04-in-place-spine-patch.md. **The next
+benchmarks/published/results/2026-12-04-in-place-spine-patch.md. **The next
 lever is the bridge** (L1: the value-level splice) — doc3's step is
 62% bridge, doc0's median step 0.
 
@@ -644,7 +644,7 @@ makes the adopted leaf frames item-relative, keeps the tables paired,
 and refreshes the outer list's items from the splice bounds. Spec:
 `a_bridge_step_keeps_the_nested_runs_for_the_next_walk` (the walk ran
 0 levels after a bridge on 1.5.41; now it reaches the deepest item).
-Receipt benchmarks/sota/results/2026-12-04-bridge-run-table.md.
+Receipt benchmarks/published/results/2026-12-04-bridge-run-table.md.
 Measured (5 interleaved legs, CPU time per step, load 70-140):
 doc3 251.0 -> 149.0 us p50 (-41%), p95 544 -> 340; doc0 doc1 doc2
 a wash; identity failures 0 in every run. The next term on doc3/doc1

@@ -80,7 +80,7 @@ per-node tag intern + `BuildHash`'s per-capture name intern, the
 regrowing the pools per parse. All four fixed; trees identical by
 construction. Interleaved A/B min-of-15×6: **−35.0%**
 (0.0599 → 0.0418 µs/B; tree-sitter gap 1.93× → 1.35×).
-Receipt: `benchmarks/sota/results/2026-11-20-memo-pooled-writes.md`.
+Receipt: `benchmarks/published/results/2026-11-20-memo-pooled-writes.md`.
 Next profile-ranked blocks: the dispatch loop itself and the per-char
 scan kernels; the Phase 2 LR routing stays the structural endgame.
 
@@ -764,7 +764,7 @@ the mission-critical throughput lever (the 0.03 µs/B gate).
 
 ## Phase 2 OPENED (2026-11-22): the measured state on the work machine
 
-The SOTA json corpus (447,801 B, the runners' own verification-gated
+The benchmark JSON corpus (447,801 B, the runners' own verification-gated
 lane, min-of-N), same machine, same run:
 
 - **parsanol VM: 0.0444 µs/B** (17.1–21.7 ms per pass) — the tranche
@@ -822,7 +822,7 @@ INSTRUCTIONS, not bookkeeping.
 
 ## Phase 2's instruction histogram (2026-11-23): where the dispatch spends json
 
-`histogram_probe_json` (the opcode counts over the SOTA json corpus's
+`histogram_probe_json` (the opcode counts over the benchmark JSON corpus's
 largest doc, 151,823 B, the compiled-VM lane): **628,324 dispatched
 instructions = 4.14 per byte**.
 
@@ -863,7 +863,7 @@ assembly picks the arm by which slot carries a cut. That moves
 
 ## Tranche 9's ground truth (2026-11-23): the json string interior's exact shape
 
-The SOTA artifact's string body: `[36] = *( [35] )` where
+The benchmark artifact's string body: `[36] = *( [35] )` where
 
 - `[35] = ( [x20-21]? / [x23-5b] / [x5d-10ffff] / [34] )` — FOUR arms,
 - `[34] = Sequence[17, 33]` — the escaped arm: the backslash class then
@@ -1142,4 +1142,4 @@ trains. That is the artifact API's per-call fixed cost, invisible on
 large inputs (+0 on the doc0/doc3 fresh p50 across the same tags) and
 whole on every small-input consumer; a lever (construct once, reuse
 the session) for a caller that needs it, not a defect.
-Receipt: benchmarks/sota/results/2026-12-03-quiet-bake-frame-build.md.
+Receipt: benchmarks/published/results/2026-12-03-quiet-bake-frame-build.md.

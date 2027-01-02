@@ -1310,7 +1310,7 @@ impl DenseCache {
             self.compaction = Some(Box::new(FrameCompaction::new(*frame, dense, entries_len)));
         }
         let mut st = self.compaction.take().expect("compaction in progress");
-        let t = std::time::Instant::now();
+        let t = crate::portable::clock::Clock::now();
         let end = st.read.saturating_add(budget).min(st.entries_len);
         let dense = &st.dense;
         let to_cur = |q: u32| (q as i64 + dense[q as usize] as i64).max(0) as u32;

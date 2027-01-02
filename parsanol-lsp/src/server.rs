@@ -237,7 +237,7 @@ impl Server {
                 render_shape(&shape, 0, &mut out);
                 json!({ "ok": true, "preview": out })
             }
-            // The recovery consumption (R3, TODO.sota/1 §16): a broken
+            // The recovery consumption (R3 §16): a broken
             // document keeps its preview — the recovered partial tree
             // renders, with the failure attached.
             Err(e) => match self.artifact.parse_shape_recovering(&self.entry, text) {

@@ -114,6 +114,93 @@ struct MetaBlock {
     length: u64,
 }
 
+impl Index {
+    /// Read the index from its decoded MessagePack value (rs#1209): the
+    /// named fields `rmp_serde::encode::write_named` writes, looked up
+    /// by name. `None` on any missing or mistyped member — `unpack`
+    /// reports the same "does not decode" invalid-envelope error the
+    /// serde path did.
+    fn from_value(value: Value) -> Option<Self> {
+        let mut map = match value {
+            Value::Object(map) => map,
+            _ => return None,
+        };
+        let format = map.remove("format")?.as_u64()? as u32;
+        let small = map.remove("small")?;
+        let blocks = map
+            .remove("blocks")?
+            .as_array()?
+            .iter()
+            .map(Block::from_value)
+            .collect::<Option<Vec<_>>>()?;
+        let order = map
+            .remove("order")?
+            .as_array()?
+            .iter()
+            .map(|item| {
+                let pair = item.as_array()?;
+                if pair.len() != 2 {
+                    return None;
+                }
+                let entry = pair[0].as_str()?.to_owned();
+                let members = pair[1]
+                    .as_array()?
+                    .iter()
+                    .map(|member| member.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()?;
+                Some((entry, members))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let meta_blocks = match map.remove("meta_blocks") {
+            Some(value) => value
+                .as_array()?
+                .iter()
+                .map(MetaBlock::from_value)
+                .collect::<Option<Vec<_>>>()?,
+            None => Vec::new(),
+        };
+        let top_order = match map.remove("top_order") {
+            Some(value) => value
+                .as_array()?
+                .iter()
+                .map(|name| name.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()?,
+            None => Vec::new(),
+        };
+        Some(Index {
+            format,
+            small,
+            blocks,
+            order,
+            meta_blocks,
+            top_order,
+        })
+    }
+}
+
+impl Block {
+    fn from_value(value: &Value) -> Option<Self> {
+        let map = value.as_object()?;
+        Some(Block {
+            entry: map.get("entry")?.as_str()?.to_owned(),
+            field: map.get("field")?.as_str()?.to_owned(),
+            offset: map.get("offset")?.as_u64()?,
+            length: map.get("length")?.as_u64()?,
+        })
+    }
+}
+
+impl MetaBlock {
+    fn from_value(value: &Value) -> Option<Self> {
+        let map = value.as_object()?;
+        Some(MetaBlock {
+            field: map.get("field")?.as_str()?.to_owned(),
+            offset: map.get("offset")?.as_u64()?,
+            length: map.get("length")?.as_u64()?,
+        })
+    }
+}
+
 /// Pack a VERIFIED envelope.
 pub(crate) fn pack(envelope: &Value) -> Vec<u8> {
     let mut small = envelope.clone();
@@ -269,8 +356,14 @@ pub(crate) fn unpack(bytes: &[u8]) -> Result<Unpacked, PargError> {
             "packed artifact: the index overruns the file",
         ));
     }
-    let index: Index = rmp_serde::from_slice(&bytes[HEADER_LEN..index_end])
-        .map_err(|_| PargError::InvalidEnvelope("packed artifact: the index does not decode"))?;
+    let index = Index::from_value(
+        super::msgpack::decode_value(&bytes[HEADER_LEN..index_end]).map_err(|()| {
+            PargError::InvalidEnvelope("packed artifact: the index does not decode")
+        })?,
+    )
+    .ok_or(PargError::InvalidEnvelope(
+        "packed artifact: the index does not decode",
+    ))?;
     if !SUPPORTED_FORMAT_VERSIONS.contains(&index.format) {
         return Err(PargError::InvalidEnvelope(
             "packed artifact: unsupported format version",
@@ -343,13 +436,26 @@ struct MetaSlot {
 fn decode_block(body: &[u8], range: (u64, u64)) -> Arc<Value> {
     let start = range.0 as usize;
     let end = start + range.1 as usize;
-    match rmp_serde::from_slice::<Value>(&body[start..end]) {
+    match super::msgpack::decode_value(&body[start..end]) {
         Ok(value) => Arc::new(value),
-        Err(_) => Arc::new(Value::Null),
+        Err(()) => Arc::new(Value::Null),
     }
 }
 
 impl PackedBodies {
+    /// The raw MessagePack bytes of a member that lives in the body
+    /// (rs#1209): the grammar decode reads the block directly instead of
+    /// materializing a `Value` tree first.
+    pub(crate) fn field_bytes(&self, entry: &str, field: &str) -> Option<&[u8]> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| slot.entry == entry && slot.field == field)?;
+        let start = slot.range.0 as usize;
+        let end = start.checked_add(slot.range.1 as usize)?;
+        self.body.get(start..end)
+    }
+
     /// A member that lives in the body, decoded on first use.
     pub(crate) fn field(&self, entry: &str, field: &str) -> Option<&Value> {
         let slot = self

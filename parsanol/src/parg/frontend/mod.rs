@@ -196,6 +196,33 @@ pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
             match next {
                 'x' => {
                     let mut j = i + 2;
+                    if chars.get(j) == Some(&'{') {
+                        // `%x{lo-hi,lo,lo-hi…}` — a multi-range class in one
+                        // atom (rs#1227): the frontend's class node already
+                        // carries a range list; this spelling lets a large
+                        // UTF-16/JSON character class compile to one regex
+                        // atom instead of one atom per range.
+                        j += 1;
+                        while j < chars.len() && chars[j] != '}' {
+                            j += 1;
+                        }
+                        if j >= chars.len() {
+                            return Err(LexError {
+                                offset: start_offset,
+                                found: "%x{".to_string(),
+                            });
+                        }
+                        j += 1;
+                        let value: String = chars[i + 2..j].iter().collect();
+                        offset += j - i;
+                        i = j;
+                        tokens.push(Token {
+                            kind: TokenKind::Hex,
+                            value,
+                            offset: start_offset,
+                        });
+                        continue;
+                    }
                     let mut count = 0;
                     while count < 6 && chars.get(j).is_some_and(|c| c.is_ascii_hexdigit()) {
                         j += 1;
@@ -461,6 +488,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
                 | '>'
                 | '-'
                 | '?'
+                | '~'
         ) {
             i += 1;
             offset += 1;
@@ -517,5 +545,14 @@ mod tests {
         let err = lex("x = %d15").unwrap_err();
         assert_eq!(err.offset, 4);
         assert_eq!(err.found, "%");
+    }
+
+    #[test]
+    fn multi_range_hex_class_lexes_as_one_token() {
+        let tokens = lex("x = %x{30-39,41-5A,5F}").unwrap();
+        let hex = tokens.iter().find(|t| t.kind == TokenKind::Hex).unwrap();
+        assert_eq!(hex.value, "{30-39,41-5A,5F}");
+        let err = lex("x = %x{30-39").unwrap_err();
+        assert_eq!(err.found, "%x{");
     }
 }

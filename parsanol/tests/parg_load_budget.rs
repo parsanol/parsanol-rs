@@ -442,7 +442,7 @@ fn schema_version_checks_are_unaffected_by_metadata_skipping() {
 
 /// The documented release cold-load budget: a floor plus a per-KB
 /// allowance. The EXPRESS-sized measurement and the budget table live in
-/// `benchmarks/sota/results/2026-12-18-artifact-metadata-load.md`.
+/// `benchmarks/published/results/2026-12-18-artifact-metadata-load.md`.
 const LOAD_FLOOR_MS: f64 = 2.0;
 const LOAD_MS_PER_KB: f64 = 0.02;
 const PACKED_FLOOR_MS: f64 = 0.5;

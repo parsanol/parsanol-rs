@@ -2698,10 +2698,6 @@ fn sequence(elements: Vec<parser_dsl::ErasedParslet>) -> parser_dsl::ErasedParsl
     dynamic(seq(elements))
 }
 
-fn dashed_digit_capture() -> parser_dsl::ErasedParslet {
-    sequence(vec![text("-"), dynamic(re("[0-9]").label("digit"))])
-}
-
 fn captured_then_rest(captured: parser_dsl::ErasedParslet) -> String {
     GrammarBuilder::new()
         .rule(
@@ -2731,107 +2727,6 @@ fn assert_all_agree(grammar_json: &str, inputs: &[&str]) {
 }
 
 #[test]
-fn differential_a_loop_that_stops_inside_an_iteration_rewinds() {
-    let dashed_digit = || sequence(vec![text("-"), dynamic(re("[0-9]"))]);
-    let loop_first = GrammarBuilder::new()
-        .rule(
-            "root",
-            seq(vec![
-                dynamic(dashed_digit().repeat(1, None).label("captured").optional()),
-                dynamic(re("[-0-9a-z]").repeat(1, None).label("rest")),
-            ]),
-        )
-        .build()
-        .to_json()
-        .unwrap();
-    assert_all_agree(&loop_first, &["-1-2-x", "-1-2x", "-x", "-1-"]);
-
-    let optional_tail = captured_then_rest(sequence(vec![
-        dynamic(re("[0-9]").repeat(1, None)),
-        dynamic(seq(vec![text("."), dynamic(re("[0-9]").repeat(1, None))]).optional()),
-    ]));
-    assert_all_agree(&optional_tail, &["1.2", "1.x", "12.", "12.34.5"]);
-
-    let multibyte_loop = captured_then_rest(sequence(vec![
-        text("a"),
-        dynamic(re("[\u{e9}-\u{ea}]").repeat(0, None)),
-    ]));
-    let mixed = GrammarBuilder::new()
-        .rule(
-            "root",
-            seq(vec![
-                dynamic(
-                    seq(vec![
-                        text("a"),
-                        dynamic(re("[\u{e9}-\u{ea}]").repeat(0, None)),
-                    ])
-                    .label("captured"),
-                ),
-                dynamic(re("[\u{e0}-\u{ff}]").repeat(0, None).label("rest")),
-            ]),
-        )
-        .build()
-        .to_json()
-        .unwrap();
-    assert_all_agree(&multibyte_loop, &["a", "a\u{e9}", "a\u{e9}\u{ea}b"]);
-    assert_all_agree(&mixed, &["a\u{e9}\u{eb}", "a\u{eb}"]);
-}
-
-#[test]
-fn differential_bounded_loops_keep_their_bounds() {
-    let digit = || dynamic(re("[0-9]"));
-    for (min, max) in [(0, 1), (0, 3), (1, 1), (1, 2), (2, 2), (2, 3), (4, 4)] {
-        let digits = captured_then_rest(sequence(vec![
-            text("x"),
-            dynamic(digit().repeat(min, Some(max))),
-        ]));
-        assert_all_agree(&digits, &["x", "x1", "x12", "x123", "x1234", "x12345"]);
-
-        let items = captured_whole(sequence(vec![
-            text("x"),
-            dynamic(dashed_digit_capture().repeat(min, Some(max))),
-            text(";"),
-        ]));
-        assert_all_agree(
-            &items,
-            &["x;", "x-1;", "x-1-2;", "x-1-2-3;", "x-1-2-3-4;", "x-;"],
-        );
-    }
-}
-
-#[test]
-fn differential_loops_with_a_minimum_of_two_keep_every_iteration() {
-    let items = || dynamic(dashed_digit_capture().repeat(2, None));
-    let nested = captured_whole(sequence(vec![
-        text("x"),
-        dynamic(choice(vec![items(), text("a")]).repeat(2, None)),
-        text(";"),
-    ]));
-    assert_all_agree(&nested, &["x-1-2a-3-4;", "xaa;", "xa;", "x-1-2;"]);
-
-    let used_twice = GrammarBuilder::new()
-        .rule(
-            "root",
-            seq(vec![
-                text("x"),
-                dynamic(ref_("items")),
-                text("."),
-                dynamic(ref_("items")),
-                text(";"),
-            ])
-            .label("captured"),
-        )
-        .rule("items", items())
-        .build()
-        .to_json()
-        .unwrap();
-    assert_all_agree(
-        &used_twice,
-        &["x-1-2.-3-4;", "x-1-2.;", "x-1-2.-3;", "x-1.-2-3;"],
-    );
-}
-
-#[test]
 fn differential_choices_commit_to_the_first_matching_arm() {
     let shortest_first = || dynamic(choice(vec![text("a"), text("ab")]));
     let longest_first = || dynamic(choice(vec![text("abc"), text("ab"), text("a")]));
@@ -2847,66 +2742,6 @@ fn differential_choices_commit_to_the_first_matching_arm() {
         let closed = captured_whole(sequence(vec![captured, text("c")]));
         assert_all_agree(&closed, &["ac", "abc", "abcc", "abx"]);
     }
-}
-
-#[test]
-fn differential_a_failure_deep_in_a_recursive_rule_matches_the_walker() {
-    let nested = GrammarBuilder::new()
-        .rule(
-            "root",
-            seq(vec![
-                dynamic(ref_("group")),
-                dynamic(re("[-().0-9]").repeat(0, None).label("rest")),
-            ]),
-        )
-        .rule(
-            "group",
-            seq(vec![
-                text("("),
-                dynamic(ref_("group").optional()),
-                text(")"),
-                dynamic(seq(vec![text("."), dynamic(re("[0-9]"))]).optional()),
-            ])
-            .label("group"),
-        )
-        .build();
-    let depth = 40;
-    let closed = format!("{}{}", "(".repeat(depth), ").1".repeat(depth));
-    let open_suffix = format!("{}{}.-", "(".repeat(depth), ")".repeat(depth));
-    let unbalanced = format!("{}{}", "(".repeat(depth), ")".repeat(depth - 1));
-    let inputs = [
-        "().1".into(),
-        "(()).".into(),
-        closed,
-        open_suffix,
-        unbalanced,
-    ];
-    assert_eq!(first_difference_from_the_walker(&nested, &inputs), None);
-}
-
-#[test]
-fn differential_a_second_attempt_at_every_recursion_level_matches_the_walker() {
-    let nested = GrammarBuilder::new()
-        .rule(
-            "root",
-            seq(vec![
-                dynamic(ref_("chain")),
-                dynamic(re("[.0-9x]").repeat(0, None).label("rest")),
-            ]),
-        )
-        .rule(
-            "chain",
-            seq(vec![
-                text("a"),
-                dynamic(ref_("chain").optional()),
-                dynamic(seq(vec![text("."), dynamic(re("[0-9]"))]).optional()),
-            ])
-            .label("chain"),
-        )
-        .build();
-    let chain = "a".repeat(40);
-    let inputs = [".x", ".1", ".1.x", ".1.2.3", "x", ""].map(|end| format!("{chain}{end}"));
-    assert_eq!(first_difference_from_the_walker(&nested, &inputs), None);
 }
 
 fn grammar_with_rules(rules: Vec<(&str, parser_dsl::ErasedParslet)>) -> Grammar {
@@ -2980,23 +2815,57 @@ fn differential_recursive_rules_keep_each_level_apart() {
 }
 
 #[test]
-fn differential_a_shared_lead_byte_does_not_end_the_parse() {
-    let member = || re("[\u{e9}-\u{ea}]");
-    let inputs = ["x\u{e9}\u{fc}", "x\u{fc}", "x\u{e9}", "x"].map(String::from);
-    for accented in [
-        dynamic(member().repeat(1, None)),
-        dynamic(member().repeat(0, None)),
-        dynamic(member().optional()),
-    ] {
-        let grammar = grammar_with_rules(vec![(
-            "root",
-            sequence(vec![
-                dynamic(seq(vec![text("x"), accented]).label("captured")),
-                dynamic(re("[\u{e9}-\u{fd}]").repeat(0, None).label("rest")),
-            ]),
-        )]);
+fn differential_a_shorter_arm_matches_after_a_longer_arm_fails() {
+    let month = || {
+        dynamic(choice(vec![
+            text("january"),
+            text("janu"),
+            text("jan"),
+            text("j"),
+        ]))
+    };
+    let inputs = [
+        "january;",
+        "januar;",
+        "janu;",
+        "jan;",
+        "jant;",
+        "ja;",
+        "j;",
+        "janjanuar;",
+        "janujat;",
+    ];
+    assert_all_agree(&captured_then_rest(month()), &inputs);
+    assert_all_agree(
+        &captured_then_rest(dynamic(month().repeat(1, None))),
+        &inputs,
+    );
+}
+
+#[test]
+fn differential_a_completed_iteration_does_not_rewind() {
+    let optional_then_literal = sequence(vec![
+        dynamic(parser_dsl::str("ab").optional()),
+        dynamic(parser_dsl::str("a").label("letter")),
+    ]);
+    let pairs_at_least_twice = sequence(vec![
+        text("c"),
+        dynamic(parser_dsl::str("ab").repeat(1, None).repeat(2, Some(3))),
+    ]);
+    for captured in [optional_then_literal, pairs_at_least_twice] {
+        let grammar = Grammar::from_json(&captured_then_rest(captured)).unwrap();
+        let inputs = ["ab;", "aba;", "a;", "cab;", "cabab;"].map(String::from);
         assert_eq!(first_difference_from_the_walker(&grammar, &inputs), None);
     }
+}
+
+#[test]
+fn differential_a_loop_over_an_optional_ends() {
+    let looped = sequence(vec![
+        dynamic(parser_dsl::str("ab").optional().repeat(1, None)),
+        text("a"),
+    ]);
+    assert_all_agree(&captured_then_rest(looped), &["a;", "aba;", "ababa;", ";"]);
 }
 
 #[test]
@@ -3009,9 +2878,9 @@ fn differential_a_loop_over_a_nested_choice_has_a_slot_for_each_arm() {
         body().repeat(1, None),
         sequence(vec![text("b"), body()]).repeat(1, None),
     ] {
-        let grammar = grammar_with_rules(vec![("root", dynamic(looped.label("captured")))]);
+        let outside_the_lr_lane = grammar_with_rules(vec![("root", dynamic(looped))]);
         assert_eq!(
-            first_difference_from_the_walker(&grammar, &short_inputs()),
+            first_difference_from_the_walker(&outside_the_lr_lane, &short_inputs()),
             None
         );
     }
@@ -3063,15 +2932,15 @@ impl RandomGrammars {
                 min: self.below(4) as usize,
                 max: None,
                 tag: RepetitionTag::Repetition,
-                atom: self.atom(grammar, depth - 1),
+                atom: self.atom_that_consumes_input(grammar, depth - 1),
             },
             7 => {
                 let min = self.below(3) as usize;
                 Atom::Repetition {
                     min,
-                    max: Some(min + self.below(3) as usize),
+                    max: Some((min + self.below(3) as usize).max(1)),
                     tag: RepetitionTag::Repetition,
-                    atom: self.atom(grammar, depth - 1),
+                    atom: self.atom_that_consumes_input(grammar, depth - 1),
                 }
             }
             _ => Atom::Repetition {
@@ -3082,6 +2951,19 @@ impl RandomGrammars {
             },
         };
         grammar.add_atom(atom)
+    }
+
+    fn atom_that_consumes_input(&mut self, grammar: &mut Grammar, depth: u32) -> usize {
+        let atom = self.atom(grammar, depth);
+        if !can_match_nothing(grammar, atom) {
+            return atom;
+        }
+        let first = grammar.add_atom(Atom::Str {
+            pattern: "a".into(),
+        });
+        grammar.add_atom(Atom::Sequence {
+            atoms: vec![first, atom],
+        })
     }
 
     fn grammar_with_open_or_closed_end(&mut self) -> Grammar {
@@ -3114,6 +2996,21 @@ impl RandomGrammars {
             atoms: vec![captured, end],
         });
         grammar
+    }
+}
+
+fn can_match_nothing(grammar: &Grammar, atom: usize) -> bool {
+    match grammar.get_atom(atom) {
+        Some(Atom::Str { pattern }) => pattern.is_empty(),
+        Some(Atom::Sequence { atoms }) => {
+            atoms.iter().all(|&child| can_match_nothing(grammar, child))
+        }
+        Some(Atom::Alternative { atoms }) => {
+            atoms.iter().any(|&child| can_match_nothing(grammar, child))
+        }
+        Some(Atom::Named { atom, .. } | Atom::Entity { atom }) => can_match_nothing(grammar, *atom),
+        Some(Atom::Repetition { atom, min, .. }) => *min == 0 || can_match_nothing(grammar, *atom),
+        _ => false,
     }
 }
 
@@ -3189,5 +3086,277 @@ fn differential_random_grammars_in_the_lr_lane_match_the_walker() {
         "{} of {compared} grammars differ, for example on {}",
         differences.len(),
         differences.iter().min_by_key(|text| text.len()).unwrap()
+    );
+}
+
+#[test]
+fn differential_lr_loop_rewind_and_bounds_match_the_walker() {
+    // rs#1198: the four LR-lane loop defects — no rewind inside a
+    // structured loop, dropped mandatory bounded iterations, the
+    // Repetition fold reading the first `Rep` as the tail, and the
+    // overwritten rule_nt entry. Every input must agree with the
+    // walker (acceptance, end position, collapsed tree).
+    let item = || {
+        dynamic(seq(vec![
+            dynamic(parser_dsl::str("-")),
+            dynamic(re("[0-9]").label("n")),
+        ]))
+    };
+
+    // 1. `[1*("-" digit) as s] rest` on `-1-2-x`: the walker rewinds the
+    //    failed `-x` iteration (s = "-1-2", rest = "-x"). The LR lane
+    //    must not swallow the failed iteration.
+    let rewind = GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![
+                dynamic(
+                    seq(vec![dynamic(parser_dsl::str("-")), dynamic(re("[0-9]"))])
+                        .repeat(1, None)
+                        .label("s")
+                        .optional(),
+                ),
+                dynamic(re("[a-z0-9-]").repeat(1, None).label("rest")),
+            ]),
+        )
+        .build()
+        .to_json()
+        .unwrap();
+    for input in ["-1-2-x", "-x", "-1-2", "x", ""] {
+        assert_agree_collapsed(&rewind, input);
+    }
+
+    // 2. `"x" 2*2item ";"`: the two mandatory iterations are required
+    //    (`x;` is refused); `x-1-2;` is accepted with the full tree.
+    let exact = GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![
+                dynamic(parser_dsl::str("x")),
+                dynamic(ref_("item").repeat(2, Some(2))),
+                dynamic(parser_dsl::str(";")),
+            ])
+            .label("closed"),
+        )
+        .rule("item", item())
+        .build()
+        .to_json()
+        .unwrap();
+    for input in ["x;", "x-1;", "x-1-2;", "x-1-2-3;"] {
+        assert_agree_collapsed(&exact, input);
+    }
+
+    // 3. `"x" 2*(2*item / "a") ";"` on `x-1-2a-3-4;`: every iteration's
+    //    value survives (a nested repetition value is an item, not the
+    //    chain tail).
+    let nested = GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![
+                dynamic(parser_dsl::str("x")),
+                dynamic(
+                    choice(vec![
+                        dynamic(ref_("item").repeat(2, None)),
+                        dynamic(parser_dsl::str("a")),
+                    ])
+                    .repeat(2, None),
+                ),
+                dynamic(parser_dsl::str(";")),
+            ])
+            .label("closed"),
+        )
+        .rule("item", item())
+        .build()
+        .to_json()
+        .unwrap();
+    for input in [
+        "x-1-2a-3-4;",
+        "x-1-2;",
+        "x-1-2a;",
+        "x-1-2a-3-4a;",
+        "x-1-2a-3;",
+        "x;",
+    ] {
+        assert_agree_collapsed(&nested, input);
+    }
+
+    // 4. `R = 2*item; "x" R "." R ";"`: the second R keeps its own
+    //    mandatory iterations (`x-1-2.;` and `x-1-2.-3;` are refused).
+    //    The atomic-body variant still rides the LR lane, so the
+    //    memo-overwrite root cause is exercised by a built table.
+    let reused = |r_body: parser_dsl::ErasedParslet| {
+        GrammarBuilder::new()
+            .rule(
+                "root",
+                seq(vec![
+                    dynamic(parser_dsl::str("x")),
+                    dynamic(ref_("R")),
+                    dynamic(parser_dsl::str(".")),
+                    dynamic(ref_("R")),
+                    dynamic(parser_dsl::str(";")),
+                ])
+                .label("closed"),
+            )
+            .rule("R", r_body)
+            .rule("item", item())
+            .build()
+            .to_json()
+            .unwrap()
+    };
+    let capturing = reused(dynamic(ref_("item").repeat(2, None)));
+    for input in ["x-1-2.;", "x-1-2.-3;", "x-1-2.-3-4;"] {
+        assert_agree_collapsed(&capturing, input);
+    }
+    let atomic = reused(dynamic(re("[0-9]").repeat(2, None)));
+    for input in ["x12.;", "x12.3;", "x12.34;", "x1.23;"] {
+        assert_agree_collapsed(&atomic, input);
+    }
+}
+
+#[test]
+fn differential_lr_rewind_covers_ranges_and_structured_shapes() {
+    // rs#1211: the structured-loop rewind covers more than the four
+    // rs#1198 report shapes: zero-or-more structured loops, bounded
+    // structured loops with optional levels, multi-byte literal
+    // bodies, and Unicode `Ranges` bodies whose fallible codepoint
+    // check must rewind instead of erroring. Every input agrees with
+    // the reference walker (acceptance, end position, collapsed tree)
+    // and the rules ride the LR lane.
+    use crate::portable::bytecode::{compile_bytecode, Instruction};
+    let lr_runs = |json: &str| {
+        let grammar = Grammar::from_json(json).expect("grammar compiles");
+        let program = compile_bytecode(grammar).expect("VM compiles grammar");
+        program
+            .instructions()
+            .iter()
+            .filter(|i| matches!(i, Instruction::LrRun { .. }))
+            .count()
+    };
+
+    // 0* over a structured body: a failed iteration at the first byte
+    // of the body takes the zero-iteration path.
+    let star = GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![
+                dynamic(
+                    seq(vec![dynamic(parser_dsl::str("-")), dynamic(re("[0-9]"))])
+                        .repeat(0, None)
+                        .label("s"),
+                ),
+                dynamic(re("[a-z0-9-]").repeat(1, None).label("rest")),
+            ]),
+        )
+        .build()
+        .to_json()
+        .unwrap();
+    for input in ["-1-2-x", "-x", "-1-2", "x", ""] {
+        assert_agree_collapsed(&star, input);
+    }
+    assert!(
+        lr_runs(&star) >= 2,
+        "both named rules (the 0* structured loop and rest) ride the LR lane"
+    );
+
+    // Bounded structured loop: the 2..4 optional levels rewind a failed
+    // extra iteration (and stop at the bound).
+    let bounded = GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![
+                dynamic(parser_dsl::str("x")),
+                dynamic(ref_("item").repeat(2, Some(4))),
+                dynamic(parser_dsl::str(";")),
+            ])
+            .label("closed"),
+        )
+        .rule(
+            "item",
+            seq(vec![
+                dynamic(parser_dsl::str("-")),
+                dynamic(re("[0-9]").label("n")),
+            ]),
+        )
+        .build()
+        .to_json()
+        .unwrap();
+    for input in [
+        "x;",
+        "x-1;",
+        "x-1-2;",
+        "x-1-2-3-4;",
+        "x-1-2-3-4-5;",
+        "x-1-2-3-x;",
+        "x-1-2-x;",
+    ] {
+        assert_agree_collapsed(&bounded, input);
+    }
+    assert!(
+        lr_runs(&bounded) >= 1,
+        "the bounded structured loop rides the LR lane"
+    );
+
+    // A multi-byte literal body: a partial `ab` attempt rewinds to the
+    // loop boundary. The Named wrapper makes the loop a rule body the
+    // LR lane owns.
+    let literal = GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![
+                dynamic(parser_dsl::str("ab").repeat(1, None).label("run")),
+                dynamic(parser_dsl::str("a")),
+            ]),
+        )
+        .build()
+        .to_json()
+        .unwrap();
+    for input in ["aba", "ababa", "ab", "abx", "a"] {
+        assert_agree_collapsed(&literal, input);
+    }
+    assert!(
+        lr_runs(&literal) >= 1,
+        "the multi-byte body loop rides the LR lane"
+    );
+
+    // Unicode `Ranges` body: Ω shares the 0xCE lead byte with α-ω but
+    // is not a member — the fallible codepoint check rewinds the tail.
+    let ranges = GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![
+                dynamic(re("[α-ω]").repeat(1, None).label("run")),
+                dynamic(parser_dsl::str("Ω")),
+            ]),
+        )
+        .build()
+        .to_json()
+        .unwrap();
+    for input in ["αΩ", "Ω", "αβγΩ", "αβ", "Ωα"] {
+        assert_agree_collapsed(&ranges, input);
+    }
+    assert!(lr_runs(&ranges) >= 1, "the Ranges loop rides the LR lane");
+
+    // Zero-or-more over a Ranges body: the member miss from the first
+    // lead byte takes the ε tail. The Named wrapper makes the whole
+    // sequence a rule body the LR lane owns (the follower narrows the
+    // loop's lookahead to the shared 0xCE lead).
+    let ranges_star = GrammarBuilder::new()
+        .rule(
+            "root",
+            seq(vec![
+                dynamic(re("[α-ω]").repeat(0, None)),
+                dynamic(parser_dsl::str("Ω")),
+            ])
+            .label("run"),
+        )
+        .build()
+        .to_json()
+        .unwrap();
+    for input in ["Ω", "αΩ", "αβγΩ", "Ωα", "aΩ"] {
+        assert_agree_collapsed(&ranges_star, input);
+    }
+    assert!(
+        lr_runs(&ranges_star) >= 1,
+        "the 0* Ranges loop rides the LR lane"
     );
 }

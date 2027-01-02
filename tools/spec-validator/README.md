@@ -1,6 +1,6 @@
 # Spec validator (one-shot, disposable)
 
-TODO.sota/8 **B2**: an independent implementation of the PARG match
+**B2**: an independent implementation of the PARG match
 relation, written from `docs/parg-semantics.md` (parsanol-ruby), run
 against the conformance corpus and a fuzz-fixture batch once, triaged,
 and archived.

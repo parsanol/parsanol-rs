@@ -7,7 +7,7 @@
 //! retained-reparse time plus cache reuse. `tail` edits the last digit
 //! (maximal reuse: the whole prefix is retention-eligible); `random`
 //! edits anywhere (the multi-region worst case). This is the
-//! TODO.sota/7 measurement: it prints numbers, it does not assert, so it
+//! Incremental measurement: it prints numbers, it does not assert, so it
 //! can run on contended machines with the load average recorded
 //! separately.
 use parsanol::portable::incremental::{Edit, IncrementalParser};

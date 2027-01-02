@@ -1,6 +1,6 @@
-# SOTA 2027 STATUS — 2026-11-19
+# PARSANOL 2027 STATUS — 2026-11-19
 
-## Shipped (merged + measured, all receipts in benchmarks/sota/results/)
+## Shipped (merged + measured, all receipts in benchmarks/published/results/)
 
 **Throughput** (TODO.perf/10-13, rs#574):
 - ScanClass/ScanUntil bulk kernels + the scan-dispatch fix (1.5.6/1.5.7):
@@ -29,7 +29,7 @@
   identical by construction. json **0.0599 → 0.0418 µs/B (−35.0%,
   every interleaved round wins)** — tree-sitter 0.031: the gap is now
   **1.35×**. Receipt:
-  benchmarks/sota/results/2026-11-20-memo-pooled-writes.md.
+  benchmarks/published/results/2026-11-20-memo-pooled-writes.md.
 
 **Constrained decoding** (rs#530): the TokenOracle + StepState
 (rs#569), the llguidance-compatible TokenBitmask wire + MaskEmitter +
@@ -115,8 +115,8 @@ whichever version the owner picks.
 - **expressir-rs v2.4.69 crate publish**: the version bump is on
   main; the publish fails on the release workflow's token scoping
   (expressir-rs#120) — an owner-side credential fix, then a rerun.
-- **The registry move (TODO.sota/10) + #532 adoption kit**: gated on
+- **The registry move + #532 adoption kit**: gated on
   the owner's CI-pin call and the tables, per the ledger.
-- **TODO.sota/1 recovery >70% suffix**: met at 90.4% (honest
+- **Recovery >70% suffix**: met at 90.4% (honest
   accounting; was 92.6% inflated), diagnostic distance won — CLOSED
   by #580's receipts.

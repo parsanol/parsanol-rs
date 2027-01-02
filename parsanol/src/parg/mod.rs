@@ -47,6 +47,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -61,13 +62,15 @@ mod export_tokens;
 pub mod frontend;
 pub mod generate;
 pub mod metadata;
+mod msgpack;
 pub mod packed;
 pub mod render;
 pub mod schema;
-mod shape_json;
+pub(crate) mod shape_json;
 pub mod suite;
 pub mod writer;
 
+use crate::portable::parser::GrammarFacts;
 use crate::portable::parser_analysis::ParserAnalysis;
 use crate::portable::prepared::PreparedGrammar;
 use crate::portable::Grammar;
@@ -155,6 +158,20 @@ pub enum PargError {
     /// `major.minor.patch` string form). The payload is the offending
     /// value's text.
     UnsupportedSchemaVersion(String),
+    /// rs#1237: a `Re` terminal's pattern cannot be evaluated — it is
+    /// neither a known character pattern, nor a decodable class, nor a
+    /// compiling regex. Every open path (the mask ABI's `mask_open`,
+    /// `SessionOracle::open*`) rejects the artifact with this named
+    /// error instead of opening a silently-dead session whose mask
+    /// drains on the first step.
+    InvalidRegex {
+        /// The atom index in the entry's grammar.
+        atom: usize,
+        /// The offending pattern text.
+        pattern: String,
+        /// The regex engine's compile error, when it reported one.
+        detail: String,
+    },
     /// A render spec references a variant the artifact does not declare.
     UnknownRenderVariant(String),
     /// A render segment type the engine does not implement.
@@ -286,6 +303,15 @@ impl fmt::Display for PargError {
             PargError::Cast(kind, value) => {
                 write!(f, "cannot cast {value:?} to {kind}")
             }
+            PargError::InvalidRegex {
+                atom,
+                pattern,
+                detail,
+            } => write!(
+                f,
+                "PARG artifact has an invalid regex terminal at atom {atom}: \
+                 pattern {pattern:?} does not compile ({detail})"
+            ),
             PargError::UnknownRenderVariant(v) => {
                 write!(f, "render variant {v:?} not declared")
             }
@@ -435,13 +461,14 @@ pub struct PargArtifact {
 }
 
 /// One decoded, analyzed entry: the grammar, its ascii-state-match
-/// atoms, and the parser analyses — computed once per entry instead of
-/// per parse (rs#486).
+/// atoms, the parser analyses, and the constructor/VM front-door facts
+/// — computed once per entry instead of per parse (rs#486, rs#1209).
 #[derive(Debug)]
 pub(crate) struct DecodedEntry {
     pub(crate) grammar: Grammar,
     pub(crate) ascii_matches: Vec<usize>,
     pub(crate) analysis: Arc<ParserAnalysis>,
+    pub(crate) facts: GrammarFacts,
 }
 
 type EntryCache = Arc<Mutex<HashMap<String, Arc<DecodedEntry>>>>;
@@ -488,6 +515,36 @@ fn collect_terminals(atoms: &[Value], terms: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// Validate every `Re` terminal pattern of a decoded grammar (rs#1237):
+/// the parser evaluates a `Re` atom when its pattern is a known
+/// `CharacterPattern`, a decodable single Unicode class, or a compiling
+/// regex — anything else fails with an internal "Invalid regex" error
+/// at parse time, which a mask session sees as a drained mask. The
+/// shared entry decode rejects it up front with [`PargError::InvalidRegex`].
+fn validate_regex_atoms(grammar: &Grammar) -> Result<(), PargError> {
+    for (atom, kind) in grammar.atoms.iter().enumerate() {
+        let crate::portable::grammar::Atom::Re { pattern } = kind else {
+            continue;
+        };
+        if crate::portable::char_class::CharacterPattern::from_pattern(pattern).is_some()
+            || crate::portable::regex_cache::get_or_decode_class(pattern).is_some()
+            || crate::portable::regex_cache::get_or_compile(pattern).is_some()
+        {
+            continue;
+        }
+        let detail = match regex::Regex::new(pattern) {
+            Err(err) => err.to_string(),
+            Ok(_) => "pattern rejected by the class decoder".to_string(),
+        };
+        return Err(PargError::InvalidRegex {
+            atom,
+            pattern: pattern.clone(),
+            detail,
+        });
+    }
+    Ok(())
 }
 
 impl PargArtifact {
@@ -1069,13 +1126,17 @@ impl PargArtifact {
             return Ok(hit.clone());
         }
         let compile = LoadInstrument::start();
-        let value = self
-            .entry_value(entry, "grammar")
-            .cloned()
-            .ok_or_else(|| PargError::UnknownEntry(entry.to_owned()))?;
-        let (grammar, ascii_matches) = decode_ascii_state_grammar(value)?;
+        // rs#1209: a packed body block deserializes straight from its
+        // MessagePack bytes into `Grammar` — no `serde_json::Value` tree
+        // in between (neither the per-map `IndexMap` nor the
+        // arbitrary-precision number maps) and no clone. Only a grammar
+        // that spells `StateMatchAscii` needs the owned-tree rewrite, so
+        // that substring routes to the Value path.
+        let (grammar, ascii_matches) = self.decode_grammar(entry)?;
+        validate_regex_atoms(&grammar)?;
         let entry_decoded = Arc::new(DecodedEntry {
             analysis: Arc::new(ParserAnalysis::compute(&grammar)),
+            facts: GrammarFacts::compute(&grammar),
             grammar,
             ascii_matches,
         });
@@ -1087,6 +1148,24 @@ impl PargArtifact {
             .unwrap()
             .insert(entry.to_string(), entry_decoded.clone());
         Ok(entry_decoded)
+    }
+
+    /// The entry's grammar, decoded from the packed body block directly
+    /// when it carries one (rs#1209), else from the stored envelope.
+    fn decode_grammar(&self, entry: &str) -> Result<(Grammar, Vec<usize>), PargError> {
+        if let Some(packed) = &self.packed {
+            if let Some(bytes) = packed.field_bytes(entry, "grammar") {
+                if !msgpack::contains_bytes(bytes, b"StateMatchAscii") {
+                    let grammar =
+                        msgpack::deserialize::<Grammar>(bytes).map_err(PargError::Json)?;
+                    return Ok((grammar, Vec::new()));
+                }
+            }
+        }
+        let value = self
+            .entry_value(entry, "grammar")
+            .ok_or_else(|| PargError::UnknownEntry(entry.to_owned()))?;
+        decode_ascii_state_grammar_ref(value)
     }
 
     fn entry_value(&self, entry: &str, field: &str) -> Option<&Value> {
@@ -1136,6 +1215,27 @@ fn decode_ascii_state_grammar(mut value: Value) -> Result<(Grammar, Vec<usize>),
     }
     let grammar = serde_json::from_value(value).map_err(PargError::Json)?;
     Ok((grammar, indexes))
+}
+
+/// [`decode_ascii_state_grammar`] over a borrowed grammar value
+/// (rs#1209): the in-place `StateMatchAscii` → `StateMatch` rewrite
+/// needs an owned tree, so only a grammar that actually carries such an
+/// atom pays the clone; every other grammar deserializes straight from
+/// the stored `&Value`.
+fn decode_ascii_state_grammar_ref(value: &Value) -> Result<(Grammar, Vec<usize>), PargError> {
+    let needs_rewrite = value
+        .get("atoms")
+        .and_then(Value::as_array)
+        .is_some_and(|atoms| {
+            atoms
+                .iter()
+                .any(|atom| atom.get("StateMatchAscii").is_some())
+        });
+    if needs_rewrite {
+        return decode_ascii_state_grammar(value.clone());
+    }
+    let grammar = Grammar::deserialize(value).map_err(PargError::Json)?;
+    Ok((grammar, Vec::new()))
 }
 
 /// The byte-level checksum's fast tier: the bake hashed the file bytes

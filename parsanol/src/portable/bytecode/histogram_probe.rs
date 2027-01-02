@@ -1,6 +1,6 @@
 #![cfg(test)]
 //! The instruction-histogram probe (Phase 2, rs#574): the opcode
-//! counts over the SOTA json corpus's largest doc, the design
+//! counts over the benchmark JSON corpus's largest doc, the design
 //! measurement behind the tranche-9/LR-fusion slice plan. Skip-guarded
 //! like the corpus gates.
 
@@ -12,9 +12,9 @@ fn histogram_probe_json() {
     use crate::PargArtifact;
     let Ok(text) = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../benchmarks/sota/json-artifact.json"
+        "/../benchmarks/published/json-artifact.json"
     )) else {
-        eprintln!("skip: no sibling benchmarks/sota checkout");
+        eprintln!("skip: no sibling benchmarks/published checkout");
         return;
     };
     let artifact = PargArtifact::from_json(&text).unwrap();
@@ -23,7 +23,7 @@ fn histogram_probe_json() {
     println!("program instructions: {}", program.instruction_count());
     let input = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../benchmarks/sota/corpora/json/doc3.json"
+        "/../benchmarks/published/corpora/json/doc3.json"
     ))
     .unwrap();
     let mut arena = AstArena::for_input(input.len());
@@ -72,7 +72,7 @@ fn t9_string_shape_probe() {
     use crate::PargArtifact;
     let Ok(text) = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../benchmarks/sota/json-artifact.json"
+        "/../benchmarks/published/json-artifact.json"
     )) else {
         eprintln!("skip");
         return;

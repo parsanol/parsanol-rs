@@ -91,10 +91,8 @@ pub struct Compiler {
     /// The LR lowering memo (rs#574 Phase 2, option B): per rule
     /// body, the LR(1) table when the construction accepts the
     /// graph.
-    lr_table_memo: std::collections::HashMap<
-        usize,
-        Option<crate::portable::bytecode::lr_table::RewindableLrTable>,
-    >,
+    lr_table_memo:
+        std::collections::HashMap<usize, Option<crate::portable::bytecode::lr_table::LrTable>>,
 }
 
 // Tranche 9's plan mirror (the recursive per-arm CHOICE):
@@ -439,6 +437,7 @@ impl Compiler {
             | Atom::StateMapEq { .. }
             | Atom::StateSwitchCond { .. }
             | Atom::StateSeed { .. } => Err("a stateful atom"),
+            Atom::Viable {} => Err("a continuation viability predicate"),
             // rs#1105: the token layer needs the walker's lex pass; this
             // tier declines and the caller runs the interpreter.
             Atom::Token { .. } | Atom::Tokens { .. } => Err("a lexer token-layer atom"),
@@ -973,6 +972,13 @@ impl Compiler {
                 feature: "trivia capture needs the interpreter's context channel                           (parsanol-ruby#152); this program tier declines and the                           caller runs the tree-walking interpreter"
                     .to_string(),
             }),
+            // rs#1210: the continuation-viability predicate reads the
+            // tree-walker's frame stack; the program tier declines.
+            Atom::Viable {} => Err(CompileError::UnsupportedFeature {
+                feature: "continuation viability predicate (rs#1210); this program tier \
+                          declines and the caller runs the tree-walking interpreter"
+                    .to_string(),
+            }),
         }
     }
 
@@ -1247,6 +1253,7 @@ impl Compiler {
             | Atom::StateSeed { .. }
             | Atom::Token { .. }
             | Atom::Tokens { .. }
+            | Atom::Viable {}
             | Atom::CustomRef { .. } => None,
         };
         visited.remove(&atom_idx);
@@ -2442,7 +2449,11 @@ impl Compiler {
         // ScanUntil lowering is the MEASURED winner (the
         // dispatch-shape gate pins ONE ScanUntil) — the LR lane
         // never takes a rule the neg-scan owns. The idiom = the
-        // rule body `quote *(!delim term) quote`.
+        // rule body `quote *(!delim term) quote`. The same holds
+        // for the ScanClass bulk run: the LR lowering refuses an
+        // unlimited repetition over a non-ASCII class-choice, so a
+        // rule containing one falls through to the classic lowering
+        // (which emits the ONE ScanClass the gate pins).
         if self.rule_body_is_quoted_string_idiom(atom_idx) {
             let name_idx = self.program.add_string(name);
             self.compile_atom(atom_idx)?;
@@ -2451,18 +2462,9 @@ impl Compiler {
             return Ok(entry);
         }
         if let Some(table) = self.lr_table_for(atom_idx) {
-            let can_rewind = table.can_rewind();
-            let idx = self.program.add_rewindable_lr_table(table);
+            let idx = self.program.add_lr_table(table);
             let name_idx = self.program.add_string(name);
             self.program.add_instruction(Instruction::lr_run(idx));
-            if can_rewind {
-                let jump = self.program.instruction_count();
-                self.program.add_instruction(Instruction::jump(0));
-                self.compile_atom(atom_idx)?;
-                let end = self.program.instruction_count();
-                self.program
-                    .set_instruction(jump, Instruction::jump((end - jump - 1) as i32));
-            }
             self.program
                 .add_instruction(Instruction::build_hash(name_idx));
             return Ok(entry);
@@ -2482,7 +2484,7 @@ impl Compiler {
     fn lr_table_for(
         &mut self,
         atom_idx: usize,
-    ) -> Option<crate::portable::bytecode::lr_table::RewindableLrTable> {
+    ) -> Option<crate::portable::bytecode::lr_table::LrTable> {
         if let Some(cached) = self.lr_table_memo.get(&atom_idx) {
             return cached.clone();
         }
@@ -2494,9 +2496,11 @@ impl Compiler {
         // NOT in this construction: the gate probe FALSIFIED it — the
         // resolved tables misparse valid json (the histogram probe's
         // acceptance failure; see the P3(b) falsification receipt).
-        let table =
-            crate::portable::bytecode::lr_table::build_rewindable_lr_table(&self.grammar, atom_idx)
-                .ok();
+        let table = crate::portable::bytecode::lr_table::build_lr_table_shift_preference(
+            &self.grammar,
+            atom_idx,
+        )
+        .ok();
         self.lr_table_memo.insert(atom_idx, table.clone());
         table
     }
@@ -3751,7 +3755,7 @@ mod tests {
     }
 
     /// Program 1's rule-site census (PLAN-2027): every Named rule over the
-    /// in-repo grammars (the conformance corpus, the SOTA json artifact)
+    /// in-repo grammars (the conformance corpus, the benchmark JSON artifact)
     /// and the fleet artifacts, by the strictest construction that lowers
     /// it. A refused site's class is the lowering's OWN refusal reason and
     /// its first refusing atom — the residue table the routing tail reads.
@@ -3806,6 +3810,7 @@ mod tests {
                 Some(Atom::StateMapEq { .. }) => "state-map-eq",
                 Some(Atom::StateSwitchCond { .. }) => "state-switch-cond",
                 Some(Atom::StateSeed { .. }) => "state-seed",
+                Some(Atom::Viable {}) => "viable",
                 _ => "unknown",
             }
         }
@@ -3937,7 +3942,7 @@ mod tests {
         load_file(
             &root
                 .join("benchmarks")
-                .join("sota")
+                .join("published")
                 .join("json-artifact.json"),
             "json",
             &mut grammars,
@@ -3963,6 +3968,7 @@ mod tests {
         enum Lane {
             String,
             NegScan,
+            ScanClass,
             Lr,
             ResolvedOnly,
             Classic,
@@ -3991,7 +3997,10 @@ mod tests {
                 };
                 sites += 1;
                 // compile_named's lane precedence: the string kernel,
-                // then the neg-scan idiom, then the LR table.
+                // then the neg-scan idiom, then the LR table; a rule
+                // the lowering refuses for its ScanClass shape (a
+                // non-ASCII class-choice loop) falls to the classic
+                // bulk run.
                 let string_shaped = crate::portable::string_shape::detect(grammar, *body).is_some();
                 let neg_scan = !string_shaped && compiler.rule_body_is_quoted_string_idiom(*body);
                 let (lane, level) = if string_shaped {
@@ -4004,6 +4013,11 @@ mod tests {
                     (Lane::Lr, Some(Level::Shift))
                 } else if lr_table::build_lr_table(grammar, *body).is_ok() {
                     (Lane::ResolvedOnly, Some(Level::Resolved))
+                } else if lr_table::build_lr_table_shift_preference(grammar, *body)
+                    .err()
+                    .is_some_and(|e| e.0 == "scan-class")
+                {
+                    (Lane::ScanClass, None)
                 } else {
                     (Lane::Classic, Some(Level::Refused))
                 };
@@ -4021,6 +4035,7 @@ mod tests {
                     .entry(match lane {
                         Lane::String => "string-shape lane (the kernel owns it)",
                         Lane::NegScan => "neg-scan lane (the ScanUntil owns it)",
+                        Lane::ScanClass => "class-run lane (the ScanClass owns it)",
                         Lane::Lr => "LR lane (LrRun)",
                         Lane::ResolvedOnly => "resolved-only (P3(b)/P3(c): documented-refused)",
                         Lane::Classic => "classic (refused)",
@@ -4060,12 +4075,19 @@ mod tests {
                 let class = match err.0.as_str() {
                     "atom" => format!("unsupported atoms: {kinds}"),
                     "class" => with_kinds("undecodable regex class".to_string()),
-                    "bounded-loop" => with_kinds("bounded repetition".to_string()),
+                    "unroll" => with_kinds("bounded repetition past the unroll cap".to_string()),
+                    "depth" => with_kinds("nesting past the depth cap".to_string()),
+                    "lowering-incomplete" => with_kinds("lowering-incomplete".to_string()),
+                    "capture-loop" => {
+                        with_kinds("loop over a named capture (capture-loop)".to_string())
+                    }
+                    "loop-body" => {
+                        with_kinds("structured loop body (no LR rewind, rs#1198)".to_string())
+                    }
+                    "bounds" => with_kinds("invalid repetition bounds".to_string()),
                     "ordered-choice" => {
                         with_kinds("a later choice arm extends an earlier arm".to_string())
                     }
-                    "depth" => with_kinds("nesting past the depth cap".to_string()),
-                    "lowering-incomplete" => with_kinds("lowering-incomplete".to_string()),
                     "resolved conflict" => {
                         with_kinds("reduce/reduce conflict (the P3(c) class)".to_string())
                     }
@@ -4105,9 +4127,11 @@ mod tests {
         }
         assert!(sites > 0, "the census saw no rule sites");
         // The pin: the in-repo sites the DEFAULT construction lowers
-        // (rose 53 -> 56 with HIR fixed-sequence regex + empty-Str lowering).
+        // (rose 53 -> 56 with HIR fixed-sequence regex + empty-Str
+        // lowering; 57 -> 63 with the rs#1211 loop-tail rewind
+        // restoring the structured loop bodies and Ranges classes).
         assert!(
-            in_repo_lowered >= 56,
+            in_repo_lowered >= 63,
             "the LR lane regressed in-repo: {in_repo_lowered}"
         );
     }
@@ -4190,6 +4214,61 @@ mod tests {
 
         // Should have loop structure
         assert!(program.instruction_count() >= 2);
+    }
+
+    /// The bulk ScanClass run keeps priority over the LR lane for its
+    /// exact shape: a rule-reference Named around an unlimited
+    /// repetition over a non-ASCII class-choice keeps the
+    /// one-instruction ScanClass lowering — not an LrRun table walk
+    /// (the dispatch-shape gate pins it).
+    #[test]
+    fn scan_class_run_keeps_priority_over_the_lr_lane() {
+        let mut grammar = Grammar::new();
+        let a = grammar.add_atom(Atom::Re {
+            pattern: "[\\x20-\\x21]".to_string(),
+        });
+        let b = grammar.add_atom(Atom::Re {
+            pattern: "[\\x23-\\x5B]".to_string(),
+        });
+        let c = grammar.add_atom(Atom::Re {
+            pattern: "[\\x5D-\\u{10FFFF}]".to_string(),
+        });
+        let choice = grammar.add_atom(Atom::Alternative {
+            atoms: vec![a, b, c],
+        });
+        let rep = grammar.add_atom(Atom::Repetition {
+            atom: choice,
+            min: 0,
+            max: None,
+            tag: RepetitionTag::Repetition,
+        });
+        let entity = grammar.add_atom(Atom::Entity { atom: rep });
+        let named = grammar.add_atom(Atom::Named {
+            name: "content".to_string(),
+            atom: entity,
+        });
+        grammar.root = named;
+
+        let program = Compiler::new(grammar).compile().unwrap();
+        let mut scan_class = 0;
+        let mut lr_runs = 0;
+        let mut choices = 0;
+        let mut i = 0;
+        while let Some(instr) = program.get_instruction(i) {
+            match instr {
+                Instruction::ScanClass { .. } => scan_class += 1,
+                Instruction::LrRun { .. } => lr_runs += 1,
+                Instruction::Choice { .. } => choices += 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        assert_eq!(
+            scan_class, 1,
+            "the non-ASCII class-choice loop must keep ONE ScanClass"
+        );
+        assert_eq!(lr_runs, 0, "the LR lane must not take the ScanClass shape");
+        assert_eq!(choices, 0, "no per-character choice machinery may remain");
     }
 
     #[test]

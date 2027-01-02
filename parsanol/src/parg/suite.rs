@@ -40,6 +40,12 @@ pub(crate) fn with_parser_stack<T: Send>(
 pub(crate) use super::shape_json::ast_to_value;
 use super::shape_json::{shape_json, LineIndex};
 
+/// Capacity seed floor for the shape arena (rs#1209): the 64 KiB floor
+/// this replaces seeded a 2 MiB array pool for every small document
+/// parse (doc2.json: 1,035 slots used). 4 KiB seeds 16,384 slots (128
+/// KiB) and both pools grow on demand for tree-heavy grammars.
+const SHAPE_ARENA_FLOOR: usize = 4096;
+
 /// One span record of the additive `shape_spans` side table (the
 /// shape-wire v3 side-channel decision, rs#956). The v2 wire renders
 /// containers as plain JSON (`Array` -> bare array, `Hash` -> bare
@@ -487,6 +493,16 @@ impl PargArtifact {
         .map_err(PargError::ParseFailed)?
     }
 
+    /// [`Self::parse_shape_binary`] over UTF-8 input bytes (rs#1209):
+    /// the byte door a JS runtime encodes into with `TextEncoder`. The
+    /// bytes are validated here and borrowed as the input `&str`.
+    /// Byte-identical to `parse_shape_binary(entry, str)`.
+    pub fn parse_shape_binary_utf8(&self, entry: &str, input: &[u8]) -> Result<Vec<u8>, PargError> {
+        let input = std::str::from_utf8(input)
+            .map_err(|_| PargError::InvalidEnvelope("parse input is not valid UTF-8"))?;
+        self.parse_shape_binary(entry, input)
+    }
+
     /// Shared shape parse: returns the v2 shape wire and, when
     /// `with_spans` is on, the additive `shape_spans` side table from
     /// the raw derivation. The shape value is byte-identical either
@@ -526,9 +542,18 @@ impl PargArtifact {
         let decoded = self.decoded_entry(entry)?;
         // The shaped tree can dwarf the input (large grammars bind few
         // characters per node); size the arena for the tree, not the text.
-        let mut arena = AstArena::for_input(input.len().max(1 << 16));
-        let mut parser =
-            PortableParser::with_analysis(&decoded.grammar, input, &mut arena, &decoded.analysis);
+        let mut arena = AstArena::for_input(input.len().max(SHAPE_ARENA_FLOOR));
+        // rs#1209: hand the decoded entry's precomputed grammar facts to
+        // the constructor — a per-parse construction then pays no
+        // O(grammar) scan or content hash, and the front door reuses the
+        // same key instead of re-hashing the grammar.
+        let mut parser = PortableParser::with_analysis_and_facts(
+            &decoded.grammar,
+            input,
+            &mut arena,
+            &decoded.analysis,
+            decoded.facts,
+        );
         parser
             .set_ascii_state_match_atoms(&decoded.ascii_matches)
             .map_err(|err| PargError::ParseFailed(err.to_string()))?;
@@ -643,7 +668,7 @@ impl PargArtifact {
         let Some(table) = self.rule_name_table(entry) else {
             return Vec::new();
         };
-        let mut arena = AstArena::for_input(input.len().max(1 << 16));
+        let mut arena = AstArena::for_input(input.len().max(SHAPE_ARENA_FLOOR));
         let mut parser =
             PortableParser::with_analysis(&decoded.grammar, input, &mut arena, &decoded.analysis);
         if parser
@@ -679,7 +704,7 @@ impl PargArtifact {
         self.apply_bindings(entry, &shape)
     }
 
-    /// Best-effort recovery (parsanol-ruby TODO.sota/1, R1): on success
+    /// Best-effort recovery (R1): on success
     /// returns `{"ok": true, "shape": ...}` exactly like `parse_shape`;
     /// on failure returns `{"ok": false, "captures": ..., "error": ...}`
     /// where `captures` carries every capture committed before the
@@ -717,7 +742,7 @@ impl PargArtifact {
         let decoded = self.decoded_entry(entry)?;
         let grammar = &decoded.grammar;
         let ascii_matches = &decoded.ascii_matches;
-        let mut arena = AstArena::for_input(input.len().max(1 << 16));
+        let mut arena = AstArena::for_input(input.len().max(SHAPE_ARENA_FLOOR));
         let mut parser = PortableParser::new(grammar, input, &mut arena);
         parser
             .set_ascii_state_match_atoms(ascii_matches)
@@ -754,8 +779,8 @@ impl PargArtifact {
                 // journaling enabled: the journal observes every
                 // capture, including writes the failed attempt rolled
                 // back. Success paths never journal (zero cost).
-                let mut render_arena = AstArena::for_input(input.len().max(1 << 16));
-                let mut journal_arena = AstArena::for_input(input.len().max(1 << 16));
+                let mut render_arena = AstArena::for_input(input.len().max(SHAPE_ARENA_FLOOR));
+                let mut journal_arena = AstArena::for_input(input.len().max(SHAPE_ARENA_FLOOR));
                 let mut journaling = PortableParser::with_analysis(
                     grammar,
                     input,
@@ -800,7 +825,7 @@ impl PargArtifact {
                         .collect();
                     *items = moved;
                 }
-                // R2 (TODO.sota/1), inferred resync — no grammar
+                // R2 inferred resync — no grammar
                 // addition: from the failure, scan forward for the next
                 // byte offset where a spine iteration matches; the
                 // skipped span becomes an error annotation and parsing
@@ -1056,7 +1081,7 @@ impl PargArtifact {
                     // The pattern parser gets its own arena: the
                     // journaling parser holds arena2 for the whole
                     // recovery pass.
-                    let mut pattern_arena = AstArena::for_input(input.len().max(1 << 16));
+                    let mut pattern_arena = AstArena::for_input(input.len().max(SHAPE_ARENA_FLOOR));
                     let mut pattern_parser = declared_grammar.as_ref().map(|(grammar, _)| {
                         PortableParser::new(grammar, input, &mut pattern_arena)
                     });
@@ -1517,7 +1542,7 @@ mod tests {
         // tree-level in the portable engine and do not survive the
         // failed sequence: the recovery envelope is failure forensics
         // (R1), with partial-tree recovery specced as the engine
-        // capability in TODO.sota/1.
+        // capability in the error-recovery design.
         let recovered = artifact
             .parse_shape_recovering("identifier", "AB20")
             .unwrap();
@@ -1652,9 +1677,10 @@ mod tests {
         use crate::portable::AstArena;
         use crate::portable::PortableParser;
 
-        let artifact =
-            PargArtifact::from_json(include_str!("../../../benchmarks/sota/json-artifact.json"))
-                .expect("the bench artifact loads");
+        let artifact = PargArtifact::from_json(include_str!(
+            "../../../benchmarks/published/json-artifact.json"
+        ))
+        .expect("the bench artifact loads");
         let decoded = artifact.decoded_entry("main").expect("main entry");
         // Warm the process-wide front-door program so every input below
         // takes the VM in `parse_shape`.
@@ -1668,7 +1694,7 @@ mod tests {
             "{\n  \"name\": \"parsanol\",\n  \"version\": \"0.10.4\"\n}",
         ] {
             let vm_shape = artifact.parse_shape("main", input).expect("VM parse");
-            let mut arena = AstArena::for_input(input.len().max(1 << 16));
+            let mut arena = AstArena::for_input(input.len().max(super::SHAPE_ARENA_FLOOR));
             let cache = DenseCache::for_input(input.len(), decoded.grammar.atom_count());
             let mut parser =
                 PortableParser::new_with_cache(&decoded.grammar, input, &mut arena, cache);
@@ -1700,28 +1726,29 @@ mod tests {
     /// multi-line offsets.
     #[test]
     fn direct_shape_json_matches_the_value_wire_on_corpus_and_tests() {
-        let artifact =
-            PargArtifact::from_json(include_str!("../../../benchmarks/sota/json-artifact.json"))
-                .expect("the bench artifact loads");
+        let artifact = PargArtifact::from_json(include_str!(
+            "../../../benchmarks/published/json-artifact.json"
+        ))
+        .expect("the bench artifact loads");
         let warm = format!("{{\"a\":\"{}\"}}", "x".repeat(9000));
         artifact.parse_shape("main", &warm).expect("warm parse");
 
         for (name, text) in [
             (
                 "doc0",
-                include_str!("../../../benchmarks/sota/corpora/json/doc0.json"),
+                include_str!("../../../benchmarks/published/corpora/json/doc0.json"),
             ),
             (
                 "doc1",
-                include_str!("../../../benchmarks/sota/corpora/json/doc1.json"),
+                include_str!("../../../benchmarks/published/corpora/json/doc1.json"),
             ),
             (
                 "doc2",
-                include_str!("../../../benchmarks/sota/corpora/json/doc2.json"),
+                include_str!("../../../benchmarks/published/corpora/json/doc2.json"),
             ),
             (
                 "doc3",
-                include_str!("../../../benchmarks/sota/corpora/json/doc3.json"),
+                include_str!("../../../benchmarks/published/corpora/json/doc3.json"),
             ),
         ] {
             let value = artifact.parse_shape("main", text).expect("corpus parses");
@@ -1781,5 +1808,35 @@ mod tests {
                 "PSW1 binary wire diverged on {input:?}"
             );
         }
+    }
+
+    /// rs#1209: the UTF-8 byte door emits the same PSW1 wire as the
+    /// string door and refuses bytes that are not UTF-8.
+    #[test]
+    fn parse_shape_binary_utf8_matches_the_string_door() {
+        let artifact = PargArtifact::from_json(include_str!(
+            "../../../benchmarks/published/json-artifact.json"
+        ))
+        .expect("the bench artifact loads");
+        for input in [
+            "{}",
+            r#"{"a": [1, true, null], "b": "x\nA"}"#,
+            "\"é😀\\u00e9\"",
+            include_str!("../../../benchmarks/published/corpora/json/doc2.json"),
+        ] {
+            let by_str = artifact
+                .parse_shape_binary("main", input)
+                .expect("the string door parses");
+            let by_bytes = artifact
+                .parse_shape_binary_utf8("main", input.as_bytes())
+                .expect("the byte door parses");
+            assert_eq!(by_bytes, by_str, "byte door diverged on {input:?}");
+        }
+        assert!(
+            artifact
+                .parse_shape_binary_utf8("main", &[0x7b, 0xff, 0x7d])
+                .is_err(),
+            "invalid UTF-8 input must refuse"
+        );
     }
 }

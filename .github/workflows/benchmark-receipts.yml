@@ -13,8 +13,8 @@ on:
     paths:
       - "benchmarks/receipts/**"
       - "benchmarks/budgets.json"
-      - "benchmarks/sota/json-artifact.json"
-      - "benchmarks/sota/corpora/**"
+      - "benchmarks/published/json-artifact.json"
+      - "benchmarks/published/corpora/**"
       - "parsanol/**"
       - "Cargo.toml"
       - ".github/workflows/benchmark-receipts.yml"
@@ -23,8 +23,8 @@ on:
     paths:
       - "benchmarks/receipts/**"
       - "benchmarks/budgets.json"
-      - "benchmarks/sota/json-artifact.json"
-      - "benchmarks/sota/corpora/**"
+      - "benchmarks/published/json-artifact.json"
+      - "benchmarks/published/corpora/**"
       - "parsanol/**"
       - "Cargo.toml"
       - ".github/workflows/benchmark-receipts.yml"

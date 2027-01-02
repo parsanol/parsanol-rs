@@ -5,7 +5,7 @@
 //! providing excellent cache locality and O(1) deallocation (just reset).
 
 use super::ast::AstNode;
-use std::collections::HashMap;
+use ahash::AHashMap;
 use std::mem;
 use std::sync::OnceLock;
 
@@ -727,6 +727,81 @@ pub struct PoolRemap {
     pub hash: Vec<u32>,
 }
 
+/// Old→new pool-slot mapping described by live bitsets and prefix
+/// popcounts rather than dense tables (see [`AstArena::compact_ranked`]).
+/// Each lookup is a bit test and a rank: the bitsets are 1/32 the size
+/// of a dense map, and no dense map is ever materialized — the session
+/// remaps its memo and normalize cache by rank.
+pub(crate) enum CompactMap {
+    Ranks {
+        live_a: Vec<u64>,
+        prefix_a: Vec<u32>,
+        live_h: Vec<u64>,
+        prefix_h: Vec<u32>,
+    },
+    /// A pool shape the rank path does not cover (escapes, deep or
+    /// tracked containers) deferred to the dense [`AstArena::compact`].
+    Dense(PoolRemap),
+}
+
+impl std::fmt::Debug for CompactMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CompactMap::Ranks { live_a, live_h, .. } => f
+                .debug_struct("Ranks")
+                .field("array_words", &live_a.len())
+                .field("hash_words", &live_h.len())
+                .finish(),
+            CompactMap::Dense(map) => f
+                .debug_struct("Dense")
+                .field("array", &map.array.len())
+                .field("hash", &map.hash.len())
+                .finish(),
+        }
+    }
+}
+
+impl CompactMap {
+    #[inline]
+    fn rank_slot(bits: &[u64], prefix: &[u32], i: usize) -> Option<u32> {
+        let w = *bits.get(i >> 6)?;
+        let bit = i & 63;
+        if w & (1u64 << bit) == 0 {
+            return None;
+        }
+        let below = if bit == 0 { 0 } else { w & ((1u64 << bit) - 1) };
+        Some(prefix[i >> 6] + below.count_ones())
+    }
+
+    /// New array-pool index of old slot `old`, or `None` if it was dead.
+    #[inline]
+    pub(crate) fn array(&self, old: u32) -> Option<u32> {
+        match self {
+            CompactMap::Ranks {
+                live_a, prefix_a, ..
+            } => Self::rank_slot(live_a, prefix_a, old as usize),
+            CompactMap::Dense(map) => match map.array.get(old as usize) {
+                Some(&new) if new != u32::MAX => Some(new),
+                _ => None,
+            },
+        }
+    }
+
+    /// New hash-pool index of old slot `old`, or `None` if it was dead.
+    #[inline]
+    pub(crate) fn hash(&self, old: u32) -> Option<u32> {
+        match self {
+            CompactMap::Ranks {
+                live_h, prefix_h, ..
+            } => Self::rank_slot(live_h, prefix_h, old as usize),
+            CompactMap::Dense(map) => match map.hash.get(old as usize) {
+                Some(&new) if new != u32::MAX => Some(new),
+                _ => None,
+            },
+        }
+    }
+}
+
 /// A container's leaf span as its record answers it
 /// ([`AstArena::container_span`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -790,7 +865,7 @@ pub struct AstArena {
     string_pool: Vec<StringPoolEntry>,
     /// Hash map for O(1) string lookup (hash -> pool index)
     /// Only used when string_pool.len() >= 64
-    string_hash: HashMap<u64, usize>,
+    string_hash: AHashMap<u64, usize>,
     /// Array pool - packed 8-byte slots (see [`NodePool`])
     array_pool: NodePool,
     /// Hash pool - packed key+value 8-byte slots (see [`HashPool`])
@@ -828,7 +903,7 @@ pub struct AstArena {
     /// `input_ref_index` — so a slot overwritten in place (the splice's
     /// spine patch) can move its entry in O(1). Hash-pool leaves need no
     /// entry: only array slots are overwritten.
-    leaf_pos: HashMap<u32, u32>,
+    leaf_pos: AHashMap<u32, u32>,
     /// Whether `leaf_pos` matches `input_ref_index` (the map is built
     /// lazily: the plain parse only pushes the index, and the splice's
     /// in-place patch — its only reader — rebuilds the map on first
@@ -878,6 +953,20 @@ pub struct AstArena {
     /// Generation counter for cache invalidation on rollback
     /// Incremented each time rollback is called
     generation: u32,
+    /// Layout epoch (parsanol-rs#1212): bumped whenever a pool slot's
+    /// index may change or be dropped — compaction, reset and rollback.
+    /// Caches keyed by arena node identity (`pool_index`, `length`)
+    /// compare this epoch alongside the arena id: a compaction remaps
+    /// live slots down, so a stale `pool_index` may name a different
+    /// live node after it.
+    layout_epoch: u64,
+    /// The last ranked compaction's old→new slot map, with the epoch
+    /// it translates from (parsanol-rs#1212). External identity caches
+    /// that key on raw arena handles (`pool_index` + length) translate
+    /// them across a compaction through [`Self::remap_handle`] instead
+    /// of rebuilding every entry. Cleared by reset/rollback/compaction
+    /// without a ranked map.
+    last_compact: Option<(u64, CompactMap)>,
     /// Process-unique identity (rs#174): dynamic-outcome caches tag
     /// entries with the storing arena's id. Temp arenas are dropped
     /// per dynamic invocation and addresses can be reused by later
@@ -1058,12 +1147,67 @@ impl AstArena {
         }
     }
 
-    /// A store is about to hand the pools a node from outside them:
-    /// put them in the current frame first.
+    /// The inverse of [`Self::resolve`]: the stale-frame offset that
+    /// reads as `offset` in the current frame. `None` when no single
+    /// stale offset maps there — the offset sits inside text an
+    /// insertion added, inside the overlap an ambiguous deletion left,
+    /// or behind a clamp — in which case a store must materialize the
+    /// pending shifts instead.
     #[inline]
-    fn materialize_before_write(&mut self) {
-        if !self.pending_shifts.is_empty() {
-            self.materialize_shifts();
+    fn inverse_resolve(&self, offset: u32) -> Option<u32> {
+        if self.pending_shifts.is_empty() {
+            return Some(offset);
+        }
+        let mut o = offset as i64;
+        for &(cutoff, delta) in self.pending_shifts.iter().rev() {
+            let c = cutoff as i64;
+            if o < c && o - delta < c {
+                // Only the untouched region below the cutoff maps here.
+            } else if o >= c && o - delta >= c {
+                o -= delta;
+            } else {
+                return None;
+            }
+        }
+        if o < 0 || o > u32::MAX as i64 {
+            return None;
+        }
+        Some(o as u32)
+    }
+
+    /// `node` as the pools hold it while shifts stay pending: a leaf's
+    /// offset mapped into the stale frame (so reads through
+    /// [`Self::resolve`] still see the current offset without the
+    /// O(moved leaves) pass), everything else unchanged. `None` when
+    /// the offset has no stale preimage.
+    #[inline]
+    fn stale_frame_node(&self, node: &AstNode) -> Option<AstNode> {
+        match node {
+            AstNode::InputRef { offset, length } => Some(AstNode::InputRef {
+                offset: self.inverse_resolve(*offset)?,
+                length: *length,
+            }),
+            other => Some(other.clone()),
+        }
+    }
+
+    /// A store is about to hand the pools a node from outside them:
+    /// put it in the pools' (stale) frame, materializing the pending
+    /// shifts only when the offset has no preimage there. A store
+    /// keeps the pending list lazy this way; materializing on every
+    /// store would charge the deferred O(moved leaves) pass to the
+    /// first edit after a prefix insertion (parsanol-rs#1212).
+    #[inline]
+    fn write_frame_node(&mut self, node: &AstNode) -> AstNode {
+        if self.pending_shifts.is_empty() {
+            return node.clone();
+        }
+        match self.stale_frame_node(node) {
+            Some(stale) => stale,
+            None => {
+                self.materialize_shifts();
+                node.clone()
+            }
         }
     }
 }
@@ -1087,11 +1231,11 @@ impl AstArena {
         Self {
             string_data: Vec::with_capacity(4096),
             string_pool: Vec::with_capacity(capacity),
-            string_hash: HashMap::new(),
+            string_hash: AHashMap::new(),
             array_pool: NodePool::with_capacity(capacity * 4),
             input_ref_index: Vec::new(),
             ref_index_sorted: 0,
-            leaf_pos: HashMap::new(),
+            leaf_pos: AHashMap::new(),
             leaf_pos_exact: true,
             leaf_pos_tracked: false,
             pending_shifts: Vec::new(),
@@ -1109,6 +1253,8 @@ impl AstArena {
             input: None,
             input_len_hint: 0,
             generation: 0,
+            layout_epoch: 0,
+            last_compact: None,
             id: ARENA_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
@@ -1152,11 +1298,11 @@ impl AstArena {
         Self {
             string_data: Vec::with_capacity(string_data_capacity),
             string_pool: Vec::with_capacity(string_capacity),
-            string_hash: HashMap::with_capacity(string_capacity),
+            string_hash: AHashMap::with_capacity(string_capacity),
             array_pool: NodePool::with_capacity(array_capacity),
             input_ref_index: Vec::new(),
             ref_index_sorted: 0,
-            leaf_pos: HashMap::new(),
+            leaf_pos: AHashMap::new(),
             leaf_pos_exact: true,
             leaf_pos_tracked: false,
             pending_shifts: Vec::new(),
@@ -1175,6 +1321,8 @@ impl AstArena {
             input_len_hint: input_len,
             id: ARENA_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             generation: 0,
+            layout_epoch: 0,
+            last_compact: None,
         }
     }
 
@@ -1331,6 +1479,8 @@ impl AstArena {
         self.ref_index_sorted = 0;
         self.pending_shifts.clear();
         self.pending_min = u32::MAX;
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        self.last_compact = None;
 
         // Optionally clear string pools
         if clear_strings {
@@ -1424,12 +1574,63 @@ impl AstArena {
         // value stale entries still carry, re-validating entries whose pool
         // slots were truncated and reused (#1037).
         self.generation = self.generation.wrapping_add(1);
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        self.last_compact = None;
     }
 
     /// Get the current generation counter
     #[inline]
     pub fn generation(&self) -> u32 {
         self.generation
+    }
+
+    /// The layout epoch: bumped whenever pool slots may be renumbered
+    /// or dropped (compaction, reset, rollback). Caches keyed by arena
+    /// node identity (`pool_index`, `length`) must clear themselves
+    /// when this changes (parsanol-rs#1212).
+    #[inline]
+    pub fn layout_epoch(&self) -> u64 {
+        self.layout_epoch
+    }
+
+    /// Record the slot map of a ranked compaction that moved the layout
+    /// from `epoch_before` to the current epoch (parsanol-rs#1212).
+    pub(crate) fn record_compact_remap(&mut self, epoch_before: u64, map: CompactMap) {
+        self.last_compact = Some((epoch_before, map));
+    }
+
+    /// Whether `epoch` is the current epoch or the epoch a retained
+    /// ranked compaction map translates from ([`Self::remap_handle`]
+    /// accepts it).
+    #[inline]
+    pub fn knows_layout_epoch(&self, epoch: u64) -> bool {
+        epoch == self.layout_epoch || self.last_compact.as_ref().is_some_and(|(e, _)| *e == epoch)
+    }
+
+    /// Translate a raw pool handle recorded at `epoch` (a value of
+    /// [`Self::layout_epoch`]) into the current layout. Returns
+    /// `Some(pool_index)` when the slot survived the compaction,
+    /// `None` when the epoch is unknown (a reset, rollback or a
+    /// compaction without a ranked map intervened) or the slot was
+    /// dropped. A handle from the current epoch translates to itself.
+    ///
+    /// An identity cache keyed on arena handles (`pool_index`,
+    /// `length`, kind) remaps its keys through this after a compaction
+    /// instead of invalidating them.
+    #[inline]
+    pub fn remap_handle(&self, epoch: u64, is_hash: bool, pool_index: u32) -> Option<u32> {
+        if epoch == self.layout_epoch {
+            return Some(pool_index);
+        }
+        let (from, map) = self.last_compact.as_ref()?;
+        if *from != epoch {
+            return None;
+        }
+        if is_hash {
+            map.hash(pool_index)
+        } else {
+            map.array(pool_index)
+        }
     }
 
     /// Intern a string and return a reference to it
@@ -1483,7 +1684,6 @@ impl AstArena {
         tag_pool_index: u32,
         items: &[AstNode],
     ) -> (u32, u32) {
-        self.materialize_before_write();
         // Chunked pool growth (Phase 2, rs#574): a tree-dwarfing-input
         // corpus makes the pool double from the small pre-sized seed
         // many times, and each macOS realloc of a large block pays the
@@ -1499,6 +1699,13 @@ impl AstArena {
             pool_index: tag_pool_index,
         });
         for item in items {
+            let prepared;
+            let item = if self.pending_shifts.is_empty() {
+                item
+            } else {
+                prepared = self.write_frame_node(item);
+                &prepared
+            };
             self.index_leaf(item, self.array_pool.len() as u32);
             self.array_pool.push(item);
         }
@@ -1995,6 +2202,8 @@ impl AstArena {
             self.hash_rec = slots;
             self.hash_records = records;
         }
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        self.last_compact = None;
         Some(PoolRemap {
             array: map_a,
             hash: map_h,
@@ -2310,7 +2519,349 @@ impl AstArena {
             self.leaf_pos_exact = false;
             self.ref_index_sorted = 0;
         }
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        self.last_compact = None;
         Some(())
+    }
+
+    /// Compact BOTH pools for a session (parsanol-rs#1212): keep only the
+    /// slots reachable from `roots` (order-preserving), slide live runs
+    /// in place inside each pool's words, rewrite every container handle
+    /// in the kept slots and in `roots`, and return the old→new mapping
+    /// as rank bitsets ([`CompactMap`]) instead of dense tables.
+    ///
+    /// This is the session's compaction: the dense [`AstArena::compact`]
+    /// allocates a `u32` map per pool slot, numbers them in a separate
+    /// pass, decodes and re-pushes every kept slot into fresh pools, and
+    /// hands back the dense maps for the session to remap its memo and
+    /// normalize cache. The rank path marks two bitsets (1/32 the map
+    /// size), ranks by prefix popcount, memmoves live runs in place, and
+    /// lets the session remap its handle holders by rank — no dense map
+    /// and no fresh pool ever materializes.
+    ///
+    /// Pool shapes with escape slots (wide handles, f64, big ints, far
+    /// keys) or container-tracked arenas fall back to the dense
+    /// [`AstArena::compact`] and wrap its mapping as
+    /// [`CompactMap::Dense`]. Returns `None` when the walk found an
+    /// inconsistent handle (the arena is left untouched).
+    pub(crate) fn compact_ranked(&mut self, roots: &mut [AstNode]) -> Option<CompactMap> {
+        if self.containers_tracked
+            || !self.hash_pool.escapes.is_empty()
+            || !self.array_pool.floats.is_empty()
+            || !self.array_pool.big_ints.is_empty()
+            || !self.array_pool.wide.is_empty()
+        {
+            let remap = self.compact(roots)?;
+            return Some(CompactMap::Dense(remap));
+        }
+        self.materialize_shifts();
+        let n_a = self.array_pool.len();
+        let n_h = self.hash_pool.len();
+        if n_a == 0 && n_h == 0 {
+            return Some(CompactMap::Ranks {
+                live_a: Vec::new(),
+                prefix_a: vec![0],
+                live_h: Vec::new(),
+                prefix_h: vec![0],
+            });
+        }
+        #[inline]
+        fn is_live(bits: &[u64], i: usize) -> bool {
+            (bits[i >> 6] >> (i & 63)) & 1 != 0
+        }
+        fn mark_range(bits: &mut [u64], s: usize, end: usize) {
+            let sw = s >> 6;
+            let ew = (end - 1) >> 6;
+            let first = !0u64 << (s & 63);
+            let last = !0u64 >> (63 - ((end - 1) & 63));
+            if sw == ew {
+                bits[sw] |= first & last;
+            } else {
+                bits[sw] |= first;
+                for w in bits.iter_mut().take(ew).skip(sw + 1) {
+                    *w = !0u64;
+                }
+                bits[ew] |= last;
+            }
+        }
+        const RANGE_HASH: u64 = 1 << 63;
+        const RANGE_LEN_MAX: u32 = (1 << 31) - 1;
+        let mut live_a: Vec<u64> = vec![0; n_a.div_ceil(64)];
+        let mut live_h: Vec<u64> = vec![0; n_h.div_ceil(64)];
+        let mut ranges: Vec<u64> = Vec::with_capacity(256);
+        for r in roots.iter() {
+            let (is_hash, start, len) = match r {
+                AstNode::Array { pool_index, length } if *length > 0 => {
+                    (false, *pool_index, *length)
+                }
+                AstNode::Hash { pool_index, length } if *length > 0 => (true, *pool_index, *length),
+                _ => continue,
+            };
+            if len > RANGE_LEN_MAX {
+                let remap = self.compact(roots)?;
+                return Some(CompactMap::Dense(remap));
+            }
+            ranges.push(((is_hash as u64) << 63) | ((start as u64) << 31) | len as u64);
+        }
+        // Mark both pools from the roots: the same whole-run bit writes
+        // as compact_arrays, decoding each live slot once.
+        let arr_words = &self.array_pool.words;
+        let hash_words = &self.hash_pool.words;
+        while let Some(r) = ranges.pop() {
+            let is_hash = r & RANGE_HASH != 0;
+            let start = ((r >> 31) & 0xFFFF_FFFF) as u32;
+            let len = (r & RANGE_LEN_MAX as u64) as u32;
+            if is_hash {
+                let s = start as usize;
+                if s >= n_h {
+                    return None;
+                }
+                if is_live(&live_h, s) {
+                    continue;
+                }
+                let end = (s + len as usize).min(n_h);
+                mark_range(&mut live_h, s, end);
+                for &word in &hash_words[s..end] {
+                    let tag = word & 7;
+                    if tag == TAG_ARRAY || tag == TAG_HASH {
+                        let payload = word >> 16;
+                        let length = (payload >> 28) as u32;
+                        if length > 0 {
+                            let child = ((tag == TAG_HASH) as u64) << 63
+                                | ((payload & HASH_MAX_INDEX) << 31)
+                                | length as u64;
+                            ranges.push(child);
+                        }
+                    }
+                }
+            } else {
+                let s = start as usize;
+                if s >= n_a {
+                    return None;
+                }
+                if is_live(&live_a, s) {
+                    continue;
+                }
+                let end = (s + len as usize).min(n_a);
+                mark_range(&mut live_a, s, end);
+                for &word in &arr_words[s..end] {
+                    let tag = word & 7;
+                    if tag == TAG_ARRAY || tag == TAG_HASH {
+                        let payload = word >> 3;
+                        let length = (payload >> 32) as u32;
+                        if length > 0 {
+                            let child = ((tag == TAG_HASH) as u64) << 63
+                                | ((payload & 0xFFFF_FFFF) << 31)
+                                | length as u64;
+                            ranges.push(child);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Prefix popcounts: rank(i) is the compacted position of live
+        // slot i in its pool.
+        let mut prefix_a: Vec<u32> = Vec::with_capacity(live_a.len() + 1);
+        let mut acc = 0u32;
+        prefix_a.push(0);
+        for &w in &live_a {
+            acc += w.count_ones();
+            prefix_a.push(acc);
+        }
+        let kept_a = acc as usize;
+        let mut prefix_h: Vec<u32> = Vec::with_capacity(live_h.len() + 1);
+        let mut acc = 0u32;
+        prefix_h.push(0);
+        for &w in &live_h {
+            acc += w.count_ones();
+            prefix_h.push(acc);
+        }
+        let kept_h = acc as usize;
+
+        // Slide the live array runs down in place; rewrite both Array
+        // and Hash handles inside the moved slots. The hash pool moves
+        // too, so hash handles are ranked through live_h/prefix_h.
+        let mut out = 0usize;
+        {
+            let words = &mut self.array_pool.words;
+            for (wi, &bits) in live_a.iter().enumerate() {
+                let mut bits = bits;
+                while bits != 0 {
+                    let start_bit = bits.trailing_zeros() as usize;
+                    let shifted = bits >> start_bit;
+                    let run_len = ((!shifted).trailing_zeros() as usize).min(64 - start_bit);
+                    let s = (wi << 6) + start_bit;
+                    let e = s + run_len;
+                    if out != s {
+                        if run_len == 1 {
+                            words[out] = words[s];
+                        } else {
+                            words.copy_within(s..e, out);
+                        }
+                    }
+                    let dst_end = out + run_len;
+                    for word in &mut words[out..dst_end] {
+                        let tag = *word & 7;
+                        if tag == TAG_ARRAY || tag == TAG_HASH {
+                            let payload = *word >> 3;
+                            let length = payload >> 32;
+                            *word = if length == 0 {
+                                *word & 7
+                            } else {
+                                let index = (payload & 0xFFFF_FFFF) as usize;
+                                let mapped = if tag == TAG_HASH {
+                                    CompactMap::rank_slot(&live_h, &prefix_h, index)? as u64
+                                } else {
+                                    CompactMap::rank_slot(&live_a, &prefix_a, index)? as u64
+                                };
+                                ((mapped | (length << 32)) << 3) | tag
+                            };
+                        }
+                    }
+                    out = dst_end;
+                    if run_len == 64 {
+                        bits = 0;
+                    } else {
+                        bits &= !(((1u64 << run_len) - 1) << start_bit);
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(out, kept_a);
+        self.array_pool.words.truncate(out);
+        self.array_pool.touch();
+
+        // Slide the live hash runs down in place; a moved hash word's
+        // Array/Hash handle re-ranks against the precomputed prefixes.
+        let mut out = 0usize;
+        {
+            let words = &mut self.hash_pool.words;
+            for (wi, &bits) in live_h.iter().enumerate() {
+                let mut bits = bits;
+                while bits != 0 {
+                    let start_bit = bits.trailing_zeros() as usize;
+                    let shifted = bits >> start_bit;
+                    let run_len = ((!shifted).trailing_zeros() as usize).min(64 - start_bit);
+                    let s = (wi << 6) + start_bit;
+                    let e = s + run_len;
+                    if out != s {
+                        if run_len == 1 {
+                            words[out] = words[s];
+                        } else {
+                            words.copy_within(s..e, out);
+                        }
+                    }
+                    let dst_end = out + run_len;
+                    for word in &mut words[out..dst_end] {
+                        let tag = *word & 7;
+                        if tag == TAG_ARRAY || tag == TAG_HASH {
+                            let payload = *word >> 16;
+                            let index = (payload & HASH_MAX_INDEX) as usize;
+                            let length = payload >> 28;
+                            *word = if length == 0 {
+                                *word & 0xFFFF
+                            } else {
+                                let mapped = if tag == TAG_HASH {
+                                    CompactMap::rank_slot(&live_h, &prefix_h, index)? as u64
+                                } else {
+                                    CompactMap::rank_slot(&live_a, &prefix_a, index)? as u64
+                                };
+                                if mapped > HASH_MAX_INDEX {
+                                    return None;
+                                }
+                                let payload = mapped | (length << 28);
+                                (*word & 0xFFFF) | (payload << 16)
+                            };
+                        }
+                    }
+                    out = dst_end;
+                    if run_len == 64 {
+                        bits = 0;
+                    } else {
+                        bits &= !(((1u64 << run_len) - 1) << start_bit);
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(out, kept_h);
+        self.hash_pool.words.truncate(out);
+        self.hash_pool.touch();
+
+        // Rewrite the caller's roots.
+        for r in roots.iter_mut() {
+            match r {
+                AstNode::Array { pool_index, length } => {
+                    if *length == 0 {
+                        *pool_index = 0;
+                    } else {
+                        *pool_index =
+                            CompactMap::rank_slot(&live_a, &prefix_a, *pool_index as usize)?;
+                    }
+                }
+                AstNode::Hash { pool_index, length } => {
+                    if *length == 0 {
+                        *pool_index = 0;
+                    } else {
+                        *pool_index =
+                            CompactMap::rank_slot(&live_h, &prefix_h, *pool_index as usize)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut new_empty: Vec<(u32, u32)> = Vec::with_capacity(self.empty_tagged.len());
+        for &(tag, start) in &self.empty_tagged {
+            if let Some(m) = CompactMap::rank_slot(&live_a, &prefix_a, start as usize) {
+                new_empty.push((tag, m));
+            }
+        }
+        let mut new_empty_hash: Vec<(u32, u32, u32)> = Vec::with_capacity(self.empty_hash.len());
+        for &(key, vstart, hstart) in &self.empty_hash {
+            if let (Some(vm), Some(hm)) = (
+                CompactMap::rank_slot(&live_a, &prefix_a, vstart as usize),
+                CompactMap::rank_slot(&live_h, &prefix_h, hstart as usize),
+            ) {
+                new_empty_hash.push((key, vm, hm));
+            }
+        }
+        self.empty_tagged = new_empty;
+        self.empty_hash = new_empty_hash;
+        // Rebuild the leaf index from the live slots (the array slots
+        // are the first `kept_a` words after the slide).
+        let index = &mut self.input_ref_index;
+        index.clear();
+        let arr_words = &self.array_pool.words;
+        for (idx, &word) in arr_words[..kept_a].iter().enumerate() {
+            if word & 7 == TAG_INPUT {
+                index.push(((word >> 3) as u32, idx as u32));
+            }
+        }
+        // The hash pool was slid too: its live slots are the first
+        // `kept_h` words.
+        let hash_words = &self.hash_pool.words;
+        for (idx, &word) in hash_words[..kept_h].iter().enumerate() {
+            if word & 7 == TAG_INPUT {
+                index.push((
+                    ((word >> 16) & HASH_MAX_INDEX) as u32,
+                    idx as u32 | Self::INDEX_HASH,
+                ));
+            }
+        }
+        self.leaf_pos.clear();
+        if self.leaf_pos_tracked {
+            self.sort_input_ref_index();
+        } else {
+            self.leaf_pos_exact = false;
+            self.ref_index_sorted = 0;
+        }
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        Some(CompactMap::Ranks {
+            live_a,
+            prefix_a,
+            live_h,
+            prefix_h,
+        })
     }
 
     /// One pool's records on the compacted layout: a kept container keeps
@@ -2421,7 +2972,11 @@ impl AstArena {
     /// offset, a leaf that becomes a container leaves the index, a
     /// container that becomes a leaf enters it.
     pub fn set_array_slot(&mut self, slot: usize, node: AstNode) {
-        self.materialize_before_write();
+        let node = if self.pending_shifts.is_empty() {
+            node
+        } else {
+            self.write_frame_node(&node)
+        };
         self.ensure_leaf_pos();
         let was_leaf = self.array_pool.input_offset(slot).is_some();
         let new_offset = match &node {
@@ -2564,9 +3119,15 @@ impl AstArena {
 
     /// Store an untagged array; returns (start, length) in the pool.
     pub fn store_array(&mut self, items: &[AstNode]) -> (u32, u32) {
-        self.materialize_before_write();
         let start = self.array_pool.len() as u32;
         for item in items {
+            let prepared;
+            let item = if self.pending_shifts.is_empty() {
+                item
+            } else {
+                prepared = self.write_frame_node(item);
+                &prepared
+            };
             self.index_leaf(item, self.array_pool.len() as u32);
             self.array_pool.push(item);
         }
@@ -2793,7 +3354,6 @@ impl AstArena {
         if !self.containers_tracked && pairs.len() == 1 {
             let (key, value) = &pairs[0];
             if let Some(vstart) = self.canonical_empty_array_start(value) {
-                self.materialize_before_write();
                 let key_pool_index = self.intern_key(key);
                 if let Some(&(_, _, start)) = self
                     .empty_hash
@@ -2803,16 +3363,29 @@ impl AstArena {
                     return (start, 1);
                 }
                 let start = self.hash_pool.len() as u32;
+                let prepared;
+                let value = if self.pending_shifts.is_empty() {
+                    value
+                } else {
+                    prepared = self.write_frame_node(value);
+                    &prepared
+                };
                 self.index_leaf(value, start | Self::INDEX_HASH);
                 self.hash_pool.push(key_pool_index, value);
                 self.empty_hash.push((key_pool_index, vstart, start));
                 return (start, 1);
             }
         }
-        self.materialize_before_write();
         let start = self.hash_pool.len() as u32;
 
         for (key, value) in pairs {
+            let prepared;
+            let value = if self.pending_shifts.is_empty() {
+                value
+            } else {
+                prepared = self.write_frame_node(value);
+                &prepared
+            };
             // Find or intern the key string. `intern_key` registers a
             // newly pooled key in `string_hash` — the invariant
             // `get_hash_pairs_indexed` documents ("equal content
@@ -2856,19 +3429,31 @@ impl AstArena {
                 {
                     return (start, 1);
                 }
-                self.materialize_before_write();
                 let start = self.hash_pool.len() as u32;
-                self.index_leaf(&value, start | Self::INDEX_HASH);
-                self.hash_pool.push(key_pool_index, &value);
+                let prepared;
+                let value = if self.pending_shifts.is_empty() {
+                    &value
+                } else {
+                    prepared = self.write_frame_node(&value);
+                    &prepared
+                };
+                self.index_leaf(value, start | Self::INDEX_HASH);
+                self.hash_pool.push(key_pool_index, value);
                 self.empty_hash.push((key_pool_index, vstart, start));
                 return (start, 1);
             }
         }
-        self.materialize_before_write();
         let start = self.hash_pool.len() as u32;
-        self.index_leaf(&value, start | Self::INDEX_HASH);
         let tracked = self.containers_tracked.then(|| value.clone());
-        self.hash_pool.push(key_pool_index, &value);
+        let prepared;
+        let value = if self.pending_shifts.is_empty() {
+            &value
+        } else {
+            prepared = self.write_frame_node(&value);
+            &prepared
+        };
+        self.index_leaf(value, start | Self::INDEX_HASH);
+        self.hash_pool.push(key_pool_index, value);
         if let Some(value) = tracked {
             let flagged = start | Self::INDEX_HASH;
             self.track_container(std::iter::once(&value), flagged, flagged, 1);
@@ -2928,9 +3513,15 @@ impl AstArena {
     /// Store a hash whose keys are already interned pool indexes.
     #[inline]
     pub fn store_hash_indexed(&mut self, pairs: &[(u32, AstNode)]) -> (u32, u32) {
-        self.materialize_before_write();
         let start = self.hash_pool.len() as u32;
         for (key_pool_index, value) in pairs {
+            let prepared;
+            let value = if self.pending_shifts.is_empty() {
+                value
+            } else {
+                prepared = self.write_frame_node(value);
+                &prepared
+            };
             self.index_leaf(value, self.hash_pool.len() as u32 | Self::INDEX_HASH);
             self.hash_pool.push(*key_pool_index, value);
         }
@@ -3968,10 +4559,13 @@ mod tests {
     }
 
     /// A node from outside the pools carries a current offset: the store
-    /// that takes it writes the pending shifts first, so the two frames
-    /// never meet (an inserted leaf's offset has no pre-shift pre-image).
+    /// maps it back into the pools' stale frame when the offset has a
+    /// pre-image there (the pending shifts stay deferred), and writes
+    /// the shifts first only when it does not (an inserted leaf's offset
+    /// lies inside the inserted text). Either way the two frames never
+    /// meet and the shift moves a later leaf once, not twice.
     #[test]
-    fn a_store_of_a_fresh_leaf_writes_the_pending_shifts_first() {
+    fn a_store_of_a_fresh_leaf_keeps_invertible_shifts_deferred() {
         let mut arena = AstArena::new();
         let leaves: Vec<AstNode> = [5u32, 10, 20]
             .iter()
@@ -3980,8 +4574,9 @@ mod tests {
         let (start, len) = arena.store_array(&leaves);
         arena.prime_leaf_pos();
         arena.shift_input_refs(10, 4);
+        // 11 sits inside the inserted gap [10, 14): no stale pre-image.
         let (start2, _len2) = arena.store_array(&[arena.input_ref(11, 1)]);
-        assert_eq!(arena.pending_shift_count(), 0, "the store ran the pass");
+        assert_eq!(arena.pending_shift_count(), 0, "the gap ran the pass");
         assert_eq!(
             arena.array_item_at(start2 as usize, 0),
             AstNode::InputRef {
@@ -3999,10 +4594,15 @@ mod tests {
             })
             .collect();
         assert_eq!(offsets, vec![5, 14, 24]);
-        // An in-place slot write takes the same rule.
+        // An offset past the shift inverts (x - delta >= cutoff): the
+        // store writes it in the stale frame and the shift stays pending.
         arena.shift_input_refs(14, 1);
         arena.set_array_slot(start as usize + 1, arena.input_ref(15, 2));
-        assert_eq!(arena.pending_shift_count(), 0);
+        assert_eq!(
+            arena.pending_shift_count(),
+            1,
+            "an invertible leaf stays deferred"
+        );
         assert_eq!(
             arena.array_item_at(start as usize, 1),
             AstNode::InputRef {
@@ -4017,6 +4617,23 @@ mod tests {
                 length: 1
             },
             "the leaf above the edit moved once, not twice"
+        );
+        // The materializing pass lands the same offsets.
+        arena.materialize_shifts();
+        assert_eq!(arena.pending_shift_count(), 0);
+        assert_eq!(
+            arena.array_item_at(start as usize, 1),
+            AstNode::InputRef {
+                offset: 15,
+                length: 2
+            }
+        );
+        assert_eq!(
+            arena.array_item_at(start as usize, 2),
+            AstNode::InputRef {
+                offset: 25,
+                length: 1
+            }
         );
     }
 
@@ -4928,9 +5545,9 @@ mod tests {
                 length: wide_len
             }]
         );
-        // A pending shift materializes through the escaped slot.
+        // A pending shift resolves on the escaped slot; the pass writes
+        // it through the side table.
         arena.shift_input_refs(0, 5);
-        arena.store_array(&[]); // materialize_before_write
         assert_eq!(arena.leaf_offset(start), Some(5));
         assert_eq!(
             arena.get_array(start as usize, 1),
@@ -4939,6 +5556,8 @@ mod tests {
                 length: wide_len
             }]
         );
+        arena.materialize_shifts();
+        assert_eq!(arena.leaf_offset(start), Some(5));
         // And back into the packed field.
         assert!(arena.set_leaf_length(start, 3));
         assert_eq!(
@@ -4948,6 +5567,101 @@ mod tests {
                 length: 3
             }]
         );
+    }
+
+    /// A nested array/hash tree with dead slots and a zero-length
+    /// handle, built identically in two arenas.
+    fn ranked_compact_fixture(arena: &mut AstArena) -> Vec<AstNode> {
+        let _dead1 = arena.store_array(&[AstNode::Int(1), AstNode::Int(2)]);
+        let key = arena.intern_string_index("x");
+        let (ha, hl) = arena.store_hash(&[("a", AstNode::Int(7)), ("b", arena.input_ref(3, 2))]);
+        let (inner, inner_len) = arena.store_array(&[
+            AstNode::Hash {
+                pool_index: ha,
+                length: hl,
+            },
+            AstNode::StringRef { pool_index: key },
+        ]);
+        let (empty_a, empty_len) = arena.store_array(&[]);
+        let (h2, h2l) = arena.store_hash(&[
+            (
+                "list",
+                AstNode::Array {
+                    pool_index: inner,
+                    length: inner_len,
+                },
+            ),
+            (
+                "e",
+                AstNode::Array {
+                    pool_index: empty_a,
+                    length: empty_len,
+                },
+            ),
+        ]);
+        let _dead2 = arena.store_hash(&[("dead", AstNode::Bool(false))]);
+        let (outer, outer_len) = arena.store_array(&[
+            AstNode::Hash {
+                pool_index: h2,
+                length: h2l,
+            },
+            arena.input_ref(10, 4),
+        ]);
+        let root = AstNode::Array {
+            pool_index: outer,
+            length: outer_len,
+        };
+        let hash_root = AstNode::Hash {
+            pool_index: ha,
+            length: hl,
+        };
+        vec![root, hash_root]
+    }
+
+    /// The ranked (session) compaction produces the same layout, handle
+    /// rewrites and slot mapping as the dense `compact`.
+    #[test]
+    fn compact_ranked_matches_dense_compact_layout() {
+        let mut dense = AstArena::new();
+        let mut roots_d = ranked_compact_fixture(&mut dense);
+        let mut ranked = AstArena::new();
+        let mut roots_r = ranked_compact_fixture(&mut ranked);
+        assert_eq!(dense.pool_lens(), ranked.pool_lens());
+        let (n_a, n_h) = dense.pool_lens();
+        let remap = dense.compact(&mut roots_d).expect("dense compact");
+        let map = ranked.compact_ranked(&mut roots_r).expect("ranked compact");
+        assert_eq!(dense.pool_lens(), ranked.pool_lens());
+        assert_eq!(roots_d, roots_r, "roots remapped identically");
+        assert_eq!(
+            dense.array_pool.words, ranked.array_pool.words,
+            "array pool layout identical"
+        );
+        assert_eq!(
+            dense.hash_pool.words, ranked.hash_pool.words,
+            "hash pool layout identical"
+        );
+        let mut dense_index = dense.input_ref_index.clone();
+        let mut ranked_index = ranked.input_ref_index.clone();
+        dense_index.sort_unstable();
+        ranked_index.sort_unstable();
+        assert_eq!(dense_index, ranked_index, "leaf index identical");
+        for i in 0..n_a as u32 {
+            let dense_mapped = match remap.array[i as usize] {
+                u32::MAX => None,
+                n => Some(n),
+            };
+            assert_eq!(map.array(i), dense_mapped, "array map at {i}");
+        }
+        for i in 0..n_h as u32 {
+            let dense_mapped = match remap.hash[i as usize] {
+                u32::MAX => None,
+                n => Some(n),
+            };
+            assert_eq!(map.hash(i), dense_mapped, "hash map at {i}");
+        }
+        assert_eq!(dense.empty_tagged, ranked.empty_tagged);
+        assert_eq!(dense.empty_hash, ranked.empty_hash);
+        assert_eq!(ranked.layout_epoch(), 1);
     }
 
     /// Compaction keeps escaped nodes intact, rewrites their container
@@ -5464,5 +6178,132 @@ mod tests {
         let _ = arena.intern_string("hello");
         assert_eq!(arena.pool_stats().2, 1, "a StringRef stores the text once");
         assert_eq!(arena.pool_stats().3, 5);
+    }
+
+    /// The inverse frame map is exact: whenever a current-frame offset
+    /// has a stale pre-image, resolving that pre-image gives the offset
+    /// back; the gap an insertion adds and the overlap a deletion leaves
+    /// have none.
+    #[test]
+    fn inverse_resolve_inverts_the_pending_shifts() {
+        let lists: [[(u32, i64); 4]; 3] = [
+            [(20, 3), (10, -6), (0, 2), (35, -4)],
+            [(0, 10), (5, -2), (30, 6), (10, -1)],
+            [(10, 4), (12, 5), (5, -3), (40, -8)],
+        ];
+        for list in lists {
+            let mut arena = AstArena::new();
+            for (cutoff, delta) in list {
+                arena.shift_input_refs(cutoff, delta);
+            }
+            for o in 0..90u32 {
+                if let Some(stale) = arena.inverse_resolve(o) {
+                    assert_eq!(
+                        arena.resolve(stale),
+                        o,
+                        "pre-image {stale} of {o} in {list:?}"
+                    );
+                }
+            }
+        }
+        // A single insertion: [0, 10) maps to itself, [14, ..) shifts
+        // back by 4, and the inserted gap [10, 14) has no pre-image.
+        let mut arena = AstArena::new();
+        arena.shift_input_refs(10, 4);
+        assert_eq!(arena.inverse_resolve(5), Some(5));
+        for gap in 10..14 {
+            assert_eq!(arena.inverse_resolve(gap), None, "gap at {gap}");
+        }
+        assert_eq!(arena.inverse_resolve(14), Some(10));
+        assert_eq!(arena.inverse_resolve(100), Some(96));
+        // A deletion that inverts the order: the overlap [8, 10) has
+        // two pre-images and refuses inversion.
+        arena.shift_input_refs(10, -2);
+        for overlap in 8..10 {
+            assert_eq!(arena.inverse_resolve(overlap), None, "overlap at {overlap}");
+        }
+        assert_eq!(arena.inverse_resolve(12), Some(10));
+        assert_eq!(arena.resolve(10), 12);
+    }
+
+    /// `remap_handle` translates handles recorded before a ranked
+    /// compaction into the compacted layout, refuses dropped slots and
+    /// unknown epochs, and is the identity for the current epoch.
+    #[test]
+    fn remap_handle_translates_across_a_ranked_compaction() {
+        let mut arena = AstArena::new();
+        let dead_a = arena.store_array(&[AstNode::InputRef {
+            offset: 0,
+            length: 1,
+        }]);
+        let live_a = arena.store_array(&[
+            AstNode::InputRef {
+                offset: 5,
+                length: 1,
+            },
+            AstNode::InputRef {
+                offset: 9,
+                length: 1,
+            },
+        ]);
+        let dead_h = arena.store_hash(&[(
+            "k",
+            AstNode::InputRef {
+                offset: 1,
+                length: 1,
+            },
+        )]);
+        let live_h = arena.store_hash(&[(
+            "k",
+            AstNode::InputRef {
+                offset: 2,
+                length: 1,
+            },
+        )]);
+        let mut roots = vec![
+            AstNode::Array {
+                pool_index: live_a.0,
+                length: live_a.1,
+            },
+            AstNode::Hash {
+                pool_index: live_h.0,
+                length: live_h.1,
+            },
+        ];
+        let epoch_before = arena.layout_epoch();
+        let remap = arena
+            .compact_ranked(&mut roots)
+            .expect("the roots are consistent");
+        arena.record_compact_remap(epoch_before, remap);
+        let AstNode::Array { pool_index, .. } = roots[0] else {
+            panic!("root stays an array");
+        };
+        let AstNode::Hash {
+            pool_index: hash_index,
+            ..
+        } = roots[1]
+        else {
+            panic!("root stays a hash");
+        };
+        assert_eq!(
+            arena.remap_handle(epoch_before, false, live_a.0),
+            Some(pool_index)
+        );
+        assert_eq!(arena.remap_handle(epoch_before, false, dead_a.0), None);
+        assert_eq!(
+            arena.remap_handle(epoch_before, true, live_h.0),
+            Some(hash_index)
+        );
+        assert_eq!(arena.remap_handle(epoch_before, true, dead_h.0), None);
+        let now = arena.layout_epoch();
+        assert_eq!(arena.remap_handle(now, false, 42), Some(42));
+        assert_eq!(
+            arena.remap_handle(epoch_before.wrapping_sub(1), false, live_a.0),
+            None,
+            "an unknown epoch refuses"
+        );
+        // A reset forgets the map.
+        arena.reset();
+        assert_eq!(arena.remap_handle(epoch_before, false, live_a.0), None);
     }
 }

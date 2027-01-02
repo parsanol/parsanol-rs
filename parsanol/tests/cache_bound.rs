@@ -1,4 +1,4 @@
-//! Packrat cache memory bound (TODO.sota/6).
+//! Packrat cache memory bound.
 //!
 //! The cache is the hard-bounded tier: entries (24 B) plus the slot
 //! table (4 B/slot, power-of-two) clamp at the memo window

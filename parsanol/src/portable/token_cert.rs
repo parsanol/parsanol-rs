@@ -100,6 +100,7 @@ impl TokenCert {
                 Atom::Lookahead { .. } => (SlotCert::Unsafe, Some("Lookahead")),
                 Atom::Lookbehind { .. } => (SlotCert::Unsafe, Some("Lookbehind")),
                 Atom::WordBoundary { .. } => (SlotCert::Unsafe, Some("WordBoundary")),
+                Atom::Viable {} => (SlotCert::Unsafe, Some("Viable")),
                 Atom::Trivia { .. } => (SlotCert::Unsafe, Some("Trivia")),
                 Atom::TriviaCapture { .. } => (SlotCert::Unsafe, Some("TriviaCapture")),
                 // rs#1105: a token-layer grammar is lexed as a whole; the
@@ -395,7 +396,7 @@ mod tests {
     #[test]
     fn the_json_benchmark_grammar_certifies() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../benchmarks/sota/json-artifact.json");
+            .join("../benchmarks/published/json-artifact.json");
         let Ok(text) = std::fs::read_to_string(&path) else {
             eprintln!("skipping: the benchmark artifact is not beside the crate");
             return;

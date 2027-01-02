@@ -2485,8 +2485,10 @@ pub struct ParsanolMask {
 /// artifact's terminal vocabulary (ids 1..n by sorted terminal order);
 /// otherwise it is `[{"id": u64, "text": str}, ...]`. Returns NULL with
 /// `parsanol_c_last_error` set on any failure (bad JSON, checksum
-/// rejection, unknown entry, bad vocabulary). Free with
-/// `parsanol_mask_free`.
+/// rejection, unknown entry, bad vocabulary, or an invalid regex terminal
+/// in the entry's grammar — rs#1237: an invalid `Re` pattern is refused
+/// here with a named error instead of opening a silently-dead session).
+/// Free with `parsanol_mask_free`.
 ///
 /// # Safety
 /// artifact_json (and entry/vocab_json when non-NULL) must be valid
@@ -2711,6 +2713,219 @@ pub unsafe extern "C" fn parsanol_mask_advance_into(
     PARSANOL_OK
 }
 
+/// Re-target a live mask session to a new artifact entry over its
+/// committed prefix (rs#1231): the runtime grammar-evolution door an
+/// agentic tool-schema change takes mid-generation.
+///
+/// The committed prefix is the text the session last stepped
+/// (`parsanol_mask_step[_into]`) or advanced past
+/// (`parsanol_mask_advance_into`). The new entry is decoded with the
+/// session's own vocabulary (no vocabulary argument) and the committed
+/// prefix is re-validated against it. On success the session is
+/// re-targeted and the next-step mask at the committed prefix is written
+/// to `out_buf` — the same window `parsanol_mask_step_into` writes, with
+/// the same buffer rule: `out_len` reports the wire's full byte length
+/// (unchanged by an update: the vocabulary is fixed) and a short
+/// `out_cap` returns `PARSANOL_ERROR_BUFFER_TOO_SMALL` with the session
+/// NOT updated.
+///
+/// On any failure the session stays on its old grammar, unchanged, and
+/// nothing is written to `out_buf`: `PARSANOL_ERROR_PARSE_FAILED` for a
+/// committed prefix the new grammar rejects — `parsanol_c_last_error()`
+/// then names the byte position in the committed prefix where the new
+/// grammar's parse fails — or `PARSANOL_ERROR_INVALID_JSON` for an
+/// artifact or entry that does not open, with the error text naming the
+/// reason.
+///
+/// # Safety
+/// - `mask` must come from `parsanol_mask_open` and not be freed
+/// - `artifact_json` (and `entry` when non-NULL) must be valid UTF-8
+///   NUL-terminated C strings
+/// - `out_buf` must be valid for writes of `out_cap` bytes (when
+///   `out_cap` > 0)
+/// - `out_len` must be a valid writable pointer
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_mask_update(
+    mask: *mut ParsanolMask,
+    artifact_json: *const c_char,
+    entry: *const c_char,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    if mask.is_null()
+        || artifact_json.is_null()
+        || out_len.is_null()
+        || (out_cap > 0 && out_buf.is_null())
+    {
+        c_set_error("null mask handle, artifact or out pointer");
+        return PARSANOL_ERROR_NULL_POINTER;
+    }
+    let artifact = match CStr::from_ptr(artifact_json).to_str() {
+        Ok(text) => text,
+        Err(_) => {
+            c_set_error("artifact is not valid UTF-8");
+            return PARSANOL_ERROR_INVALID_JSON;
+        }
+    };
+    let entry = if entry.is_null() {
+        None
+    } else {
+        match CStr::from_ptr(entry).to_str() {
+            Ok(name) => Some(name),
+            Err(_) => {
+                c_set_error("entry is not valid UTF-8");
+                return PARSANOL_ERROR_INVALID_JSON;
+            }
+        }
+    };
+    let handle = &*mask;
+    let mut oracle = match handle.oracle.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let out: &mut [u8] = if out_cap == 0 {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut(out_buf, out_cap)
+    };
+    match oracle.update_wire_into(artifact, entry, out) {
+        Ok(needed) => {
+            *out_len = needed;
+            if out_cap < needed {
+                c_set_error("mask buffer too small");
+                return PARSANOL_ERROR_BUFFER_TOO_SMALL;
+            }
+            c_set_error("");
+            PARSANOL_OK
+        }
+        Err(error) => {
+            *out_len = oracle.wire_len();
+            c_set_error(&error.to_string());
+            match error {
+                crate::constrain::SessionUpdateError::Open(_) => PARSANOL_ERROR_INVALID_JSON,
+                crate::constrain::SessionUpdateError::PrefixRejected { .. }
+                | crate::constrain::SessionUpdateError::PrefixAborted => {
+                    PARSANOL_ERROR_PARSE_FAILED
+                }
+            }
+        }
+    }
+}
+
+/// The forced-token advance step (rs#1229): append `text` to the session's
+/// own prefix (`len == 0` is the state at the current prefix), then append
+/// the tokens the grammar forces — the vocabulary tokens spelling the
+/// allowed set's longest common prefix (the forced byte/char prefix) —
+/// until the next branching state or `max_forced` forced tokens. Writes the
+/// mask at the final state into `out_buf` (the same bytes
+/// `parsanol_mask_advance_into` returns at that prefix) and reports the
+/// forced run through `out_result`: a JSON object `{"tokens":[id,...],
+/// "text":"...","count":N,"truncated":bool}` in a fresh C-string (free it
+/// with `parsanol_parg_free`; NULL on failure).
+///
+/// `out_buf`/`out_cap`/`out_len` behave as in `parsanol_mask_advance_into`:
+/// a short buffer is refused with `PARSANOL_ERROR_BUFFER_TOO_SMALL` and the
+/// prefix is NOT advanced, so a sizing call with `out_cap == 0` can be
+/// retried.
+///
+/// # Safety
+/// - `mask` must come from `parsanol_mask_open` and not be freed
+/// - `text` must be valid for reads of `len` bytes (NULL or 0 = the empty
+///   token: the state at the current prefix)
+/// - `out_buf` must be valid for writes of `out_cap` bytes (when
+///   `out_cap` > 0)
+/// - `out_len` and `out_result` must be valid writable pointers
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_mask_advance_forced_into(
+    mask: *const ParsanolMask,
+    text: *const c_char,
+    len: usize,
+    max_forced: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    out_result: *mut *mut c_char,
+) -> c_int {
+    if mask.is_null()
+        || out_len.is_null()
+        || out_result.is_null()
+        || (out_cap > 0 && out_buf.is_null())
+    {
+        c_set_error("null mask handle or out pointer");
+        return PARSANOL_ERROR_NULL_POINTER;
+    }
+    *out_result = std::ptr::null_mut();
+    let token = match mask_prefix(text, len) {
+        Ok(t) => t,
+        Err(rc) => return rc,
+    };
+    let handle = &*mask;
+    let mut oracle = match handle.oracle.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let out: &mut [u8] = if out_cap == 0 {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut(out_buf, out_cap)
+    };
+    let needed = oracle.wire_len();
+    match oracle.mask_advance_forced_into(token, max_forced, out) {
+        Ok(run) => {
+            *out_len = needed;
+            let json = serde_json::json!({
+                "tokens": run.tokens,
+                "text": run.text,
+                "count": run.count,
+                "truncated": run.truncated,
+            });
+            *out_result = to_c(json.to_string());
+            if (*out_result).is_null() {
+                c_set_error("forced result serialization failed");
+                return PARSANOL_ERROR_PARSE_FAILED;
+            }
+            c_set_error("");
+            PARSANOL_OK
+        }
+        Err(needed) => {
+            *out_len = needed;
+            c_set_error("mask buffer too small");
+            PARSANOL_ERROR_BUFFER_TOO_SMALL
+        }
+    }
+}
+
+/// Whether the session's current prefix parses completely (rs#1237):
+/// the accepting state the stop-token policy needs. Returns `1` when the
+/// prefix of the session's latest step (`parsanol_mask_step[_into]`,
+/// `parsanol_mask_advance_into`, `parsanol_mask_advance_forced_into` or
+/// `parsanol_mask_update`) parses fully, `0` otherwise; a null handle is
+/// refused with `PARSANOL_ERROR_NULL_POINTER` (and the error set). The
+/// step's own prefix parse already produced the verdict, so the query
+/// runs no parse and costs nothing per step.
+///
+/// # Safety
+/// - `mask` must come from `parsanol_mask_open` and not be freed
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_mask_accepting(mask: *const ParsanolMask) -> c_int {
+    if mask.is_null() {
+        c_set_error("null mask handle");
+        return PARSANOL_ERROR_NULL_POINTER;
+    }
+    let handle = &*mask;
+    let oracle = match handle.oracle.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    c_set_error("");
+    if oracle.prefix_accepting() {
+        1
+    } else {
+        0
+    }
+}
+
 /// Release a mask handle from `parsanol_mask_open`. Safe with NULL
 /// (no-op). The handle is not the mask buffers: those belong to the
 /// caller after `parsanol_mask_step` and free with `parsanol_parg_free`.
@@ -2742,10 +2957,116 @@ pub unsafe extern "C" fn parsanol_c_shutdown_parser_worker() {
     crate::portable::parser::shutdown_parser_worker();
 }
 
+// ============================================================================
+// JSON Schema / regex lowering ABI (rs#1227): JSON Schema (JSON text) in,
+// a checksummed PARG artifact (JSON text) out — the `mask_open` /
+// `parg_artifact_load` front door for the JSON Schema-native serving
+// stacks. Same ownership and error protocol as the export ABI above.
+// ============================================================================
+
+fn json_schema_to_parg_run(schema_json: *const c_char) -> Result<String, String> {
+    if schema_json.is_null() {
+        return Err("schema must be non-NULL".into());
+    }
+    let text = unsafe { CStr::from_ptr(schema_json) }
+        .to_str()
+        .map_err(|e| e.to_string())?;
+    // A lowering bug must surface as an error string, never unwind across
+    // the C ABI (which aborts the host).
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::jsonschema::lower_to_json(text)
+    }))
+    .map_err(|_| "internal JSON Schema lowering error".to_string())?
+    .map_err(|e| e.to_string())
+}
+
+/// Lower a JSON Schema (JSON text) to a checksummed PARG artifact (JSON
+/// text): the artifact loads with `parsanol_mask_open` (NULL entry/vocab)
+/// or `parsanol_parg_artifact_load`, and parses in every runtime. A
+/// construct outside the exact subset fails loudly: NULL with
+/// `parsanol_c_last_error` set, naming the construct and schema path.
+/// Returns the owned artifact text (free with `parsanol_parg_free`).
+///
+/// # Safety
+/// `schema_json` must be a non-NULL valid UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_jsonschema_to_parg(schema_json: *const c_char) -> *mut c_char {
+    finish_string(json_schema_to_parg_run(schema_json))
+}
+
+fn regex_to_parg_run(pattern: *const c_char) -> Result<String, String> {
+    if pattern.is_null() {
+        return Err("pattern must be non-NULL".into());
+    }
+    let text = unsafe { CStr::from_ptr(pattern) }
+        .to_str()
+        .map_err(|e| e.to_string())?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::jsonschema::lower_regex_to_json(text)
+    }))
+    .map_err(|_| "internal regex lowering error".to_string())?
+    .map_err(|e| e.to_string())
+}
+
+/// Lower a regex to a checksummed PARG artifact (JSON text) whose
+/// `main` entry matches the strings the pattern matches in their
+/// entirety (full-match semantics; `$` is end of text). Returns the
+/// owned artifact text (free with `parsanol_parg_free`), or NULL with
+/// `parsanol_c_last_error` set (look-around, back-references and
+/// byte-mode classes are named).
+///
+/// # Safety
+/// `pattern` must be a non-NULL valid UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn parsanol_regex_to_parg(pattern: *const c_char) -> *mut c_char {
+    finish_string(regex_to_parg_run(pattern))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    #[test]
+    fn test_jsonschema_and_regex_to_parg() {
+        let schema = CString::new(
+            r#"{"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}"#,
+        )
+        .unwrap();
+        let artifact = unsafe { parsanol_jsonschema_to_parg(schema.as_ptr()) };
+        assert!(!artifact.is_null(), "lowering failed: {:?}", unsafe {
+            CStr::from_ptr(parsanol_c_last_error()).to_string_lossy()
+        });
+        let text = unsafe { CStr::from_ptr(artifact) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        let loaded = crate::parg::PargArtifact::from_json(&text).expect("artifact loads");
+        assert!(loaded.parse_shape("main", r#"{"a": 1}"#).is_ok());
+        assert!(loaded.parse_shape("main", r#"{"a": "x"}"#).is_err());
+        unsafe { parsanol_parg_free(artifact) };
+
+        let bad = CString::new(r#"{"type": "array", "uniqueItems": true}"#).unwrap();
+        let artifact = unsafe { parsanol_jsonschema_to_parg(bad.as_ptr()) };
+        assert!(artifact.is_null());
+        let error = unsafe { CStr::from_ptr(parsanol_c_last_error()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("uniqueItems"), "{error}");
+
+        let pattern = CString::new("(ab|cd)+").unwrap();
+        let artifact = unsafe { parsanol_regex_to_parg(pattern.as_ptr()) };
+        assert!(!artifact.is_null());
+        let text = unsafe { CStr::from_ptr(artifact) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        let loaded = crate::parg::PargArtifact::from_json(&text).expect("artifact loads");
+        assert!(loaded.parse_shape("main", "abcdab").is_ok());
+        assert!(loaded.parse_shape("main", "ac").is_err());
+        unsafe { parsanol_parg_free(artifact) };
+    }
 
     #[test]
     fn test_version() {
