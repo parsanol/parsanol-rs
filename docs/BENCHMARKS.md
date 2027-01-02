@@ -976,29 +976,42 @@ at 32k / 10 at 128k): **32k 0.583 µs/token** (583 ns median; runs
 1.43× / 1.44× below the 1.8.32-line 0.83 / 1.02 figure. Receipt:
 [the engine-core receipt](../benchmarks/published/results/2026-12-31-mask-engine-core-1.8.41.md).
 
-### The same-host constrained table (2026-12-31, both sides)
+### The same-host constrained table (refreshed 2026-12-31 with llguidance 1.11.0, rs#1228)
 
 All three mask engines in one session on the receipt host
 (`constrained_decode_bench.py`, 28-step json trajectory, 2 legs per
-vocab, median µs/token; host load 183–218, recorded in the receipt):
+vocab, median µs/token; host load 213–236, recorded in the receipt;
+parsanol 1.8.41.1 published wheel, xgrammar 0.2.9, **llguidance
+1.11.0** — superseding the llguidance 1.9.1 column below):
 
-| vocab | parsanol 1.8.41.0 (published py binding) | xgrammar 0.2.9 | llguidance 1.9.1 | verdict |
+| vocab | parsanol 1.8.41.1 (published py binding) | xgrammar 0.2.9 | llguidance 1.11.0 | verdict |
 |---|---|---|---|---|
-| 32k | 2.00 µs | **1.12 µs** | 7.50 µs | **loss** vs xgrammar (1.78×); **win** vs llguidance (3.75×) |
-| 128k | 2.46 µs | 2.69 µs | 21.54 µs | **parity** vs xgrammar (0.91×, inside the ±10% band); **win** vs llguidance (8.76×) |
+| 32k | **1.02 µs** | 1.15 µs | 7.50 µs | **win** vs xgrammar (1.12×); **win** vs llguidance (7.35×) |
+| 128k | **1.58 µs** | 1.62 µs | 30.06 µs | **parity** vs xgrammar (0.97×, inside the ±10% band); **win** vs llguidance (18.98×) |
 
-On this heavily loaded host (load 183–218) the per-step wall times
-inflate: the 2026-12-31 published 1.8.40.0 receipt on a quieter host
-(load 33–67) reads 0.92 / 1.35 µs/token median for the same engine
-generation. The 128k xgrammar legs read 3.92 / 1.46 µs (median 2.69)
-and the parsanol legs 1.79 / 3.12 µs (median 2.46); the 32k legs read
-parsanol 2.17 / 1.83, xgrammar 1.12 / 1.12, llguidance 7.46 / 7.54.
-Compile (median over legs, wall under the loaded host): parsanol
-1.42 s (32k) / 4.82 s (128k) `mask_open` (the 1.8.40.0 quiet-host
-receipt reads 46–52 ms at 32k), xgrammar 0.39 / 0.07 s, llguidance
-1.06 / 2.56 s; peak RSS: parsanol 54 / 145 MB, xgrammar 232 / 260 MB,
-llguidance 42 / 95 MB. Receipt:
-[the same-host head-to-head](../benchmarks/published/results/2026-12-31-same-host-headtohead-1.8.41.md).
+Per-leg mask µs/token: 32k parsanol 0.92 / 1.12, xgrammar 1.17 / 1.12,
+llguidance 7.54 / 7.46; 128k parsanol 1.33 / 1.83, xgrammar 1.83 / 1.42,
+llguidance 26.75 / 33.38. Compile (wall under the loaded host): parsanol
+1.88 s (32k) / 6.56 s (128k) `mask_open`, xgrammar 0.36 / 0.65 s,
+llguidance 1.29 / 3.32 s; peak RSS: parsanol 51 / 142 MB, xgrammar
+257 / 291 MB, llguidance 42 / 94 MB. llguidance 1.11.0 at 128k reads
+30.06 µs against 21.54 µs cited for 1.9.1. (Read with the string-span
+mask defect recorded in "The industry ruler" below: since 1.5.18.0 the
+`json-artifact.json` mask disallows 10 of the 28 trajectory bytes and
+`constrained_decode_bench.py`'s parsanol branch never checked them, so
+parsanol's per-step cost here is measured on a degenerate mask.) Receipt:
+[the constrained refresh](../benchmarks/published/results/2026-12-31-maskbench-constrained-refresh.md).
+
+The previous 2026-12-31 session (llguidance 1.9.1 column 7.50 / 21.54
+µs; parsanol 1.8.41.0 2.00 / 2.46 µs; host load 183–218) is preserved
+in
+[the same-host head-to-head](../benchmarks/published/results/2026-12-31-same-host-headtohead-1.8.41.md);
+its per-leg wall detail (128k xgrammar 3.92 / 1.46 µs, parsanol
+1.79 / 3.12 µs; 32k parsanol 2.17 / 1.83, xgrammar 1.12 / 1.12,
+llguidance 7.46 / 7.54; compile parsanol 1.42 / 4.82 s, xgrammar
+0.39 / 0.07 s, llguidance 1.06 / 2.56 s; peak RSS parsanol 54 / 145 MB,
+xgrammar 232 / 260 MB, llguidance 42 / 95 MB) is the record for that
+session.
 
 The 2026-12-27 same-host session at engine 1.8.26.0 (the ctypes-binding
 wheel, before PyO3) read parsanol 6.83 / 18.46 µs/token on the same
@@ -1321,6 +1334,99 @@ and **40407.6 µs at 128k**; per-token mask step
 lowering (census, thread CPU): mean 32.5 ms, p95 116.3 ms,
 max 17774.0 ms per lowered schema. Receipt:
 [the JSON Schema lowering receipt](../benchmarks/published/results/2027-01-01-jsonschema-lowering.md).
+
+## The industry ruler (MaskBench / JSONSchemaBench) — rs#1228, 2026-12-31
+
+The industry's constrained-decoding ruler is **JSONSchemaBench** and
+its isolated mask-computation component **MaskBench**
+(guidance-ai/jsonschemabench, pinned commit
+`9a94995b9279ae3af3aed4b2629172790b968d14`: 11,306 JSON Schema task
+files, 143,978,678 bytes, 128,256-token Llama-3.1 vocabulary, TTFM =
+grammar compile, TBM = per-token `compute_mask()` + `commit_token()`,
+valid/invalid instances accepted/rejected). The harness
+(`benchmarks/published/maskbench_bench.py`) consumes the MaskBench task
+files, replicates the upstream runner's semantics, and runs xgrammar
+0.2.9, llguidance 1.11.0 and the published parsanol wheel in one
+session on one host over the deterministic 200-schema sample
+(`benchmarks/published/maskbench/manifest-200.json`: proportional
+stratified across the 15 upstream splits, seeded sha256 ranking, every
+file's blob sha1 + sha256 pinned; the dataset has no licence so the
+tasks are fetched, not committed). Receipt:
+[the MaskBench ruler receipt](../benchmarks/published/results/2026-12-31-maskbench-ruler.md).
+
+MaskBench ruler, 200-schema sample, **thread CPU** (min of 2 legs;
+host load 276–659 — wall printed in the receipt), µs:
+
+| metric | llguidance 1.11.0 | xgrammar 0.2.9 | parsanol 1.8.41.1 |
+|:---|---:|---:|---:|
+| TBM avg | 33.2 | 117.0 | pending rs#1227 |
+| TBM p50 | 15.0 | 5.12 | pending rs#1227 |
+| TBM p99 | 369.9 | 933.8 | pending rs#1227 |
+| TBM p100 | 1,950.8 | 15.5k | pending rs#1227 |
+| TTFM avg | 983.0 | 71.5k | pending rs#1227 |
+| TTFM p50 | 688.0 | 1,719.2 | pending rs#1227 |
+| TTFM p99 | 6,068.9 | 2.16M | pending rs#1227 |
+| TTFM p100 | 8,690.2 | 5.38M | pending rs#1227 |
+| tokens | 53,367 | 59,481 | pending rs#1227 |
+| schemas | 200 | 200 | pending rs#1227 |
+| passing | 165 | 184 | pending rs#1227 |
+| compile error | 35 | 1 | pending rs#1227 |
+| validation error | 0 | 15 | pending rs#1227 |
+| invalidation error | 0 | 9 | pending rs#1227 |
+
+Validity counters and the independent schema-validity check (every text
+a mask accepted re-validated with `jsonschema` Draft 2020-12 +
+FORMAT_CHECKER, the validator MaskBench's data was built with):
+llguidance accepted **213 texts, 213/213 schema-valid (100 %)**, 0
+validation / 0 invalidation errors on the 165 schemas it compiles;
+xgrammar accepted 238 texts, **214/238 schema-valid (89.92 %)**, 24
+invalid instances accepted on 9 schemas and 24 valid instances rejected
+on 15 schemas — the same profile upstream reports for xgrammar's
+default strict mode. xgrammar's TTFM tail is real on this sample too:
+one schema (`Github_easy---o9925.json`) takes 5.38 s thread CPU, every
+other ≤ ~1.2 s.
+
+The **export/grammar lane** (31 exportable PARG conformance artifacts
+with embedded tests, parsanol on the artifact vs xgrammar on the
+exported EBNF vs llguidance on the exported Lark) found that the
+`export` text is not directly consumable by the named targets: the
+xgrammar EBNF root rule must be passed as `root_rule_name`
+(`<entry>_entry`), and the llguidance Lark emits bare character
+classes `[\x61-\x7a]`, a literal U+10FFFF, `/` inside classes, dotted
+rule names, and single-char-lexeme loops that trip llguidance's parser
+item limit. With the mechanical adaptations, xgrammar passes 31/31
+artifacts (99/99 tests), llguidance 27/31; parsanol itself fails two
+artifacts — a mask-oracle defect on multi-token whole-string `Named`
+spans (`string_span`), and the byte-level-BPE vocabulary limit (1,352
+Llama-3.1 ids decode to invalid UTF-8 alone; 0 tokens of the MaskBench
+sample's 115,198 are affected, non-ASCII conformance tests are).
+
+**The same string-span defect breaks the benchmark JSON grammar.**
+`benchmarks/published/json-artifact.json` declares `string = ( %x22 … %x22 )
+as string`; on the published 1.8.41.1 wheel the mask at prefix `{` masks
+out the key's opening `"` and at `{"k` allows no string-interior
+character, so **10 of the official 28-step constrained-decoding
+trajectory bytes are disallowed** (40 of 91 overall). It shipped in
+1.5.18.0 (2026-11-24, commit `e9be231`, rs#574 option A) — 1.5.16.0 has
+it right — and `constrained_decode_bench.py`'s parsanol branch only
+asserts a non-empty mask, so earlier receipts did not catch it (the
+session-vs-stateless wire differential passes because both oracles share
+the kernel: `parse_named_string_span_resumed` bypasses the `max_end_pos`
+update). `benchmarks/published/mask_allowance_check.py` is the regression
+pin. The rs#1227 lowering emits plain rules (no `as` spans) and the
+ruler harness checks the allowed bit, so the MaskBench JSON Schema lane
+is not exposed. The same-host constrained table above was measured on
+this mask and is published as measured.
+
+**Honesty clause.** The host was heavily loaded throughout (load
+210–659 shared with other jobs): thread CPU is the comparator, wall
+numbers and per-leg stability are published, and no quiet-host number
+is claimed. The ruler run is the pinned 200-schema sample, not the
+full 11,306 tasks. Losses publish with the profile: xgrammar's 5.38 s
+TTFM tail and its 10 % schema-invalid accepted texts, llguidance's 35
+compile errors, parsanol's string-span mask defect (which reaches the
+benchmark JSON grammar itself), vocabulary losses and the
+export dialect gaps above.
 
 ## Shaped-tree wire — the binary wire (rs#1172, 2026-12-30)
 

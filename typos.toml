@@ -3,7 +3,9 @@
 
 # Files to check
 [files]
-extend-exclude = ["target/", ".git/", "parsanol/tests/fixtures/", "benchmarks/published/corpora/", "tools/ts2parg/coverage/", "tools/ts2parg/tranche/"]
+# benchmarks/published/maskbench/manifest-200.json: an upstream MaskBench file-name
+# manifest (hex ids such as d5c4ba56 split into "ba"); data, not prose.
+extend-exclude = ["target/", ".git/", "parsanol/tests/fixtures/", "benchmarks/published/corpora/", "tools/ts2parg/coverage/", "tools/ts2parg/tranche/", "benchmarks/published/maskbench/manifest-200.json"]
 
 # Custom words that typos should ignore
 [default.extend-words]

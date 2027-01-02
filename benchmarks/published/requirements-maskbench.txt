@@ -1,0 +1,15 @@
+# The MaskBench ruler harness pins (rs#1228).
+#
+# llguidance 1.11.0 requires Python >= 3.11 (1.10.0 dropped 3.10), so this
+# venv is Python 3.11+; xgrammar 0.2.9 pulls torch + transformers.
+#
+#   python3.11 -m venv /tmp/maskbench-venv
+#   /tmp/maskbench-venv/bin/pip install -r benchmarks/published/requirements-maskbench.txt
+#
+# The receipt header records the exact installed versions.
+parsanol==1.8.41.1
+xgrammar==0.2.9
+llguidance==1.11.0
+jsonschema[format]==4.26.0
+tokenizers==0.23.3
+numpy
