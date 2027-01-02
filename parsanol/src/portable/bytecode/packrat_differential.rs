@@ -2826,13 +2826,13 @@ fn differential_a_shorter_arm_matches_after_a_longer_arm_fails() {
     };
     let inputs = [
         "january;",
-        "januar;",
+        "januarx;",
         "janu;",
         "jan;",
         "jant;",
         "ja;",
         "j;",
-        "janjanuar;",
+        "janjanuarx;",
         "janujat;",
     ];
     assert_all_agree(&captured_then_rest(month()), &inputs);
