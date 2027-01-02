@@ -109,6 +109,8 @@ New exhaustive-enum variants are semver-minor on the 0.x line (the
 
 ## [Unreleased]
 
+- Release v1.8.46 ([#1267](https://github.com/parsanol/parsanol-rs/pull/1267))
+- Keep ordered choice in the LR lane ([#1257](https://github.com/parsanol/parsanol-rs/pull/1257))
 - Keep ordered choice in the LR lane ([#1257](https://github.com/parsanol/parsanol-rs/pull/1257))
 - Public compact batch/slice parse API for downstream bindings (rs#1263) ([#1265](https://github.com/parsanol/parsanol-rs/pull/1265))
 - JSON Schema and regex lowering to PARG (rs#1227) ([#1259](https://github.com/parsanol/parsanol-rs/pull/1259))
